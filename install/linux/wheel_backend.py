@@ -107,6 +107,7 @@ SOURCE_ONLY = {
     ".github/ISSUE_TEMPLATE/bug_report.md",
     ".github/pull_request_template.md",
     ".github/standpoint_smoke.py",
+    ".github/workflows/release-x86_64.yml",
     ".github/workflows/standpoint.yml",
     ".gitignore",
     "AGENTS.md",

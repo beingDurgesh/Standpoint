@@ -140,7 +140,7 @@ def _extension(root, relative, record, expected_revision=None, expected_extensio
                  and all(callable(getattr(cls, method, None)) for method in methods)
                  and all(_readable_field(cls, field) for field in _ABI_FIELDS.get(name, ())),
                  f"native extension {name} ABI differs")
-    return native, {"path": str(artifact.path), "sha256": artifact.sha256, "revision": revision,
+    return native, {"path": relative, "sha256": artifact.sha256, "revision": revision,
                     "soabi": sysconfig.get_config_var("SOABI")}
 
 

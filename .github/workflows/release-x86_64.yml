@@ -1,0 +1,138 @@
+name: Publish Standpoint Linux x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag at the selected workflow revision
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: release-x86_64-${{ inputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out the exact release tag
+        id: checkout
+        shell: bash
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          test "$(uname -m)" = x86_64
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          git init --template= .
+          auth=$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)
+          git -c credential.helper= -c "http.extraHeader=Authorization: Basic ${auth}" \
+            fetch --depth=1 --no-tags "https://github.com/${GH_REPO}.git" "refs/tags/$RELEASE_TAG"
+          unset auth CHECKOUT_TOKEN
+          revision=$(git rev-parse 'FETCH_HEAD^{commit}')
+          test "$revision" = "$EVENT_SHA"
+          git -c core.hooksPath=/dev/null checkout --detach "$revision"
+          printf 'revision=%s\ntag_object=%s\n' "$revision" "$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Provision build and graphical dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config python3-dev python3-pip python3-venv \
+            bubblewrap dbus-daemon at-spi2-core gedit xvfb xauth \
+            x11-utils xdotool tk tesseract-ocr tesseract-ocr-eng python3-jsonschema \
+            libgl1 libxkbcommon-x11-0 binutils
+          command -v google-chrome
+          test "$(/usr/bin/python3 -IB -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = 3.12
+          cargo fetch --locked
+          /usr/bin/python3 -IB -m pip --isolated --disable-pip-version-check download \
+            --only-binary=:all: --dest "${RUNNER_TEMP}/standpoint-wheelhouse" 'numpy==2.2.6' 'Pillow==11.3.0'
+
+      - name: Allow unprivileged user namespaces for Bubblewrap
+        shell: bash
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Conform the hosted Chrome package to its Debian modes
+        shell: bash
+        run: |
+          package=/opt/google/chrome
+          for path in "$package" "$package/google-chrome" "$package/chrome" "$package/chrome-sandbox"; do
+            read -r uid mode < <(stat -c '%u %a' -- "$path")
+            test ! -L "$path" && test "$uid" = 0 || exit 1
+            if (( 8#$mode & 022 )); then
+              sudo chmod go-w -- "$path"
+            fi
+          done
+
+      - name: Build and verify installed Standpoint offline
+        id: smoke
+        shell: bash
+        env:
+          REVISION: ${{ steps.checkout.outputs.revision }}
+        run: |
+          raw="${RUNNER_TEMP}/standpoint-smoke-private"
+          mkdir -m 700 "$raw"
+          /usr/bin/python3 -IB .github/standpoint_smoke.py \
+            --expect-rev "$REVISION" --wheelhouse "${RUNNER_TEMP}/standpoint-wheelhouse" --skip-vm \
+            --workdir "$raw" > "$raw/summary.json" 2> "$raw/smoke.log"
+
+      - name: Redact and scan failed smoke diagnostics
+        id: diagnostics
+        if: ${{ failure() && steps.smoke.outcome == 'failure' }}
+        shell: bash
+        run: |
+          /usr/bin/python3 -IB -c '
+          from pathlib import Path
+          import runpy
+          import sys
+          runpy.run_path(".github/standpoint_smoke.py")["retain_diagnostics"](*map(Path, sys.argv[1:]))
+          ' "${RUNNER_TEMP}/standpoint-smoke-private" "${RUNNER_TEMP}/standpoint-smoke-diagnostics"
+
+      - name: Upload scanned smoke diagnostics
+        if: ${{ failure() && steps.diagnostics.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: standpoint-release-x86_64-smoke-diagnostics
+          path: ${{ runner.temp }}/standpoint-smoke-diagnostics/
+          if-no-files-found: error
+
+      - name: Scan tested natives and stage checksums
+        shell: bash
+        env:
+          REVISION: ${{ steps.checkout.outputs.revision }}
+        run: |
+          /usr/bin/python3 -IB -c '
+          from pathlib import Path
+          import runpy
+          import sys
+          raw, out, revision = sys.argv[1:]
+          runpy.run_path("install/linux/release.py")["_stage_x86_release"](Path(raw), Path(out), revision)
+          ' "${RUNNER_TEMP}/standpoint-smoke-private" "${RUNNER_TEMP}/standpoint-x86_64" "$REVISION"
+          cd "${RUNNER_TEMP}/standpoint-x86_64"
+          sha256sum --check --strict SHA256SUMS-x86_64
+
+      - name: Attest the staged files
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ runner.temp }}/standpoint-x86_64/*
+
+      - name: Attach assets to the existing GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ steps.checkout.outputs.tag_object }}
+        run: |
+          test "$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" --jq '.object.sha')" = "$TAG_OBJECT"
+          gh release upload "$RELEASE_TAG" "${RUNNER_TEMP}/standpoint-x86_64/"*

@@ -44,7 +44,8 @@ from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_a
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
 from standpoint.runtime_identity import admit_native_runtime, check_native_runtime, checkout_revision
 from standpoint.session import (
-    ENV, TIMEOUT, LinuxProfiles, ROOT, _display_address, _display_paths, _host_socket, _reserve_display,
+    ENV, TIMEOUT, LaunchPrerequisiteError, LinuxProfiles, ROOT, _check_socket_path, _display_address, _display_paths,
+    _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display,
     digest, fixture_manifest, json_bytes,
     private_directory, program_screen, program_seed_name, require, serve_fixture, stage_program,
 )
@@ -58,6 +59,7 @@ VIEWER_TOOLS = ("Xvfb", "openbox", "xmessage", "xdotool")
 VIEWER_ENV = {"LANG": "C.UTF-8", "PATH": os.defpath}
 CALLER_DISPLAY = re.compile(r"(?:unix)?:([0-9]+)(?:\.0)?")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+DEFAULT_MAX_RETAINED_RUNS = 16
 
 
 READBACK_TIMEOUT_S = {"browser": BROWSER_READBACK_TIMEOUT_S, "program": 5}
@@ -208,6 +210,11 @@ def _parser(*, host_errors=False):
         command.add_argument("--brain", help=argparse.SUPPRESS)
         command.add_argument("--viewer", choices=("private", "none"), default="private",
                              help="place the passive viewer on private Xvfb (default), or omit it")
+        command.epilog = (
+            "Task-free sessions retain the newest proved-closed runs. Set STANDPOINT_MAX_RETAINED_RUNS "
+            "to a nonnegative decimal integer (0 prunes every proved-closed run). "
+            f"An unset, empty or invalid value uses {DEFAULT_MAX_RETAINED_RUNS}."
+        )
     doctor = commands.add_parser("doctor", help="check native capabilities and optional planner configuration")
     for command in (doctor, mcp, control):
         command.add_argument("--resident-lane", type=Path,
@@ -279,7 +286,8 @@ def _planner_environment(values):
 
 
 def _runtime_home():
-    parent = Path("/run/user") / str(os.getuid())
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    parent = Path(runtime) if runtime else Path("/run/user") / str(os.getuid())
     private_directory(parent)
     path = parent / "standpoint"
     path.mkdir(mode=0o700, exist_ok=True)
@@ -288,8 +296,9 @@ def _runtime_home():
 
 
 def _control_paths(args):
-    home = _runtime_home()
     runs_arg = args.runs or os.environ.get("STANDPOINT_RUNS")
+    # An explicit doctor scratch directory needs no custody directory.
+    home = None if args.command == "doctor" and runs_arg is not None else _runtime_home()
     runs = Path(runs_arg).absolute() if runs_arg is not None else home / "runs"
     if runs_arg is None:
         runs.mkdir(mode=0o700, exist_ok=True)
@@ -299,22 +308,28 @@ def _control_paths(args):
 
 @contextmanager
 def _directory_fd(path):
-    require(path.is_absolute() and path.resolve(strict=True) == path, f"noncanonical directory: {path}")
+    private_directory(path)
     fd = os.open("/", DIRECTORY_FLAGS)
     try:
         # Walk every component without following links. L3 uses absolute paths,
         # so each parent must also prevent another UID from renaming its child.
+        ancestor = Path("/")
         for component in path.parts[1:]:
             parent = os.fstat(fd)
-            require(not (parent.st_mode & 0o022) or parent.st_mode & stat.S_ISVTX,
-                    f"unsafe directory ancestry: {path}")
-            child = os.open(component, DIRECTORY_FLAGS, dir_fd=fd)
+            if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
+                mode = f"{stat.S_IMODE(parent.st_mode):04o}"
+                raise LaunchPrerequisiteError(
+                    f"unsafe directory ancestor {ancestor} has mode={mode}",
+                    "private_prefix_required", "Choose a run directory with trusted ancestors.", mode=mode)
+            ancestor /= component
+            try:
+                child = os.open(component, DIRECTORY_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                raise _private_directory_unavailable(ancestor, exc) from exc
             os.close(fd)
             fd = child
             require(os.fstat(fd).st_uid in (0, os.getuid()), f"foreign directory ancestry: {path}")
-        info = os.fstat(fd)
-        require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
-                f"an owner-only directory is required: {path}")
+        _require_private_mode(path, os.fstat(fd))
         yield fd
     finally:
         os.close(fd)
@@ -2711,9 +2726,11 @@ class _ControlHost:
                     and isinstance(getattr(decision_source, "backend", None), str),
                     "invalid external decision source")
             runtime = admit_native_runtime(root, _host_binary(), selected_release=selected_release)
+            host = runtime.host
+            host_path = host.path.relative_to(host.path.parent.parent).as_posix()
             self.receipt.update(build=runtime.extension["revision"], decision_source=decision_source.backend,
                                 identity={"extension": runtime.extension,
-                                          "host": {"path": str(runtime.host.path), "sha256": runtime.host.sha256}})
+                                          "host": {"path": host_path, "sha256": host.sha256}})
         return self._open_surface(decision_source, runtime)
 
     def _open_surface(self, decision_source, runtime):
@@ -2958,6 +2975,105 @@ def _resource_path(path, info=None):
     return {"path": str(path), "dev": info.st_dev, "ino": info.st_ino}
 
 
+def _max_retained_runs():
+    raw = os.environ.get("STANDPOINT_MAX_RETAINED_RUNS", "")
+    if re.fullmatch(r"[0-9]+", raw):
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    return DEFAULT_MAX_RETAINED_RUNS
+
+
+def _retention_stamp(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _closed_run_proof(run, run_fd):
+    directory = os.fstat(run_fd)
+    _require_private_mode(run, directory)
+    _require_fresh(run_fd, "custody.json", "run retains custody")
+    receipt_name = "control-receipt.json"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(receipt_name, flags, dir_fd=run_fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
+                "run receipt is not a private regular file")
+        receipt = json.load(stream)
+        current = os.stat(receipt_name, dir_fd=run_fd, follow_symlinks=False)
+        require(_retention_stamp(current) == _retention_stamp(info), "run receipt changed")
+    require(isinstance(receipt, dict) and receipt.get("run_id") == run.name
+            and receipt.get("status") == "closed" and receipt.get("owned_objects_absent") is True,
+            "run closure unproved")
+    resources = receipt.get("resources")
+    require(isinstance(resources, dict) and resources.get("run") == _resource_path(run, directory),
+            "run receipt belongs to a different directory")
+    _require_fresh(run_fd, "custody.json", "run retains custody")
+    stamp = _retention_stamp(directory)
+    require(_retention_stamp(os.fstat(run_fd)) == stamp, "run directory changed")
+    return stamp, _retention_stamp(info)
+
+
+def _rename_run_noreplace(runs_fd, source, destination):
+    # Linux renameat2 with RENAME_NOREPLACE prevents overwriting a concurrently created entry.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise OSError("renameat2 unavailable")
+    if rename(runs_fd, os.fsencode(source), runs_fd, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), source)
+
+
+def _prune_closed_runs(runs, runs_identity):
+    if not shutil.rmtree.avoids_symlink_attacks:
+        return
+    keep = _max_retained_runs()
+    try:
+        with _directory_fd(runs) as runs_fd:
+            require(os.path.samestat(os.fstat(runs_fd), runs_identity), "run inventory changed")
+            closed = []
+            with os.scandir(runs_fd) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("s"):
+                        continue
+                    run = runs / entry.name
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        _require_private_mode(run, info)
+                        with _exchange_fd(run, runs_fd) as run_fd:
+                            proof = _closed_run_proof(run, run_fd)
+                            require(proof[0] == _retention_stamp(info), "run changed during inventory")
+                    except (*OPERATION_ERRORS, RecursionError):
+                        continue
+                    closed.append((info.st_mtime_ns, entry.name, proof))
+
+            closed.sort(reverse=True)
+            for _, name, proof in reversed(closed[keep:]):
+                run = runs / name
+                try:
+                    with _exchange_fd(run, runs_fd) as run_fd:
+                        require(_closed_run_proof(run, run_fd) == proof, "run changed before pruning")
+                        _require_same_directory(runs, runs_fd)
+                        _require_same_exchange(run, runs_fd, run_fd)
+                        # Isolate the name before recursive deletion and verify what actually moved.
+                        staged = f".standpoint-prune-{uuid4().hex}"
+                        _rename_run_noreplace(runs_fd, name, staged)
+                        try:
+                            _require_same_exchange(runs / staged, runs_fd, run_fd)
+                            directory, receipt = _closed_run_proof(run, run_fd)
+                            # Rename changes directory ctime, but not identity, mtime or receipt.
+                            require(directory[:-1] == proof[0][:-1] and receipt == proof[1],
+                                    "run changed during pruning")
+                            shutil.rmtree(staged, dir_fd=runs_fd)
+                        except (*OPERATION_ERRORS, RecursionError):
+                            _rename_run_noreplace(runs_fd, staged, name)
+                except (*OPERATION_ERRORS, RecursionError):
+                    continue
+    except OPERATION_ERRORS:
+        # Retention is opportunistic and cannot change an already successful close.
+        return
+
+
 class _DynamicAllocation:
     """One coordinator actor's private resident, display and application custody."""
 
@@ -3010,11 +3126,12 @@ class _DynamicAllocation:
         socket_path = _host_socket(self.run)
         # Native Program uses e-<16 hex digits>/bus under its work directory.
         bus = socket_path.parent / ("e-" + "0" * 16) / "bus"
-        require(len(os.fsencode(bus)) < 108, "private bus socket exceeds AF_UNIX limit; choose a shorter run directory")
+        _check_socket_path(bus, "private bus socket")
         self.runs_fd = self.paths.enter_context(_directory_fd(self.runs))
         os.mkdir(self.run_id, mode=0o700, dir_fd=self.runs_fd)
         self.run_fd = self.paths.enter_context(_directory_fd(self.run))
         _require_same_directory(self.runs, self.runs_fd)
+        self.runs_identity = os.fstat(self.runs_fd)
         self.resources["run"] = _resource_path(self.run, os.fstat(self.run_fd))
         _publish_custody(self.pending, self.run_fd, {"run_id": self.run_id,
             "receipt": str(self.run / "control-receipt.json"), "socket": str(socket_path)})
@@ -3167,6 +3284,7 @@ class _DynamicAllocation:
         self.custody = False
         self.removed = True
         self.dispose()
+        _prune_closed_runs(self.runs, self.runs_identity)
         return True
 
     def dispose(self):
@@ -3253,8 +3371,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
                                   managed=False)
             home = self.run / "viewer"
             home.mkdir(mode=0o700)
-            bus_path = home / "bus"
-            require(len(os.fsencode(bus_path)) < 108, "private viewer bus path exceeds AF_UNIX limit")
+            bus_path = _check_socket_path(home / "bus", "private viewer bus socket")
             env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home), XDG_CONFIG_HOME=str(home / "config"),
                        XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
                        DISPLAY=display, XAUTHORITY=str(self.seat.auth))
@@ -3439,7 +3556,8 @@ class _PreparedVmAllocation(_DynamicAllocation):
             self.vm_cleanup["owned_objects_absent"] = True
             self.receipt["vm_cleanup"] = self.vm_cleanup
             self.receipt.pop("cleanup_error", None)
-            if self.custody:
+            had_custody = self.custody
+            if had_custody:
                 self._check_paths()
                 self.close_recorded = self._record("control-receipt.json", owned_objects_absent=True,
                                                    status="closed") is not None
@@ -3447,6 +3565,8 @@ class _PreparedVmAllocation(_DynamicAllocation):
                 self.custody = False
             self.dispose()
             self.removed = True
+            if had_custody:
+                _prune_closed_runs(self.runs, self.runs_identity)
             return True
         except OPERATION_ERRORS as error:
             self.receipt["cleanup_error"] = str(error)

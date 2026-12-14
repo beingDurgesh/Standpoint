@@ -236,6 +236,10 @@ fn probe_image_match(x: &X, w: &Witness) -> Result<ImageProbe> {
     Ok(ImageProbe::Unchanged)
 }
 pub fn start(pid: u32) -> Result<u64> {
+    process_lineage(pid).map(|(_, start)| start)
+}
+
+fn process_lineage(pid: u32) -> Result<(u32, u64)> {
     require(pid > 1, "stale_process")?;
     let path = format!("/proc/{pid}");
     require(
@@ -245,9 +249,31 @@ pub fn start(pid: u32) -> Result<u64> {
     fs::read_to_string(format!("{path}/stat"))
         .map_err(proc_error)?
         .rsplit_once(')')
-        .and_then(|(_, s)| s.split_whitespace().nth(19))
-        .and_then(|s| s.parse().ok())
+        .and_then(|(_, s)| {
+            let mut fields = s.split_whitespace();
+            let parent = fields.nth(1)?.parse().ok()?;
+            let start = fields.nth(17)?.parse().ok()?;
+            Some((parent, start))
+        })
         .ok_or_else(|| Fault::refuse("stale_process"))
+}
+
+pub(crate) fn descends_from(mut pid: u32, root: (u32, u64)) -> bool {
+    let mut youngest = u64::MAX;
+    for _ in 0..128 {
+        let Ok((parent, start)) = process_lineage(pid) else {
+            return false;
+        };
+        if start > youngest || start < root.1 {
+            return false;
+        }
+        if pid == root.0 {
+            return start == root.1;
+        }
+        youngest = start;
+        pid = parent;
+    }
+    false
 }
 
 const AUTH: &[u8] = b"MIT-MAGIC-COOKIE-1";

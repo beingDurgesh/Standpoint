@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.5 — 2026-12-14
+
+- **PRIV1** [Fixture/test] Doctor uses a valid `XDG_RUNTIME_DIR` and reports verified artifact digests with relative identities. Launch prerequisite replies give required and observed ownership or mode and report socket byte lengths and limits without exposing private paths. The native installer refused prefixes with modes `0755` and `2770` without modifying them (`d15928b`, `fa409cc`). The bootstrap and install diagnostics issue remains open. [#13](https://github.com/oguirado/Standpoint/issues/13)
+- **GEST1** [Fixture/test] Task-free MCP exposes `scroll`, `drag`, `double_click` and `right_click` on eligible visual observations. Gestures require a fresh owned frame and independent region proof. `type_visible` accepts NFC Unicode on supported native paths (`6c26a64`). Explicit clipboard copy and paste remain internal native actions and the issue stays open. [#7](https://github.com/oguirado/Standpoint/issues/7)
+- **CI3** [Fixture/test / Static] Chrome discovery and smoke diagnostics preserve `wrong_owner_or_mode`. The hosted smoke workflow checks root ownership on Chrome package paths and removes group and world write bits where present. Xvfb reports readiness through `-displayfd`. The `display_not_ready` diagnostic identifies an early exit, timeout or mismatched display number (`c18f242`, `152bc22`).
+- **X86-1** [Static] The GitHub-hosted release workflow builds Linux `x86_64` assets, runs installed smoke and attests `SHA256SUMS-x86_64` before upload (`c462559`). `install.sh bootstrap --release-tag` selects release assets for the host architecture and checks the manifest, installer and wheel platform. Publication and hosted run evidence for this version remain open.
+- **External audit pass 2** [Installed] Muse tested the previous release on a 4-CPU `x86_64` VM under load and closed #2 (namespace preflight), #3 (MCP discovery size), #4 (dependency documentation) and #6 (architecture documentation). The audit reported 4,503 discovery tokens including initialization. Several `aarch64` lab results did not hold there. The audit recorded Spanish OCR at 0/23 (#9), lease loss after unproved actions (#10), bootstrap probe failures (#13), and gedit offering typing on 0/8 first observations (#14). Reproducing and addressing these failures under `x86_64` load is the next focus. [Audit #26](https://github.com/oguirado/Standpoint/issues/26)
+
 ## 0.0.4 — 2026-12-14
 
 - **OBS1** [Fixture/test] Compact observations prioritize actionable targets, deduplicate overlapping visual marks, report omissions, and attach a PNG on request or when there is no actionable target. Mark OCR supplies labels and typed unavailability reasons. The calculator regression verifies keypad recall across the initial and successor observations with a budget of 1,500 o200k tokens per observation (#8, #9, #14).
@@ -26,7 +34,7 @@
 ## 0.0.2 — 2026-12-14
 
 - Added the agentic MCP facade backed by one tool map. It accepts minimal actions with opaque context, returns field-specific diagnostics, uses English risk values and supports one call per action step with a compact observation and successor context when available.
-- Added the visual input lane for owned Program and Browser sessions. It supports `click_at`, `type_visible`, `key_visible`, scroll, drag, double-click, right-click, private clipboard copy and paste, and Unicode text. Visual settlement checks pixel-region changes and uses independent edit or clipboard readback where applicable.
+- Added the visual input lane for owned Program and Browser sessions. Task-free MCP exposed `click_at`, `type_visible` with ASCII text and `key_visible`. The native engine also implemented pointer gestures, private clipboard operations and Unicode input. Visual settlement checks pixel-region changes and uses independent readback where applicable.
 - Added frame-scoped visual marks and OCR labels. The lab reported mark recall of 100/107, mark precision of 100/111, exact OCR on 78/96 labels and median mark extraction of about 5 ms. Extraction timing covers mark detection.
 - Added prepared VM discovery, supervised launch, observation, `guest_click`, verification and teardown through the main MCP transport. The saved-console endpoint interface remains available.
 - Added one-command `install.sh bootstrap` for a pinned revision and private prefix. It verifies MCP `serverInfo.buildRevision` and tool discovery, checks a saved gedit document and cleanup, and records a `standpoint.bootstrap-receipt/v1`.

@@ -345,10 +345,11 @@ impl ProfileView {
     }
 }
 /// A launched program's custody link. Its binding's `w` is the active drawable: the main
-/// window, or an owned transient chained to it that holds display focus.
+/// window or the currently selected owned top-level and its transient chain.
 struct Program {
     display: environment::Display,
     group: rustix::process::Pid,
+    process_root: Option<(u32, u64)>,
     main: Witness,
     /// The last observed display revision and explicit focus stamp.
     focus: (u64, u64),
@@ -381,9 +382,69 @@ struct WatchedWindows {
     main_lost: bool,
     transient: Option<Watch>,
     observed: HashMap<u32, WindowState>,
+    program: Option<ProgramWindows>,
+}
+
+struct ProgramWindows {
+    excluded: HashSet<u32>,
+    live: HashMap<u32, (u32, Witness)>,
+    next: u32,
+    active: Vec<u32>,
+}
+
+impl ProgramWindows {
+    fn start(x: &X, main: &Witness) -> Result<Self> {
+        x11::grabbed(x, || {
+            let root = x11::root(x);
+            set_watch(
+                x,
+                root,
+                event_mask(x, root)? | EventMask::SUBSTRUCTURE_NOTIFY,
+            )?;
+            let excluded = x
+                .query_tree(root)?
+                .reply()?
+                .children
+                .into_iter()
+                .filter(|&id| id != main.xid)
+                .collect();
+            Ok(Self {
+                excluded,
+                live: HashMap::from([(main.xid, (0, main.clone()))]),
+                next: 1,
+                active: vec![main.xid],
+            })
+        })
+    }
+
+    fn base(&self, x: &X, mut id: u32) -> Result<Option<&Witness>> {
+        for _ in 0..8 {
+            let Some((_, window)) = self.live.get(&id) else {
+                return Ok(None);
+            };
+            match transient_value(x, id)? {
+                TransientValue::Parent(None) => return Ok(Some(window)),
+                TransientValue::Parent(Some(parent)) => id = parent,
+                TransientValue::Malformed => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn index(&self, index: u32) -> Option<u32> {
+        self.live
+            .iter()
+            .find_map(|(&id, (i, _))| (*i == index).then_some(id))
+    }
 }
 
 impl WatchedWindows {
+    fn affects_active(&self, id: u32, main: u32) -> bool {
+        self.program
+            .as_ref()
+            .is_none_or(|p| id == main || p.active.contains(&id))
+    }
+
     fn enroll(&mut self, x: &X, id: u32) -> Result<()> {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.observed.entry(id) {
             let g = x
@@ -399,8 +460,78 @@ impl WatchedWindows {
     }
 
     fn retain_active(&mut self, main: u32) {
+        if self.program.is_some() {
+            return;
+        }
         self.observed
             .retain(|&id, _| id == main || self.transient.is_some_and(|(active, _)| id == active));
+    }
+
+    /// Root events invalidate a mapped generation before a reused XID can be enrolled.
+    fn program_event(&mut self, event: &Event, root: u32, main: u32) -> bool {
+        let Some(program) = &mut self.program else {
+            return false;
+        };
+        let (id, destroyed) = match event {
+            Event::DestroyNotify(e) if e.event == root => (e.window, true),
+            Event::UnmapNotify(e) if e.event == root => (e.window, false),
+            Event::ReparentNotify(e) if e.event == root => (e.window, false),
+            _ => return false,
+        };
+        if destroyed {
+            program.excluded.remove(&id);
+        }
+        program.live.remove(&id).is_some() && (id == main || program.active.contains(&id))
+    }
+
+    /// Called within the X server grab after draining topology events.
+    fn sync_program(&mut self, x: &X, owners: &Owners) -> Result<()> {
+        let program = self.program.as_mut().unwrap();
+        let children = x.query_tree(x11::root(x))?.reply()?.children;
+        let mut present = HashSet::new();
+        let mut added = Vec::new();
+        for id in children {
+            if program.excluded.contains(&id) {
+                continue;
+            }
+            let w = match owned_drawable(x, id, owners) {
+                Ok(w) => w,
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "foreign_transient"
+                            | "stale_target"
+                            | "target_mismatch"
+                            | "window_not_viewable"
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            present.insert(id);
+            if program
+                .live
+                .get(&id)
+                .is_some_and(|(_, known)| same_target(&w, known).is_ok())
+            {
+                continue;
+            }
+            let index = program.next;
+            program.next = index
+                .checked_add(1)
+                .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
+            watch(x, id)?;
+            program.live.insert(id, (index, w));
+            added.push(id);
+        }
+        program.live.retain(|id, _| present.contains(id));
+        self.observed.retain(|id, _| present.contains(id));
+        for id in added {
+            self.observed.remove(&id);
+            self.enroll(x, id)?;
+        }
+        Ok(())
     }
 }
 
@@ -421,6 +552,9 @@ fn owners(x: &X, member: impl Fn(u32) -> bool) -> Result<Owners> {
 impl Program {
     fn owned(&self, pid: u32) -> bool {
         environment::member(pid, self.group)
+            && self
+                .process_root
+                .is_none_or(|root| x11::descends_from(pid, root))
     }
     fn focused(&self, x: &X, owned: impl Fn(u32) -> bool) -> Result<()> {
         require(
@@ -612,7 +746,13 @@ impl ProgramEdit {
         Ok(receiver)
     }
 
-    fn read(&mut self, w: &Witness, title: Option<&str>, main: u32) -> ProgramSnapshot {
+    fn read(
+        &mut self,
+        w: &Witness,
+        title: Option<&str>,
+        main: u32,
+        multiple: bool,
+    ) -> ProgramSnapshot {
         let modal = w.xid != main;
         let snapshot = match (&mut self.reader, title) {
             (Some(reader), Some(title)) => reader
@@ -621,6 +761,19 @@ impl ProgramEdit {
             (None, _) => Err("ax_bridge_unavailable".into()),
             (_, None) => Err("ax_window_mismatch".into()),
         };
+        let snapshot = snapshot.map(|mut snapshot| {
+            // A successful window join can still lack a single-document editable witness.
+            if multiple
+                && !modal
+                && snapshot
+                    .editable
+                    .as_ref()
+                    .is_err_and(|reason| reason == "ax_ambiguous_window")
+            {
+                snapshot.editable = Err("ax_multiple_program_windows".into());
+            }
+            snapshot
+        });
         snapshot.unwrap_or_else(|reason| ProgramSnapshot {
             editable: Err(if modal {
                 "ax_modal_replacement".into()
@@ -1114,18 +1267,20 @@ fn drain_observing(
     (geometry, control, windows): (&mut u64, &mut u64, &mut WatchedWindows),
     mut observe: impl FnMut(&Event) -> bool,
 ) -> Result<()> {
-    if !windows.main_lost {
+    if windows.program.is_none() && !windows.main_lost {
         windows.enroll(x, main)?;
     }
     while let Some(event) = x.poll_for_event()? {
         if event.raw_response_type() & 0x80 != 0 || !observe(&event) {
             continue;
         }
+        *control += u64::from(windows.program_event(&event, x11::root(x), main));
         let window = match event {
             Event::DestroyNotify(e) if e.event == e.window => {
                 if windows.observed.remove(&e.window).is_some() {
-                    windows.main_lost |= e.window == main;
-                    *control += u64::from(e.window != main);
+                    windows.main_lost |= windows.program.is_none() && e.window == main;
+                    *control +=
+                        u64::from(e.window != main && windows.affects_active(e.window, main));
                     if windows.transient.is_some_and(|(id, _)| id == e.window) {
                         windows.transient = None;
                     }
@@ -1135,14 +1290,16 @@ fn drain_observing(
             Event::ReparentNotify(e) if e.event == e.window => e.window,
             Event::UnmapNotify(e) if e.event == e.window => e.window,
             Event::ConfigureNotify(e) if e.event == e.window => {
+                let active = windows.affects_active(e.window, main);
                 if let Some(state) = windows.observed.get_mut(&e.window) {
                     let next = (e.x, e.y, e.width, e.height, e.border_width);
-                    *geometry += u64::from(next != state.geometry);
+                    *geometry += u64::from(active && next != state.geometry);
                     state.geometry = next;
                 }
                 continue;
             }
             Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_TRANSIENT_FOR) => {
+                let active = windows.affects_active(e.window, main);
                 if let Some(state) = windows.observed.get_mut(&e.window) {
                     // PropertyNotify carries the deletion, but a write requires reading the value.
                     let next = if e.state == Property::DELETE {
@@ -1152,7 +1309,7 @@ fn drain_observing(
                     };
                     match next {
                         Ok(next) => {
-                            *control += u64::from(next != state.transient_for);
+                            *control += u64::from(active && next != state.transient_for);
                             state.transient_for = next;
                         }
                         Err(e) if e.code == "stale_target" => (), // The destroy event accounts for loss.
@@ -1163,6 +1320,7 @@ fn drain_observing(
             }
             Event::FocusOut(e)
                 if windows.observed.contains_key(&e.event)
+                    && windows.affects_active(e.event, main)
                     && matches!(
                         e.mode,
                         NotifyMode::NORMAL
@@ -1186,8 +1344,8 @@ fn drain_observing(
             _ => continue,
         };
         if windows.observed.contains_key(&window) {
-            windows.main_lost |= window == main;
-            *control += u64::from(window != main);
+            windows.main_lost |= windows.program.is_none() && window == main;
+            *control += u64::from(window != main && windows.affects_active(window, main));
         }
     }
     require(!windows.main_lost, "stale_target")
@@ -1450,6 +1608,9 @@ impl Binding {
     fn refresh_target(&mut self) -> Result<()> {
         require(!self.retired, "retired_session")?;
         self.drain()?;
+        if self.dead.program.is_some() {
+            return self.refresh_program_windows(None);
+        }
         let Some(p) = &mut self.program else {
             let w = x11::witness(&self.x, self.w.xid, self.w.pid, self.w.start_time)?;
             same_target(&w, &self.w)?;
@@ -1519,6 +1680,167 @@ impl Binding {
             p.path = path;
             self.w = w;
             Ok(())
+        })
+    }
+
+    fn refresh_program_windows(&mut self, select: Option<(u32, &str)>) -> Result<()> {
+        let x = &self.x;
+        let p = self.program.as_mut().unwrap();
+        let owned = owners(x, |pid| p.owned(pid))?;
+        let owns = |pid| owned.contains_key(&pid);
+        let mut d = p.display.lock().map_err(Fault::runtime)?;
+        let root = x11::root(x);
+        x11::grabbed(x, || {
+            drain_events(
+                x,
+                p.main.xid,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                None,
+            )?;
+            self.dead.sync_program(x, &owned)?;
+            let windows = self.dead.program.as_mut().unwrap();
+            let focus = x.get_input_focus()?.reply()?.focus;
+            let top = if focus > 1 && focus != root {
+                Some(x11::top(x, focus)?)
+            } else {
+                None
+            };
+            let focused = if let Some(id) = top
+                && (focus == id || x11::client_pid(x, focus)?.is_some_and(owns))
+            {
+                windows.base(x, id)?
+            } else {
+                None
+            };
+            let rehome = select.is_none()
+                && top.is_none()
+                && !windows.live.contains_key(&self.w.xid)
+                && matches!(self.holder, Holder::Ai)
+                && !self.uncertain;
+            let (target, base, with_focus) = if let Some((index, frame)) = select {
+                let target = windows
+                    .index(index)
+                    .ok_or_else(|| Fault::refuse("stale_window"))?;
+                let base = windows
+                    .base(x, target)?
+                    .ok_or_else(|| Fault::refuse("stale_window"))?;
+                require(
+                    self.grant.as_ref().is_some_and(|(id, epochs)| {
+                        id == frame && *epochs == (self.geometry, self.control)
+                    }) && (d.revision, d.focus) == p.focus,
+                    "stale_frame",
+                )?;
+                require(top.is_none() || focused.is_some(), "foreign_focus")?;
+                d.idle()?;
+                require(
+                    x11::owned_modal(x, base.xid, owns)? == target,
+                    "modal_blocks_window",
+                )?;
+                (target, base, true)
+            } else if let Some(base) = focused {
+                (top.unwrap(), base, true)
+            } else {
+                let mut roots = windows.live.values().collect::<Vec<_>>();
+                roots.sort_unstable_by_key(|(index, w)| (w.xid != p.main.xid, *index));
+                let base = roots
+                    .into_iter()
+                    .find_map(|(_, w)| windows.base(x, w.xid).transpose())
+                    .transpose()?
+                    .ok_or_else(|| Fault::refuse("stale_target"))?;
+                let target = if rehome {
+                    x11::owned_modal(x, base.xid, owns)?
+                } else {
+                    base.xid
+                };
+                (target, base, rehome)
+            };
+            let w = owned_drawable(x, target, &owned)?;
+            let (_, known) = windows
+                .live
+                .get(&target)
+                .ok_or_else(|| Fault::refuse("stale_window"))?;
+            same_target(&w, known)?;
+            let base = owned_drawable(x, base.xid, &owned)?;
+            same_target(&base, &windows.live[&base.xid].1)?;
+            if rehome || select.is_some() {
+                d.idle()?;
+                x11::owned_pixels(x, target, owns)?;
+                x11::overlapped(x, &w, |id| Ok(windows.live.contains_key(&id)))?;
+                checked_focus_program(x, &w, &mut d, &owned)?;
+            }
+            let path = if with_focus {
+                let path = x11::owned_focus(x, base.xid, owns)?;
+                require(
+                    path.first().is_some_and(|entry| entry.0 == target),
+                    "stale_focus",
+                )?;
+                path
+            } else {
+                vec![]
+            };
+            let stamp = (d.revision, d.focus);
+            self.control += u64::from(p.focus.1 != stamp.1)
+                + u64::from(w.xid != self.w.xid || (self.sequence != 0 && p.path != path));
+            self.geometry += u64::from(w.xid == self.w.xid && w != self.w);
+            p.main = base;
+            p.focus = stamp;
+            windows.active = path.iter().map(|(id, _, _)| *id).collect();
+            p.path = path;
+            self.w = w;
+            Ok(())
+        })
+    }
+
+    fn select_program_window(&mut self, frame: &str, index: u32) -> Result<Output> {
+        require(!self.retired, "retired_session")?;
+        require(self.dead.program.is_some(), "not_program")?;
+        self.holder.ai()?;
+        require(!self.uncertain, "delivery_uncertain")?;
+        let result = self.refresh_program_windows(Some((index, frame)));
+        let drained = self.drain();
+        self.revoke();
+        result?;
+        drained?;
+        Ok((
+            json!({"index":index,"focus":self.w.xid,"frame_id":frame,"control_epoch":self.control}),
+            vec![],
+        ))
+    }
+
+    fn window_status(&mut self) -> Result<Value> {
+        let p = self.program.as_ref().unwrap();
+        let x = &self.x;
+        let owned = owners(x, |pid| p.owned(pid))?;
+        x11::grabbed(x, || {
+            drain_events(
+                x,
+                p.main.xid,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                None,
+            )?;
+            let windows = self.dead.program.as_ref().unwrap();
+            let focused = p.focused(x, |pid| owned.contains_key(&pid)).is_ok();
+            let mut rows = Vec::new();
+            for (&id, (index, known)) in &windows.live {
+                if windows.base(x, id)?.is_none() {
+                    continue;
+                }
+                let Ok(window) = owned_drawable(x, id, &owned) else {
+                    continue;
+                };
+                if same_target(&window, known).is_err() {
+                    continue;
+                }
+                rows.push((*index, json!({
+                    "index":index,"title":x11::title(x, id)?.chars().take(80).collect::<String>(),
+                    "focused":focused && p.path.first().is_some_and(|entry| entry.0 == id),
+                })));
+            }
+            rows.sort_unstable_by_key(|(index, _)| *index);
+            Ok(json!({
+                "windows":rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                "root":{"xid":p.main.xid,"pid":p.main.pid,"start_time":p.main.start_time},
+            }))
         })
     }
     fn viewer_guard(&mut self) -> Result<Value> {
@@ -1865,9 +2187,10 @@ impl Binding {
         }
         let w = self.w.clone();
         let main = self.main();
+        let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
         let edit_before = if !passive && let Some(editor) = &mut self.program_edit {
             let title = x11::title(&self.x, w.xid)?;
-            Some(editor.read(&w, Some(&title), main))
+            Some(editor.read(&w, Some(&title), main, multiple))
         } else {
             None
         };
@@ -1965,7 +2288,11 @@ impl Binding {
         drop(d);
         let program_snapshot = edit_before.map(|before| {
             let title = window.as_ref().map(|(_, _, title, _)| title.as_str());
-            let after = self.program_edit.as_mut().unwrap().read(&w, title, main);
+            let after = self
+                .program_edit
+                .as_mut()
+                .unwrap()
+                .read(&w, title, main, multiple);
             let editable = match (before.editable, after.editable) {
                 (Ok(first), Ok(second)) if first == second => Ok(second),
                 (Err(reason), _) | (_, Err(reason)) => Err(reason),
@@ -2242,10 +2569,11 @@ impl Binding {
         }
         if program_target.is_some() || raster.is_some() && self.program_edit.is_some() {
             let main = self.main();
+            let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
             let title = x11::title(&self.x, self.w.xid)?;
             let reader = self.program_edit.as_mut().expect("issued Program target");
             if let Some(proof) = raster {
-                let current = reader.read(&self.w, Some(&title), main);
+                let current = reader.read(&self.w, Some(&title), main, multiple);
                 require(
                     ProgramEdit::raster_target(&current, g)? == program_target,
                     "ax_target_changed",
@@ -2289,7 +2617,7 @@ impl Binding {
             }
             match program_target {
                 Some(ProgramTarget::Editable(edit)) if raster.is_none() => {
-                    let current = reader.read(&self.w, Some(&title), main);
+                    let current = reader.read(&self.w, Some(&title), main, multiple);
                     require(current.editable.as_ref() == Ok(edit), "ax_editable_changed")?;
                 }
                 Some(ProgramTarget::Click(target)) if raster.is_none() => {
@@ -2872,6 +3200,9 @@ impl Binding {
                 "stale_focus",
             )?;
             let target = x11::owned_modal(x, main, |pid| owned.contains_key(&pid))?;
+            if let Some(windows) = &self.dead.program {
+                require(windows.live.contains_key(&target), "stale_window")?;
+            }
             let w = owned_drawable(x, target, &owned)?;
             if target == main {
                 same_target(&w, &p.main)?;
@@ -2943,6 +3274,9 @@ impl Binding {
             self.geometry += u64::from(target == self.w.xid && w != self.w);
             p.focus = stamp;
             p.path = path;
+            if let Some(windows) = &mut self.dead.program {
+                windows.active = p.path.iter().map(|(id, _, _)| *id).collect();
+            }
             self.w = w;
             Ok((stamp, (self.geometry, self.control)))
         })?;
@@ -3466,16 +3800,32 @@ impl Service {
                 q.executable_identity.as_ref(),
             )
             .and_then(|opened| {
-                watch(&opened.0, opened.1.xid).map_err(|error| {
+                let (x, main, _, group, info) = &opened;
+                let mut dead = WatchedWindows::default();
+                let mut process_root = None;
+                watch(x, main.xid).map_err(|error| {
                     if q.executable_identity.is_some() && error.code == "stale_target" {
                         Fault::refuse("window_unproved")
                     } else {
                         error
                     }
                 })?;
-                Ok(opened)
+                if q.executable_identity.is_some() {
+                    let pid = group.as_raw_pid() as u32;
+                    let birth = x11::start(pid)?;
+                    require(
+                        info["app"]["pid"] == pid
+                            && info["app"]["start_time"] == birth
+                            && x11::descends_from(main.pid, (pid, birth)),
+                        "stale_process",
+                    )?;
+                    process_root = Some((pid, birth));
+                    dead.program = Some(ProgramWindows::start(x, main)?);
+                    dead.enroll(x, main.xid)?;
+                }
+                Ok((opened, dead, process_root))
             });
-        let (x, main, display, group, info) = match opened {
+        let ((x, main, display, group, info), dead, process_root) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 return match owned.rollback() {
@@ -3500,6 +3850,7 @@ impl Service {
             }
         });
         let mut b = Binding::new(x, main.clone(), Some(owned));
+        b.dead = dead;
         b.program_edit = program_edit;
         let focus = {
             let d = display.lock().map_err(Fault::runtime)?;
@@ -3508,6 +3859,7 @@ impl Service {
         b.program = Some(Program {
             display,
             group,
+            process_root,
             main,
             focus,
             path: vec![],
@@ -3862,6 +4214,12 @@ impl Service {
                 if b.program.is_some() {
                     let _ = b.refresh();
                 }
+                let windows = b
+                    .dead
+                    .program
+                    .is_some()
+                    .then(|| b.window_status())
+                    .transpose()?;
                 let mut status = json!({"host":self.incarnation,"session":session,"holder":b.holder_name(),"control_epoch":b.control,
                  "frames":b.view_releases+u64::from(b.view_credit.is_some()),"charged_bytes":b.view_bytes,
                  "peak_charged_bytes":b.view_peak,"released":b.view_releases});
@@ -3876,6 +4234,9 @@ impl Service {
                 }
                 if let Some(provider) = &b.provider {
                     status["provider"] = json!(provider);
+                }
+                if let Some(windows) = windows {
+                    status["program_windows"] = windows;
                 }
                 Ok((status, vec![]))
             }
@@ -3906,6 +4267,25 @@ impl Service {
                 frame,
                 chord,
             } => {
+                // Session.key also carries Program window selection over the existing binding.
+                if let Some(index) = chord.strip_prefix("select_window:") {
+                    let index = index
+                        .parse()
+                        .map_err(|_| Fault::refuse("invalid_window_index"))?;
+                    return self.binding(&session)?.select_program_window(&frame, index);
+                }
+                if matches!(chord.as_str(), "ctrl+n" | "ctrl+shift+n") {
+                    let mut b = self.binding(&session)?;
+                    require(b.dead.program.is_some(), "unsupported_chord")?;
+                    let keys = if chord == "ctrl+n" {
+                        vec![0xffe3, 0x6e]
+                    } else {
+                        vec![0xffe3, 0xffe1, 0x6e]
+                    };
+                    let (mut ack, bytes) = b.act(&frame, &Gesture::Chord(keys))?;
+                    ack["xid"] = json!(b.w.xid);
+                    return Ok((ack, bytes));
+                }
                 require(chord == "ctrl+s", "unsupported_chord")?;
                 self.input(&session, &frame, Gesture::Save)
             }
@@ -5944,7 +6324,11 @@ impl Visual {
                 let (meta, bytes) = match capture {
                     Ok(frame) => frame,
                     Err(e) => {
-                        if e.code == "stale_target" && !b.dead.main_lost && b.program.is_some() {
+                        if e.code == "stale_target"
+                            && !b.dead.main_lost
+                            && b.program.is_some()
+                            && b.dead.program.is_none()
+                        {
                             let main = b.main();
                             if let Ok(attributes) = b.x.get_window_attributes(main)
                                 && matches!(x11::sibling_reply(main, attributes.reply()), Ok(None))
@@ -6450,6 +6834,7 @@ mod tests {
         b.program = Some(Program {
             display: environment::tests::authenticated_custody(display),
             group: rustix::process::getpgrp(),
+            process_root: None,
             main: initial,
             focus: (0, 0),
             path: vec![],
@@ -6459,6 +6844,173 @@ mod tests {
             publication: None,
         });
         b
+    }
+
+    #[test]
+    fn mw1_filters_preopen_windows_and_retires_unmapped_indices() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let root = x11::root(&actor);
+        let mut b = program_fixture(&display, &actor);
+        let first = b.w.clone();
+        let preopen = window(&actor, root, 150, WindowClass::INPUT_OUTPUT);
+        actor.unmap_window(preopen).unwrap().check().unwrap();
+        b.dead.program = Some(ProgramWindows::start(&b.x, &first).unwrap());
+        b.dead.enroll(&b.x, first.xid).unwrap();
+        actor.map_window(preopen).unwrap().check().unwrap();
+        let second = window(&actor, root, 300, WindowClass::INPUT_OUTPUT);
+        b.refresh().unwrap();
+        let windows = b.dead.program.as_ref().unwrap();
+        assert_eq!(windows.index(0), Some(first.xid));
+        assert_eq!(windows.index(1), Some(second));
+        assert!(!windows.live.contains_key(&preopen));
+        let (frame, _) = b.capture("s", "h").unwrap();
+        let id = frame["frame_id"].as_str().unwrap();
+        let (chosen, _) = b.select_program_window(id, 1).unwrap();
+        assert_eq!(chosen["focus"], second);
+        assert_eq!(
+            actor.get_input_focus().unwrap().reply().unwrap().focus,
+            second
+        );
+        release(&mut b.credits, id).unwrap();
+        let (frame, _) = b.capture("s", "h").unwrap();
+        let id = frame["frame_id"].as_str().unwrap();
+        let (target, _) = b.program_window(id).unwrap();
+        assert_eq!(target["active"], second);
+        assert_eq!(target["dialog"], false);
+        assert_eq!(
+            b.select_program_window(id, 9).unwrap_err().code,
+            "stale_window"
+        );
+        assert_eq!(
+            actor.get_input_focus().unwrap().reply().unwrap().focus,
+            second
+        );
+        release(&mut b.credits, id).unwrap();
+
+        actor.unmap_window(second).unwrap().check().unwrap();
+        actor.map_window(second).unwrap().check().unwrap();
+        focus_window(&actor, first.xid);
+        b.refresh().unwrap();
+        assert_eq!(b.dead.program.as_ref().unwrap().index(1), None);
+        assert_eq!(b.dead.program.as_ref().unwrap().index(2), Some(second));
+        actor.destroy_window(first.xid).unwrap().check().unwrap();
+        focus_window(&actor, second);
+        b.refresh().unwrap();
+        assert_eq!(b.w.xid, second);
+        assert_eq!(b.dead.program.as_ref().unwrap().index(0), None);
+    }
+
+    fn mw1_binding(display: &TestDisplay, actor: &X) -> Binding {
+        let mut b = program_fixture(display, actor);
+        b.dead.program = Some(ProgramWindows::start(&b.x, &b.w).unwrap());
+        b.dead.enroll(&b.x, b.w.xid).unwrap();
+        b
+    }
+
+    #[test]
+    fn mw1_select_focused_behind_owned_sibling() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = mw1_binding(&display, &actor);
+        let (frame, _) = b.capture("s", "h").unwrap();
+        let id = frame["frame_id"].as_str().unwrap();
+        let first = b.w.clone();
+        let sibling = window(&actor, x11::root(&actor), 30, WindowClass::INPUT_OUTPUT);
+        assert_eq!(
+            actor.get_input_focus().unwrap().reply().unwrap().focus,
+            first.xid
+        );
+        assert_eq!(
+            x11::unobscured(&actor, &first).unwrap_err().code,
+            "drawable_obscured"
+        );
+
+        assert_eq!(
+            b.select_program_window(id, 0).unwrap().0["focus"],
+            first.xid
+        );
+        assert!(b.dead.program.as_ref().unwrap().live.contains_key(&sibling));
+        release(&mut b.credits, id).unwrap();
+        assert_eq!(b.capture("s", "h").unwrap().0["xid"], first.xid);
+    }
+
+    #[test]
+    fn mw1_select_focused_with_foreign_overlap() {
+        use std::{os::unix::process::CommandExt, process::Command};
+
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = mw1_binding(&display, &actor);
+        let (frame, _) = b.capture("s", "h").unwrap();
+        let id = frame["frame_id"].as_str().unwrap();
+        let first = b.w.clone();
+        let mut foreign = Command::new("/usr/bin/xmessage")
+            .env_clear()
+            .env("DISPLAY", format!(":{}", display.identity().0))
+            .env("XAUTHORITY", display.work.join("auth"))
+            .env("HOME", &display.work)
+            .args([
+                "-geometry",
+                "120x120+30+30",
+                "-timeout",
+                "8",
+                "Foreign overlap",
+            ])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let cover = loop {
+            let children = actor
+                .query_tree(x11::root(&actor))
+                .unwrap()
+                .reply()
+                .unwrap()
+                .children;
+            if let Some(id) = children.into_iter().find(|&id| {
+                x11::client_pid(&actor, id).ok().flatten() == Some(foreign.id())
+                    && actor
+                        .get_window_attributes(id)
+                        .unwrap()
+                        .reply()
+                        .is_ok_and(|attrs| attrs.map_state == MapState::VIEWABLE)
+            }) {
+                break Some(id);
+            }
+            if !retry_poll(until) {
+                break None;
+            }
+        };
+        let covering = x11::unobscured(&actor, &first);
+        let selected = b.select_program_window(id, 0);
+        let focus = actor.get_input_focus().unwrap().reply().unwrap().focus;
+        let _ = foreign.kill();
+        foreign.wait().unwrap();
+
+        let cover = cover.expect("foreign window did not map");
+        assert!(!b.dead.program.as_ref().unwrap().live.contains_key(&cover));
+        assert_eq!(covering.unwrap_err().code, "drawable_obscured");
+        assert_eq!(selected.unwrap_err().code, "drawable_obscured");
+        assert_eq!(focus, first.xid);
+    }
+
+    #[test]
+    fn mw1_focus_tracks_modal_before_refresh() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = mw1_binding(&display, &actor);
+        let main = b.w.xid;
+        let unrelated = window(&actor, x11::root(&actor), 300, WindowClass::INPUT_OUTPUT);
+        let modal = modal_candidate(&actor, main, 30).unwrap();
+        actor.map_window(modal).unwrap().check().unwrap();
+        b.refresh().unwrap();
+        assert!(!b.dead.affects_active(modal, main));
+
+        assert_eq!(b.focus_program_at(b.control).unwrap().0["focus"], modal);
+        assert_eq!(b.program.as_ref().unwrap().path[0].0, modal);
+        assert!(b.dead.affects_active(modal, main));
+        assert!(!b.dead.affects_active(unrelated, main));
     }
 
     struct RasterFixture {
@@ -9892,6 +10444,7 @@ Gtk.main()
         sibling.program = Some(Program {
             display: custody.clone(),
             group: p.group,
+            process_root: None,
             main: p.main.clone(),
             focus: stamp,
             path: vec![],

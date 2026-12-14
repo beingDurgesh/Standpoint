@@ -503,13 +503,22 @@
           "required": ["stage", "reason"],
           "oneOf": [
             {"required": ["executable", "argv_class", "exit_status"]},
-            {"properties": {"stage": {"enum": ["browser_input", "browser_observe"]}}, "maxProperties": 2}
+            {"properties": {"stage": {"enum": ["browser_input", "browser_observe"]}}, "maxProperties": 2},
+            {
+              "properties": {"stage": {"enum": ["allocation", "program_open"]}},
+              "required": ["next_action"],
+              "maxProperties": 5
+            }
           ],
           "properties": {
             "executable": {"type": "string"},
             "argv_class": {"type": "string"},
             "stage": {"type": "string"},
             "reason": {"type": "string"},
+            "next_action": {"type": "string", "minLength": 1},
+            "mode": {"type": "string", "pattern": "^[0-7]{4}$"},
+            "length_bytes": {"type": "integer", "minimum": 1},
+            "limit_bytes": {"type": "integer", "minimum": 1},
             "exit_status": {"type": ["integer", "null"]}
           }
         }

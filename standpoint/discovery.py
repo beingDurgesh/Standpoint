@@ -5,11 +5,23 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 from secrets import token_bytes
 import stat
 
 from standpoint.program import LaunchUnavailable, resolve_program
 from standpoint.session import digest, json_bytes
+
+
+def _program_match_rank(name, query):
+    folded = name.casefold()
+    if not query or folded == query:
+        return 0
+    if folded.startswith(query):
+        return 1
+    if any(token.startswith(query) for token in re.split(r"[-_.\s]+", folded)):
+        return 2
+    return None
 
 
 class ProgramInventory:
@@ -27,7 +39,9 @@ class ProgramInventory:
         from standpoint._native import HostError, installed_program_names
 
         query = query.casefold()
-        names = [name for name in installed_program_names() if query in name.casefold()]
+        ranked = sorted((rank, name) for name in installed_program_names()
+                        if (rank := _program_match_rank(name, query)) is not None)
+        names = [name for _, name in ranked]
         if cursor is not None:
             for index, name in enumerate(names):
                 if cursor == self._cursor(query, name):

@@ -31,6 +31,7 @@ use x11rb::protocol::{xproto::*, xtest};
 
 const SYSTEM_BIN: &str = "/usr/bin";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
+const DISPLAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,14 +70,30 @@ impl FileIdentity {
         m.uid() == system_owner && m.mode() & 0o022 == 0
     }
 
+    fn check_trust(ok: bool, path: &Path, m: &fs::Metadata, reason: &str) -> Result<()> {
+        require(ok, reason).map_err(|mut fault| {
+            if reason == "wrong_owner_or_mode" {
+                fault.detail = format!(
+                    "{reason}: {} uid={} mode={:04o}",
+                    path.display(),
+                    m.uid(),
+                    m.mode() & 0o7777
+                );
+            }
+            fault
+        })
+    }
+
     pub(crate) fn open(path: &Path, root: &Path, reason: &str) -> Result<(FileIdentity, fs::File)> {
         let real = path.canonicalize().map_err(|e| system_io(e, reason))?;
         require(real.starts_with(root), reason)?;
         // A private user namespace may represent the system installation's owner with an overflow UID.
         let system_owner = fs::metadata("/usr")?.uid();
         let namespace_root = fs::symlink_metadata("/")?;
-        require(
+        Self::check_trust(
             namespace_root.is_dir() && namespace_root.mode() & 0o022 == 0,
+            Path::new("/"),
+            &namespace_root,
             reason,
         )?;
         let root_owner = namespace_root.uid();
@@ -89,7 +106,7 @@ impl FileIdentity {
             // A private mount layout can create ancestors above the system-owned dependency root.
             let trusted = Self::trusted(&m, system_owner)
                 || (!dir.starts_with(root) && Self::trusted(&m, root_owner));
-            require(m.is_dir() && trusted, reason)?;
+            Self::check_trust(m.is_dir() && trusted, dir, &m, reason)?;
         }
         let file = fd::openat2(
             fd::CWD,
@@ -104,7 +121,12 @@ impl FileIdentity {
             _ => system_io(e.into(), reason),
         })?;
         let m = file.metadata()?;
-        require(m.is_file() && Self::trusted(&m, system_owner), reason)?;
+        Self::check_trust(
+            m.is_file() && Self::trusted(&m, system_owner),
+            &real,
+            &m,
+            reason,
+        )?;
         Ok((Self::new(real, &m), file))
     }
 
@@ -951,6 +973,25 @@ struct Group {
     since: Option<u64>,
     reaped: bool,
 }
+
+fn child_first_line(child: &mut Child, cap: u64) -> Option<mpsc::Receiver<String>> {
+    let pipe = child.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut buf = String::new();
+        if BufReader::new(pipe.take(cap)).read_line(&mut buf).is_ok() {
+            let _ = tx.send(buf);
+        }
+    });
+    Some(rx)
+}
+
+fn display_fault(code: &str, display: u16, reason: impl std::fmt::Display) -> Fault {
+    let mut fault = Fault::refuse(code);
+    fault.detail = format!("display :{display}: {reason}");
+    fault
+}
+
 impl Group {
     fn status(&self) -> Result<Option<rustix::process::WaitIdStatus>> {
         waitid(
@@ -963,6 +1004,59 @@ impl Group {
     fn exited(&self) -> Result<bool> {
         Ok(self.status()?.is_some())
     }
+
+    fn check_display_running(&self, display: u16) -> Result<()> {
+        if let Some(status) = self.status()? {
+            let exit = status
+                .exit_status()
+                .or_else(|| status.terminating_signal().map(|n| -n))
+                .map_or_else(|| "unavailable".into(), |n| n.to_string());
+            return Err(display_fault(
+                "display_not_ready",
+                display,
+                format!("Xvfb exited with status {exit}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn wait_display(&mut self, display: u16, timeout: Duration) -> Result<()> {
+        let began = Instant::now();
+        let mut line = child_first_line(&mut self.child, 16);
+        let expected = format!("{display}\n");
+        loop {
+            self.check_display_running(display)?;
+            let waited = began.elapsed();
+            if waited >= timeout {
+                return Err(display_fault(
+                    "display_not_ready",
+                    display,
+                    format!("Xvfb readiness timed out after {} ms", waited.as_millis()),
+                ));
+            }
+            let interval = (timeout - waited).min(Duration::from_millis(20));
+            if let Some(rx) = &line {
+                match rx.recv_timeout(interval) {
+                    Ok(value) if !value.is_empty() => {
+                        self.check_display_running(display)?;
+                        if value == expected {
+                            return Ok(());
+                        }
+                        return Err(display_fault(
+                            "display_not_ready",
+                            display,
+                            "Xvfb reported an invalid display number",
+                        ));
+                    }
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => line = None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                }
+            } else {
+                thread::sleep(interval);
+            }
+        }
+    }
+
     fn close(&mut self) -> Result<()> {
         if !self.reaped {
             // The unreaped direct child pins the process group ID through the last signal.
@@ -2203,21 +2297,21 @@ impl Owned {
     }
     /// The first line group `i` prints on its piped stdout within 3 s.
     fn first_line(&mut self, i: usize, cap: u64) -> Option<String> {
-        let pipe = self.children[i].child.stdout.take()?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = BufReader::new(pipe.take(cap)).read_line(&mut buf);
-            let _ = tx.send(buf);
-        });
-        rx.recv_timeout(Duration::from_secs(3)).ok()
+        child_first_line(&mut self.children[i].child, cap)?
+            .recv_timeout(Duration::from_secs(3))
+            .ok()
     }
     fn private_display(&mut self, screen: &str) -> Result<(X, PathBuf, u32, u64, [u8; 16])> {
         let n = self.display;
-        require(
-            !present(&x11::xsocket(n))? && !present(Path::new(&format!("/tmp/.X{n}-lock")))?,
-            "display_occupied",
-        )?;
+        let socket = x11::xsocket(n);
+        let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+        if present(&lock)? || present(&socket)? {
+            return Err(display_fault(
+                "display_occupied",
+                n,
+                "X11 lock or socket already exists",
+            ));
+        }
         let binary = Executable::system("Xvfb", "xvfb_unavailable")?;
         let auth = self.dir.join("Xauthority");
         let mut secret = [0; 16];
@@ -2247,15 +2341,29 @@ impl Owned {
         let launched = self.launch(&mut server);
         self.bound_display = !self.children.is_empty();
         let (server_pid, server_start) = launched?;
-        require(
-            self.first_line(0, 16)
-                .is_some_and(|s| s.trim() == n.to_string())
-                && !self.children[0].exited()?,
-            "display_not_ready",
-        )?;
-        let x = x11::connect(n, &secret, Some(server_pid))?;
-        self.remember(x11::xsocket(n))?;
-        let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+        self.children[0].wait_display(n, DISPLAY_READY_TIMEOUT)?;
+        // Xvfb's displayfd announces listener readiness. Only the authenticated
+        // connection and its peer PID establish custody of the socket.
+        let connect = || {
+            let before = fs::symlink_metadata(&socket)?;
+            let x = x11::connect(n, &secret, Some(server_pid))?;
+            let after = fs::symlink_metadata(&socket)?;
+            require(
+                before.file_type().is_socket()
+                    && after.uid() == getuid().as_raw()
+                    && (before.dev(), before.ino()) == (after.dev(), after.ino()),
+                "display_peer_mismatch",
+            )?;
+            Ok((x, after))
+        };
+        let (x, socket_info) = connect().map_err(|error| {
+            self.children[0]
+                .check_display_running(n)
+                .err()
+                .unwrap_or(error)
+        })?;
+        self.resources
+            .push((socket, socket_info.dev(), socket_info.ino()));
         if present(&lock)? {
             let f = fs::OpenOptions::new()
                 .read(true)
@@ -2264,7 +2372,10 @@ impl Owned {
                 )
                 .open(&lock)?;
             let m = f.metadata()?;
-            require(m.is_file() && m.len() <= 32, "invalid_display_lock")?;
+            require(
+                m.is_file() && m.uid() == getuid().as_raw() && m.len() <= 32,
+                "invalid_display_lock",
+            )?;
             let mut bytes = vec![];
             f.take(33).read_to_end(&mut bytes)?;
             let entry = fs::symlink_metadata(&lock)?;
@@ -3638,6 +3749,86 @@ pub(crate) mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
     }
+
+    #[test]
+    fn chrome_trust_rejects_group_writable_binary() {
+        let dir = work();
+        let path = dir.join("chrome");
+        fs::write(&path, b"fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let clean = fs::metadata(&path).unwrap();
+        assert!(FileIdentity::trusted(&clean, clean.uid()));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let writable = fs::metadata(&path).unwrap();
+        let failure = FileIdentity::check_trust(
+            FileIdentity::trusted(&writable, clean.uid()),
+            &path,
+            &writable,
+            "wrong_owner_or_mode",
+        )
+        .unwrap_err();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            failure.detail,
+            format!(
+                "wrong_owner_or_mode: {} uid={} mode=0775",
+                path.display(),
+                clean.uid()
+            )
+        );
+    }
+
+    fn check_display_child(command: &str, budget: Duration) -> Result<()> {
+        let _guard = serial();
+        let child = Command::new("/bin/sh")
+            .args(["-c", command])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut group = Group {
+            pgid: Pid::from_child(&child),
+            child,
+            since: None,
+            reaped: false,
+        };
+        let result = group.wait_display(145, budget);
+        group.close().unwrap();
+        result
+    }
+
+    #[test]
+    fn display_readiness_reports_exit_status() {
+        let fault = check_display_child("exit 37", Duration::from_secs(2)).unwrap_err();
+        assert_eq!(fault.code, "display_not_ready");
+        assert_eq!(fault.detail, "display :145: Xvfb exited with status 37");
+    }
+
+    #[test]
+    fn display_readiness_reports_elapsed_timeout() {
+        let fault = check_display_child("exec sleep 30", Duration::from_millis(40)).unwrap_err();
+        assert_eq!(fault.code, "display_not_ready");
+        let elapsed = fault
+            .detail
+            .strip_prefix("display :145: Xvfb readiness timed out after ")
+            .and_then(|value| value.strip_suffix(" ms"))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(elapsed >= 40);
+    }
+
+    #[test]
+    fn display_readiness_uses_displayfd_and_refuses_a_mismatched_number() {
+        let budget = Duration::from_secs(2);
+        check_display_child("printf '145\n'; exec sleep 30", budget).unwrap();
+        let fault = check_display_child("printf '146\n'; exec sleep 30", budget).unwrap_err();
+        assert_eq!(
+            fault.detail,
+            "display :145: Xvfb reported an invalid display number"
+        );
+    }
+
     pub(crate) fn custody(work: &Path) -> Display {
         DisplayCustody::new(Owned::new(work, 200).unwrap(), "1024x768x24".into())
     }

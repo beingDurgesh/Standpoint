@@ -42,7 +42,8 @@ _EFFECTS = {
     "program-control-value": ("state_changed", {"click"}),
     "program-control-state": ("state_changed", {"click"}),
     "program-modal-closed": ("state_changed", {"key"}),
-    "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible"}),
+    "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible",
+                                                 "scroll", "drag", "double_click", "right_click"}),
 }
 _GOAL_STATES = {"not_evaluated", "unmet", "verified", "unverified"}
 

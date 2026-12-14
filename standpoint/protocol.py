@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import re
+from unicodedata import normalize
 
 
 class InvalidRequest(ValueError):
@@ -150,6 +151,13 @@ def _violation(value, schema, path):
 def validate(value, schema, path=""):
     if error := _violation(value, schema, path):
         raise error
+
+
+def visual_text(text, path):
+    text = normalize("NFC", text)
+    if len(text.encode("utf-8")) > 1024:
+        raise InvalidRequest(-32602, path, "byte_limit", "at most 1024 UTF-8 bytes after NFC normalization")
+    return text
 
 
 def _canonical_op(name):
@@ -515,6 +523,10 @@ class OperationRegistry:
                 or any(context[key] != principal[key] for key in context.keys() & principal.keys())):
             raise InvalidRequest(-32602, "/context", "invalid_principal", "authenticated transport principal")
         _validate_arguments(context, args, mcp=mcp)
+        if (decision := args.get("decision")) and decision["action"]["kind"] == "type_visible":
+            action = decision["action"]
+            path = "/decision/action/text" if mcp else "/args/decision/action/text"
+            args = dict(args, decision=dict(decision, action=dict(action, text=visual_text(action["text"], path))))
         if "risk_ceiling" in args:
             risk = args["risk_ceiling"]
             args = args | {"risk_ceiling": _RISK_ALIASES.get(risk, risk)}

@@ -60,5 +60,6 @@ except (OSError, ValueError) as error:
 ' "$@"
 fi
 echo 'usage: install.sh bootstrap --revision REV --prefix DIR --json [--wheelhouse DIR]' >&2
+echo '       [--release DIR | --release-tag TAG] [--manifest-sha256 SHA256 --installer-sha256 SHA256]' >&2
 echo 'usage: install.sh native --installer PATH --installer-sha256 SHA256 -- install|verify|uninstall ...' >&2
 exit 2

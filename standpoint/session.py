@@ -14,6 +14,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -54,20 +55,59 @@ def identifier(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}", value)
 
 
+class LaunchPrerequisiteError(wire.WireError):
+    """Keep local diagnostics separate from the path-free launch reply."""
+
+    def __init__(self, message, reason, next_action, **fields):
+        super().__init__(message)
+        self.error_detail = {"stage": "allocation", "reason": reason, "next_action": next_action, **fields}
+
+
+def _private_directory_unavailable(path, error):
+    if error.errno == errno.ENOENT:
+        return LaunchPrerequisiteError(f"private directory {path} does not exist",
+                                       "private_directory_missing", "Provide an existing owner-only directory.")
+    return LaunchPrerequisiteError(f"private directory {path} unavailable: {error.strerror}",
+                                   "private_directory_unavailable", "Check directory access and ownership.")
+
+
+def _require_private_mode(path, info):
+    mode, uid = stat.S_IMODE(info.st_mode), os.getuid()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or mode != 0o700:
+        raise LaunchPrerequisiteError(
+            f"private directory {path} must be an owner-only directory owned by uid={uid} with mode=0700 "
+            f"(found mode={mode:04o} uid={info.st_uid})",
+            "private_prefix_required", "Choose a directory owned by the current user with mode 0700.",
+            mode=f"{mode:04o}")
+
+
 def private_directory(path):
+    action = "Choose a canonical absolute directory without symbolic links."
+    if not path.is_absolute():
+        raise LaunchPrerequisiteError(f"private directory {path} must be absolute", "private_prefix_required", action)
     try:
         info = path.stat()
+        canonical = path.resolve(strict=True)
     except OSError as exc:
-        raise wire.WireError("private directory unavailable") from exc
-    require(path.is_absolute() and path.resolve() == path and stat.S_ISDIR(info.st_mode)
-            and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
-            "a canonical owner-only directory is required")
+        raise _private_directory_unavailable(path, exc) from exc
+    if canonical != path:
+        raise LaunchPrerequisiteError(f"private directory {path} must be canonical", "private_prefix_required", action)
+    _require_private_mode(path, info)
+
+
+def _check_socket_path(path, purpose):
+    # Linux sockaddr_un.sun_path holds 108 bytes including the trailing NUL.
+    length, limit = len(os.fsencode(path)), 107
+    if length > limit:
+        raise LaunchPrerequisiteError(
+            f"{purpose} path exceeds AF_UNIX limit ({length} > {limit} bytes). Choose a shorter run directory.",
+            "af_unix_path_too_long", "Choose a shorter run directory.",
+            length_bytes=length, limit_bytes=limit)
+    return path
 
 
 def _host_socket(run_dir):
-    path = run_dir / "host/h.sock"
-    require(len(os.fsencode(path)) < 108, "private socket path exceeds AF_UNIX limit; choose a shorter run directory")
-    return path
+    return _check_socket_path(run_dir / "host/h.sock", "private socket")
 
 
 def _display_address(number):
@@ -93,40 +133,29 @@ def _x_socket_absent(path):
     return False
 
 
-def _reclaim_display(lock, path):
+def _display_blocker(lock, path):
+    # A dead PID does not establish that Standpoint created the lock, even at our UID.
     try:
         if not _x_socket_absent(path):
-            return False
+            return "socket"
         try:
             fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
-            return True
+            return None
         try:
-            original = os.fstat(fd)
-            if not (stat.S_ISREG(original.st_mode) and original.st_uid == os.getuid()
-                    and original.st_nlink == 1 and 0 < original.st_size <= 32):
-                return False
-            match = re.fullmatch(rb"[ \t]*([1-9][0-9]{0,9})\n?", os.read(fd, 33))
-            if match is None:
-                return False
-            try:
-                os.kill(int(match[1]), 0)
-            except ProcessLookupError:
-                pass
-            else:
-                return False
-            if not _x_socket_absent(path):
-                return False
-            current = lock.lstat()
-            if (_input_identity(current) != _input_identity(original)
-                    or (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid)):
-                return False
-            lock.unlink()
-            return True
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 32:
+                match = re.fullmatch(rb"[ \t]*([1-9][0-9]{0,9})\n?", os.read(fd, 33))
+                if match is not None:
+                    try:
+                        os.kill(int(match[1]), 0)
+                    except ProcessLookupError:
+                        return "stale_lock"
+            return "lock"
         finally:
             os.close(fd)
     except (OSError, OverflowError):
-        return False
+        return "unavailable"
 
 
 class DisplayRangeExhausted(wire.WireError):
@@ -137,9 +166,10 @@ class DisplayRangeExhausted(wire.WireError):
 def _reserve_display(numbers=None):
     # The kernel serializes binds across processes. Xvfb still arbitrates
     # against callers outside this namespace and proves the X11 peer itself.
-    range_label = ""
+    range_label = " in the explicit display selection"
     if numbers is None:
         first, last = 121, 32767
+        range_label = f" in display range {first}-{last}"
         configured = os.environ.get("STANDPOINT_DISPLAY_RANGE")
         if configured is not None:
             message = "invalid STANDPOINT_DISPLAY_RANGE: expected FIRST-LAST with 1 <= FIRST <= LAST <= 32767"
@@ -151,6 +181,8 @@ def _reserve_display(numbers=None):
         end = last + 1
         start = first + int.from_bytes(os.urandom(2), "big") % (end - first)
         numbers = chain(range(start, end), range(first, start))
+    stale = []
+    stale_count = 0
     for number in numbers:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reservation:
             try:
@@ -159,11 +191,21 @@ def _reserve_display(numbers=None):
                 if exc.errno != errno.EADDRINUSE:
                     raise
                 continue
-            if not _reclaim_display(*_display_paths(number)):
+            blocker = _display_blocker(*_display_paths(number))
+            if blocker == "stale_lock":
+                stale_count += 1
+                if len(stale) < 8:
+                    stale.append(f":{number}")
+            if blocker is not None:
                 continue
             yield f":{number}", reservation
             return
-    raise DisplayRangeExhausted(f"no unused private display{range_label}")
+    message = f"no unused private display{range_label} (stale X11 locks: {stale_count}"
+    if stale:
+        message += f" at {', '.join(stale)}"
+    message += ")"
+    logging.getLogger(__name__).warning("%s", message)
+    raise DisplayRangeExhausted(message)
 
 
 TASK_FILE_LIMIT = 16 * 1024

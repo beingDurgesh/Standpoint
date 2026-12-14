@@ -15,7 +15,8 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # The native RGB extent is bounded independently. Allow encoder overhead at that limit.
 IMAGE_LIMIT = 33 * 1024 * 1024
 DESCRIPTION_LIMIT = 64 * 1024
-RASTER_ACTIONS = ("click_at", "key_visible", "type_visible")
+POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
+RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
 COMPACT_TARGET_LIMIT = 24
 _COMPACT_CALCULATOR_LIMIT = 13
 _CALCULATOR_KEYPAD = frozenset("0123456789+=")
@@ -257,7 +258,7 @@ def _target_order(row, calculator):
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
                        program_save=False, calculator=False, raster=False, compact=False, retained_targets=None,
-                       click_filter=None):
+                       click_filter=None, windows=None, window_input=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     limitations = list(limitations)
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
@@ -337,9 +338,11 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     elif not inventory:
         limitations.append("targets_unavailable")
     actions = {action for target in inventory for action in target["actions"]}
+    if windows and window_input and (compact or "targets" in include):
+        actions.add("select_window")
     if compact and raster:
         actions.update(RASTER_ACTIONS)
-    input_available = input_available or raster
+    input_available = input_available or raster or "select_window" in actions
     if not input_available:
         limitations.append("input_unavailable")
     effects = []
@@ -358,6 +361,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             effects.append("structured-document-change")
     if raster:
         effects.append("program-region-change")
+    if "select_window" in actions:
+        effects.append("program-window-focus")
     result = {
         "schema": SCHEMA, "session_id": context["session_id"], "observation_id": identity, "context": context,
         # The frame digest is SHA-256 of packed RGB24. The PNG and inventory have separate digests.
@@ -375,6 +380,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         "image": image, "ocr": ocr, "structure": structure, "targets": inventory,
         "inventory_sha256": inventory_sha, "limitations": limitations,
     }
+    if windows is not None:
+        result["windows"] = windows
     if compact:
         if image_reason:
             result["image_reason"] = image_reason

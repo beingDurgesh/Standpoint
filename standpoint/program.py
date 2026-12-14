@@ -26,6 +26,59 @@ class ProgramActionRefused(Exception):
         self.error_detail = {"stage": "program_input", "reason": reason} if reason else None
 
 
+def program_window(session, binding, meta, status=None, *, project=None):
+    from standpoint.computer_use import _program_window, native_status
+    from standpoint.session import require
+
+    status = native_status(session) if status is None else status
+    if "program_windows" in status:
+        require(status["host"] == meta["host"] and status["session"] == meta["session"]
+                and status["control_epoch"] == meta["control_epoch"], "stale Program window set")
+        binding = status["program_windows"]["root"]
+    if project is None:
+        project = _program_window
+    return project(session, binding, meta)
+
+
+_WINDOW_KEY_REFUSALS = {
+    "stale_window": "STALE_WINDOW",
+    "stale_frame": "STALE_FRAME",
+    "stale_focus": "STALE_FRAME",
+    "stale_geometry": "STALE_FRAME",
+    "invalid_grant": "STALE_FRAME",
+    "stale_target": "STALE_FRAME",
+    "target_mismatch": "STALE_FRAME",
+    "window_not_viewable": "STALE_FRAME",
+    "foreign_focus": "UNSUPPORTED_CAPABILITY",
+    "modal_blocks_window": "UNSUPPORTED_CAPABILITY",
+    "occluded": "UNSUPPORTED_CAPABILITY",
+    "drawable_obscured": "UNSUPPORTED_CAPABILITY",
+    "foreign_drawable": "UNSUPPORTED_CAPABILITY",
+    "window_limit": "UNSUPPORTED_CAPABILITY",
+    "unsupported_key": "UNSUPPORTED_CAPABILITY",
+    "unsupported_chord": "UNSUPPORTED_CAPABILITY",
+    "custody_unavailable": "CANCELLED",
+}
+
+
+def program_window_key(session, frame_id, chord):
+    try:
+        raw = session.key(frame_id, chord)
+    except ValueError as error:
+        if getattr(error, "rc", None) != 2:
+            raise
+        reason = getattr(error, "code", None)
+        code = _WINDOW_KEY_REFUSALS.get(reason)
+        if code is None:
+            raise
+        raise ProgramActionRefused(code, reason) from error
+    return json.loads(raw)
+
+
+def select_program_window(session, frame_id, index):
+    return program_window_key(session, frame_id, f"select_window:{index}")
+
+
 def resolve_program(argv):
     from standpoint import _native
 
@@ -148,9 +201,7 @@ class ProgramReadback:
                          and argv[1:] == ["--question"])
 
     def window(self, meta):
-        from standpoint.computer_use import _program_window
-
-        return _program_window(self.session, self.binding["binding"], meta)
+        return program_window(self.session, self.binding["binding"], meta)
 
     def _pinned_path(self, key):
         pin = self.allocation.resources[key]

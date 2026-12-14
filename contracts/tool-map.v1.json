@@ -432,7 +432,7 @@
           "profiles": ["D"],
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
-          "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver"],
+          "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
           "prerequisites": [],
           "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter, Ctrl+C and Ctrl+D."],
@@ -444,18 +444,18 @@
               "evidence": "absent"
             }
           ],
-          "remedies": ["NO_LEASE", "STALE_FRAME", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED"],
+          "remedies": ["NO_LEASE", "STALE_FRAME", "STALE_WINDOW", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED", "CANCELLED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
           "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": ["Generic Browser launch may lack owned input.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
-          "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
+          "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window"],
           "lifecycle": "active",
           "description": "Act on a fresh observation using its context.",
-          "input_sha256": "bf697ff3fcdc71ef4d71dfc672adc0dedf0f29785d6288972586422e93a0736d",
+          "input_sha256": "8c9bc1c156d5b1eb1b5801dfcad68c099ebf372f91ed7d819d3b42e2113f2b3f",
           "branches": {
-            "decision.action": ["click", "key", "type", "type_visible", "key_visible", "click_at", "guest_click"],
-            "action": ["click", "key", "type", "click_at", "type_visible", "key_visible", "guest_click"]
+            "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click"],
+            "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click"]
           }
         },
         {
@@ -759,6 +759,25 @@
           "reason": "The public proposal contract needs explicit clipboard action routing."
         },
         {
+          "kind": "select_window",
+          "status": "active",
+          "profiles": ["D"],
+          "surfaces": ["Program"],
+          "lane": "visual",
+          "parameters": ["index from the current observation's windows"],
+          "executor": "standpoint/program.py::select_program_window → src/authority.rs::Binding::select_program_window",
+          "effect": "Verified program-window-focus for the selected owned window.",
+          "proof": [
+            {
+              "level": "state_changed",
+              "predicate": "Join the native receipt to the current frame and requested index, then confirm the index is focused in fresh native status at the receipt's control epoch under AI custody.",
+              "evidence": "absent"
+            }
+          ],
+          "refusal": "STALE_WINDOW",
+          "native": []
+        },
+        {
           "kind": "click_at",
           "status": "active",
           "profiles": ["D"],
@@ -817,11 +836,11 @@
         },
         {
           "kind": "scroll",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "visual",
-          "parameters": ["point", "dx", "dy", "region"],
+          "parameters": ["x", "y", "dx", "dy", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
           "effect": "Bounded nonzero delta and changed viewport crop. Match signed offset or a moved anchor when exposed.",
           "proof": [
@@ -832,13 +851,11 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:scroll", "visual:Pointer", "visual_route:scroll"]
         },
         {
           "kind": "drag",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "visual",
@@ -853,17 +870,15 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:drag", "visual:Pointer", "visual_route:drag"]
         },
         {
           "kind": "double_click",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "visual",
-          "parameters": ["point", "region"],
+          "parameters": ["x", "y", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
           "effect": "Check timing of the pair and changed selection or opened content. Verify semantic selection when exposed.",
           "proof": [
@@ -874,17 +889,15 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:double_click", "visual:Pointer", "visual_route:double_click"]
         },
         {
           "kind": "right_click",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "visual",
-          "parameters": ["point", "region"],
+          "parameters": ["x", "y", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
           "effect": "Secondary-button dispatch and owned menu crop. Verify menu state when exposed.",
           "proof": [
@@ -895,9 +908,7 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:right_click", "visual:Pointer", "visual_route:right_click"]
         },
         {
           "kind": "click_at",
@@ -958,11 +969,11 @@
         },
         {
           "kind": "scroll",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
-          "parameters": ["point", "dx", "dy", "region"],
+          "parameters": ["x", "y", "dx", "dy", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
           "effect": "Bounded nonzero delta and changed viewport crop. Match signed offset or a moved anchor when exposed.",
           "proof": [
@@ -973,13 +984,11 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:scroll", "visual:Pointer", "visual_route:scroll"]
         },
         {
           "kind": "drag",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
@@ -994,17 +1003,15 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:drag", "visual:Pointer", "visual_route:drag"]
         },
         {
           "kind": "double_click",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
-          "parameters": ["point", "region"],
+          "parameters": ["x", "y", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
           "effect": "Check timing of the pair and changed selection or opened content. Verify semantic selection when exposed.",
           "proof": [
@@ -1015,17 +1022,15 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:double_click", "visual:Pointer", "visual_route:double_click"]
         },
         {
           "kind": "right_click",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
-          "parameters": ["point", "region"],
+          "parameters": ["x", "y", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
           "effect": "Secondary-button dispatch and owned menu crop. Verify menu state when exposed.",
           "proof": [
@@ -1036,9 +1041,7 @@
             }
           ],
           "refusal": "UNPROVED",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs this pointer gesture and its effect settlement."
+          "native": ["action:right_click", "visual:Pointer", "visual_route:right_click"]
         },
         {
           "kind": "guest_click",
@@ -1140,7 +1143,7 @@
         {
           "status": "planned",
           "unit": "N4",
-          "change": "Publish explicit clipboard and pointer gestures after public proposal routing and settlement are available."
+          "change": "Publish explicit clipboard actions after public proposal routing and private clipboard settlement are available."
         }
       ]
     },
@@ -2342,6 +2345,10 @@
       "retryable": true,
       "next_action": "Observe again and select a current target, visual mark or point inside the frame."
     },
+    "STALE_WINDOW": {
+      "retryable": true,
+      "next_action": "Observe again and select an index from the current Program windows."
+    },
     "UNSUPPORTED_CAPABILITY": {
       "retryable": false,
       "next_action": "Inspect current offers and choose a supported action and lane."
@@ -2477,24 +2484,8 @@
       "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
     },
     {
-      "capability": "action:double_click",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
-      "capability": "action:drag",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
       "capability": "action:paste",
       "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "action:right_click",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
-      "capability": "action:scroll",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
     },
     {
       "capability": "visual:Copy",
@@ -2505,32 +2496,12 @@
       "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
     },
     {
-      "capability": "visual:Pointer",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
       "capability": "visual_route:copy",
       "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
     },
     {
-      "capability": "visual_route:double_click",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
-      "capability": "visual_route:drag",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
       "capability": "visual_route:paste",
       "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "visual_route:right_click",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
-    },
-    {
-      "capability": "visual_route:scroll",
-      "reason": "Native pointer support. Public proposal routing and effect settlement are planned for this gesture."
     }
   ]
 }

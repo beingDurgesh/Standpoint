@@ -30,14 +30,25 @@ jobs:
           git -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "${EVENT_SHA}"
 
-      - name: Provision build and graphical dependencies
+      - name: Provision the source map checker
         shell: bash
         run: |
           sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-jsonschema
+
+      - name: Verify the source map and generated documentation offline
+        shell: bash
+        run: |
+          /usr/bin/python3 -IB tools/tool_map.py --check
+          /usr/bin/python3 -IB -c 'import runpy; raise SystemExit(runpy.run_path(".github/standpoint_smoke.py")["gate_self_test"]("test_docs"))'
+
+      - name: Provision build and graphical dependencies
+        shell: bash
+        run: |
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config python3-dev python3-pip python3-venv \
             bubblewrap dbus-daemon at-spi2-core gedit xvfb xauth \
-            x11-utils xdotool tk tesseract-ocr tesseract-ocr-eng python3-jsonschema \
+            x11-utils xdotool tk tesseract-ocr tesseract-ocr-eng \
             libgl1 libxkbcommon-x11-0
           command -v google-chrome
           cargo fetch --locked
@@ -68,6 +79,23 @@ jobs:
         if: ${{ runner.environment == 'github-hosted' }}
         shell: bash
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Conform the hosted Chrome package to its Debian modes
+        if: ${{ runner.environment == 'github-hosted' }}
+        shell: bash
+        run: |
+          # Harden only root-owned package elements on this disposable runner.
+          # Symbolic chmod preserves the setuid bit of the Debian sandbox helper.
+          package=/opt/google/chrome
+          for path in "$package" "$package/google-chrome" "$package/chrome" "$package/chrome-sandbox"; do
+            read -r uid mode < <(stat -c '%u %a' -- "$path")
+            printf 'Chrome package %s uid=%s mode=%s\n' "$path" "$uid" "$mode"
+            test ! -L "$path" && test "$uid" = 0 || exit 1
+            if (( 8#$mode & 022 )); then
+              sudo chmod go-w -- "$path"
+              stat -c 'Normalised %n uid=%u mode=%a' -- "$path"
+            fi
+          done
 
       - name: Build and verify installed Standpoint offline
         id: smoke

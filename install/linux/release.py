@@ -16,6 +16,9 @@ import sys
 import sysconfig
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
+from urllib.error import HTTPError
+from urllib.request import urlopen
+from zipfile import ZipFile
 
 _spec = importlib.util.spec_from_file_location("wheel_backend", Path(__file__).with_name("wheel_backend.py"))
 wheel_backend = importlib.util.module_from_spec(_spec)
@@ -109,6 +112,119 @@ SMOKE_TOOLS = {"standpoint_session_open", "standpoint_observe", "standpoint_prop
 def _require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def _published_assets(arch):
+    _require(arch in {"aarch64", "x86_64"}, "unsupported release architecture")
+    suffix = "-x86_64" if arch == "x86_64" else ""
+    return {"runtime-manifest.json": f"runtime-manifest{suffix}.json",
+            "standpoint-install": f"standpoint-install{suffix}",
+            "standpoint-viewer": f"standpoint-viewer{suffix}"}
+
+
+def _published_wheel(payload, arch):
+    _require(payload["arch"] == arch, "wrong_release_architecture")
+    tag = payload["abi"]["tag"]
+    name = payload["wheel"]["filename"]
+    _require(re.fullmatch(rf"cp[0-9]+-cp[0-9]+[a-z]*-linux_{arch}", tag)
+             and name == f"{wheel_backend.DIST}-{tag}.whl", "wrong_wheel_platform")
+    return name
+
+
+def _fetch_asset(url, path, limit):
+    with urlopen(url, timeout=60) as response, path.open("xb") as stream:
+        while chunk := response.read(1 << 20):
+            limit -= len(chunk)
+            _require(limit >= 0, f"release asset exceeds expected size: {path.name}")
+            stream.write(chunk)
+
+
+def _download_release(tag, directory, revision, manifest_pin, installer_pin):
+    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag), "invalid release tag")
+    arch = os.uname().machine
+    assets = _published_assets(arch)
+    url = f"{wheel_backend.PROJECT['urls']['Repository']}/releases/download/{tag}"
+    directory.mkdir(mode=0o700)
+    index = directory / "runtime-manifest.json"
+    try:
+        _fetch_asset(f"{url}/{assets[index.name]}", index, 4 << 20)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+        directory.rmdir()
+        return None
+    data = index.read_bytes()
+    _require(sha256(data).hexdigest() == manifest_pin, "release_pin_mismatch")
+    payload = json.loads(data)
+    _require(payload["schema"] == "standpoint.native-release/v1" and payload["revision"] == revision
+             and payload["installer"]["sha256"] == installer_pin, "release revision or installer pin differs")
+    wheel = _published_wheel(payload, arch)
+    assets[wheel] = wheel
+    rows = {"standpoint-install": payload["installer"], "standpoint-viewer": payload["helper"],
+            wheel: payload["wheel"]["row"]}
+    for name, pin in rows.items():
+        path = directory / name
+        _require(type(pin["bytes"]) is int and pin["bytes"] > 0
+                 and type(pin["mode"]) is int and 0 <= pin["mode"] <= 0o777,
+                 f"invalid release artifact metadata: {name}")
+        _fetch_asset(f"{url}/{assets[name]}", path, pin["bytes"])
+        path.chmod(pin["mode"])
+        _require(_file_row(path) == pin, f"release artifact differs: {name}")
+    return directory
+
+
+def _stage_x86_release(work, out, revision):
+    """Publish the exact artifacts retained by a passing installed smoke."""
+    report = json.loads((work / "summary.json").read_bytes())
+    cases = {item["case"]: item["status"] for item in report["cases"]}
+    _require(report["commit"] == revision and report["arch"] == "x86_64"
+             and all(status in {"pass", "skip"} for status in cases.values())
+             and all(cases.get(case) == "pass" for case in ("runtime", "transport", "cleanup")),
+             "installed smoke did not pass")
+    source, = work.glob("sp-*/release")
+    index = source / "runtime-manifest.json"
+    payload = json.loads(index.read_bytes())
+    wheel = _published_wheel(payload, "x86_64")
+    _require(payload["revision"] == revision and payload["abi"]["tag"] == "cp312-cp312-linux_x86_64",
+             "smoke built a different release revision or wheel ABI")
+    checked = {index.name: "manifest", "standpoint-install": "installer",
+               "standpoint-viewer": "viewer", wheel: "wheel"}
+    digests = {name: _file_row(source / name)["sha256"] for name in checked}
+    _require(all(digests[name] == report["artifact_digests"][key] for name, key in checked.items()),
+             "release files differ from installed smoke digests")
+
+    def scan(name, data):
+        strings = subprocess.run(["strings", "-a"], input=data, capture_output=True, check=True).stdout
+        _require(b"/home/" not in strings, f"embedded home path in {name}")
+
+    for name in ("standpoint-install", "standpoint-viewer"):
+        scan(name, (source / name).read_bytes())
+    with ZipFile(source / wheel) as archive:
+        for name in (wheel_backend.RESIDENT, "standpoint/_native" + payload["abi"]["ext_suffix"]):
+            scan(name, archive.read(name))
+
+    assets = _published_assets("x86_64") | {wheel: wheel}
+    out.mkdir(mode=0o700)
+    for name, published in assets.items():
+        shutil.copyfile(source / name, out / published)
+    (out / "SHA256SUMS-x86_64").write_text(
+        "".join(f"{digests[name]}  {published}\n" for name, published in sorted(assets.items())), encoding="ascii")
+
+
+def _remap_release_paths():
+    env = os.environ
+    flags = env.get("CARGO_ENCODED_RUSTFLAGS")
+    flags = flags.split("\x1f") if flags else env.get("RUSTFLAGS", "").split()
+    home = Path.home()
+    paths = {Path(env.get("CARGO_HOME", home / ".cargo")).resolve(): "/cargo",
+             wheel_backend.ROOT: "/standpoint", home: "/build-home"}
+    if "CARGO_TARGET_DIR" in env:
+        paths[Path(env["CARGO_TARGET_DIR"]).resolve()] = "/build-target"
+    # Rust uses the last matching prefix, so append the more specific paths last.
+    flags.extend(f"--remap-path-prefix={path}={replacement}"
+                 for path, replacement in sorted(paths.items(), key=lambda item: len(item[0].parts)))
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
 
 
 def _private_env(directory):
@@ -288,18 +404,26 @@ def _bootstrap(args):
     shell = source.with_name("install.sh")
     with TemporaryDirectory(prefix="sp-setup-", dir="/tmp") as directory:
         work = Path(directory)
-        if args.release is None:
+        release = args.release
+        manifest_pin, installer_pin = args.manifest_sha256, args.installer_sha256
+        if release is not None or args.release_tag is not None:
+            _require(all(pin and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in (manifest_pin, installer_pin)),
+                     "supply both pinned release digests")
+            if args.release_tag is not None:
+                release = _download_release(args.release_tag, work / "published", args.revision,
+                                            manifest_pin, installer_pin)
+        else:
             _require(args.manifest_sha256 is None and args.installer_sha256 is None,
-                     "artifact pins require --release")
+                     "artifact pins require --release or --release-tag")
+        if release is None:
             revision = wheel_backend.git("rev-parse", "HEAD").decode().strip()
             _require(revision == args.revision, "checkout revision differs from --revision")
             release = work / "release"
             pins = json.loads(subprocess.check_output(
                 [python, "-IB", source, "--out", release, "--wheelhouse", wheelhouse]))
+            manifest_pin, installer_pin = (pins[key] for key in ("manifest_sha256", "installer_sha256"))
         else:
-            release = args.release.resolve(strict=True)
-            pins = {"manifest_sha256": args.manifest_sha256, "installer_sha256": args.installer_sha256}
-        manifest_pin, installer_pin = (pins[key] for key in ("manifest_sha256", "installer_sha256"))
+            release = release.resolve(strict=True)
         _require(all(pin and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in (manifest_pin, installer_pin)),
                  "supply both pinned release digests")
         index = release / "runtime-manifest.json"
@@ -365,7 +489,9 @@ def _bootstrap_main():
     parser.add_argument("--json", action="store_true", required=True)
     parser.add_argument("--wheelhouse", type=Path, default=os.environ.get("PIP_FIND_LINKS") or None)
     parser.add_argument("--python", type=Path, default=sys.executable)
-    parser.add_argument("--release", type=Path)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--release", type=Path)
+    selection.add_argument("--release-tag")
     parser.add_argument("--manifest-sha256")
     parser.add_argument("--installer-sha256")
     try:
@@ -386,6 +512,12 @@ def main() -> None:
         os.execv(python, [python, "-IB", Path(__file__).resolve(), "--out", args.out, "--wheelhouse", args.wheelhouse])
     args.out.mkdir(mode=0o700)
     os.environ["CARGO_NET_OFFLINE"] = "true"
+    if os.uname().machine == "x86_64":
+        _remap_release_paths()
+    # Keep the new source-only workflow admissible in the native release build.
+    workflow = ".github/workflows/release-x86_64.yml"
+    if (wheel_backend.ROOT / workflow).is_file():
+        wheel_backend.SOURCE_ONLY.add(workflow)
     artifacts = {}
     wheel = args.out / wheel_backend.build_wheel(args.out, _artifacts=artifacts)
     (revision, built), = artifacts.items()

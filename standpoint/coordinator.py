@@ -28,19 +28,19 @@ from standpoint.effects import (
 )
 from standpoint.protocol import (
     REQUEST, InvalidRequest, OperationRegistry, _CONTRACTS, _ENVELOPE, _canonical_op, _minimal_decision, remedy,
-    validate,
+    validate, visual_text,
 )
 from standpoint.observation import (
-    DESCRIPTION_LIMIT, RASTER_ACTIONS, SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
+    DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS, SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
     compact_browser_tabs, program_editable, public_observation, public_target,
 )
 from standpoint.discovery import BrowserInventory, PreparedVmInventory, ProgramInventory, _account_root
 from standpoint.prepared_vm import PreparedVmError, _SerialConsole, _registration, serial_action_allowed
 from standpoint.program import (
     LaunchUnavailable, ProgramActionRefused, ProgramControls, _execute_edit, open_program, program_interaction,
-    program_reply,
+    program_reply, program_window, program_window_key, select_program_window,
 )
-from standpoint.session import DisplayRangeExhausted, digest, json_bytes, require
+from standpoint.session import DisplayRangeExhausted, LaunchPrerequisiteError, digest, json_bytes, require
 
 
 FACADE_SECONDS = 10
@@ -48,12 +48,17 @@ _ORIGINAL_OPERATIONS = {SESSION_OPEN, OBSERVE, PROPOSE, SESSION_RESUME, SESSION_
 _TIMEOUT = {"type": "integer", "minimum": 0, "maximum": 30000}
 _REGION_KEYS = ("x", "y", "w", "h")
 _REGION = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Region"})
+_POINT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Point"})
+_SCROLL_DELTA = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/ScrollDelta"})
+_VISUAL_TEXT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualText"})
 _ID = _CONTRACTS.resolve({"$ref": "#/$defs/Id"})
 _WINDOW_KEYS = ("host", "session", "xid", "pid", "start_time", "geometry_epoch", "width", "height")
 _FRAME_KEYS = (*_WINDOW_KEYS, "frame_id", "sequence", "sha256", "control_epoch")
+_WINDOW_SHORTCUTS = ("ctrl+n", "ctrl+shift+n")
 _NEXT_ACTION = {
     "ACCEPTED": "wait_original", "HOLD": "wait_original", "REQUEST_ID_CONFLICT": "reconcile_request",
-    "STALE_FRAME": "observe", "UNSUPPORTED_CAPABILITY": "inspect_actions", "NO_LEASE": "await_return",
+    "STALE_FRAME": "observe", "STALE_WINDOW": "observe",
+    "UNSUPPORTED_CAPABILITY": "inspect_actions", "NO_LEASE": "await_return",
     "UNPROVED": "inspect_session", "INPUT_UNCERTAIN": "inspect_session", "UNCERTAIN_OUTCOME": "inspect_session",
 }
 
@@ -121,7 +126,11 @@ class _FacadeRegistry(OperationRegistry):
         native_actions = spec.args["properties"]["decision"]["properties"]["action"]["oneOf"]
         by_kind = {item["properties"]["kind"]["const"]: item for item in actions}
         slots = next(item for item in native_actions if item["properties"]["kind"]["const"] == "type")
-        props = slots["properties"]
+        null_slots = {key: {"type": "null"} for key in slots["properties"]}
+        select = {"kind": {"const": "select_window"},
+                  "index": {"type": "integer", "minimum": 0, "maximum": (1 << 32) - 1}}
+        actions.append(self._object(select))
+        native_actions.append(self._object(null_slots | select))
         coordinate = _REGION["properties"]["x"]
         click_fields = {"kind": {"const": "click_at"}, "region": _REGION}
         actions.append({"properties": {"kind": {"const": "click_at"}}, "oneOf": [
@@ -129,19 +138,30 @@ class _FacadeRegistry(OperationRegistry):
             self._object(click_fields | {"mark_id": by_kind["click"]["properties"]["target"]}),
         ]})
         for kind, field in (("type_visible", "text"), ("key_visible", "keysym")):
-            underlying = by_kind[kind.split("_")[0]]["properties"][field]
+            underlying = _VISUAL_TEXT
             if kind == "key_visible":
+                underlying = by_kind["key"]["properties"][field]
                 tab_pattern = r"^[Cc][Tt][Rr][Ll]\+(?:[Tt](?:[Aa][Bb])?|[Ww])(?![\s\S])"
-                underlying = underlying | {"pattern": underlying["pattern"] + "|" + tab_pattern}
+                window_pattern = r"^[Cc][Tt][Rr][Ll]\+(?:[Ss][Hh][Ii][Ff][Tt]\+)?[Nn](?![\s\S])"
+                underlying = underlying | {"pattern": "|".join((underlying["pattern"], tab_pattern, window_pattern))}
             actions.append(self._object({"kind": {"const": kind}, field: underlying, "region": _REGION}))
-            native_actions.append(self._object({key: {"type": "null"} for key in props}
+            native_actions.append(self._object(null_slots
                                                | {"kind": {"const": kind}, field: underlying}))
-        point_slots = {key: {"type": "null"} for key in props} | {"kind": {"const": "click_at"}}
+        point_slots = null_slots | {"kind": {"const": "click_at"}}
         native_actions.append({
             "properties": {"kind": {"const": "click_at"}},
             "oneOf": [self._object(point_slots | {"x": coordinate, "y": coordinate}),
                       self._object(point_slots | {"element_id": by_kind["click"]["properties"]["target"]})],
         })
+        for kind in POINTER_ACTIONS:
+            fields = _POINT["properties"]
+            if kind == "scroll":
+                fields = fields | {"dx": _SCROLL_DELTA, "dy": _SCROLL_DELTA}
+            elif kind == "drag":
+                fields = {"from": _POINT, "to": _POINT}
+            fields = fields | {"kind": {"const": kind}}
+            actions.append(self._object(fields | {"region": _REGION}))
+            native_actions.append(self._object(null_slots | fields))
         self._operations[PROPOSE] = replace(spec, minimal=minimal)
         wait = self._operations[WAIT_VERIFY]
         self.original = self._object({"original_request_id": _ID, "timeout_ms": _TIMEOUT}, ("original_request_id",))
@@ -195,8 +215,10 @@ class _FacadeRegistry(OperationRegistry):
             raise InvalidRequest(-32602, "/context", "mixed_forms", "opaque context with a minimal action")
         validate(params, spec.minimal_schema)
         action = params["action"]
-        binding = resolve_context(params["context"], action, identity)
         kind = action["kind"]
+        if kind == "type_visible":
+            action = dict(action, text=visual_text(action["text"], "/action/text"))
+        binding = resolve_context(params["context"], action, identity)
         if kind in RASTER_ACTIONS:
             decision = {
                 "schema": "cu.action/v1", "observation": binding["observation_id"], "confidence": 1,
@@ -205,6 +227,11 @@ class _FacadeRegistry(OperationRegistry):
                                keysym=action.get("keysym"), element_id=action.get("mark_id"), ms=None, mark_id=None),
                 "expectation": {"kind": "changed_region", "region": action["region"]},
             }
+            decision["action"].update({field: action[field] for field in ("dx", "dy", "from", "to")
+                                       if field in action})
+        elif kind == "select_window":
+            decision = _minimal_decision(binding["observation_id"], {"kind": "key", "keysym": None})
+            decision["action"].update(action)
         else:
             decision = _minimal_decision(binding["observation_id"], action)
         flat = {key: params[key] for key in ("request_id", "dry_run", "successor_include", "timeout_ms")
@@ -231,6 +258,7 @@ class Observation:
         self.document_id = document_id
         self.browser_tabs = None
         self.program_controls = None
+        self.windows = None
         self.raster = False
         self.expires = time.monotonic() + OBSERVATION_SECONDS
         self.lock = Lock()
@@ -806,11 +834,15 @@ class SessionActor:
             self.state = "HUMAN" if holder == "human" else "HOLD"
         return status
 
-    def _live(self, *, read_only=False):
+    def _live(self, *, read_only=False, follow_program_focus=False):
         if self.closing.is_set() or self.stopping.is_set() or self.lease is None:
             return False
         status = self._native_custody()
         holder_is_ai = status.get("holder") == "ai"
+        if (follow_program_focus and self.kind == "program" and "program_windows" in status
+                and holder_is_ai and not self.authority_revoked and not self.input_fenced
+                and status["control_epoch"] > self.lease.control_epoch):
+            self.lease = replace(self.lease, control_epoch=status["control_epoch"])
         current_lease = holder_is_ai and status["control_epoch"] == self.lease.control_epoch
         fenced_read = read_only and self.input_fenced and (holder_is_ai or self._browser_input_fence(status))
         if not self.authority_revoked and (current_lease or fenced_read):
@@ -902,7 +934,8 @@ class SessionActor:
         meta = None
         try:
             meta, _, _ = describe_native_frame(frame)
-            current = _program_window(self.session, self.allocation.binding["binding"], meta)
+            current = program_window(self.session, self.allocation.binding["binding"], meta,
+                                     project=_program_window)
             require(proposal.window is not None and _same_drawable(proposal.window, current),
                     "Program settlement drawable changed")
             require(document is None or document.matches(current), "Program document changed")
@@ -1071,7 +1104,11 @@ class SessionActor:
                         proposal.document_id, document):
                     return None
             else:
-                current = _program_window(self.session, self.allocation.binding["binding"], meta)
+                binding = self.allocation.binding["binding"]
+                if self.kind == "program":
+                    current = program_window(self.session, binding, meta, project=_program_window)
+                else:
+                    current = _program_window(self.session, binding, meta)
                 if proposal.window is None or not _same_drawable(proposal.window, current):
                     return None
             action = proposal.supplied.decision["action"]
@@ -1114,6 +1151,37 @@ class SessionActor:
             result["effect"]["tab_change"] = settled.browser_tab_effect
         return result
 
+    def _raster_ack(self, action, ack):
+        kind = action["kind"]
+        native, strokes, events = (ack.get(key) for key in ("native", "strokes", "events"))
+        if type(strokes) is not int or type(events) is not int:
+            return False
+        if native == "checked_cdp":
+            return (self.browser is not None and kind == "type_visible" and not action["text"].isascii()
+                    and strokes == 0 and events == 1)
+        if native != "checked_xtest":
+            return False
+        if kind in POINTER_ACTIONS:
+            # Native XTEST moves once, emits press/release pairs and walks drag in 8 px steps.
+            expected = 3
+            if kind == "drag":
+                start, end = action["from"], action["to"]
+                distance = max(abs(start[axis] - end[axis]) for axis in ("x", "y"))
+                expected += (distance + 7) // 8
+            elif kind == "scroll":
+                expected = 1 + 2 * (abs(action["dx"]) + abs(action["dy"]))
+            elif kind == "double_click":
+                expected = 5
+            return strokes == 0 and events == expected and ack.get("buttons_released") is True
+        if kind == "click_at":
+            return strokes == 0 and events == 3
+        if kind == "key_visible":
+            return strokes == 1 and events == 2 * len(action["keysym"].split("+"))
+        text = action["text"]
+        if not text.isascii() and ack.get("selection_cleared") is True:
+            return strokes == 1 and events == 4
+        return strokes == len(text) and 2 * strokes <= events <= 4 * strokes and events % 2 == 0
+
     def _settlement(self, proposal, settled):
         require(isinstance(settled, Settlement), "invalid surface settlement")
         original = proposal.metadata
@@ -1128,21 +1196,14 @@ class SessionActor:
                 or terminal["dispatch_count"] != 1):
             return self._verification(proposal, delivery_evidence(terminal))
         before, ack = terminal.get("before"), terminal.get("ack")
-        strokes = _visual_strokes(settled.native_body["decision"]["action"])
-        if raster:
-            strokes = {"click_at": 0, "key_visible": 1, "type_visible": len(action["text"] or "")}[action["kind"]]
         joined = (isinstance(before, dict) and isinstance(ack, dict)
                   and all(type(before.get(key)) is type(original[key]) and before[key] == original[key]
                           for key in _FRAME_KEYS)
-                  and ack.get("native") == "checked_xtest" and ack.get("frame_id") == original["frame_id"]
+                  and ack.get("frame_id") == original["frame_id"]
                   and wire.positive(ack.get("control_epoch")) and ack["control_epoch"] == epoch + 1
-                  and type(ack.get("strokes")) is int and ack["strokes"] == strokes)
-        if joined and raster:
-            events = ack.get("events")
-            joined = type(events) is int and (
-                events == 3 if action["kind"] == "click_at" else
-                events == 2 * len(keysym.split("+")) if action["kind"] == "key_visible" else
-                2 * strokes <= events <= 4 * strokes and events % 2 == 0)
+                  and (self._raster_ack(action, ack) if raster else
+                       ack.get("native") == "checked_xtest" and type(ack.get("strokes")) is int
+                       and ack["strokes"] == _visual_strokes(settled.native_body["decision"]["action"])))
         delivery = delivery_evidence(terminal, joined=joined)
         if terminal["status"] == "unproved":
             return self._verification(proposal, delivery)
@@ -1225,10 +1286,15 @@ class SessionActor:
                                       status["control_epoch"], self.principal.agent_instance, self.principal.caller,
                                       1, status["host"])
         except Exception as error:
-            detail = (_browser_open_failure(self.allocation, args["launch"], error)
-                      if self.kind == "browser" else None)
             code = error.code if isinstance(error, LaunchUnavailable) else "LAUNCH_FAILED"
-            if self.kind == "vm":
+            prerequisite = error.__cause__ if isinstance(error, LaunchUnavailable) else error
+            if isinstance(prerequisite, LaunchPrerequisiteError):
+                detail = prerequisite.error_detail
+            elif self.kind == "browser":
+                detail = _browser_open_failure(self.allocation, args["launch"], error)
+            elif self.kind == "program":
+                detail = {"stage": "program_open", "reason": code.lower()}
+            else:
                 detail = getattr(error, "error_detail", None)
                 if detail is None:
                     code = "VM_IDENTITY_UNPROVED"
@@ -1396,7 +1462,14 @@ class SessionActor:
             can_execute = callable(getattr(self.allocation, "execute_decision", None)) and not self.input_fenced
             browser_raster = (compact and self.kind == "browser" and not self.input_fenced
                               and binding is not None and callable(getattr(self.allocation, "execute_raster", None)))
-            if binding is not None and (self.kind == "program" or browser_raster and self.browser is None):
+            windows = None
+            if binding is not None and self.kind == "program":
+                status = self._status()
+                window = program_window(self.session, binding["binding"], metadata, status,
+                                        project=_program_window)
+                if "program_windows" in status:
+                    windows = status["program_windows"]["windows"]
+            elif binding is not None and browser_raster and self.browser is None:
                 window = _program_window(self.session, binding["binding"], metadata)
             raster = compact and window is not None and (can_execute or browser_raster)
             targets = ()
@@ -1436,7 +1509,8 @@ class SessionActor:
                                         program_save=can_save, compact=compact,
                                         calculator=readback is not None and readback.calculator,
                                         raster=raster and callable(getattr(frame, "resolve_mark", None)),
-                                         retained_targets=retained, click_filter=click_filter)
+                                        retained_targets=retained, click_filter=click_filter, windows=windows,
+                                        window_input=can_execute)
             if browser_tabs is not None:
                 result["tabs"] = compact_browser_tabs(browser_tabs["tabs"])
                 if browser_input:
@@ -1480,15 +1554,23 @@ class SessionActor:
             if not self._live(read_only=True) or (self.input_fenced and
                     metadata["control_epoch"] != self._status()["control_epoch"]):
                 return Outcome(False, "NO_LEASE")
-            if window is not None and _program_window(self.session, binding["binding"], metadata) != window:
-                return Outcome(False, "STALE_FRAME")
+            if window is not None:
+                if windows is not None:
+                    current = program_window(self.session, binding["binding"], metadata, project=_program_window)
+                else:
+                    current = _program_window(self.session, binding["binding"], metadata)
+                if current != window:
+                    return Outcome(False, "STALE_FRAME")
             if deadline is not None and time.monotonic() >= deadline:
                 return _hold("observe", "capture_deadline_exceeded", "observe")
             self.observation = Observation(identity, self.session, frame, metadata, window, tuple(retained),
                                            document_id=document_id)
             self.observation.program_controls = controls
+            self.observation.windows = windows
             self.observation.raster = "click_at" in result["capabilities"]["actions"]
             self.observation.browser_tabs = browser_tabs if browser_input else None
+            if windows is not None and self.lease != self.published_lease:
+                result["next_context"] = _context(self.lease)
             return Outcome(True, "OK", result, evidence)
         finally:
             try:
@@ -1503,7 +1585,11 @@ class SessionActor:
         if observation.window is None:
             return True
         try:
-            current = _program_window(self.session, self.allocation.binding["binding"], observation.metadata)
+            binding = self.allocation.binding["binding"]
+            if getattr(observation, "windows", None) is None:
+                current = _program_window(self.session, binding, observation.metadata)
+            else:
+                current = program_window(self.session, binding, observation.metadata, project=_program_window)
             return current == observation.window
         except (OSError, ValueError):
             return False
@@ -1546,7 +1632,7 @@ class SessionActor:
         return Outcome(False, "UNPROVED", result, evidence, detail)
 
     @staticmethod
-    def _raster_point(observed, x, y, mark, region):
+    def _raster_point(observed, x, y, mark, region, *, action):
         if not observed.raster:
             raise InvalidRequest(-32602, "/action/kind", "unavailable", "action offered by this observation")
         width, height = observed.metadata["width"], observed.metadata["height"]
@@ -1561,10 +1647,20 @@ class SessionActor:
             except (OSError, ValueError, AttributeError):
                 raise InvalidRequest(-32602, "/action/mark_id", "invalid_context", "live visual mark",
                                      "observe_again") from None
-        if x is not None and not 0 <= x < width:
-            raise InvalidRequest(-32602, "/action/x", "out_of_bounds", "coordinate inside the frame")
-        if y is not None and not 0 <= y < height:
-            raise InvalidRequest(-32602, "/action/y", "out_of_bounds", "coordinate inside the frame")
+        def check_point(px, py, path):
+            for axis, value, limit in (("x", px, width), ("y", py, height)):
+                if value is not None and not 0 <= value < limit:
+                    raise InvalidRequest(-32602, f"{path}/{axis}", "out_of_bounds", "coordinate inside the frame")
+
+        check_point(x, y, "/action")
+        if action["kind"] == "drag":
+            start, end = action["from"], action["to"]
+            check_point(start["x"], start["y"], "/action/from")
+            check_point(end["x"], end["y"], "/action/to")
+            if not 1 <= max(abs(start[axis] - end[axis]) for axis in ("x", "y")) <= 1024:
+                raise InvalidRequest(-32602, "/action/to", "out_of_bounds", "drag distance of 1 to 1024 pixels")
+        elif action["kind"] == "scroll" and not 1 <= abs(action["dx"]) + abs(action["dy"]) <= 16:
+            raise InvalidRequest(-32602, "/action/dy", "out_of_bounds", "sum of absolute deltas from 1 to 16")
         return x, y
 
     def propose(self, request):
@@ -1575,13 +1671,23 @@ class SessionActor:
             return Outcome(False, "STALE_FRAME")
         decision = request["args"]["decision"]
         action = decision["action"]
+        select = action["kind"] == "select_window"
+        shortcut = action["kind"] == "key_visible" and (action["keysym"] or "").lower() in _WINDOW_SHORTCUTS
+        windows = getattr(observed, "windows", None)
+        if (select or shortcut) and (self.kind != "program" or windows is None):
+            return Outcome(False, "UNSUPPORTED_CAPABILITY")
         tab_command = OwnedBrowser.tab_command(observed, action) if self.browser is not None else None
         if tab_command is not None:
             region = decision["expectation"]["region"]
             if not region or not box_in_bounds(tuple(region[key] for key in _REGION_KEYS),
                                                observed.metadata["width"], observed.metadata["height"]):
                 return Outcome(False, "UNSUPPORTED_CAPABILITY")
-        raster = action["kind"] in RASTER_ACTIONS and tab_command is None
+        raster = action["kind"] in RASTER_ACTIONS and tab_command is None and not shortcut
+        if shortcut:
+            region = decision["expectation"]["region"]
+            if not region or not box_in_bounds(tuple(region[key] for key in _REGION_KEYS),
+                                               observed.metadata["width"], observed.metadata["height"]):
+                return Outcome(False, "UNSUPPORTED_CAPABILITY")
         browser_raster = self.kind == "browser" and raster
         if not self._current_observation(observed):
             self._retire_observation()
@@ -1599,7 +1705,8 @@ class SessionActor:
         if raster:
             region = decision["expectation"]["region"]
             try:
-                x, y = self._raster_point(observed, action["x"], action["y"], action["element_id"], region)
+                x, y = self._raster_point(observed, action["x"], action["y"], action["element_id"], region,
+                                          action=action)
             except InvalidRequest:
                 return Outcome(False, "UNSUPPORTED_CAPABILITY")
             native_decision = dict(decision, action=dict(action, x=x, y=y, element_id=None))
@@ -1625,7 +1732,16 @@ class SessionActor:
                 self.proposals[identity] = proposal
                 observed.persist_native = supplied.persist
                 require(not cancellation.is_set(), "control observation was retired")
-                if tab_command is not None:
+                if select:
+                    index = action["index"]
+                    if not any(row["index"] == index for row in windows):
+                        raise ProgramActionRefused("STALE_WINDOW", "stale_window")
+                    receipt = select_program_window(self.session, observed.metadata["frame_id"], index)
+                elif shortcut:
+                    prior = {row["index"] for row in self._status()["program_windows"]["windows"]}
+                    receipt = program_window_key(self.session, observed.metadata["frame_id"],
+                                                 action["keysym"].lower())
+                elif tab_command is not None:
                     settled = self.browser.execute(observed, supplied.decision, self.images, cancellation, tab_command)
                 elif cdp:
                     settled = self.browser.execute(observed, supplied.decision, self.images, cancellation)
@@ -1634,6 +1750,10 @@ class SessionActor:
                                       proposal.identity, cancellation)
             finally:
                 observed.finish()
+            if select:
+                return self._settle_program_window(request, proposal, receipt)
+            if shortcut:
+                return self._settle_window_shortcut(request, proposal, receipt, prior)
             result = (self._browser_settlement(proposal, settled) if cdp else self._settlement(proposal, settled))
             evidence = settled.evidence or self._native_evidence(settled.native_reply)
             result.update(decision_sha256=supplied.sha256, planner_calls=[])
@@ -1719,6 +1839,69 @@ class SessionActor:
             return proposal.outcome
         return Outcome(False, "UNCERTAIN_OUTCOME")
 
+    def _settle_program_window(self, request, proposal, receipt):
+        index = proposal.supplied.decision["action"]["index"]
+        frame_id = proposal.metadata["frame_id"]
+        status = self._native_custody()
+        epoch = receipt["control_epoch"]
+        require(receipt["frame_id"] == frame_id and receipt["index"] == index
+                and wire.positive(receipt["focus"]) and status.get("holder") == "ai"
+                and not self.authority_revoked and status["control_epoch"] == epoch
+                and any(row["index"] == index and row["focused"]
+                        for row in status["program_windows"]["windows"]), "Program focus is unproved")
+        return self._publish_program_window(request, proposal, receipt, epoch,
+                                            {"kind": "program-window-focus", "index": index,
+                                             "window_id": str(receipt["focus"])})
+
+    def _settle_window_shortcut(self, request, proposal, receipt, prior):
+        meta = proposal.metadata
+        require(receipt["frame_id"] == meta["frame_id"] and receipt["xid"] == meta["xid"]
+                and receipt["control_epoch"] == meta["control_epoch"] + 1
+                and receipt["native"] == "checked_xtest" and receipt["strokes"] == 1,
+                "Program window shortcut delivery is unproved")
+        deadline = min(request.deadline, time.monotonic() + 2)
+        while True:
+            status = self._native_custody()
+            epoch = status.get("control_epoch")
+            require(status.get("holder") == "ai" and not self.authority_revoked
+                    and epoch >= receipt["control_epoch"], "Program window shortcut custody changed")
+            new = [row for row in status["program_windows"]["windows"] if row["index"] not in prior]
+            if len(new) == 1:
+                # On bare Xvfb a newly raised window can obscure the original while focus
+                # stays there. Requalify the owned focus before publishing another frame.
+                if not new[0]["focused"] and not (self.closing.is_set() or self.stopping.is_set()):
+                    try:
+                        focus = json.loads(self.session.focus_program(meta["host"], epoch))
+                        if self._current_authority(focus["control_epoch"]):
+                            epoch = focus["control_epoch"]
+                    except (OSError, ValueError):
+                        pass
+                return self._publish_program_window(request, proposal, receipt, epoch,
+                                                    {"kind": "program-window-opened", "index": new[0]["index"]})
+            if new or time.monotonic() >= deadline or self.closing.is_set() or self.stopping.is_set():
+                return self._publish_program_window(request, proposal, receipt, epoch, None)
+            time.sleep(0.02)
+
+    def _publish_program_window(self, request, proposal, receipt, epoch, effect):
+        delivery = delivery_evidence({"status": "settled", "dispatch_count": 1}, joined=True)
+        result = self._verification(proposal, delivery)
+        self.lease = replace(self.lease, control_epoch=epoch)
+        result.update(next_context=_context(self.lease),
+                      decision_sha256=proposal.supplied.sha256, planner_calls=[])
+        evidence = self._native_evidence(receipt)
+        if effect is None:
+            result.update(status="unproved", next_action="observe")
+            proposal.outcome = Outcome(False, "UNPROVED", result, evidence)
+            return proposal.outcome
+        result.update(status="settled", effect=dict(effect, status="verified",
+                                                   before_frame=proposal.metadata["frame_id"], control_epoch=epoch),
+                      evidence_levels=["delivered", "state_changed"])
+        proposal.outcome = Outcome(True, "SETTLED", result, evidence)
+        successor = request["args"].get("successor_include")
+        if successor != [] and (successor is not None or isinstance(request, _FacadeRequest) or self.ready_views):
+            return self._with_view(proposal.outcome, successor or (), request)
+        return proposal.outcome
+
     def _rejoin(self, proposal):
         recover = getattr(self.allocation, "rejoin_proposal", None)
         if recover is None:
@@ -1778,7 +1961,7 @@ class SessionActor:
             return self.resume()
         if op == PROPOSE and self.input_fenced:
             return Outcome(False, "INPUT_UNCERTAIN")
-        if not self._live(read_only=op == OBSERVE):
+        if not self._live(read_only=op == OBSERVE, follow_program_focus=op == OBSERVE):
             return Outcome(False, "NO_LEASE")
         return self.observe(request) if op == OBSERVE else self.propose(request)
 
@@ -1981,7 +2164,7 @@ class TransportCoordinator(Dispatcher):
                     raise InvalidRequest(-32602, "/action/region", "out_of_bounds", "region inside the frame")
                 return
             return actor._raster_point(observed, action.get("x"), action.get("y"),
-                                       action.get("mark_id"), action.get("region"))
+                                       action.get("mark_id"), action.get("region"), action=action)
 
     def _finish_context(self, request, reply, identity, *, publish):
         if not publish or not reply["ok"]:

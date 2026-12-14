@@ -437,8 +437,9 @@ def run_isolated(args, work, env, report, row, rust):
     (work / "inputs.json").write_text(json.dumps(inputs))
     # A fresh mount root is owned by the namespace user. The resident rejects
     # a socket ancestor whose owner is unmapped into the user namespace.
+    # Give the resident a process group with an ID visible inside the PID namespace.
     sandbox = [
-        "bwrap", "--unshare-net", "--unshare-ipc", "--unshare-pid", "--die-with-parent",
+        "bwrap", "--unshare-net", "--unshare-ipc", "--unshare-pid", "--new-session", "--die-with-parent",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--ro-bind", "/sys", "/sys",
         "--ro-bind-try", "/opt/google/chrome", "/opt/google/chrome",
         "--ro-bind-try", "/var/cache/fontconfig", "/var/cache/fontconfig",
@@ -768,13 +769,42 @@ def mcp(*argv, expected_exit=0):
             require(proc.wait(timeout=25) == expected_exit, "installed transport teardown failed")
 
 
+def native_display_failure(previous_runs):
+    # A failed Program open records the native error in its own run directory.
+    # Only the fixed, path-free display diagnostic belongs in the shared summary.
+    new_runs = set(RUNS.glob("s*")) - previous_runs
+    for run in sorted(new_runs):
+        for path in [run / "control-receipt.json", *sorted(run.glob("cleanup-*.json"))]:
+            try:
+                record = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            attempt = record.get("open_attempt") if isinstance(record, dict) else None
+            detail = attempt.get("detail") if isinstance(attempt, dict) else None
+            if isinstance(detail, str):
+                match = re.search(r"display :[0-9]{1,5}: (?:Xvfb exited with status (?:-?[0-9]+|unavailable)"
+                                  r"|Xvfb readiness timed out after [0-9]+ ms"
+                                  r"|Xvfb reported an invalid display number|X11 lock or socket already exists)", detail)
+                if match:
+                    return match[0]
+    return None
+
+
 class Session:
     def __init__(self, rpc, launch, inputs, **options):
         self.rpc = rpc
-        opened, _ = rpc.expect("session_open", launch=launch, pace={"min_interval_ms": 0},
-                               risk_ceiling="preparar", **options)
+        display_range = inputs["display_range"]
+        previous_runs = set(RUNS.glob("s*"))
+        reply, _ = rpc.call("session_open", launch=launch, pace={"min_interval_ms": 0},
+                            risk_ceiling="preparar", **options)
+        if not reply["ok"] or reply.get("code") != "OK":
+            reason = reply.get("error_detail", {}).get("reason", "launch_failed")
+            native = native_display_failure(previous_runs)
+            raise SmokeError(f"session_open returned {reply.get('code')} in range {display_range} "
+                             f"({native or reason})")
+        opened = reply["result"]
         self.context = opened["context"]
-        self.first, self.last = map(int, inputs["display_range"].split("-"))
+        self.first, self.last = map(int, display_range.split("-"))
         endpoint = self.context["display_endpoint"]
         serial = opened.get("vm_binding", {}).get("console", {})
         if serial.get("kind") == "serial":
@@ -782,18 +812,22 @@ class Session:
                     "session did not acquire an owned serial channel")
             self.guest_pid = opened["vm_binding"]["guest"]["pid"]
             return
-        require(opened["state"] == "AGENT" and re.fullmatch(r"display:[1-9][0-9]*", endpoint)
+        require(re.fullmatch(r"display:[1-9][0-9]*", endpoint)
                 and self.first <= int(endpoint.split(":")[1]) <= self.last,
-                "session did not acquire an owned display in the requested range")
+                f"session reported {endpoint} outside the requested display range {display_range}")
+        self.startup_limitations = opened.get("limitations", [])
+        require(opened["state"] == "AGENT" or
+                (launch["kind"] == "program" and opened["state"] == "VISUAL_ONLY"),
+                f"session acquired {endpoint} with unexpected state {opened['state']}")
         if launch["kind"] == "browser":
             require(opened["profile_mode"] == launch["profile"]["mode"], "browser profile mode differs")
 
-    def observe(self, predicate):
+    def observe(self, predicate, *, reason="expected fresh MCP target was unavailable"):
         def sample():
             seen, _ = self.rpc.expect("observe", **self.context, include=["targets"])
             return seen if predicate(seen) else None
 
-        return until(sample, "expected fresh MCP target was unavailable")
+        return until(sample, reason)
 
     def propose(self, seen, kind, expected="SETTLED", region=None, **slots):
         observation = seen["observation_id"]
@@ -927,7 +961,11 @@ def editor_case(rpc, inputs, report):
         session = Session(rpc, dict(kind="program", argv=["gedit", str(document)]), inputs)
         row["stage"] = "type"
         nonce = token_hex(12)
-        seen = session.observe(lambda event: "type" in event["capabilities"]["actions"])
+        limitations = ", ".join(session.startup_limitations)
+        reason = f"gedit acquired {session.context['display_endpoint']} but editable text remained unavailable"
+        if limitations:
+            reason += f" (startup: {limitations})"
+        seen = session.observe(lambda event: "type" in event["capabilities"]["actions"], reason=reason)
         session.propose(seen, "type", text=nonce)
         row["stage"] = "save"
         dirty = session.observe(lambda event: "key" in event["capabilities"]["actions"])
@@ -1139,13 +1177,25 @@ def check_compact_capabilities(reply, installed_tool_map):
     return installed_digest
 
 
-def browser_discovery_failure(reply):
+def browser_discovery_failure(reply, host=None):
     names = {"brave-browser", "chromium", "chromium-browser", "firefox",
              "google-chrome", "google-chrome-stable", "opera"}
     reasons = {"not_found", "outside_roots", "launcher_identity_mismatch",
                "sandbox_or_userns_unavailable", "wrong_owner_or_mode"}
     entries = [f"{row['name']}: {row['reason']}" for row in (reply.get("result") or {}).get("rejected", [])
                if row.get("name") in names and row.get("reason") in reasons]
+    if host is not None:
+        try:
+            dependencies = json_command(host, "--discover-dependencies", seconds=5)
+        except (SmokeError, OSError, ValueError, subprocess.TimeoutExpired):
+            dependencies = None
+        chrome = dependencies.get("chrome") if isinstance(dependencies, dict) else None
+        detail = chrome.get("detail") if isinstance(chrome, dict) else None
+        if isinstance(detail, str) and re.fullmatch(
+            r"wrong_owner_or_mode: /(?:opt(?:/google(?:/chrome(?:/google-chrome|/chrome)?)?)?)?"
+            r" uid=[0-9]+ mode=[0-7]{4}", detail
+        ):
+            entries.append(f"Chrome package: {detail}")
     return "MCP did not discover a browser with owned input" + (" (" + ", ".join(entries) + ")" if entries else "")
 
 
@@ -1199,8 +1249,9 @@ def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
                     require(reply["ok"] and any(item["name"] == "gedit" for item in reply["result"]["candidates"]),
                             "MCP did not discover gedit")
                 elif args.get("kind") == "browser":
-                    require(reply["ok"] and any("type" in item["capabilities"] for item in reply["result"]["candidates"]),
-                            browser_discovery_failure(reply))
+                    if not reply["ok"] or not any("type" in item["capabilities"]
+                                                  for item in reply["result"]["candidates"]):
+                        raise SmokeError(browser_discovery_failure(reply, Path(entry[0]).with_name("standpoint-host")))
                 elif args.get("kind") == "vm":
                     require(reply["ok"] and isinstance(reply["result"]["candidates"], list),
                             "MCP could not reach the VM discovery handler")
@@ -1624,7 +1675,7 @@ def cancelled(_signum, _frame):
     raise KeyboardInterrupt
 
 
-def gate_self_test():
+def gate_self_test(*case_names):
     """Run gate contrasts without building or installing Standpoint."""
     from contextlib import redirect_stderr
     from io import StringIO
@@ -1635,6 +1686,91 @@ def gate_self_test():
     scanner = ROOT / "tools/secret_scan.py"
 
     class GateTests(unittest.TestCase):
+        def test_program_visual_only_still_acquired_a_display(self):
+            opened = {"context": {"display_endpoint": "display:145"}, "state": "VISUAL_ONLY",
+                      "limitations": ["ax_witness_unavailable"]}
+            rpc = Mock()
+            rpc.expect.return_value = opened, []
+            rpc.call.return_value = {"ok": True, "code": "OK", "result": opened}, []
+            session = Session(rpc, {"kind": "program"}, {"display_range": "140-159"})
+            self.assertEqual(session.context, opened["context"])
+
+        def test_program_open_failure_uses_native_display_diagnostic(self):
+            with tempfile.TemporaryDirectory() as directory:
+                runs = Path(directory)
+                rpc = Mock()
+
+                def refused(*_args, **_kwargs):
+                    run = runs / "s1"
+                    run.mkdir()
+                    (run / "control-receipt.json").write_text(json.dumps({"open_attempt": {
+                        "detail": "display :145: Xvfb exited with status 37"}}))
+                    return {"ok": False, "code": "LAUNCH_FAILED"}, []
+
+                rpc.call.side_effect = refused
+                with patch.dict(Session.__init__.__globals__, {"RUNS": runs}):
+                    with self.assertRaisesRegex(SmokeError, "140-159.*display :145: Xvfb exited with status 37"):
+                        Session(rpc, {"kind": "program"}, {"display_range": "140-159"})
+
+        def test_browser_discovery_reports_native_package_element(self):
+            detail = "wrong_owner_or_mode: /opt/google/chrome/chrome uid=0 mode=0775"
+            dependencies = {"chrome": {"status": "unavailable", "detail": detail}}
+            with patch.dict(browser_discovery_failure.__globals__, {"json_command": Mock(return_value=dependencies)}):
+                report = browser_discovery_failure({"result": {"rejected": []}}, "standpoint-host")
+            self.assertIn(detail, report)
+
+        def test_browser_discovery_without_host_keeps_typed_refusals(self):
+            reply = {"result": {"rejected": [{"name": "google-chrome", "reason": "wrong_owner_or_mode"}]}}
+            probe = Mock()
+            with patch.dict(browser_discovery_failure.__globals__, json_command=probe):
+                report = browser_discovery_failure(reply)
+            self.assertEqual(report, "MCP did not discover a browser with owned input "
+                                     "(google-chrome: wrong_owner_or_mode)")
+            probe.assert_not_called()
+
+        def test_browser_discovery_only_reports_exact_package_metadata(self):
+            reply = {"result": {"rejected": [{"name": "google-chrome", "reason": "wrong_owner_or_mode"}]}}
+            baseline = "MCP did not discover a browser with owned input (google-chrome: wrong_owner_or_mode)"
+            probe = Mock()
+            with patch.dict(browser_discovery_failure.__globals__, json_command=probe):
+                for path in ("/", "/opt", "/opt/google", "/opt/google/chrome",
+                             "/opt/google/chrome/google-chrome", "/opt/google/chrome/chrome"):
+                    detail = f"wrong_owner_or_mode: {path} uid=42 mode=0775"
+                    with self.subTest(detail=detail):
+                        probe.return_value = {"chrome": {"detail": detail}}
+                        report = browser_discovery_failure(reply, "standpoint-host")
+                        self.assertIn("google-chrome: wrong_owner_or_mode", report)
+                        self.assertIn(f"Chrome package: {detail}", report)
+                for suffix in ("/home/private/chrome uid=0 mode=0775", "/root/chrome uid=0 mode=0775",
+                               "/opt/other/chrome uid=0 mode=0775",
+                               "/opt/google/chrome/chrome-sandbox uid=0 mode=4775",
+                               "/opt/google/chrome/chrome uid=-1 mode=0775",
+                               "/opt/google/chrome/chrome uid=0 mode=00775",
+                               "/opt/google/chrome/chrome uid=0 mode=0785",
+                               "/opt/google/chrome/chrome uid=0 mode=0775\n"):
+                    with self.subTest(suffix=suffix):
+                        probe.return_value = {"chrome": {"detail": f"wrong_owner_or_mode: {suffix}"}}
+                        self.assertEqual(browser_discovery_failure(reply, "standpoint-host"), baseline)
+
+        def test_browser_discovery_keeps_typed_refusals_when_probe_fails(self):
+            reply = {"result": {"rejected": [{"name": "google-chrome", "reason": "wrong_owner_or_mode"}]}}
+            baseline = "MCP did not discover a browser with owned input (google-chrome: wrong_owner_or_mode)"
+            errors = (SmokeError("probe exited"), FileNotFoundError("probe missing"),
+                      json.JSONDecodeError("invalid probe output", "", 0),
+                      subprocess.TimeoutExpired("standpoint-host", 5))
+            for error in errors:
+                with self.subTest(error=type(error).__name__):
+                    probe = Mock(side_effect=error)
+                    with patch.dict(browser_discovery_failure.__globals__, json_command=probe):
+                        self.assertEqual(browser_discovery_failure(reply, "standpoint-host"), baseline)
+                    probe.assert_called_once_with("standpoint-host", "--discover-dependencies", seconds=5)
+
+            for response in (None, [], {"chrome": None}, {"chrome": []}, {"chrome": {"detail": []}}):
+                with self.subTest(response=response):
+                    probe = Mock(return_value=response)
+                    with patch.dict(browser_discovery_failure.__globals__, json_command=probe):
+                        self.assertEqual(browser_discovery_failure(reply, "standpoint-host"), baseline)
+
         def test_preflight_retains_probe_failure_without_running_checkout(self):
             with tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory)
@@ -1939,7 +2075,9 @@ def gate_self_test():
                     assert_no_processes(initial)
             assert_no_processes(initial)
 
-    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(GateTests))
+    suite = (unittest.TestSuite(GateTests(name) for name in case_names) if case_names
+             else unittest.defaultTestLoader.loadTestsFromTestCase(GateTests))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     return int(not result.wasSuccessful())
 
 

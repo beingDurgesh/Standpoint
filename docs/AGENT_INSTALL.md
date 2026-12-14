@@ -49,7 +49,19 @@ Report the specific missing executable, Python headers, AT-SPI service, architec
 
 ## Bootstrap once
 
-Prebuilt release assets are available for Linux `aarch64` only. On Linux `x86_64`, use the source bootstrap below.
+- Linux `aarch64`. Run `sha256sum --check --strict SHA256SUMS` in the asset directory and `git verify-tag "$TAG"` with the maintainer's trusted signing key in the checkout. Confirm the asset digests with the release owner.
+- Linux `x86_64` on Ubuntu 24.04 with CPython 3.12. Run `gh attestation verify SHA256SUMS-x86_64 --repo oguirado/Standpoint --signer-workflow oguirado/Standpoint/.github/workflows/release-x86_64.yml --source-digest "$REV"` and `sha256sum --check --strict SHA256SUMS-x86_64` in the asset directory.
+
+Get the matching assets from the [release for the selected tag](https://github.com/oguirado/Standpoint/releases). `TAG` is that tag and `REV` is its full Git commit. The native installer pins the interpreter binary and the offline NumPy and Pillow wheels in the runtime manifest. Use an interpreter and wheelhouse that match those pins. If the host's Python build differs, use the source route with the host's interpreter.
+
+To fetch the prebuilt release during bootstrap, set `MANIFEST_SHA256` and `INSTALLER_SHA256` from the verified checksums. On `aarch64` their entries are `runtime-manifest.json` and `standpoint-install`. On `x86_64` the entries are `runtime-manifest-x86_64.json` and `standpoint-install-x86_64`. Bootstrap checks the manifest and downloads the host's matching wheel and native files. If the host's manifest is missing from the release, bootstrap builds from a clean checkout at `REV`.
+
+```bash
+PIP_FIND_LINKS="$WHEELHOUSE" "$R/install/linux/install.sh" bootstrap \
+  --revision "$REV" --prefix "$WORK/native" --json --python "$PYTHON" \
+  --release-tag "$TAG" --manifest-sha256 "$MANIFEST_SHA256" \
+  --installer-sha256 "$INSTALLER_SHA256" > "$WORK/bootstrap.json"
+```
 
 Run bootstrap from a clean Git checkout to build from its committed files using the local Cargo cache and approved offline wheelhouse. Bootstrap verifies the installer and installed generation, checks the requested revision against doctor and the installed MCP handshake, and verifies a gedit save and cleanup.
 
@@ -63,7 +75,7 @@ jq -e '.schema == "standpoint.bootstrap-receipt/v1" and .cleanup.owned_objects_a
 
 The receipt contains the exact revision and generation, the installer, manifest and host hashes, the doctor result with the extension hash, and the saved-file and cleanup hashes. Register its `client` entry in your own MCP client. Keep the receipt and its private client directories for reuse until the installation drifts. Use a short absolute prefix so the private run directory leaves room for Unix socket paths.
 
-For a Git archive, run its installer with a supplied native release for the same commit and host architecture. Set `EXPORT` to the extracted source tree, and obtain `REV`, `INSTALLER_SHA256` and `MANIFEST_SHA256` from the release owner. Keep the release file modes and use the matching offline wheelhouse and Python interpreter. A source build requires a checkout with Git metadata.
+For a Git archive, run its installer with a supplied native release for the same commit and host architecture. Set `EXPORT` to the extracted source tree. With `--release`, stage the wheel and the native files in `RELEASE` as `runtime-manifest.json`, `standpoint-install` and `standpoint-viewer`, even when the published names carry the `-x86_64` suffix. Restore the file modes from the verified manifest and use the matching offline wheelhouse and Python interpreter. A source build requires a checkout with Git metadata.
 
 ```bash
 PIP_FIND_LINKS="$WHEELHOUSE" "$EXPORT/install/linux/install.sh" bootstrap \
@@ -286,9 +298,13 @@ Open the selected executable with `standpoint_session_open` using the same `pace
 
 Use `standpoint_launch_list` with `kind: "program"` and the installed name `gnome-terminal`, `libreoffice` or `soffice`. Look for `resolution.launch_policy: "audited_launcher"` and open with `standpoint_session_open`, using the corresponding Program argv such as `["gnome-terminal"]` or `["soffice", "--writer"]`. The admitted GNOME Terminal chain binds `gnome-terminal.real` and `gnome-terminal-server` on a private session bus. The LibreOffice chain binds `oosplash` and `soffice.bin` and uses a private Writer profile. These chains have private application fixture evidence and depend on the packaged launcher and interpreter matching the audit. Observe the owned window and use its advertised actions. Close with the latest context and require `CLOSED`.
 
+The external `x86_64` audit read the expected GNOME Terminal output while the action returned `UNPROVED`. It recorded no LibreOffice GUI result. Check both the readback and the verification result for your run. [Audit #26](https://github.com/oguirado/Standpoint/issues/26)
+
 ## Open a prepared VM over headless serial
 
 Supply a compatible hypervisor, kernel and initramfs. The guest must implement `standpoint-line/v1`, including the `SP-READY` handshake and nonce-bound input acknowledgements. This channel has fixture/test evidence. Installed qualification requires independently provisioned guest assets.
+
+The external `x86_64` audit used an adapted QEMU TCG route and reported `INPUT_UNCERTAIN` on Ctrl+D. Firecracker was skipped on the audit host because KVM was unavailable. [#21](https://github.com/oguirado/Standpoint/issues/21)
 
 Place an owner-private `standpoint.prepared-vm/v1` record under `$XDG_CONFIG_HOME/standpoint/vms`. Set `console` to `{"kind":"serial","protocol":"standpoint-line/v1"}` and use `readiness.kind: "serial_prompt"` with a positive `timeout_ms`. Use a supervised launch and pin the executable and each asset with its SHA-256 digest. Compute the record's `digest` with `standpoint.prepared_vm.record_digest`. Omit the viewer.
 

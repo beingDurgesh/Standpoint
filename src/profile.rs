@@ -1209,7 +1209,7 @@ fn chrome_package_file(path: &Path, root: &Path) -> Result<(FileIdentity, File)>
     let mode = "wrong_owner_or_mode";
     let (identity, file) = FileIdentity::open(path, root, mode).map_err(|error| {
         if error.code == mode {
-            chrome_fault(mode)
+            chrome_fault(&error.detail)
         } else {
             error
         }
@@ -1217,9 +1217,15 @@ fn chrome_package_file(path: &Path, root: &Path) -> Result<(FileIdentity, File)>
     if identity.path != path {
         return Err(chrome_fault("launcher_identity_mismatch"));
     }
-    let permissions = file.metadata()?.mode();
-    if permissions & 0o7000 != 0 || identity.executable(mode).is_err() {
-        return Err(chrome_fault(mode));
+    let meta = file.metadata()?;
+    // The .deb's setuid chrome-sandbox is separate from the wrapper and main ELF.
+    if meta.mode() & 0o7000 != 0 || identity.executable(mode).is_err() {
+        return Err(chrome_fault(&format!(
+            "{mode}: {} uid={} mode={:04o}",
+            path.display(),
+            meta.uid(),
+            meta.mode() & 0o7777
+        )));
     }
     Ok((identity, file))
 }
@@ -1275,7 +1281,18 @@ fn package(launcher: &Path) -> Option<ChromePackage> {
 }
 
 pub(crate) fn chrome_dependency() -> Value {
-    dependency_result(ChromePackage::resolve(Path::new(LAUNCHER)).map(|p| p.resolved()))
+    let result = ChromePackage::resolve(Path::new(LAUNCHER)).map(|p| p.resolved());
+    let ownership_detail = result.as_ref().err().and_then(|error| {
+        error
+            .detail
+            .starts_with("wrong_owner_or_mode: ")
+            .then(|| error.detail.clone())
+    });
+    let mut row = dependency_result(result);
+    if let Some(detail) = ownership_detail {
+        row["detail"] = json!(detail);
+    }
+    row
 }
 
 /// Resolve the packaged Chrome image used by the interactive browser route.
@@ -1314,7 +1331,16 @@ pub fn browser_identity(executable: &str) -> Result<FileIdentity> {
     } else {
         return Err(Fault::refuse("unsupported_browser_family"));
     }
-    Ok(ChromePackage::resolve(launcher)?.image)
+    ChromePackage::resolve(launcher)
+        .map(|package| package.image)
+        .map_err(|mut fault| {
+            // Inventory reads this field as a refusal identifier. The native
+            // dependency report carries the metadata for the packaged image.
+            if fault.detail.starts_with("wrong_owner_or_mode: ") {
+                fault.detail = "wrong_owner_or_mode".into();
+            }
+            fault
+        })
 }
 
 /// Whether `label` names a Chrome profile directory.
@@ -2632,12 +2658,24 @@ mod unit_tests {
 
     #[test]
     fn chrome_package_reports_unsafe_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
         let scratch = Scratch::new("chrome-mode");
-        let launcher = scratch.join("google-chrome");
-        private_write(&launcher, b"wrapper").unwrap();
+        let binary = scratch.join("chrome");
+        private_write(&binary, b"binary").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o775)).unwrap();
+        let failure = chrome_package_file(&binary, &scratch).unwrap_err();
+        assert_eq!(failure.code, "launcher_unqualified");
+        let detail = failure.detail;
+        assert!(detail.starts_with("wrong_owner_or_mode: /"), "{detail}");
+        let (element, fields) = detail["wrong_owner_or_mode: ".len()..]
+            .rsplit_once(" uid=")
+            .unwrap();
+        let metadata = fs::symlink_metadata(element).unwrap();
+        assert!(binary.starts_with(element));
         assert_eq!(
-            chrome_package_file(&launcher, &scratch).unwrap_err().detail,
-            "wrong_owner_or_mode"
+            fields,
+            format!("{} mode={:04o}", metadata.uid(), metadata.mode() & 0o7777)
         );
     }
 

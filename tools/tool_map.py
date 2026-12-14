@@ -5,6 +5,7 @@ source-only tool never opens a Standpoint session or writes generated docs.
 """
 
 import argparse
+import ast
 from contextlib import closing, ExitStack
 from hashlib import sha256
 from io import BytesIO
@@ -23,6 +24,21 @@ ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "contracts/tool-map.v1.json"
 SCHEMA = ROOT / "contracts/tool-map.v1.schema.json"
 PROFILES = {"D": "D", "P": "P", "P-viewer": "P", "R": "R", "R-program": "R", "E": "E"}
+PROJECTIONS = ("tools", "capabilities", "map", "runbook")
+PROJECTION_DOCS = {"map": "MAP.md", "runbook": "docs/RUNBOOK.md"}
+FILE_REFERENCE = re.compile(r"(?P<path>[\w./-]+\.[\w-]+)(?P<location>:[^\s]*)?")
+FILE_SUFFIXES = {".py", ".rs", ".md", ".json", ".sh", ".yml", ".lock", ".toml"}
+SYMBOL_REFERENCE = re.compile(r"::(?P<symbol>[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)*)")
+RUST_NON_CODE = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|r(?P<hashes>#+)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""",
+    re.DOTALL,
+)
+RUST_ITEM = re.compile(
+    r"^(?P<indent> *)(?:pub(?:\([^)]*\))? +)?"
+    r"(?:mod +(?P<module>\w+) *\{|impl(?:<[^\n>]*>)? +(?:[^\n{}]+? +for +)?(?P<owner>\w+)[^\n{}]*\{|"
+    r"(?:(?:async|unsafe) +)*(?:fn|struct|enum|trait|type|const|static|mod) +(?P<name>\w+))",
+    re.MULTILINE,
+)
 
 
 def unique_fields(pairs):
@@ -406,11 +422,99 @@ def project(data, kind, surface):
     return "\n".join(lines)
 
 
+def projection_bytes(data, kind, surface):
+    return (project(data, kind, surface) + "\n").encode("utf-8")
+
+
+def check_projections(data, surface, documents):
+    first = {kind: projection_bytes(data, kind, surface) for kind in PROJECTIONS}
+    fresh_data, fresh_surface = load_map(), runtime_surface()
+    errors = [f"{kind} projection is nondeterministic" for kind, section in first.items()
+              if projection_bytes(fresh_data, kind, fresh_surface) != section]
+    for kind, filename in PROJECTION_DOCS.items():
+        section = first[kind]
+        lines = section.splitlines()
+        document = documents[filename]
+        if (any(sum(doc.count(marker) for doc in documents.values()) != 1 for marker in (lines[0], lines[-1]))
+                or not (document.startswith(section) or b"\n" + section in document)):
+            errors.append(f"{filename}: tool-map projection differs (run --emit {kind})")
+    return errors
+
+
+def python_symbols(body, prefix=""):
+    for node in body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield prefix + node.name
+            if isinstance(node, ast.ClassDef):
+                yield from python_symbols(node.body, prefix + node.name + ".")
+        elif isinstance(node, ast.Assign):
+            yield from (prefix + target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            yield prefix + node.target.id
+
+
+def rust_symbols(source):
+    # Keep line starts while masking comments and literals. Scope named items by rustfmt indentation.
+    code = RUST_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
+    scopes = []
+    for item in RUST_ITEM.finditer(code):
+        indent = len(item["indent"])
+        while scopes and indent <= scopes[-1][0]:
+            scopes.pop()
+        if indent != (scopes[-1][0] + 4 if scopes else 0):
+            continue
+        name = item["module"] or item["owner"] or item["name"]
+        if not item["owner"]:
+            yield "::".join([scope for _, scope in scopes] + [name])
+        if item["module"] or item["owner"]:
+            scopes.append((indent, name))
+
+
+def check_coordinates(document):
+    errors, contents, symbols = [], {}, {}
+    for row, text in enumerate(document.decode("utf-8").splitlines(), 1):
+        for label in re.findall(r"`([^`]+)`", text):
+            reference = FILE_REFERENCE.fullmatch(label)
+            if not reference:
+                continue
+            path, location = Path(reference["path"]), reference["location"]
+            if location is None and path.suffix not in FILE_SUFFIXES:
+                continue
+            if path.suffix == ".py" and path.parent == Path("."):
+                path = Path("standpoint") / path
+            source = (ROOT / path).resolve()
+            if not source.is_relative_to(ROOT) or not source.is_file():
+                errors.append(f"MAP.md:{row}: missing source for {label}")
+                continue
+            if location is None:
+                continue
+            line = re.fullmatch(r":([0-9]+)", location)
+            symbol = SYMBOL_REFERENCE.fullmatch(location)
+            if not (line or symbol):
+                errors.append(f"MAP.md:{row}: invalid source coordinate {label}")
+                continue
+            if source not in contents:
+                contents[source] = source.read_text(encoding="utf-8")
+            if line and not 1 <= int(line[1]) <= len(contents[source].splitlines()):
+                errors.append(f"MAP.md:{row}: missing line for {label}")
+            if symbol:
+                if source not in symbols:
+                    if path.suffix == ".py":
+                        symbols[source] = set(python_symbols(ast.parse(contents[source], filename=path).body))
+                    elif path.suffix == ".rs":
+                        symbols[source] = set(rust_symbols(contents[source]))
+                    else:
+                        symbols[source] = set()
+                if symbol["symbol"] not in symbols[source]:
+                    errors.append(f"MAP.md:{row}: missing symbol for {label}")
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true", help="compare the map with the current source runtime")
-    mode.add_argument("--emit", choices=("tools", "capabilities", "map", "runbook"),
+    mode.add_argument("--check", action="store_true", help="check the runtime, documentation and source coordinates")
+    mode.add_argument("--emit", choices=PROJECTIONS,
                       help="print a checked projection; map and runbook include insertion markers")
     args = parser.parse_args()
     sys.dont_write_bytecode = True
@@ -419,12 +523,15 @@ def main():
         data = load_map()
         surface = runtime_surface()
         errors = check(data, surface)
+        if args.check and not errors:
+            documents = {filename: (ROOT / filename).read_bytes() for filename in PROJECTION_DOCS.values()}
+            errors = check_projections(data, surface, documents) + check_coordinates(documents["MAP.md"])
         if errors:
             for error in errors:
                 print(error, file=sys.stderr)
             return 1
         if args.emit:
-            print(project(data, args.emit, surface))
+            sys.stdout.buffer.write(projection_bytes(data, args.emit, surface))
         else:
             tools = {row["mcp_name"] for row in data["operations"].values() if row["mcp_name"] is not None}
             print(f"{len(tools)} MCP tools, 0 unexplained drift")
@@ -438,7 +545,7 @@ def main():
             for row in data["deferred"]:
                 print(f"deferred {row['capability']}: {row['reason']}")
         return 0
-    except (OSError, ValueError, ImportError, KeyError, TypeError) as error:
+    except (OSError, ValueError, ImportError, KeyError, TypeError, SyntaxError) as error:
         print(f"tool map: {error}", file=sys.stderr)
         return 1
 

@@ -252,10 +252,43 @@ fn open_dir(path: &Path) -> rustix::io::Result<File> {
 
 fn private_dir(dir: &File) -> Result<()> {
     let m = dir.metadata()?;
-    require(
-        m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o7777 == 0o700,
-        "private_prefix_required",
-    )
+    let uid = rustix::process::geteuid().as_raw();
+    let mode = m.mode() & 0o7777;
+    if !m.is_dir() || m.uid() != uid || mode != 0o700 {
+        return Err(mismatch(
+            "private_prefix_required",
+            format!(
+                "prefix mode={mode:04o} uid={}; use a directory owned by uid={uid} with mode=0700",
+                m.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn create_prefix(parent: &File, leaf: &OsStr) -> Result<bool> {
+    let mode = parent.metadata()?.mode() & 0o7777;
+    if mode & 0o2000 != 0 {
+        // A new child would inherit setgid. Leave any existing prefix to private_dir.
+        return match fd::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(false),
+            Err(Errno::NOENT) => Err(mismatch(
+                "private_prefix_required",
+                format!(
+                    "parent directory mode={mode:04o} would pass setgid to the prefix; use an existing owner-only mode=0700 prefix or choose a parent without setgid"
+                ),
+            )),
+            Err(error) => Err(error.into()),
+        };
+    }
+    match fd::mkdirat(parent, leaf, PRIVATE) {
+        Ok(()) => {
+            parent.sync_all()?;
+            Ok(true)
+        }
+        Err(Errno::EXIST) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn same_inode(a: &File, b: &File) -> Result<()> {
@@ -1715,25 +1748,26 @@ fn run() -> Result<()> {
         if matches!(error, Errno::LOOP | Errno::NOTDIR) {
             Fault::refuse("invalid_prefix")
         } else {
-            activation_error(error)
+            let mut fault = activation_error(error);
+            if error == Errno::NOENT {
+                fault.detail =
+                    "install prefix parent directory is missing; provide an existing parent".into();
+            }
+            fault
         }
     })?;
-    let created_prefix = if install_mode {
-        match fd::mkdirat(&directory, leaf, PRIVATE) {
-            Ok(()) => {
-                directory.sync_all()?;
-                true
-            }
-            Err(Errno::EXIST) => false,
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        false
-    };
+    let created_prefix = install_mode && create_prefix(&directory, leaf)?;
     let reopen_prefix = || open_at(&directory, leaf, READ | DIR, Mode::empty());
     let prefix = reopen_prefix().map_err(|e| match e {
         Errno::LOOP => Fault::refuse("invalid_prefix"),
-        Errno::NOTDIR => Fault::refuse("private_prefix_required"),
+        Errno::NOTDIR => mismatch(
+            "private_prefix_required",
+            "install prefix must be a directory owned by the current user with mode=0700",
+        ),
+        Errno::NOENT if !install_mode => mismatch(
+            "missing_activation",
+            "install prefix directory is missing; provide the existing install prefix",
+        ),
         _ => activation_error(e),
     })?;
     private_dir(&prefix)?;
@@ -1782,5 +1816,41 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
         std::process::exit(error.rc.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn prefix_reports_setgid_inheritance_and_preserves_a_private_existing_prefix() {
+        let parent = Path::new("/tmp").join(format!("sp-install-{}", token().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        let result = (|| -> Result<_> {
+            let directory = open_dir(&parent)?;
+            let leaf = OsStr::new("prefix");
+            let path = parent.join(leaf);
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o2770))?;
+            let refused = create_prefix(&directory, leaf);
+            let absent = !path.try_exists()?;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            let prefix = open_dir(&path)?;
+            let inherited = private_dir(&prefix);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            let preserved = !create_prefix(&directory, leaf)? && private_dir(&prefix).is_ok();
+            Ok((refused, absent, inherited, preserved))
+        })();
+        fs::remove_dir_all(&parent).unwrap();
+        let (refused, absent, inherited, preserved) = result.unwrap();
+        let refused = refused.unwrap_err();
+        let inherited = inherited.unwrap_err();
+        assert_eq!(refused.code, "private_prefix_required");
+        assert!(refused.detail.contains("parent directory mode=2770"));
+        assert!(absent);
+        assert_eq!(inherited.code, "private_prefix_required");
+        assert!(inherited.detail.contains("prefix mode=2700"));
+        assert!(preserved);
     }
 }
