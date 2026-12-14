@@ -66,6 +66,26 @@ class Outcome:
     error_detail: dict | None = None
 
 
+def _hold(stage, reason, next_action, *, retry_after_ms=0, result=None, evidence=()):
+    return Outcome(result is not None, "HOLD", result if result is not None else {}, evidence,
+                   dict(stage=stage, reason=reason, retry_after_ms=retry_after_ms, next_action=next_action))
+
+
+def _with_hold_detail(reply):
+    if reply["code"] != "HOLD":
+        return reply
+    detail = reply.get("error_detail")
+    if (isinstance(detail, dict)
+            and all(isinstance(detail.get(key), str) and detail[key] for key in ("stage", "reason", "next_action"))
+            and type(detail.get("retry_after_ms")) is int and detail["retry_after_ms"] >= 0):
+        return reply
+    # Older durable replies and handlers without a specific cause still need an actionable response.
+    pending = reply["result"].get("status") == "pending"
+    fallback = _hold(reply["op"], "request_pending" if pending else "hold_reason_unavailable",
+                     "wait_original" if pending else "inspect_session", retry_after_ms=50 if pending else 0)
+    return reply | {"error_detail": fallback.error_detail}
+
+
 @dataclass(frozen=True)
 class ControlLease:
     session_id: str
@@ -107,9 +127,9 @@ def _reply(request, sha, outcome):
         code=outcome.code, result=outcome.result if outcome.ok else {}, effective_request_sha256=sha,
         evidence=outcome.evidence, not_verified=[],
     )
-    if not outcome.ok and outcome.error_detail is not None:
+    if (not outcome.ok or outcome.code == "HOLD") and outcome.error_detail is not None:
         reply["error_detail"] = outcome.error_detail
-    return json.loads(canonical(reply))
+    return json.loads(canonical(_with_hold_detail(reply)))
 
 
 class RequestStore:
@@ -238,6 +258,12 @@ class RequestStore:
             ).fetchone()
         return (json.loads(row[0]), row[1]) if row else None
 
+    def release_observations(self, session_id):
+        """Drop input claims once the owning session can no longer dispatch or rejoin."""
+        with self._transaction() as db:
+            db.execute("DELETE FROM observation_claims WHERE namespace=? AND session=?",
+                       (self.namespace, session_id))
+
 
 @dataclass
 class ActionContext:
@@ -272,7 +298,8 @@ class Dispatcher:
 
     def dispatch_cli(self, verb, envelope, identity):
         request = self.registry.from_raw(verb, envelope, identity)
-        return self._finish_context(request, self._dispatch(request, identity), identity, publish=False)
+        reply = _with_hold_detail(self._dispatch(request, identity))
+        return self._finish_context(request, reply, identity, publish=False)
 
     def dispatch_mcp(self, tool, params, identity):
         resolved = None
@@ -297,7 +324,8 @@ class Dispatcher:
                     raise self._invalid_context()
                 if not request["dry_run"]:
                     resolved.spent = True
-        return self._finish_context(request, self._dispatch(request, identity), identity, publish=True)
+        reply = _with_hold_detail(self._dispatch(request, identity))
+        return self._finish_context(request, reply, identity, publish=True)
 
     @staticmethod
     def _invalid_context():
@@ -447,7 +475,7 @@ class Dispatcher:
             if claim is not None and not polling and not closed_recovery:
                 return _reply(request, sha, Outcome(False, claim))
             if request["dry_run"]:
-                outcome = Outcome(False, "HOLD")
+                outcome = _hold(op, "dry_run", "submit_new_request")
             elif not self._has_lease(request, identity):
                 outcome = Outcome(False, "NO_LEASE")
             else:
@@ -923,7 +951,8 @@ class BoundControl(_ControlRegistry):
                     try:
                         status = self._status()
                     except (wire.WireError, ValueError, KeyError, TypeError, OSError):
-                        return self._deny("HOLD")
+                        return _hold("session_list", "session_status_unavailable", "retry_session_list",
+                                     retry_after_ms=50)
                     self._track_custody(status)
                     holder = status["holder"]
                     # AGENT means this lease still authorizes input at the current native epoch.
@@ -934,7 +963,7 @@ class BoundControl(_ControlRegistry):
                              and status["control_epoch"] == self.expected_epoch
                              else "HUMAN" if holder == "human" else None)
                 if not state:
-                    return self._deny("HOLD")
+                    return _hold("session_list", "custody_unconfirmed", "retry_session_list", retry_after_ms=50)
                 sessions.append({"session_id": self.lease.session_id, "state": state})
             return self._ok({"sessions": sessions})
 
@@ -948,7 +977,8 @@ class BoundControl(_ControlRegistry):
                 return self._deny("INPUT_UNCERTAIN", evidence=self.closed_evidence)
             self._retire_unproposed()
             if self.cycle is not None and not self.cycle.finished.is_set():
-                return self._deny("HOLD", evidence=self.cycle.native_evidence)
+                return _hold("session_close", "proposal_pending", "wait_verify", retry_after_ms=50,
+                             evidence=self.cycle.native_evidence)
             self.closing = True
             receipt = self.close_run()
             evidence = self._describe(receipt)
@@ -974,7 +1004,7 @@ class BoundControl(_ControlRegistry):
             if self.view is None or (identity.caller != "operator" and not self.private_view):
                 return self._deny("host_window_unavailable")
             if self.cycle is not None and not self.cycle.finished.is_set() and identity.caller != "operator":
-                return self._deny("HOLD")
+                return _hold("window", "proposal_pending", "wait_verify", retry_after_ms=50)
             try:
                 return self._ok(self.view(request["op"] == WINDOW_SUMMON))
             except (wire.WireError, OSError, ValueError):
@@ -1233,19 +1263,19 @@ class BoundControl(_ControlRegistry):
             previous = self.cycle
             if previous is not None and (previous.published_request is not None or previous.retired):
                 if previous.proposed:
-                    return self._deny("HOLD")
+                    return _hold("observe", "proposal_pending", "wait_verify", retry_after_ms=50)
                 self._retire_unproposed()
             else:
                 previous = None
         if previous is not None and not previous.finished.wait(WAIT_SECONDS):
-            return self._deny("HOLD")
+            return _hold("observe", "previous_capture_pending", "observe", retry_after_ms=50)
         with self.lock:
             if not self._matches(identity, request) or identity.caller != "agent":
                 return self._deny("NO_LEASE")
             if self.input_unsettled:
                 return self._observe_fenced(request)
             if self.use.goal_visible:
-                return self._deny("HOLD")
+                return _hold("observe", "goal_already_visible", "inspect_session")
             if self.cycle is None:
                 cycle = Cycle()
                 self._describe(self._cycle_record(cycle, "observing"))
@@ -1256,7 +1286,7 @@ class BoundControl(_ControlRegistry):
             else:
                 cycle = self.cycle
                 if cycle.proposed or cycle.retired or cycle.publishing or cycle.published_request is not None:
-                    return self._deny("HOLD")
+                    return _hold("observe", "capture_unavailable", "observe", retry_after_ms=50)
             cycle.publishing = True
         try:
             return self._publish_observation(cycle, request, identity)
@@ -1294,9 +1324,10 @@ class BoundControl(_ControlRegistry):
             if not self._matches(identity, request):
                 return self._deny("NO_LEASE")
             if not ready:
-                return self._deny("HOLD")
+                return _hold("observe", "capture_pending", "observe", retry_after_ms=50)
             if cycle.finished.is_set():
-                return self._deny("HOLD") if cycle.code == "OK" else self._finished_outcome(cycle)
+                return (_hold("observe", "cycle_finished", "inspect_session") if cycle.code == "OK"
+                        else self._finished_outcome(cycle))
             if cycle.retired or not self._current(cycle):
                 return self._deny("STALE_FRAME")
             observed = cycle.observation
@@ -1310,7 +1341,7 @@ class BoundControl(_ControlRegistry):
                 self._retire_unproposed()
                 return self._deny("HUMAN_NEEDED")
             if not evidence:
-                return self._deny("HOLD")
+                return _hold("observe", "observation_unavailable", "observe", retry_after_ms=50)
             result = None
             if credit := getattr(observed, "credit", None):
                 frame = credit.frame
@@ -1348,7 +1379,8 @@ class BoundControl(_ControlRegistry):
                     or cycle.observation.identity != observation_id):
                 return self._deny("STALE_FRAME")
             if cycle.proposed:
-                return self._deny("HOLD", evidence=cycle.native_evidence)
+                return _hold("propose", "observation_already_claimed", "wait_verify", retry_after_ms=50,
+                             evidence=cycle.native_evidence)
             if not self._current(cycle):
                 return self._deny("STALE_FRAME")
             cycle.supplied = self.dispatcher.requests.claim_observation(request, uuid4().hex)
@@ -1382,7 +1414,10 @@ class BoundControl(_ControlRegistry):
         joined = cycle.issued_capture is not None and trace.get("delivery_joined") is True
         delivery = delivery_evidence(terminal, joined=joined)
         result = verification_result(cycle.supplied.proposal_id, cycle.observation.identity, delivery, pending=True)
-        return Outcome(True, self._pending_code(cycle), result, cycle.native_evidence)
+        if self._pending_code(cycle) == "INPUT_UNCERTAIN":
+            return Outcome(True, "INPUT_UNCERTAIN", result, cycle.native_evidence)
+        return _hold("verification", "proposal_pending", "wait_verify", retry_after_ms=50,
+                     result=result, evidence=cycle.native_evidence)
 
     def _verify(self, request, identity):
         with self.lock:
@@ -1892,7 +1927,7 @@ class ResidentControl(_ControlRegistry):
     def _list(self, request, identity):
         binding = self._read("binding")
         if self._program_open_pending(binding):
-            return self._deny("HOLD")
+            return _hold("session_list", "session_open_pending", "retry_session_list", retry_after_ms=50)
         rows = []
         if binding:
             try:
@@ -1904,7 +1939,7 @@ class ResidentControl(_ControlRegistry):
                     raise
                 state = None
             if not state:
-                return self._deny("HOLD")
+                return _hold("session_list", "custody_unconfirmed", "retry_session_list", retry_after_ms=50)
             rows.append(dict(session_id=binding["session"], state=state))
         return self._ok({"sessions": rows})
 
@@ -1969,8 +2004,10 @@ class ResidentControl(_ControlRegistry):
             if self.program:
                 self._save({"close_attempt": detail})
             evidence = self._describe(detail)
-            refused = "HUMAN_NEEDED" if self._evidence_fenced else {
-                "session_busy": "HOLD", "stale_lease": "NO_LEASE"}.get(code, "HUMAN_NEEDED")
+            if not self._evidence_fenced and code == "session_busy":
+                return _hold("session_close", "session_busy", "submit_new_request", retry_after_ms=50,
+                             evidence=evidence)
+            refused = "NO_LEASE" if not self._evidence_fenced and code == "stale_lease" else "HUMAN_NEEDED"
             return self._deny(refused, evidence=evidence)
         evidence = self._describe({"binding": binding, "close": stop})
         code = ("HUMAN_NEEDED" if self._evidence_fenced else "INPUT_UNCERTAIN" if self._read("pending") else None)
@@ -2015,7 +2052,7 @@ class ResidentControl(_ControlRegistry):
             return self._observe_program(binding, request)
         step = self._read("step") or 0
         if step >= len(self.recording.rows):
-            return self._deny("HOLD")
+            return _hold("observe", "recording_finished", "inspect_session")
         session = self.client.session(binding["session"])
         started = time.monotonic_ns()
         if last := self._read("observation"):
@@ -2045,7 +2082,8 @@ class ResidentControl(_ControlRegistry):
                                        "description": projection, "request": observation,
                                        "project_ns": time.monotonic_ns() - started})
             if not evidence:
-                return self._deny("HUMAN_NEEDED" if self._evidence_fenced else "HOLD")
+                return (self._deny("HUMAN_NEEDED") if self._evidence_fenced
+                        else _hold("observe", "observation_unavailable", "observe", retry_after_ms=50))
             x, y, w, h = observed["crop"]
             require(all(type(v) is int for v in (x, y, w, h)) and x >= 0 and y >= 0
                     and 0 < w <= meta["width"] - x and 0 < h <= meta["height"] - y,
@@ -2133,7 +2171,7 @@ class ResidentControl(_ControlRegistry):
                 or observation["epoch"] != request["context"]["control_epoch"]):
             return self._deny("STALE_FRAME")
         if self._read("pending") or self._read("claim:" + frame):
-            return self._deny("HOLD")
+            return _hold("propose", "observation_already_claimed", "wait_verify", retry_after_ms=50)
         if observation.get("expires_ns", 0) <= time.monotonic_ns():
             return self._deny("STALE_FRAME")
         if self.program:

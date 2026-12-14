@@ -254,10 +254,28 @@ def projected_variants(data, selector):
 
 
 def branch_names(schema, path):
-    node = schema
+    definitions = schema.get("$defs", {})
+
+    def resolve(node):
+        if "$ref" in node:
+            return definitions[node["$ref"].removeprefix("#/$defs/")]
+        return node
+
+    def forms(node):
+        node = resolve(node)
+        yield node.get("properties", {})
+        for branch in node.get("oneOf", ()):
+            yield from forms(branch)
+
+    nodes = [schema]
     for part in path.split("."):
-        node = node.get("properties", {}).get(part, {})
-    return {branch.get("properties", {}).get("kind", {}).get("const") for branch in node.get("oneOf", ())}
+        nodes = [fields[part] for node in nodes for fields in forms(node) if part in fields]
+    names = set()
+    for node in nodes:
+        for fields in forms(node):
+            kind = resolve(fields.get("kind", {}))
+            names.update(kind["enum"] if "enum" in kind else (kind["const"],) if "const" in kind else ())
+    return names
 
 
 def check_surface(data, surface):
@@ -356,7 +374,10 @@ def project(data, kind, surface):
             }
         return json.dumps(profiles, indent=2)
     if kind == "map":
-        lines = ["<!-- BEGIN TOOL MAP INVENTORY -->", "| Operation | MCP tool or CLI | Profile |",
+        lines = ["<!-- BEGIN TOOL MAP INVENTORY -->",
+                 "Call `standpoint_capabilities` for the active lanes, blockers and tool-map digest. "
+                 "Pass `detail: true` to retrieve the full map.", "",
+                 "| Operation | MCP tool or CLI | Profile |",
                  "|---|---|---|"]
         for op, row in data["operations"].items():
             entry = row["mcp_name"] or "standpoint " + " ".join(row["cli"])
@@ -375,7 +396,10 @@ def project(data, kind, surface):
         lines.append("<!-- END TOOL MAP INVENTORY -->")
         return "\n".join(lines)
 
-    lines = ["<!-- BEGIN TOOL MAP REFUSALS -->", "| Reply or symptom | Retryable | Next action |", "|---|---|---|"]
+    lines = ["<!-- BEGIN TOOL MAP REFUSALS -->",
+             "`tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. "
+             "For `-32602`, use the reply's field path and `next_action`.", "",
+             "| Reply or symptom | Retryable | Next action |", "|---|---|---|"]
     for code, remedy in data["remedies"].items():
         lines.append(f"| `{code}` | {'yes' if remedy['retryable'] else 'no'} | {remedy['next_action']} |")
     lines.append("<!-- END TOOL MAP REFUSALS -->")

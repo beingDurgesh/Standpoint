@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased · SP1
+## 0.0.3 — 2026-12-14
+
+- Fixed the session resource leak and unexplained `HOLD` replies reported against 0.0.2. Closing a session releases observation claims and private displays and preserves verification of prior proposals. The lab exercised 30 Browser and gedit open-and-close cycles in one MCP server with stable file descriptor and claim counts and no displays left after each close. Every `HOLD` reply carries a reason and a next action.
+- Preserved native AT-SPI text-insertion proof when horizontal editor scrolling changes the editable bounds. Regression fixtures check the exact buffer and caret changes, the visible insertion endpoint and the focused receiver.
+- Made `standpoint_capabilities` compact by default and kept the full tool map available with `detail: true`. `tools/list` shares schema definitions. The source CLI benchmark recorded `tools/list` falling from 10,010 to 3,711 o200k tokens and default `standpoint_capabilities` from 10,961 to 265. The combined exchange, including `initialize`, fell from 21,025 to 4,030 tokens.
+- Added a GitHub-hosted runner step that enables unprivileged user namespaces for Bubblewrap. The installed smoke runner now probes private user and network namespaces before checkout or build, and retains `smoke.log` with diagnostics when the probe fails.
+- Standardized public evidence labels in English. Every task-free control non-success reply includes `error_detail` with the stage, reason and next action, including replayed replies. Uncertain delivery includes the native reason when available.
+- Fixed the dependency advisories recorded for 0.0.2. The lockfile uses `serde_json` 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 and pins `serde`, `serde_core` and `serde_derive` to 1.0.228.
 
 ## 0.0.2 — 2026-12-14
 
@@ -11,11 +18,6 @@
 - Added one-command `install.sh bootstrap` for a pinned revision and private prefix. It verifies MCP `serverInfo.buildRevision` and tool discovery, checks a saved gedit document and cleanup, and records a `standpoint.bootstrap-receipt/v1`.
 - Hardened private Chrome clones with owner-checked orphan recovery and added release and run artifact secret scanning. The smoke includes explicit close, EOF and SIGKILL cleanup checks.
 - Added deterministic regression coverage by reserving private Xvfb displays across test processes and synchronizing modal settlement. Added installed smoke checks for tool-map parity, native gesture inventory, canvas grounding, Chrome field and gedit save readbacks, and guest input when approved VM assets are supplied.
-
-### Known issues
-
-- The external x86_64 audit reported that `session_open` could return `HOLD` without a reason after roughly 12–14 sessions in one MCP server. A fix is in progress.
-- The lockfile uses `serde_json` 1.0.156. Updates for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are pending.
 
 ## 0.0.1 — 2026-12-14
 

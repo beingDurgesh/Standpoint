@@ -15,7 +15,7 @@ OPERATION = "independent_readback"
 
 
 EVIDENCE_FORMAT = "standpoint.medicion-evidence/v2"
-READ_DENIAL = {"status": "AUSENTE", "hook": "read_denial", "reason": "awaiting new Medición preregistration"}
+READ_DENIAL = {"status": "absent", "hook": "read_denial", "reason": "awaiting new Medición preregistration"}
 RESIDENTS = ("standpoint-host",)
 FOCUS_MAPPING = {"steals": "focus_losses", "coverage": {"true": "complete", "false": "incomplete"}}
 
@@ -74,9 +74,9 @@ def focus_evidence(focus, *, desktop=False):
 
 
 def limitations(receipt):
-    result = ["AUSENTE read_denial pending new Medición preregistration"]
+    result = ["read_denial evidence is absent pending new Medición preregistration"]
     if receipt.get("viewer_requested") is False:
-        result.append("AUSENTE viewer presentation and focus coverage because viewer mode is none")
+        result.append("Viewer presentation and focus coverage are absent because viewer mode is none")
     geometry = receipt.get("viewer_geometry")
     if geometry is not None and geometry["requested"] is not None:
         result.append("Desktop viewer uses native 1:1 content size. Requested width and height are recorded.")

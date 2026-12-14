@@ -118,7 +118,7 @@ impl Row {
 
     fn location(&self) -> String {
         self.rect.map_or_else(
-            || " AUSENTE".into(),
+            || " absent".into(),
             |r| {
                 let (x, y) = r.center();
                 format!(" @({x},{y})")
@@ -130,10 +130,10 @@ impl Row {
         use std::fmt::Write as _;
         let mut line = format!("{}: ", self.option);
         if self.target.is_none() {
-            write!(&mut line, "[M{}] {} AUSENTE", self.mark.unwrap(), self.role).unwrap();
+            write!(&mut line, "[M{}] {} absent", self.mark.unwrap(), self.role).unwrap();
         } else {
             let name = if self.name.is_empty() {
-                "AUSENTE"
+                "absent"
             } else {
                 &self.name
             };

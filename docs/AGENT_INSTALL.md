@@ -282,7 +282,7 @@ Open the selected executable with `standpoint_session_open` using the same `pace
 
 ## Run the broader installed smoke
 
-With permission to create private Bubblewrap namespaces, run the repository harness from the clean clone. It uses private displays, a fresh browser profile and a loopback page.
+Bubblewrap must be able to create private user and network namespaces for the repository harness, which uses private displays, a fresh browser profile and a loopback page.
 
 ```bash
 cd "$R"

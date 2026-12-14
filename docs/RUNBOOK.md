@@ -53,6 +53,8 @@ Use the [viewer setup and endpoint commands](../README.md#viewer-origin-for-vm-c
 The installed smoke reports contract mismatches per transport profile. An unmapped gesture needs an offered action or a reason in the map's `deferred` list. A `secret-scan` finding reports the relative artifact path and pattern name. Clone cleanup requires the observed clone to disappear after explicit close, EOF or SIGKILL.
 
 <!-- BEGIN TOOL MAP REFUSALS -->
+`tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
+
 | Reply or symptom | Retryable | Next action |
 |---|---|---|
 | `-32602` | yes | Refresh tools/list and repair the request fields before submitting. |

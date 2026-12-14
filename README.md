@@ -6,26 +6,29 @@ Standpoint provides MCP tools for isolated Linux application sessions. This pre-
 
 ## Support
 
-**Live** means a real AI client completed the workflow. **Installed** means a plain client verified it on an installed build. **Fixture/test** covers controlled tests, including tests with real applications on disposable displays. **Planned** marks qualification still to come.
+**Live** means a real AI client completed the workflow. **Installed** means a plain client verified it on an installed build. **Fixture/test** covers controlled tests, including tests with real applications on disposable displays. **Static** covers source inspection. **Planned** marks qualification still to come. Installed results cover the builds exercised in those runs.
 
 | Surface | Evidence level | Scope |
 |---|---|---|
 | Browser core | Installed | An external x86_64 audit of the first public release covered the browser core. Installed Google Chrome runs with disposable profiles exercised opening, frame capture, field focus and typing, stale-frame refusal and cleanup. |
 | Browser discovery and private clones | Installed / Fixture/test | Installed clone runs used generated Chrome profiles and verified copy and removal. Tests cover catalogue and cursor binding, profile selection, consent, clone cleanup and a disposable keyring route. Input requires an owned receiver and a current target. Generic launches can lack owned input. |
 | Signed-in browser account actions | Planned | Qualification on a real account remains open. |
+| Browser and Program session lifecycle | Installed / Fixture/test | Installed runs witnessed explicit close and EOF cleanup. The lab exercised 30 Browser and gedit cycles in one MCP server, checked observation claim and display release, and verified structured `HOLD` replies and post-close proposal verification. |
 | Program core | Installed | The external x86_64 audit also covered gedit. Installed runs witnessed text insertion through AT-SPI on a private display, stale-frame refusal and close. |
-| Program discovery and semantic input | Fixture/test | Tests cover name resolution, bound AT-SPI click targets, edit postconditions and replay. Use the actions advertised by the observation. |
-| MCP facade and visual input | Installed / Fixture/test | Installed smoke covers MCP tool parity, canvas-to-observation grounding, Chrome field input and gedit save readback. Controlled Program and Browser tests cover point clicks, visible typing and keys, scroll, drag, double-click, right-click, private clipboard copy and paste, Unicode text and region proof. |
+| Program discovery and semantic input | Fixture/test | Tests cover name resolution, bound AT-SPI click targets, edit postconditions and replay. Native regression tests cover insertion proof across horizontal editor scrolling. A repeated public MCP insertion run across editor scrolling remains open. Use the actions advertised by the observation. |
+| MCP discovery and capabilities | Installed / Fixture/test | Installed tool discovery advertised the registry. Source transport tests cover the compact default capabilities reply, full map opt-in and schema validation for current and legacy arguments. |
+| MCP facade and visual input | Installed / Fixture/test | Installed checks exercised Chrome field input and gedit save readback. Controlled tests cover browser canvas grounding, point clicks, visible typing and keys, scroll, drag, double-click, right-click, private clipboard copy and paste, Unicode text, region proof and structured error details on task-free replies. |
 | Visual marks and OCR | Fixture/test | The lab benchmark used labelled application frames. The release notes record the measured recall, precision, exact OCR and extraction latency. |
 | Prepared VMs through MCP | Fixture/test | Tests cover discovery, custody, viewer startup, guest proposals and teardown with controlled guest and console fixtures. |
 | Saved VNC or SPICE console | Fixture/test | The endpoint interface covers status, observation, proposal and rejoin against a provisioned console. Binding and replay tests use a stub viewer. A disconnected viewer returns `viewer_not_ready`. |
 | Installed VM guest input | Planned | The smoke has conditional guest cases that require approved assets. Installed guest input qualification remains open. |
 | Native bootstrap | Installed | Lab acceptance used a plain client to verify the MCP revision, tool discovery, gedit save and cleanup from a private install. |
-| End-to-end use with a real AI client | Planned | Live end-to-end qualification with a real AI client is scheduled after this pre-release. |
+| Offline smoke preflight | Fixture/test / Static | A forced Bubblewrap namespace denial verifies early failure and log retention. The GitHub workflow includes a hosted-runner user namespace setup step. Full installed smoke qualification remains open for this release. |
+| End-to-end use with a real AI client | Planned | Live end-to-end qualification with a real AI client remains open. |
 
 The truth map describes implementation paths and records the source revisions and limits of its evidence. [Truth map](MAP.md)
 
-The external audit observed `session_open` returning `HOLD` without a reason after roughly 12–14 sessions in one MCP server. A fix is in progress. The `serde_json` update for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 is pending. [Known issues](CHANGELOG.md#known-issues)
+The lockfile pins `serde_json` 1.0.157 and `serde` 1.0.228, incorporating the updates for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Task-free control replies include a stage, reason and next action for `HOLD` and other non-success codes. [Release notes](CHANGELOG.md#003--2026-12-14)
 
 ## Install on Linux
 

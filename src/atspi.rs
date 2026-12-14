@@ -97,6 +97,13 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && end(inner.1, inner.3) <= end(outer.1, outer.3)
 }
 
+fn endpoint_in_view(bounds: Rect, (x, y, width, height): Rect) -> bool {
+    // At a wrapped line the caret can be visible while the glyph's bottom is clipped.
+    height > 0
+        && y.checked_add(height / 2)
+            .is_some_and(|middle| contains(bounds, (x, middle, width, 1)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Editable {
     application: String,
@@ -107,6 +114,7 @@ pub(crate) struct Editable {
     pub(crate) focused: bool,
     text: String,
     caret: i32,
+    visible_endpoint: bool,
     selection: Option<(i32, i32)>,
 }
 
@@ -126,26 +134,26 @@ impl Editable {
     }
 
     pub(crate) fn proves_insert(&self, after: &Self, text: &str) -> bool {
-        if !self.insertable()
+        let Ok(caret) = usize::try_from(self.caret) else {
+            return false;
+        };
+        if text.is_empty()
+            || !self.insertable()
             || !after.insertable()
+            || !after.visible_endpoint
             || self.application != after.application
             || self.window != after.window
             || self.object != after.object
-            || self.bounds != after.bounds
             || self.viewport != after.viewport
-            || usize::try_from(after.caret).ok()
-                != usize::try_from(self.caret)
-                    .ok()
-                    .map(|n| n + text.chars().count())
+            || usize::try_from(after.caret).ok() != Some(caret + text.chars().count())
         {
             return false;
         }
-        let n = self.caret as usize;
         self.text
             .chars()
-            .take(n)
+            .take(caret)
             .chain(text.chars())
-            .chain(self.text.chars().skip(n))
+            .chain(self.text.chars().skip(caret))
             .eq(after.text.chars())
     }
 }
@@ -556,9 +564,32 @@ async fn read_editable(
         (0..=LIMIT).contains(&count) && (0..=count).contains(&caret),
         "ax_text_extent",
     )?;
-    if count > 0 {
-        let extent: Rect =
-            call(bus, app, object, TEXT, "GetRangeExtents", &(0, count, 0u32)).await?;
+    // The last inserted character can stay in view when the rest of the buffer scrolls.
+    let visible_endpoint = if caret > 0 {
+        let extent: Result<Rect> = call(
+            bus,
+            app,
+            object,
+            TEXT,
+            "GetCharacterExtents",
+            &(caret - 1, CoordType::Screen as u32),
+        )
+        .await;
+        extent.is_ok_and(|extent| endpoint_in_view(bounds, extent))
+    } else {
+        false
+    };
+    if count > 0 && !visible_endpoint {
+        // Keep fully visible snapshots available for actions that do not prove an insertion.
+        let extent: Rect = call(
+            bus,
+            app,
+            object,
+            TEXT,
+            "GetRangeExtents",
+            &(0, count, CoordType::Screen as u32),
+        )
+        .await?;
         require(contains(bounds, extent), "ax_text_not_visible")?;
     }
     let text: String = call(bus, app, object, TEXT, "GetText", &(0, count)).await?;
@@ -586,6 +617,7 @@ async fn read_editable(
         focused: states.contains(State::Focused),
         text,
         caret,
+        visible_endpoint,
         selection,
     })
 }
@@ -612,6 +644,46 @@ mod editable_tests {
     }
 
     #[test]
+    fn program_edit_settles_when_horizontal_scroll_resizes_editable() {
+        let mut before = Editable {
+            application: ":1.2".into(),
+            window: "/window".into(),
+            object: "/edit".into(),
+            bounds: (5, 51, 900, 674),
+            viewport: (0, 51, 910, 674),
+            focused: true,
+            text: String::new(),
+            caret: 0,
+            visible_endpoint: false,
+            selection: None,
+        };
+        let text = "abcdefghijkl";
+        for insert in 1..=50 {
+            let mut after = before.clone();
+            after.text.push_str(text);
+            after.caret += 12;
+            after.visible_endpoint = true;
+            if insert == 8 {
+                after.bounds.3 = 661;
+                let full_text_extent = (-56, 51, 960, 22);
+                assert!(!contains(after.bounds, full_text_extent));
+                after.visible_endpoint = endpoint_in_view(after.bounds, (894, 51, 10, 22));
+            }
+            assert!(before.proves_insert(&after, text), "insert {insert}");
+            before = after;
+        }
+    }
+
+    #[test]
+    fn program_edit_endpoint_at_a_wrapped_viewport_edge() {
+        let bounds = (5, 51, 474, 128);
+        assert!(endpoint_in_view(bounds, (203, 165, 10, 19)));
+        assert!(!endpoint_in_view(bounds, (203, 175, 10, 19)));
+        assert!(!endpoint_in_view(bounds, (475, 165, 10, 19)));
+        assert!(!endpoint_in_view(bounds, (203, 165, 10, 0)));
+    }
+
+    #[test]
     fn program_edit_requires_exact_visible_text_on_the_same_focused_target() {
         let before = Editable {
             application: ":1.2".into(),
@@ -622,6 +694,7 @@ mod editable_tests {
             focused: true,
             text: "é!".into(),
             caret: 1,
+            visible_endpoint: true,
             selection: None,
         };
         let mut after = before.clone();
@@ -646,7 +719,7 @@ mod editable_tests {
                 ..after.clone()
             },
             Editable {
-                bounds: (7, 12, 500, 300),
+                visible_endpoint: false,
                 ..after.clone()
             },
             Editable {
@@ -663,6 +736,10 @@ mod editable_tests {
             },
             Editable {
                 text: before.text.clone(),
+                ..after.clone()
+            },
+            Editable {
+                text: "éQuartz 742!?".into(),
                 ..after.clone()
             },
         ] {

@@ -20,14 +20,15 @@ from standpoint.computer_use import (
 from standpoint.control import (
     BOUND, CAPABILITIES, LAUNCH_LIST, OBSERVATION_SECONDS, OBSERVE, PROPOSE, SESSION, SESSION_CLOSE,
     SESSION_LIST, SESSION_OPEN, SESSION_RESUME, WAIT_VERIFY, ControlLease, Dispatcher, LaneIdentity, Outcome,
-    RequestStore, _reply as _control_reply, _unbound, canonical,
+    RequestStore, _hold, _reply as _control_reply, _unbound, canonical,
 )
 from standpoint.decision_source import SuppliedDecision
 from standpoint.effects import (
     _EffectProof, TextSample, box_in_bounds, crop_sha256, delivery_evidence, exact_edit, text_effect, verification_result,
 )
 from standpoint.protocol import (
-    REQUEST, InvalidRequest, OperationRegistry, _CONTRACTS, _ENVELOPE, _canonical_op, _minimal_decision, validate,
+    REQUEST, InvalidRequest, OperationRegistry, _CONTRACTS, _ENVELOPE, _canonical_op, _minimal_decision, remedy,
+    validate,
 )
 from standpoint.observation import (
     DESCRIPTION_LIMIT, RASTER_ACTIONS, SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
@@ -39,7 +40,7 @@ from standpoint.program import (
     LaunchUnavailable, ProgramActionRefused, ProgramControls, _execute_edit, open_program, program_interaction,
     program_reply,
 )
-from standpoint.session import digest, json_bytes, require
+from standpoint.session import DisplayRangeExhausted, digest, json_bytes, require
 
 
 FACADE_SECONDS = 10
@@ -57,6 +58,19 @@ _NEXT_ACTION = {
 }
 
 
+def _with_error_detail(reply, supplied=None):
+    code = reply["code"]
+    if reply["ok"] and code in {"OK", "SETTLED", "ACCEPTED"}:
+        return reply
+    detail = dict(supplied or reply.get("error_detail") or {})
+    delivery = reply["result"].get("delivery") or {}
+    detail.setdefault("stage", reply["op"])
+    detail.setdefault("reason", delivery.get("reason") or code.lower())
+    detail.setdefault("next_action", _NEXT_ACTION.get(code) or (remedy(code) or {}).get(
+        "next_action", "inspect_session"))
+    return reply | {"error_detail": detail}
+
+
 def _reply(request, sha, outcome):
     reply = _control_reply(request, sha, outcome)
     if not outcome.ok:
@@ -64,11 +78,12 @@ def _reply(request, sha, outcome):
                            if key in {"proposal_id", "observation_id", "status", "delivery", "effect", "goal",
                                       "evidence_levels", "decision_sha256", "planner_calls", "original_request_id",
                                       "next_action"}}
-    action = _NEXT_ACTION.get(outcome.code)
+    action = (reply["error_detail"]["next_action"] if outcome.code == "HOLD"
+              else _NEXT_ACTION.get(outcome.code))
     if action is not None and (isinstance(request, _FacadeRequest) or "original_request_id" in request["args"]
                                or outcome.code in {"ACCEPTED", "UNPROVED"}):
         reply["result"].setdefault("next_action", action)
-    return reply
+    return _with_error_detail(reply, outcome.error_detail if outcome.code != "HOLD" else None)
 
 
 class _TimedRequest(dict):
@@ -258,6 +273,18 @@ class Proposal:
     document_id: str | None = None
     native_decision: dict | None = None
     crop_sha256: str | None = None
+    recovery: tuple | None = None
+
+
+@dataclass(frozen=True)
+class ClosedProposal:
+    """Keep verification and replay data without retaining the native input claim."""
+
+    context: dict
+    observation_id: str
+    request_id: str
+    identity: str
+    outcome: Outcome | None
     recovery: tuple | None = None
 
 
@@ -515,7 +542,8 @@ def _browser_open_failure(allocation, launch, error):
     stage = getattr(allocation, "open_stage", "allocation")
     reason = getattr(cause, "code", "launch_failed")
     exit_status = None
-    if stage == "display_reservation" and str(cause) == "no unused private display":
+    if stage == "display_reservation" and (
+            isinstance(cause, DisplayRangeExhausted) or str(cause) == "no unused private display"):
         reason = "display_unavailable"
     if stage == "resident_start":
         exit_status = getattr(allocation, "resources", {}).get("host", {}).get("returncode")
@@ -774,8 +802,9 @@ class SessionActor:
 
     def pending_verification(self, proposal):
         if proposal is None:
-            return Outcome(False, "HOLD")
-        return Outcome(True, "HOLD", self._verification(proposal, delivery_evidence(None), pending=True))
+            return _hold("verification", "proposal_unavailable", "inspect_session")
+        return _hold("verification", "proposal_pending", "wait_verify", retry_after_ms=50,
+                     result=self._verification(proposal, delivery_evidence(None), pending=True))
 
     def _terminal(self, proposal, settled):
         original, body = proposal.metadata, settled.native_body
@@ -1154,6 +1183,8 @@ class SessionActor:
                 return replace(cleaned, error_detail=detail)
             if self.stopping.is_set():
                 return Outcome(False, "CANCELLED", error_detail=detail)
+            if isinstance(error, DisplayRangeExhausted) or isinstance(error.__cause__, DisplayRangeExhausted):
+                return _hold("display_reservation", "display_range_exhausted", "close_session_and_submit_new_request")
             return Outcome(False, code, error_detail=detail)
         self.state = "AGENT"
         context = _context(self.lease)
@@ -1174,7 +1205,7 @@ class SessionActor:
         try:
             observed = self.observe(view)
         except Exception:
-            observed = Outcome(False, "HOLD")
+            return replace(outcome, result=outcome.result | {"next_action": "observe"})
         if not observed.ok:
             return replace(outcome, result=outcome.result | {"next_action": "observe"})
         return replace(outcome, result=outcome.result | {"observation": observed.result},
@@ -1222,6 +1253,8 @@ class SessionActor:
         self._retire_observation()
         try:
             removed = self.allocation is None or self.allocation.close() is True
+            if removed and self.lease is not None:
+                self.requests.release_observations(self.identity)
         except Exception:
             removed = False
         if not removed:
@@ -1232,6 +1265,13 @@ class SessionActor:
         self.session = self.allocation = None
         if self.capture_pool is not None:
             self.capture_pool.shutdown(wait=False)
+            self.capture_pool = self.capture_flight = None
+        self.proposals = {
+            key: ClosedProposal(proposal.context, proposal.observation_id, proposal.request_id,
+                                proposal.identity, proposal.outcome)
+            for key, proposal in self.proposals.items()
+        }
+        self.proposal = self.replay_check = self.program_image = None
         closed = self.snapshot()
         if browser is not None and browser.removal is not None:
             # The route's end as the native receipt recorded it: its proxy gone and its socket removed.
@@ -1269,7 +1309,7 @@ class SessionActor:
         deadline = getattr(request, "view_deadline", None)
         frame = self._capture_view(request) if deadline is not None else self.session.capture()
         if frame is None:
-            return Outcome(False, "HOLD")
+            return _hold("observe", "capture_unavailable", "observe", retry_after_ms=50)
         metadata = None
         try:
             metadata, _, description = describe_native_frame(frame)
@@ -1348,7 +1388,7 @@ class SessionActor:
             if window is not None and _program_window(self.session, binding["binding"], metadata) != window:
                 return Outcome(False, "STALE_FRAME")
             if deadline is not None and time.monotonic() >= deadline:
-                return Outcome(False, "HOLD")
+                return _hold("observe", "capture_deadline_exceeded", "observe")
             self.observation = Observation(identity, self.session, frame, metadata, window, tuple(retained),
                                            document_id=document_id)
             self.observation.program_controls = controls
@@ -1547,7 +1587,9 @@ class SessionActor:
                 detail = self._program_detail(action, "independent_effect_unproved", stage="program_effect")
                 proposal.outcome = Outcome(False, "UNPROVED", result, evidence, detail)
             else:
-                proposal.outcome = Outcome(True, "INPUT_UNCERTAIN", result, evidence)
+                reason = result["delivery"].get("reason")
+                detail = {"stage": f"{self.kind}_input", "reason": reason} if reason else None
+                proposal.outcome = Outcome(True, "INPUT_UNCERTAIN", result, evidence, detail)
             return proposal.outcome
         return Outcome(False, "UNCERTAIN_OUTCOME")
 
@@ -1788,9 +1830,34 @@ class TransportCoordinator(Dispatcher):
             observed["structure"] = observed["structure"] | {"inventory_sha256": inventory_sha}
         return observed
 
-    def _capabilities(self, _request):
-        return Outcome(True, "OK", {"tools": self.manifest["tools"], "async_sessions": True,
-                                    "limitations": ["native_input_executor_required"]})
+    def _capabilities(self, request):
+        from standpoint.mcp import build_identity
+
+        tool_map = _CONTRACTS.tool_map
+        prepared_vm = self.vm_actor is not None and self.vm_registry is not None
+        lanes = {}
+        for op in self.registry._operations:
+            for action in tool_map["operations"][op].get("actions", ()):
+                if action["status"] != "active" or "D" not in action["profiles"]:
+                    continue
+                for surface in action["surfaces"]:
+                    if surface != "VM" or prepared_vm:
+                        lanes.setdefault(surface, set()).add(action["lane"])
+        blockers = ["adapter_unsupported"]
+        if not prepared_vm:
+            blockers.append("prepared_vm_unavailable")
+        result = build_identity() | {
+            "active_lanes": {surface: sorted(names) for surface, names in lanes.items()},
+            "blockers": blockers,
+            "limitations": ["native_input_executor_required", "browser_semantic_input_requires_owned_chrome",
+                            "prepared_vm_requires_verified_assets"],
+            "async_sessions": True,
+            "tool_map_version": tool_map["version"],
+            "tool_map_sha256": _CONTRACTS.tool_map_sha256,
+        }
+        if request["args"].get("detail", False):
+            result["tool_map"] = tool_map
+        return Outcome(True, "OK", result)
 
     def _launch_list(self, request):
         args = request["args"]
@@ -1871,8 +1938,10 @@ class TransportCoordinator(Dispatcher):
                     checks.append(actor.replay_check)
         if checks:
             done, pending = wait(checks, timeout=max(0, request.deadline - time.monotonic()))
-            if pending or any(check.exception() is not None for check in done):
-                return Outcome(False, "HOLD")
+            if any(check.exception() is not None for check in done):
+                return _hold("session_list", "session_status_unavailable", "retry_session_list", retry_after_ms=50)
+            if pending:
+                return _hold("session_list", "session_status_pending", "retry_session_list", retry_after_ms=50)
         with self.lock:
             return Outcome(True, "OK", {"sessions": [actor.snapshot() for actor in self.sessions.values()]})
 
@@ -1992,8 +2061,10 @@ class TransportCoordinator(Dispatcher):
 
     def _wait_original(self, request, identity, sha, deadline):
         key, original = request["request_id"], request["args"]["original_request_id"]
-        pending = _reply(request, sha, Outcome(True, "HOLD", {
-            "status": "pending", "original_request_id": original, "retry_after_ms": 50}))
+        pending = _reply(request, sha, _hold("verification", "original_request_pending", "wait_original",
+                                            retry_after_ms=50, result={
+                                                "status": "pending", "original_request_id": original,
+                                                "retry_after_ms": 50}))
         with self.lock:
             if identity != self.identity or self.stopping.is_set():
                 return _reply(request, sha, Outcome(False, "NO_LEASE"))
@@ -2005,10 +2076,13 @@ class TransportCoordinator(Dispatcher):
             elif isinstance(saved, str):
                 return _reply(request, sha, Outcome(False, saved))
             response = self.responses.get(original)
-        if isinstance(saved, dict) and saved["result"].get("status") != "pending":
-            return self._revalidate_original(saved, original, deadline)
+        if isinstance(saved, dict):
+            if saved["result"].get("status") != "pending":
+                return self._revalidate_original(saved, original, deadline)
+            # Replace the actual stored pending reply, including replies recorded before HOLD details.
+            pending = saved
         if request["dry_run"]:
-            reply = _reply(request, sha, Outcome(False, "HOLD"))
+            reply = _reply(request, sha, _hold("verification", "dry_run", "submit_new_request"))
         else:
             if response is not None and response[0] in _ORIGINAL_OPERATIONS:
                 try:
@@ -2113,6 +2187,8 @@ class TransportCoordinator(Dispatcher):
             evidence = ()
         result.update(original_request_id=terminal["request_id"])
         action = "observe" if code == "OK" and terminal["op"] == OBSERVE else _NEXT_ACTION.get(code, "inspect_session")
+        if code == "HOLD" and detail:
+            action = detail.get("next_action", action)
         result["next_action"] = action
         return _reply(request, sha, Outcome(ok, code, result, evidence, detail))
 
@@ -2148,12 +2224,16 @@ class TransportCoordinator(Dispatcher):
                     or any(not check.result() for check in done)):
                 return historical
             if pending or any(target.busy for target in targets):
-                return _reply(request, sha, Outcome(False, "HOLD"))
+                return _reply(request, sha, _hold("replay", "session_status_pending", "wait_original", retry_after_ms=50))
             if request["op"] == SESSION_OPEN:
                 actor = self.sessions.get(saved["result"]["session_id"])
             return self._publish_context(actor, request, sha, saved)
 
     def _dispatch(self, request, identity):
+        # Durable replies can predate structured error details.
+        return _with_error_detail(self._dispatch_request(request, identity))
+
+    def _dispatch_request(self, request, identity):
         deadline = self._response_deadline(request)
         request = deepcopy(request) if isinstance(request, _TimedRequest) else _TimedRequest(deepcopy(request))
         request.deadline = deadline
@@ -2176,7 +2256,8 @@ class TransportCoordinator(Dispatcher):
             if saved == "REQUEST_ID_CONFLICT":
                 return _reply(request, sha, Outcome(False, saved))
             if saved == "UNCERTAIN_OUTCOME" and request_id in self.listing:
-                return _reply(request, sha, Outcome(False, "HOLD"))
+                return _reply(request, sha, _hold("session_list", "original_request_pending", "retry_original",
+                                                 retry_after_ms=50))
             if request_id in self.flights:
                 running = self.flights[request_id]
                 if op == WAIT_VERIFY and (actor is not running or not running.admits(request)):
@@ -2191,7 +2272,8 @@ class TransportCoordinator(Dispatcher):
                     return reply
                 if actor.busy:
                     proposal = actor.proposals[request["args"]["proposal_id"]]
-                    return saved if proposal.outcome is None else _reply(request, sha, Outcome(False, "HOLD"))
+                    return saved if proposal.outcome is None else _reply(
+                        request, sha, _hold("verification", "session_busy", "wait_verify", retry_after_ms=50))
                 actor.pending_jobs += 1
                 self.flights[request_id] = actor
                 future = actor.pool.submit(self._run, actor, request, sha, pending=saved)
@@ -2214,7 +2296,7 @@ class TransportCoordinator(Dispatcher):
                     return saved
                 if any(target.busy or (target.replay_check is not None and not target.replay_check.done())
                        for target in targets):
-                    return _reply(request, sha, Outcome(False, "HOLD"))
+                    return _reply(request, sha, _hold("replay", "session_busy", "wait_original", retry_after_ms=50))
                 checks = []
                 for target, state in targets.items():
                     target.replay_check = target.pool.submit(target.replay_status, state, observation=op == OBSERVE)
@@ -2231,7 +2313,7 @@ class TransportCoordinator(Dispatcher):
                 if claim is not None:
                     return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
                 if request["dry_run"]:
-                    return self._record(request, sha, Outcome(False, "HOLD"))
+                    return self._record(request, sha, _hold(op, "dry_run", "submit_new_request"))
                 if op in {CAPABILITIES, LAUNCH_LIST}:
                     return self._record(request, sha, self.handlers[op](request))
                 if op == SESSION_LIST:
@@ -2251,7 +2333,8 @@ class TransportCoordinator(Dispatcher):
                             proposal = actor.proposals[request["args"]["proposal_id"]]
                             if proposal.outcome is None:
                                 return self._record(request, sha, actor.pending_verification(proposal))
-                        return self._record(request, sha, Outcome(False, "HOLD"))
+                        return self._record(request, sha, _hold("dispatch", "session_busy", "submit_new_request",
+                                                               retry_after_ms=50))
                     actor.pending_jobs += 1
                     self.flights[request_id] = actor
                     future = actor.pool.submit(self._run, actor, request, sha)

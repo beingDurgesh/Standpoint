@@ -90,6 +90,8 @@ Python paths below start at `standpoint/` unless otherwise qualified. Host lab t
 The inventory below is generated from `contracts/tool-map.v1.json`. The installed smoke compares the running registry and native gesture inventory with those declarations. Actual run evidence appears in the smoke report.
 
 <!-- BEGIN TOOL MAP INVENTORY -->
+Call `standpoint_capabilities` for the active lanes, blockers and tool-map digest. Pass `detail: true` to retrieve the full map.
+
 | Operation | MCP tool or CLI | Profile |
 |---|---|---|
 | `standpoint.capabilities` | `standpoint_capabilities` | D |

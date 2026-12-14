@@ -51,7 +51,8 @@
         "predicate": {"$ref": "#/$defs/Text"},
         "evidence": {
           "oneOf": [
-            {"const": "AUSENTE"},
+            {"const": "absent"},
+            {"const": "AUSENTE", "deprecated": true, "description": "Legacy evidence value accepted when reading v1 maps. Write absent."},
             {
               "type": "object",
               "additionalProperties": false,

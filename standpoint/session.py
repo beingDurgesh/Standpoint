@@ -129,6 +129,10 @@ def _reclaim_display(lock, path):
         return False
 
 
+class DisplayRangeExhausted(wire.WireError):
+    """All private display numbers in the requested range are occupied."""
+
+
 @contextmanager
 def _reserve_display(numbers=None):
     # The kernel serializes binds across processes. Xvfb still arbitrates
@@ -159,7 +163,7 @@ def _reserve_display(numbers=None):
                 continue
             yield f":{number}", reservation
             return
-    raise wire.WireError(f"no unused private display{range_label}")
+    raise DisplayRangeExhausted(f"no unused private display{range_label}")
 
 
 TASK_FILE_LIMIT = 16 * 1024

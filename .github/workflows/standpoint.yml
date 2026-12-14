@@ -64,6 +64,11 @@ jobs:
           "${RUNNER_TEMP}/standpoint-tools/gitleaks" dir --redact --no-banner \
             --config "${RUNNER_TEMP}/standpoint-gitleaks.toml" "${RUNNER_TEMP}/standpoint-source"
 
+      - name: Allow unprivileged user namespaces for Bubblewrap
+        if: ${{ runner.environment == 'github-hosted' }}
+        shell: bash
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Build and verify installed Standpoint offline
         shell: bash
         env:

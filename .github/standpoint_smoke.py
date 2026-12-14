@@ -144,6 +144,34 @@ def json_command(*args, **kwargs):
     return json.loads(command(*args, **kwargs))
 
 
+def namespace_preflight(workdir, report):
+    with case(report, "preflight", "Bubblewrap can create private user and network namespaces") as row:
+        row["stage"] = "namespace"
+        probe = ["bwrap", "--unshare-user", "--unshare-net", "--die-with-parent",
+                 "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib",
+                 "--ro-bind-try", "/lib64", "/lib64", "--clearenv", "--chdir", "/", "--", "/usr/bin/true"]
+        try:
+            result = subprocess.run(probe, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+            if result.returncode == 0:
+                return True
+            diagnostics = result.stdout + f"\nBubblewrap exited with status {result.returncode}.\n".encode()
+        except OSError as error:
+            diagnostics = f"{error}\n".encode()
+        except subprocess.TimeoutExpired as error:
+            diagnostics = (error.output or b"") + b"\nBubblewrap namespace probe timed out.\n"
+
+        row["fix"] = ("Install Bubblewrap if it is missing. On Ubuntu with AppArmor user namespace restrictions, run "
+                      "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 on an approved smoke host, "
+                      "or use a host that permits both namespaces. Network isolation is required.")
+        if workdir:
+            workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log = Path(tempfile.mkdtemp(prefix="sp-preflight-", dir=workdir)).resolve() / "smoke.log"
+        log.write_bytes(diagnostics)
+        row["log_path"] = str(log)
+        raise SmokeError("Bubblewrap must be able to create private user and network namespaces for loopback.")
+    return False
+
+
 def canonical_sha256(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
@@ -570,7 +598,8 @@ def install(inputs, report, row, stack):
     values = command(app / "bin/python", "-IB", "-c", versions).decode().split()
     require(len(values) == 4 and values[-1] == version, "installed metadata version differs")
     report["dependency_versions"].update(zip(("python", "numpy", "pillow", "standpoint"), values, strict=True))
-    return entry
+    platlib = json.loads(manifest.read_bytes())["abi"]["platlib"]
+    return entry, app / platlib / "contracts/tool-map.v1.json"
 
 
 def release_contrast(report):
@@ -943,7 +972,7 @@ def visual_case(python, rpc, inputs, report, *, browser=False):
             if label is not None:
                 row["vision"]["ocr_label_accuracy"] = metric(int(" ".join(label.split()) == "COLOR"), 1)
             if browser and "click_at" not in seen["capabilities"]["actions"]:
-                row.update(status="skip", reason="AUSENTE — browser canvas has no public visual click offer")
+                row.update(status="skip", reason="public visual click offer is absent for the browser canvas")
                 return
             require("click_at" in seen["capabilities"]["actions"], "canvas lacks the visual click offer")
             row["stage"] = "first-click"
@@ -1026,7 +1055,19 @@ def check_clone_teardown(entry, inputs, report, launch):
             row["cleanup"] = "verified"
 
 
-def parity_case(entry, rpc, inputs, report, data):
+def check_compact_capabilities(reply, installed_tool_map):
+    result = reply.get("result")
+    require(reply["ok"] and isinstance(result, dict), "MCP capabilities request failed")
+    require(result.get("async_sessions") is True, "MCP capabilities do not advertise async sessions")
+    require("tools" not in result, "compact MCP capabilities includes tools")
+    installed_digest = digest(installed_tool_map)
+    require(result.get("tool_map_sha256") == installed_digest, "installed tool map digest differs")
+    installed_version = json.loads(installed_tool_map.read_bytes())["version"]
+    require(result.get("tool_map_version") == installed_version, "installed tool map version differs")
+    return installed_digest
+
+
+def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
     tools = rpc.initialize(inputs)
     with case(report, "installed-D-parity", "ordered tools, descriptions and schemas match tool-map.v1.json") as row:
         errors = tool_errors(expected_tools(data, "D"), tools)
@@ -1054,8 +1095,7 @@ def parity_case(entry, rpc, inputs, report, data):
                     require(all(observed.get(key) == value for key, value in expected.items()),
                             f"raw/MCP reply differs for {name}")
                 if operation == "capabilities":
-                    require(reply["ok"] and reply["result"]["async_sessions"] is True
-                            and reply["result"]["tools"] == tools, "MCP capabilities disagree with tools/list")
+                    row["actual_readback_digest"] = check_compact_capabilities(reply, installed_tool_map)
                 elif args.get("kind") == "program":
                     require(reply["ok"] and any(item["name"] == "gedit" for item in reply["result"]["candidates"]),
                             "MCP did not discover gedit")
@@ -1086,10 +1126,10 @@ def parity_case(entry, rpc, inputs, report, data):
         row["dispatch_count"] = 0
 
 
-def gui_cases(entry, inputs, report):
+def gui_cases(entry, inputs, report, installed_tool_map):
     data = json.loads((SOURCE / "contracts/tool-map.v1.json").read_bytes())
     with mcp(*entry, "mcp", "--runs", RUNS) as rpc:
-        parity_case(entry, rpc, inputs, report, data)
+        parity_case(entry, rpc, inputs, report, data, installed_tool_map)
         browser_case(rpc, inputs, report)
         if not inputs["inject_failure"]:
             editor_case(rpc, inputs, report)
@@ -1141,7 +1181,7 @@ def guest_click(python, rpc, serial, row):
     status, _ = rpc.expect("endpoint_status", endpoint=True, code=None)
     frame, content = rpc.expect("endpoint_observe", endpoint=True, code=None)
     x, y, prior_digest = guest_point(python, frame, content)
-    prior = until(lambda: guest_state(serial), "independent guest serial readback AUSENTE")
+    prior = until(lambda: guest_state(serial), "independent guest serial readback absent")
     live = status["live"]
     decision = dict(schema="cu.action/v1", observation="guest", confidence=1.0, need_reasoning=None,
                     action=dict(kind="guest_click", x=x, y=y, keysym=None,
@@ -1212,7 +1252,7 @@ def prepared_guest(entry, inputs, report, acceleration):
                                         revision=str(candidate["revision"])), inputs)
             try:
                 row["stage"] = "guest-click"
-                prior = until(lambda: guest_state(serial), "independent guest serial readback AUSENTE")
+                prior = until(lambda: guest_state(serial), "independent guest serial readback absent")
                 seen, content = rpc.expect("observe", **session.context, include=["image", "targets"])
                 require(seen["frame"]["coordinate_space"] == "guest"
                         and "guest_click" in seen["capabilities"]["actions"], "prepared guest input is unavailable")
@@ -1364,13 +1404,13 @@ def isolated():
                     value = command("dpkg-query", "-W", "-f=${Version}", "xvfb", seconds=15).decode()
                     if re.fullmatch(r"[0-9A-Za-z.+:~\-]+", value):
                         report["dependency_versions"]["Xvfb"] = value
-                entry = install(inputs, report, row, stack)
+                entry, installed_tool_map = install(inputs, report, row, stack)
             if entry is not None:
                 release_contrast(report)
                 contract_cases(entry, report)
                 with case(report, "transport", "installed MCP reaches EOF and cleans up its sessions") as transport:
                     transport["stage"] = "stdio"
-                    gui_cases(entry, inputs, report)
+                    gui_cases(entry, inputs, report, installed_tool_map)
             vm_case(entry, inputs, report)
     except Exception as error:
         traceback.print_exc(file=sys.stderr)
@@ -1416,6 +1456,31 @@ def gate_self_test():
     scanner = ROOT / "tools/secret_scan.py"
 
     class GateTests(unittest.TestCase):
+        def test_preflight_retains_probe_failure_without_running_checkout(self):
+            with tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                probe = scratch / "bwrap"
+                probe.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" 'forced namespace denial' >&2\nexit 1\n")
+                probe.chmod(0o700)
+                env = os.environ | {"PATH": f"{scratch}:{os.environ['PATH']}", "TMPDIR": directory}
+                for workdir in ([], ["--workdir", str(scratch / "retained")]):
+                    with self.subTest(workdir=workdir):
+                        result = subprocess.run([sys.executable, "-IB", __file__, "--skip-vm", *workdir],
+                                                env=env, capture_output=True, timeout=30)
+                        self.assertEqual(result.returncode, 1, result.stderr.decode())
+                        preflight, = [row for row in json.loads(result.stdout)["cases"] if row["case"] != "vm"]
+                        self.assertEqual((preflight["case"], preflight["stage"], preflight["status"]),
+                                         ("preflight", "namespace", "fail"))
+                        self.assertIn("user and network namespaces", preflight["reason"])
+                        self.assertIn("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", preflight["fix"])
+                        self.assertIn("Network isolation is required", preflight["fix"])
+                        log = Path(preflight["log_path"])
+                        self.assertEqual(log.name, "smoke.log")
+                        self.assertEqual(log.parent.parent, Path(workdir[1]) if workdir else scratch)
+                        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+                        self.assertTrue({"--unshare-user", "--unshare-net", "forced namespace denial"}
+                                        <= set(log.read_text().splitlines()))
+
         def test_tools(self):
             tool_map = runpy.run_path(str(ROOT / "tools/tool_map.py"))
             schema = {"type": "object"}
@@ -1431,6 +1496,27 @@ def gate_self_test():
             observed = valid + [valid[0] | {"name": "standpoint_observe"}]
             self.assertEqual(tool_errors(two, observed), [])
             self.assertTrue(tool_errors(two, observed[::-1]))
+
+        def test_compact_capabilities(self):
+            with tempfile.TemporaryDirectory() as directory:
+                tool_map = Path(directory) / "tool-map.v1.json"
+                version = "standpoint.tool-map/v1"
+                packed = json.dumps({"version": version}).encode()
+                installed = packed + b"\n"
+                tool_map.write_bytes(installed)
+                expected = sha256(installed).hexdigest()
+                result = dict(async_sessions=True, tool_map_sha256=expected, tool_map_version=version)
+                reply = dict(ok=True, result=result)
+
+                self.assertEqual(check_compact_capabilities(reply, tool_map), expected)
+                for changed, reason in (
+                    ({"tool_map_sha256": sha256(packed).hexdigest()}, "digest differs"),
+                    ({"tools": [dict(name="standpoint_capabilities")]}, "includes tools"),
+                    ({"tool_map_version": "other"}, "version differs"),
+                    ({"async_sessions": 1}, "async sessions"),
+                ):
+                    with self.subTest(changed=changed), self.assertRaisesRegex(SmokeError, reason):
+                        check_compact_capabilities(reply | {"result": result | changed}, tool_map)
 
         def test_hidden_native_gesture(self):
             data = json.loads((ROOT / "contracts/tool-map.v1.json").read_bytes())
@@ -1680,27 +1766,29 @@ def main():
     began = time.monotonic()
     signal.signal(signal.SIGTERM, cancelled)
     os.umask(0o077)
+    row = None
     try:
-        with case(report, "checkout", "committed source, required dependencies and private loopback runner") as row:
-            row["stage"] = "arguments"
-            require(re.fullmatch(r"1[45][0-9]-1[45][0-9]", args.display_range)
-                    and args.display_range[:3] <= args.display_range[4:], "invalid private --display-range")
-            if args.workdir:
-                args.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            directory = (nullcontext(tempfile.mkdtemp(prefix="sp-", dir=args.workdir))
-                         if args.workdir else tempfile.TemporaryDirectory(prefix="sp-", dir="/tmp"))
-            with directory as raw:
-                work = Path(raw).resolve()
+        if namespace_preflight(args.workdir, report):
+            with case(report, "checkout", "committed source, required dependencies and private loopback runner") as row:
+                row["stage"] = "arguments"
+                require(re.fullmatch(r"1[45][0-9]-1[45][0-9]", args.display_range)
+                        and args.display_range[:3] <= args.display_range[4:], "invalid private --display-range")
                 if args.workdir:
-                    print(f"Standpoint smoke diagnostics: {work / 'smoke.log'}", file=sys.stderr)
-                try:
-                    env = make_environment(work)
-                    rust = stage_checkout(args, work, env, report, row)
-                    run_isolated(args, work, env, report, row, rust)
-                finally:
-                    scan_run(work, report)
+                    args.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                directory = (nullcontext(tempfile.mkdtemp(prefix="sp-", dir=args.workdir))
+                             if args.workdir else tempfile.TemporaryDirectory(prefix="sp-", dir="/tmp"))
+                with directory as raw:
+                    work = Path(raw).resolve()
+                    if args.workdir:
+                        print(f"Standpoint smoke diagnostics: {work / 'smoke.log'}", file=sys.stderr)
+                    try:
+                        env = make_environment(work)
+                        rust = stage_checkout(args, work, env, report, row)
+                        run_isolated(args, work, env, report, row, rust)
+                    finally:
+                        scan_run(work, report)
     except KeyboardInterrupt:
-        row.update(status="fail", reason="interrupted")
+        (row or report["cases"][-1]).update(status="fail", reason="interrupted")
     report["duration_ms"] = elapsed(began)
     if report["vm_capability"] is None:
         report["vm_capability"] = dict(status="skip", acceleration=None, reason="VM case unavailable")

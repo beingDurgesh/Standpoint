@@ -7,11 +7,12 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
 import re
+import sys
 import tomllib
 
 from standpoint.control import OBSERVE, InvalidRequest, decode_message, stdio_lines
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
-from standpoint.protocol import endpoint_tools, remedy, validate
+from standpoint.protocol import endpoint_tools, mcp_input_schema, remedy, validate
 from standpoint.session import json_bytes
 
 
@@ -36,12 +37,22 @@ def _server_info():
         try:
             release = version("standpoint")
         except PackageNotFoundError:
-            release = "AUSENTE"
+            release = "absent"
     try:
         from standpoint._native import BUILD_REVISION
     except ImportError:
         BUILD_REVISION = None
     return {"name": "standpoint", "version": release, "buildRevision": BUILD_REVISION}
+
+
+def build_identity():
+    revision = _server_info()["buildRevision"]
+    app = Path(sys.prefix).resolve()
+    generation = app.parent
+    if (revision is None or app.name != "app" or not re.fullmatch(r"gen-[0-9a-f]{48}", generation.name)
+            or not (generation / "runtime/runtime-manifest.json").is_file()):
+        return {"build_revision": revision, "generation": None}
+    return {"build_revision": revision, "generation": generation.name}
 
 
 def _serve(control, source, sink, *, identity, cancelled):
@@ -87,7 +98,8 @@ def _serve(control, source, sink, *, identity, cancelled):
                 elif not initialized:
                     raise InvalidRequest(-32600)
                 elif method == "tools/list":
-                    result = {"tools": control.manifest["tools"]}
+                    result = {"tools": [tool | {"inputSchema": mcp_input_schema(tool["inputSchema"])}
+                                        for tool in control.manifest["tools"]]}
                 elif method == "tools/call":
                     name, arguments = params.get("name"), params.get("arguments", {})
                     if not isinstance(name, str):

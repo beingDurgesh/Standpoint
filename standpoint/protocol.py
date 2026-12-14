@@ -1,8 +1,10 @@
 """Closed Standpoint control contracts shared by raw control and MCP."""
 
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cached_property
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -21,7 +23,9 @@ class _Contracts:
 
     def __init__(self):
         contracts = Path(__file__).resolve().parents[1] / "contracts"
-        self.tool_map = json.loads((contracts / "tool-map.v1.json").read_bytes())
+        tool_map = (contracts / "tool-map.v1.json").read_bytes()
+        self.tool_map = json.loads(tool_map)
+        self.tool_map_sha256 = sha256(tool_map).hexdigest()
         self.documents = {
             name: json.loads((contracts / name).read_bytes())
             for name in ("control-v2.schema.json", "launch-v1.schema.json", "decision-v1.schema.json")
@@ -47,6 +51,7 @@ _ENVELOPE = _CONTRACTS.resolve(_DEFS["Envelope"])
 REQUEST = _ENVELOPE["properties"]["schema"]["const"]
 REPLY = _DEFS["Reply"]["properties"]["schema"]["const"]
 WAIT_VERIFY = "standpoint.wait_verify"
+_CAPABILITIES = "standpoint.capabilities"
 _PROPOSE = "standpoint.propose"
 _MINIMAL = _CONTRACTS.resolve(_DEFS["MinimalProposal"])
 _GUEST_CLICK = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/MinimalGuestClick"})
@@ -169,6 +174,170 @@ def remedy(code):
     return _CONTRACTS.tool_map["remedies"].get(code)
 
 
+def _schema_key(schema):
+    return json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+_OBJECT_FIELDS = {"type", "properties", "required", "additionalProperties"}
+
+
+def _literal_values(schema):
+    return schema["enum"] if "enum" in schema else [schema["const"]] if "const" in schema else []
+
+
+def _flatten_alternatives(branches):
+    for branch in branches:
+        nested = branch.get("oneOf")
+        if (nested and branch.keys() == {"properties", "oneOf"}
+                and all("required" in child and
+                        all(key in child["required"] and child.get("properties", {}).get(key) == value
+                            for key, value in branch["properties"].items()) for child in nested)
+                and all("properties" in child and child.get("additionalProperties") is False for child in nested)
+                and all(_distinct_objects(left, right) for i, left in enumerate(nested) for right in nested[i + 1:])):
+            yield from nested
+        else:
+            yield branch
+
+
+def _merge_kinds(branches):
+    """Combine alternatives whose only difference is a required kind constant."""
+    branches = list(branches)
+    groups = {}
+    for branch in branches:
+        kind = branch.get("properties", {}).get("kind", {})
+        if "kind" not in branch.get("required", ()) or set(kind) != {"const"}:
+            continue
+        rest = branch | {"properties": {k: v for k, v in branch["properties"].items() if k != "kind"}}
+        groups.setdefault(_schema_key(rest), []).append(branch)
+    replacements = {}
+    skipped = set()
+    for group in groups.values():
+        kinds = [branch["properties"]["kind"]["const"] for branch in group]
+        if len(kinds) > 1 and len(set(kinds)) == len(kinds):
+            first = group[0]
+            replacements[id(first)] = first | {"properties": first["properties"] | {"kind": {"enum": kinds}}}
+            skipped.update(map(id, group[1:]))
+    return [replacements.get(id(branch), branch) for branch in branches if id(branch) not in skipped]
+
+
+def _distinct_objects(left, right):
+    required_left, required_right = set(left.get("required", ())), set(right.get("required", ()))
+    props_left, props_right = left["properties"], right["properties"]
+    if required_left - props_right.keys() and required_right - props_left.keys():
+        return True
+    for field in required_left & required_right:
+        a, b = props_left[field], props_right[field]
+        first_type, second_type = a.get("type"), b.get("type")
+        if (first_type == "null" and isinstance(second_type, str) and second_type != "null"
+                or second_type == "null" and isinstance(first_type, str) and first_type != "null"):
+            return True
+        values, other = _literal_values(a), _literal_values(b)
+        if values and other and all(value not in other for value in values):
+            return True
+    return False
+
+
+def _covers(outer, inner):
+    if outer == inner:
+        return True
+    return (set(outer) == {"enum"} and set(inner) in ({"const"}, {"enum"})
+            and all(value in outer["enum"] for value in _literal_values(inner)))
+
+
+def _share_object_fields(schema, branches):
+    """Move common fields outside a union of closed object forms."""
+    if (schema.keys() - (_OBJECT_FIELDS | {"oneOf"}) or schema.get("type", "object") != "object"
+            or not all(branch.keys() <= _OBJECT_FIELDS and branch.get("type") == "object"
+                       and branch.get("additionalProperties") is False and "properties" in branch
+                       for branch in branches)):
+        return schema
+    if not all(_distinct_objects(left, right) for i, left in enumerate(branches) for right in branches[i + 1:]):
+        return schema
+
+    fields = [branch["properties"] for branch in branches]
+    required = set.intersection(*(set(branch.get("required", ())) for branch in branches))
+    outer = schema.get("properties", {})
+    # The outer union inventory duplicates restrictions already applied by each branch.
+    if (set(schema.get("required", ())) - required
+            or any(key in field and not _covers(value, field[key]) for key, value in outer.items() for field in fields)
+            or (schema.get("additionalProperties") is False and any(field.keys() - outer.keys() for field in fields))):
+        return schema
+
+    common = {key: value for key, value in fields[0].items()
+              if all(key in field and field[key] == value for field in fields[1:])}
+    alternatives = []
+    for branch in branches:
+        alternative = {"properties": {key: value for key, value in branch["properties"].items() if key not in common}}
+        if remaining := set(branch.get("required", ())) - required:
+            alternative["required"] = sorted(remaining)
+        alternatives.append(alternative)
+    result = {"type": "object", "unevaluatedProperties": False, "oneOf": alternatives}
+    if common:
+        result["properties"] = common
+    if required:
+        result["required"] = sorted(required)
+    return result
+
+
+def _compact_schema(schema):
+    # These are annotations. The concise tool description carries the usage guidance.
+    result = {key: value for key, value in schema.items() if key not in {"description", "title"}}
+    if result == {"type": "null"}:
+        return {"const": None}
+    if "oneOf" in result:
+        branches = _merge_kinds(_flatten_alternatives(result["oneOf"]))
+        result = _share_object_fields(result | {"oneOf": branches}, branches)
+    if "properties" in result:
+        result["properties"] = {key: _compact_schema(value) for key, value in result["properties"].items()}
+    if "oneOf" in result:
+        result["oneOf"] = [_compact_schema(branch) for branch in result["oneOf"]]
+    if "items" in result:
+        result["items"] = _compact_schema(result["items"])
+    if "prefixItems" in result:
+        result["prefixItems"] = [_compact_schema(item) for item in result["prefixItems"]]
+    return result
+
+
+def mcp_input_schema(schema):
+    """Publish a self-contained schema for one MCP tool."""
+    schema = _compact_schema(schema)
+    counts = Counter()
+    definitions, names = {}, {}
+
+    def children(node, visit):
+        result = node.copy()
+        if "properties" in node:
+            result["properties"] = {name: visit(value) for name, value in node["properties"].items()}
+        for key in ("oneOf", "prefixItems"):
+            if key in node:
+                result[key] = [visit(value) for value in node[key]]
+        if "items" in node:
+            result["items"] = visit(node["items"])
+        return result
+
+    def count(node):
+        counts[_schema_key(node)] += 1
+        return children(node, count)
+
+    def reference(node):
+        key = _schema_key(node)
+        # A local pointer and its definition cost more than repeating a small schema.
+        if (len(key) - 24) * (counts[key] - 1) <= 28:
+            return children(node, reference)
+        if key not in names:
+            name = names[key] = str(len(names))
+            definitions[name] = children(node, reference)
+        return {"$ref": f"#/$defs/{names[key]}"}
+
+    count(schema)
+    result = children(schema, reference)
+    if definitions:
+        result["$defs"] = definitions
+    if '"unevaluatedProperties":false' in _schema_key(schema):
+        result["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    return result
+
+
 @dataclass(frozen=True)
 class _Operation:
     description: str
@@ -176,12 +345,14 @@ class _Operation:
     context: dict
     args: dict
     minimal: dict | None = None
+    mcp_properties: dict | None = None
 
     @cached_property
     def legacy_schema(self):
         props = {"request_id": self.request_id, "dry_run": _ENVELOPE["properties"]["dry_run"]}
         props.update((key, spec) for key, spec in self.context["properties"].items() if key not in _PRINCIPAL)
         props.update(self.args["properties"])
+        props.update(self.mcp_properties or {})
         return {"type": "object", "additionalProperties": False, "properties": props,
                 "required": ["request_id", "dry_run", *self.context["required"], *self.args["required"]]}
 
@@ -270,7 +441,8 @@ class OperationRegistry:
                 continue
             name, description = _declared(op, profile)
             minimal = _MINIMAL if op == _PROPOSE and (not provisioned or facade) else None
-            self._operations[op] = _Operation(description, spec.request_id, spec.context, spec.args, minimal)
+            extra = {"detail": {"type": "boolean"}} if op == _CAPABILITIES else None
+            self._operations[op] = _Operation(description, spec.request_id, spec.context, spec.args, minimal, extra)
             self._tools[name] = op
 
     def manifest(self):
@@ -309,7 +481,8 @@ class OperationRegistry:
             }
         validate(params, spec.legacy_schema)
         context = {key: params[key] for key in spec.context["properties"].keys() & params.keys()}
-        args = {key: params[key] for key in spec.args["properties"].keys() & params.keys()}
+        arg_names = spec.args["properties"].keys() | (spec.mcp_properties or {}).keys()
+        args = {key: params[key] for key in arg_names & params.keys()}
         envelope = dict(schema=REQUEST, op=op, context=context, args=args,
                         request_id=params["request_id"], dry_run=params["dry_run"])
         return self._normalize(op, envelope, identity, mcp=True)
