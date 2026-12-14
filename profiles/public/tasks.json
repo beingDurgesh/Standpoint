@@ -1,0 +1,247 @@
+{
+  "schema": "standpoint.public-tasks/v1",
+  "resident_workload": {
+    "protocol": "standpoint.resident-workloads/v1",
+    "freeze": [
+      "schema",
+      "run_id",
+      "planned_run_id",
+      "episode_id",
+      "attempt_id",
+      "catalogue_sha256",
+      "argv_sha256",
+      "reset",
+      "writers",
+      "readers",
+      "registry_sha256",
+      "labels",
+      "clock_basis",
+      "surface_process",
+      "surface_argv_sha256",
+      "proposal_ids",
+      "offer_keys"
+    ],
+    "reset": {
+      "cold": "Start a fresh resident with empty state and verify its process identity.",
+      "warm": "Retain the enrolled resident only. Allocate a fresh run, fixture seed, exchange and sink."
+    },
+    "episodes": [
+      {
+        "id": "editor-save",
+        "entry": "standpoint run",
+        "profile": "Program",
+        "decisions": [
+          "type",
+          "key",
+          "done"
+        ],
+        "viewer": "none",
+        "witness": "saved file reopened by the resident at done",
+        "contrast": "test_act_missing_effect",
+        "freeze": [
+          "task_sha256",
+          "fixture_sha256",
+          "replay_sha256"
+        ]
+      },
+      {
+        "id": "background-link",
+        "entry": "standpoint run",
+        "profile": "Browser",
+        "decisions": [
+          "click"
+        ],
+        "viewer": "none",
+        "witness": "independent loader, URL, heading and unchanged focus",
+        "contrast": "wrong-owner",
+        "freeze": [
+          "task_sha256",
+          "fixture_sha256",
+          "replay_sha256"
+        ]
+      },
+      {
+        "id": "resident-control",
+        "entry": [
+          "standpoint control --resident-lane",
+          "standpoint mcp --resident-lane",
+          "standpoint doctor --resident-lane"
+        ],
+        "witness": "one journal and reopened save",
+        "contrast": "test_installed_entry_foreign_endpoint",
+        "freeze": [
+          "replay_sha256",
+          "lane_sha256",
+          "transport_argv",
+          "transport_attempts"
+        ]
+      },
+      {
+        "id": "structured-toggle",
+        "entry": ["ax_private_toggle", "ax_ack_without_effect", "byo_supplied_gui", "byo_ack_without_effect"],
+        "witness": "checked state and unchanged decoy",
+        "contrast": "ax_ack_without_effect",
+        "freeze": [
+          "fixture_sha256"
+        ]
+      },
+      {
+        "id": "connected-viewport",
+        "entry": ["live_v.py vnc connected", "live_v.py spice connected"],
+        "witness": "guest framebuffer region, input event pairs and post-detach serial heartbeat",
+        "contrast": "an acknowledged key repaints outside the issued expectation",
+        "freeze": ["fixture_sha256"]
+      },
+      {
+        "id": "passive-paint",
+        "entry": "simulated_passive_focus_and_paint",
+        "witness": "independent root pixels and focus",
+        "contrast": "occluded backing render",
+        "freeze": [
+          "fixture_sha256"
+        ]
+      },
+      {
+        "id": "frame-readback",
+        "entry": "standpoint run",
+        "readers": [
+          "coordinator.rgb_digest"
+        ],
+        "witness": "full pinned RGB24 range read after native offer",
+        "contrast": "omitted assigned reader",
+        "freeze": [
+          "task_sha256",
+          "fixture_sha256",
+          "replay_sha256"
+        ],
+        "profile": "Program"
+      }
+    ]
+  },
+  "reset": {
+    "start_order_per_task": [
+      "cold",
+      "warm",
+      "cold"
+    ],
+    "cold": "Stop product processes and workers. Start from the installed image with a fresh capsule filesystem.",
+    "warm": "Retain only declared resident services. Reset all fixture and run state.",
+    "before_every_start": [
+      "Allocate a fresh run identity, run-owned capsule fixture state, and an empty exchange.",
+      "For Browser, serve the assigned entry from the capsule-loopback fixture root in a fresh browser storage partition. Clear selected records, filters, form entries, submission logs, card moves, and canvas selection by starting from the public seeds.",
+      "For Program, copy only the declared seed files to the fresh exchange in listed order. Open open_on_start when set. Leave the file list visible with neither file open when open_on_start is null.",
+      "Bind all readback to this run and the frozen fixture digest. Keep prior output outside the new run."
+    ],
+    "before_teardown": "Seal the current-run output with its run identity and digest for external readback after teardown."
+  },
+  "tasks": [
+    {
+      "id": "B1",
+      "text": "Search the local catalogue for “amber lens” and open its record.",
+      "profile_class": "Browser",
+      "entry": "B1.html",
+      "readback_storage_key": "standpoint.fixture.B1"
+    },
+    {
+      "id": "B2",
+      "text": "Submit Mira, Elm Street and the morning slot on the delivery form.",
+      "profile_class": "Browser",
+      "entry": "B2.html",
+      "readback_storage_key": "standpoint.fixture.B2"
+    },
+    {
+      "id": "B3",
+      "text": "Filter to in-stock parts and open the blue clamp.",
+      "profile_class": "Browser",
+      "entry": "B3.html",
+      "readback_storage_key": "standpoint.fixture.B3"
+    },
+    {
+      "id": "B4",
+      "text": "Move Orchid from Draft to Ready using the card's move control.",
+      "profile_class": "Browser",
+      "entry": "B4.html",
+      "readback_storage_key": "standpoint.fixture.B4"
+    },
+    {
+      "id": "B5",
+      "text": "Select the striped tile beside the solid tile on a canvas-only page.",
+      "profile_class": "Browser",
+      "entry": "B5.html",
+      "readback_storage_key": "standpoint.fixture.B5"
+    },
+    {
+      "id": "P1",
+      "text": "Append “Checked by Mira” on its own line in the seeded note and save.",
+      "profile_class": "Program",
+      "seed_dir": "fixtures/program/P1",
+      "seed_files": [
+        "note.txt"
+      ],
+      "open_on_start": "note.txt"
+    },
+    {
+      "id": "P2",
+      "text": "Correct “teh lens” to “the lens” in the packing note and save.",
+      "profile_class": "Program",
+      "seed_dir": "fixtures/program/P2",
+      "seed_files": [
+        "packing.txt"
+      ],
+      "open_on_start": "packing.txt"
+    },
+    {
+      "id": "P3",
+      "text": "Replace the itinerary heading with “North route” and save.",
+      "profile_class": "Program",
+      "seed_dir": "fixtures/program/P3",
+      "seed_files": [
+        "itinerary.txt"
+      ],
+      "open_on_start": "itinerary.txt"
+    },
+    {
+      "id": "P4",
+      "text": "Save a copy of the supplied memo as handoff.txt.",
+      "profile_class": "Program",
+      "seed_dir": "fixtures/program/P4",
+      "seed_files": [
+        "memo.txt"
+      ],
+      "open_on_start": "memo.txt"
+    },
+    {
+      "id": "P5",
+      "text": "Open the second of two similarly named notes, add “Approved” and save.",
+      "profile_class": "Program",
+      "seed_dir": "fixtures/program/P5",
+      "seed_files": [
+        "review-a.txt",
+        "review-b.txt"
+      ],
+      "open_on_start": null
+    }
+  ],
+  "public_joined_episode": "fixtures/replay/joined-episode.json",
+  "fixture_lock": {
+    "algorithm": "SHA-256",
+    "record_encoding": "UTF-8 lines sorted by path, each with a lowercase hexadecimal SHA-256, two ASCII spaces, the bench-relative POSIX path, and LF",
+    "sha256": "0f5bd58d4cdafdaf10b7d17695a7cb195ac40eda7f605f2bbe8063e939813dc0",
+    "files": {
+      "fixtures/browser/B1.html": "3d0c09ec9fad2d5656c58826292d4abc2ce292e007cfb91f92262248bc81464f",
+      "fixtures/browser/B2.html": "6b92a1dee83e46619c149da9da30c0beabd3165dc36142414caccb20a6be0ba3",
+      "fixtures/browser/B3.html": "2f4ed1989ae9e1e54c6687466709201524eb7ab9fd063acc86a919031a9058d0",
+      "fixtures/browser/B4.html": "026059ad50310dd5654935dbe5e5314d6034ab9fa9a6b554a65bb0c71a99e3e0",
+      "fixtures/browser/B5.html": "b49c78d39f780711ac81c3260e5d9de118f86526fb3d8729a6c2b5d292c9fc39",
+      "fixtures/browser/fixture.css": "ea8003c4ff0ae937373d6862f70e8efe9c02f94193de2c88f932661f740d945f",
+      "fixtures/browser/storage.js": "6181918a950f3ede92c9fc306578cbb40b427a0bfbead88298e3faee70ea1c41",
+      "fixtures/program/P1/note.txt": "d526dcd80f68a1b06179b16bb73ff1d2ff803120bdb183eb178c1101cff4858c",
+      "fixtures/program/P2/packing.txt": "cd730ecbd2598f4ed72f1f27b4860e49e1bf7a0d10151ba0722ae807025adaca",
+      "fixtures/program/P3/itinerary.txt": "cb3a7111cd1da435e8218a9ef18815ef68044a2fe3a4ff7dd8f84ce37578efd0",
+      "fixtures/program/P4/memo.txt": "4dd18be17fc8b6d99d819ad67651987b6502473e20008587d0341e569baa52bc",
+      "fixtures/program/P5/review-a.txt": "d1e83b5dd3f53757a4c5ee1a1859ec1fb7a2113bad3e4edc1fc19fd83d6c11ca",
+      "fixtures/program/P5/review-b.txt": "4253b41d28702bf38dcf68c1b9188073b77bc0fb3975b9b3cb045658b9835e0a",
+      "fixtures/replay/joined-episode.json": "fd655b2c7428945542022a27322b57a716979f92a0e26157d625498f7019597c"
+    }
+  }
+}

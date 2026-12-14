@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'; form-action 'none'">
+  <link rel="stylesheet" href="fixture.css">
+  <title>Tile board</title>
+</head>
+<body>
+  <main>
+    <h1>Tile board</h1>
+    <canvas id="tiles" width="600" height="400" role="img" aria-label="Tile board"></canvas>
+  </main>
+  <script src="storage.js"></script>
+  <script>
+    "use strict";
+
+    const rows = [
+      ["outline", "stripes", "solid"],
+      ["stripes", "dots", "outline"]
+    ];
+    const canvas = document.getElementById("tiles");
+    const drawing = canvas.getContext("2d");
+    const state = fixtureStorage.read("B5", {selection: null});
+    const cell = 200;
+    const inset = 24;
+    const size = cell - 2 * inset;
+
+    function drawTile(row, column, pattern) {
+      const x = column * cell + inset;
+      const y = row * cell + inset;
+      drawing.save();
+      drawing.translate(x, y);
+      drawing.lineWidth = 2;
+      drawing.strokeStyle = "#182d45";
+      drawing.fillStyle = pattern === "solid" ? "#182d45" : "#ffffff";
+      drawing.fillRect(0, 0, size, size);
+      drawing.strokeRect(0, 0, size, size);
+      drawing.beginPath();
+      drawing.rect(0, 0, size, size);
+      drawing.clip();
+      if (pattern === "stripes") {
+        drawing.lineWidth = 6;
+        drawing.beginPath();
+        for (let offset = -size; offset < size; offset += 18) {
+          drawing.moveTo(offset, 0);
+          drawing.lineTo(offset + size, size);
+        }
+        drawing.stroke();
+      }
+      if (pattern === "dots") {
+        drawing.fillStyle = "#182d45";
+        for (let dotY = 16; dotY < size; dotY += 24) {
+          for (let dotX = 16; dotX < size; dotX += 24) {
+            drawing.beginPath();
+            drawing.arc(dotX, dotY, 4, 0, 2 * Math.PI);
+            drawing.fill();
+          }
+        }
+      }
+      drawing.restore();
+      if (state.selection?.row === row && state.selection?.column === column) {
+        drawing.lineWidth = 6;
+        drawing.strokeStyle = "#c44100";
+        drawing.strokeRect(x - 9, y - 9, size + 18, size + 18);
+      }
+    }
+
+    function paint() {
+      drawing.fillStyle = "#dde7ee";
+      drawing.fillRect(0, 0, canvas.width, canvas.height);
+      rows.forEach((row, y) => row.forEach((pattern, x) => drawTile(y, x, pattern)));
+    }
+
+    paint();
+    canvas.addEventListener("click", event => {
+      const box = canvas.getBoundingClientRect();
+      const x = (event.clientX - box.left) * canvas.width / box.width;
+      const y = (event.clientY - box.top) * canvas.height / box.height;
+      const row = Math.floor(y / cell);
+      const column = Math.floor(x / cell);
+      if (rows[row]?.[column] === undefined) return;
+      const localX = x - column * cell;
+      const localY = y - row * cell;
+      if (localX < inset || localX >= inset + size || localY < inset || localY >= inset + size) {
+        return;
+      }
+      state.selection = {row, column};
+      fixtureStorage.write("B5", state);
+      paint();
+    });
+  </script>
+</body>
+</html>

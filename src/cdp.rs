@@ -1,0 +1,3417 @@
+//! Bound Chromium transport. The trusted launcher selects the page and
+//! browser instance. Decisions never contain an endpoint, method or script.
+use crate::{Fault, Result, action::mono_ns, require, x11};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
+use tungstenite::{Message, WebSocket, client::client_with_config, protocol::WebSocketConfig};
+use x11rb::{
+    connection::Connection,
+    protocol::{Event, xproto::*},
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registration {
+    pub run: String,
+    exe: PathBuf,
+    sentinel: u32,
+    sentinel_pid: u32,
+    sentinel_start: u64,
+    endpoint: Option<Endpoint>,
+    criteria: Criteria,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    port: u16,
+    browser_id: String,
+    target: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Criteria {
+    initial: String,
+    heading: String,
+    link: String,
+    destination: String,
+    effect_heading: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preference: Option<Preference>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preference {
+    label: String,
+    value: String,
+    storage_key: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PreferenceSample {
+    name: String,
+    wanted: String,
+    values: BTreeMap<String, String>,
+    stored: Value,
+}
+
+impl Criteria {
+    fn validate(&self) -> Result<()> {
+        use tungstenite::http::Uri;
+        let url = |s: &str| {
+            s.parse::<Uri>()
+                .map_err(|_| Fault::refuse("invalid_criteria"))
+        };
+        let a = url(&self.initial)?;
+        let b = url(&self.destination)?;
+        require(
+            matches!(a.scheme_str(), Some("http" | "https"))
+                && a.authority().is_some()
+                && a.scheme() == b.scheme()
+                && a.authority() == b.authority()
+                && match &self.preference {
+                    None => a != b,
+                    Some(p) => {
+                        a == b
+                            && self.heading == self.effect_heading
+                            && [&p.label, &p.value, &p.storage_key]
+                                .iter()
+                                .all(|s| !s.trim().is_empty() && s.len() <= 128)
+                            && p.storage_key.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                            })
+                    }
+                }
+                && [&self.heading, &self.link, &self.effect_heading]
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.len() <= 512),
+            "invalid_criteria",
+        )
+    }
+}
+
+fn field<'a>(v: &'a Value, path: &str) -> Result<&'a str> {
+    v.pointer(path)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))
+}
+
+struct Timed<S> {
+    stream: S,
+    end: Instant,
+}
+impl<S: AsFd> Timed<S> {
+    fn io(
+        &mut self,
+        flags: rustix::event::PollFlags,
+        mut op: impl FnMut(&mut S) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        use rustix::event::{PollFd, poll};
+        loop {
+            let time = self
+                .end
+                .checked_duration_since(Instant::now())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            let mut fd = [PollFd::new(&self.stream, flags)];
+            match poll(&mut fd, Some(&time.try_into().map_err(io::Error::other)?)) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) => match op(&mut self.stream) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    result => return result,
+                },
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+impl<S: Read + AsFd> Read for Timed<S> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.io(rustix::event::PollFlags::IN, |s| s.read(b))
+    }
+}
+impl<S: Write + AsFd> Write for Timed<S> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.io(rustix::event::PollFlags::OUT, |s| s.write(b))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+// Join the accepted TCP socket to the pinned process before speaking HTTP.
+// Looking up just a listening port would allow replacement between checks.
+fn owns_connection(pid: u32, start: u64, client: &TcpStream) -> Result<()> {
+    require(x11::start(pid)? == start, "stale_process")?;
+    let endpoint = |port| {
+        format!(
+            "{:08X}:{port:04X}",
+            u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets())
+        )
+    };
+    let local = endpoint(client.peer_addr()?.port());
+    let peer = endpoint(client.local_addr()?.port());
+    let mut table = String::new();
+    fs::File::open(format!("/proc/{pid}/net/tcp"))?
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut table)?;
+    require(table.len() <= 1024 * 1024, "endpoint_table_limit")?;
+    let inode = table
+        .lines()
+        .find_map(|line| {
+            let mut f = line.split_ascii_whitespace().skip(1);
+            (f.next()? == local && f.next()? == peer && f.next()? == "01")
+                .then(|| f.nth(5))
+                .flatten()
+        })
+        .filter(|i| *i != "0")
+        .ok_or_else(|| Fault::refuse("endpoint_owner_mismatch"))?;
+    let socket = PathBuf::from(format!("socket:[{inode}]"));
+    require(
+        fs::read_dir(format!("/proc/{pid}/fd"))?
+            .flatten()
+            .any(|e| fs::read_link(e.path()).ok().as_ref() == Some(&socket))
+            && x11::start(pid)? == start,
+        "endpoint_owner_mismatch",
+    )
+}
+
+enum Transport {
+    Socket(Box<WebSocket<Timed<TcpStream>>>),
+    Pipe {
+        reader: BufReader<Timed<UnixStream>>,
+        writer: Timed<UnixStream>,
+    },
+}
+impl Transport {
+    fn deadline(&mut self, end: Instant) {
+        match self {
+            Self::Socket(ws) => ws.get_mut().end = end,
+            Self::Pipe { reader, writer } => {
+                reader.get_mut().end = end;
+                writer.end = end;
+            }
+        }
+    }
+    fn send(&mut self, mut data: String) -> Result<()> {
+        match self {
+            Self::Socket(ws) => ws
+                .send(Message::text(data))
+                .map_err(|_| Fault::refuse("cdp_send_failed")),
+            Self::Pipe { writer, .. } => {
+                data.push(char::from(0));
+                writer
+                    .write_all(data.as_bytes())
+                    .map_err(|_| Fault::refuse("cdp_send_failed"))
+            }
+        }
+    }
+    fn receive(&mut self, owned: bool) -> Result<Message> {
+        match self {
+            Self::Socket(ws) => {
+                let msg = ws.read().map_err(|_| Fault::refuse("cdp_read_failed"))?;
+                if matches!(msg, Message::Ping(_)) {
+                    ws.flush().map_err(|_| Fault::refuse("cdp_send_failed"))?;
+                }
+                Ok(msg)
+            }
+            Self::Pipe { reader, .. } => {
+                // Owned observation reads a full accessibility tree and DOM snapshot.
+                // Keep the frame bound independent of the smaller public projection.
+                let limit = if owned { 16 * 1024 * 1024 } else { 256 * 1024 };
+                let mut record = Vec::new();
+                reader
+                    .take((limit + 1) as u64)
+                    .read_until(0, &mut record)
+                    .map_err(|_| Fault::refuse("cdp_read_failed"))?;
+                require(
+                    record.len() <= limit && record.pop() == Some(0),
+                    "invalid_cdp_frame",
+                )?;
+                Ok(Message::text(
+                    String::from_utf8(record).map_err(|_| Fault::refuse("invalid_cdp_frame"))?,
+                ))
+            }
+        }
+    }
+}
+struct Port {
+    transport: Transport,
+    valid: bool,
+    seq: u64,
+    session: Option<String>,
+    root_frame: Option<String>,
+    generation: u64,
+    owned: bool,
+}
+impl Port {
+    fn attach(r: &Registration, w: &x11::Witness, end: Instant) -> Result<Self> {
+        let endpoint = r
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("missing_endpoint"))?;
+        require(
+            endpoint.target.len() == 32 && endpoint.target.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid_registration",
+        )?;
+        let mut p = Self::socket(endpoint.port, &endpoint.browser_id, w, end)?;
+        let (_, pages) = p.pages(None)?;
+        require(
+            pages.iter().any(|v| v["targetId"] == endpoint.target),
+            "foreign_target",
+        )?;
+        p.bind_target(&endpoint.target, false)?;
+        p.call("Accessibility.enable", json!({}))?;
+        Ok(p)
+    }
+    // Each admitted page belongs to the same logical browser window.
+    fn pages(&mut self, context: Option<&str>) -> Result<(Value, Vec<Value>)> {
+        let list = self.rpc("Target.getTargets", json!({}), false)?;
+        let rows = list["targetInfos"]
+            .as_array()
+            .ok_or_else(|| Fault::refuse("invalid_target_list"))?;
+        require(rows.len() <= 16, "target_limit")?;
+        let mut window = Value::Null;
+        let mut pages = Vec::new();
+        for row in rows.iter().filter(|v| v["type"] == "page") {
+            let next = self.rpc(
+                "Browser.getWindowForTarget",
+                json!({"targetId":field(row,"/targetId")?}),
+                false,
+            )?;
+            require(next["windowId"].is_i64(), "missing_window")?;
+            require(
+                window.is_null() || window["windowId"] == next["windowId"],
+                "ambiguous_window",
+            )?;
+            require(
+                context.is_none_or(|id| row["browserContextId"] == id),
+                "window_profile_unproved",
+            )?;
+            window = next;
+            pages.push(row.clone());
+        }
+        Ok((window, pages))
+    }
+
+    fn new(transport: Transport) -> Self {
+        Self {
+            transport,
+            valid: true,
+            seq: 0,
+            session: None,
+            root_frame: None,
+            generation: 0,
+            owned: false,
+        }
+    }
+    fn socket(port: u16, browser_id: &str, w: &x11::Witness, end: Instant) -> Result<Self> {
+        require(
+            port != 0
+                && browser_id.len() == 36
+                && browser_id.bytes().enumerate().all(|(i, c)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        c == b'-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                }),
+            "invalid_registration",
+        )?;
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let stream =
+            TcpStream::connect_timeout(&addr.into(), end.saturating_duration_since(Instant::now()))
+                .map_err(|_| Fault::refuse("endpoint_unavailable"))?;
+        // Chrome may still be returning from accept(). No protocol bytes have been sent.
+        let until = end.min(Instant::now() + Duration::from_millis(250));
+        loop {
+            match owns_connection(w.pid, w.start_time, &stream) {
+                Err(e) if e.code == "endpoint_owner_mismatch" && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                other => {
+                    other?;
+                    break;
+                }
+            }
+        }
+        stream.set_nonblocking(true)?;
+        let url = format!("ws://{addr}/devtools/browser/{browser_id}");
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(256 * 1024))
+            .max_frame_size(Some(256 * 1024));
+        let (ws, _) = client_with_config(url, Timed { stream, end }, Some(cfg))
+            .map_err(|_| Fault::refuse("endpoint_handshake_failed"))?;
+        Ok(Self::new(Transport::Socket(Box::new(ws))))
+    }
+    fn attach_page(&mut self, target: &str) -> Result<String> {
+        let reply = self.rpc(
+            "Target.attachToTarget",
+            json!({"targetId":target,"flatten":true}),
+            false,
+        )?;
+        Ok(field(&reply, "/sessionId")?.to_owned())
+    }
+    fn bind_target(&mut self, target: &str, root_only: bool) -> Result<()> {
+        self.session = Some(self.attach_page(target)?);
+        let res = self.call("Target.getTargetInfo", json!({}))?;
+        require(
+            res["targetInfo"]["type"] == "page" && res["targetInfo"]["targetId"] == target,
+            "foreign_target",
+        )?;
+        if root_only {
+            self.root_frame = Some(self.root_document(false)?.frame);
+        }
+        self.call("Page.enable", json!({}))?;
+        Ok(())
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc(method, params, true)
+    }
+    fn rpc(&mut self, method: &str, params: Value, target: bool) -> Result<Value> {
+        let session = self.session.clone().filter(|_| target);
+        self.session_rpc(method, params, session.as_deref())
+    }
+    fn session_rpc(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+        require(self.valid, "attachment_lost")?;
+        self.valid = false;
+        self.exchange(method, params, session).map_err(|mut fault| {
+            if matches!(
+                fault.code.as_str(),
+                "cdp_send_failed" | "cdp_read_failed" | "invalid_cdp_frame"
+            ) {
+                fault.detail = format!("{method}: {}", fault.code);
+            }
+            fault
+        })
+    }
+    fn exchange(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+        self.seq += 1;
+        let mut req = json!({"id":self.seq,"method":method,"params":params});
+        if let Some(s) = session {
+            req["sessionId"] = json!(s);
+        }
+        self.transport.send(req.to_string())?;
+        for _ in 0..256 {
+            let s = match self.transport.receive(self.owned)? {
+                Message::Text(s) => s,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => return Err(Fault::refuse("unexpected_cdp_frame")),
+            };
+            let mut res: Value = serde_json::from_str(&s)?;
+            if res.get("id").is_none() {
+                require(res["method"].is_string(), "attachment_lost")?;
+                if res["method"] == "Target.detachedFromTarget"
+                    && res["params"]["sessionId"]
+                        .as_str()
+                        .is_none_or(|id| Some(id) == self.session.as_deref() || Some(id) == session)
+                {
+                    // Closing a selected tab detaches its page session. A browser-wide
+                    // reply can establish a fresh selection on the same owned pipe.
+                    require(
+                        self.owned && session.is_none() && res["params"]["sessionId"].is_string(),
+                        "attachment_lost",
+                    )?;
+                    self.session = None;
+                    self.root_frame = None;
+                    self.generation += 1;
+                    continue;
+                }
+                if res["sessionId"].as_str() == self.session.as_deref()
+                    && matches!(
+                        res["method"].as_str(),
+                        Some(
+                            "Page.frameNavigated"
+                                | "Page.navigatedWithinDocument"
+                                | "Page.frameDetached"
+                        )
+                    )
+                {
+                    if let Some(root) = &self.root_frame {
+                        let path = if res["method"] == "Page.frameNavigated" {
+                            "/params/frame/id"
+                        } else {
+                            "/params/frameId"
+                        };
+                        if field(&res, path)? != root {
+                            continue;
+                        }
+                    }
+                    require(
+                        self.owned || res["method"] != "Page.frameDetached",
+                        "attachment_lost",
+                    )?;
+                    self.generation += 1;
+                }
+                continue;
+            }
+            require(
+                res["id"] == self.seq
+                    && res.get("sessionId").map(Value::as_str) == session.map(Some),
+                "foreign_or_failed_reply",
+            )?;
+            if let Some(error) = res.get("error") {
+                require(
+                    res.get("result").is_none()
+                        && error["code"].is_i64()
+                        && error["message"].is_string(),
+                    "foreign_or_failed_reply",
+                )?;
+                // This reply belongs to the request. An unacknowledged detach,
+                // however, leaves the state of a session we created uncertain.
+                self.valid = method != "Target.detachFromTarget";
+                let unexposed = method == "Browser.getBrowserCommandLine"
+                    && error["code"] == -32000
+                    && error["message"]
+                        == "Command line not returned because --enable-automation not set.";
+                return Err(Fault::refuse(if unexposed {
+                    "command_line_unavailable"
+                } else {
+                    "foreign_or_failed_reply"
+                }));
+            }
+            require(res["result"].is_object(), "foreign_or_failed_reply")?;
+            self.valid = true;
+            return Ok(res["result"].take());
+        }
+        Err(Fault::refuse("cdp_event_limit"))
+    }
+
+    fn document(&mut self) -> Result<Document> {
+        self.root_document(true)
+    }
+    fn root_document(&mut self, single: bool) -> Result<Document> {
+        let v = self.call("Page.getFrameTree", json!({}))?;
+        self.document_from(&v, single)
+    }
+
+    fn document_from(&self, v: &Value, single: bool) -> Result<Document> {
+        require(
+            !single || v["frameTree"].get("childFrames").is_none(),
+            "ambiguous_document",
+        )?;
+        let frame = &v["frameTree"]["frame"];
+        let id = field(frame, "/id")?;
+        require(
+            self.root_frame.as_ref().is_none_or(|root| root == id),
+            "foreign_frame",
+        )?;
+        let loader = field(frame, "/loaderId")?;
+        let url = frame["url"]
+            .as_str()
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        require(!url.is_empty(), "rotated_document")?;
+        Ok(Document {
+            generation: self.generation,
+            frame: id.into(),
+            loader: loader.into(),
+            url: url.into(),
+        })
+    }
+
+    fn snapshot(
+        &mut self,
+        c: &Criteria,
+        effect: bool,
+        bound_frame: Option<&str>,
+    ) -> Result<(Document, Option<u64>)> {
+        let doc = self.document()?;
+        require(
+            bound_frame.is_none_or(|id| id == doc.frame),
+            "foreign_frame",
+        )?;
+        require(
+            doc.url == if effect { &c.destination } else { &c.initial }.as_str(),
+            "wrong_document",
+        )?;
+        let v = self.call("Accessibility.getFullAXTree", json!({"frameId":doc.frame}))?;
+        let nodes = v["nodes"]
+            .as_array()
+            .ok_or_else(|| Fault::refuse("missing_ax_nodes"))?;
+        require(
+            nodes
+                .iter()
+                .all(|n| n["ignored"].is_boolean() && n["role"]["value"].is_string()),
+            "invalid_ax_node",
+        )?;
+        ax_root(nodes, &doc.frame)?;
+        let named = |role: &str, name: &str| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    n["ignored"] == false
+                        && n["role"]["value"] == role
+                        && n["name"]["value"] == name
+                })
+                .collect::<Vec<_>>()
+        };
+        let headings = named(
+            "heading",
+            if effect {
+                &c.effect_heading
+            } else {
+                &c.heading
+            },
+        );
+        require(headings.len() <= 1, "ambiguous_heading")?;
+        require(!headings.is_empty(), "wrong_heading")?;
+        let node = if !effect {
+            if c.preference.is_none() {
+                require(
+                    named("heading", &c.effect_heading).is_empty(),
+                    "effect_already_present",
+                )?;
+            }
+            let controls = named(
+                if c.preference.is_some() {
+                    "button"
+                } else {
+                    "link"
+                },
+                &c.link,
+            );
+            require(controls.len() == 1, "ambiguous_link")?;
+            link_enabled(controls[0])?;
+            Some(
+                controls[0]["backendDOMNodeId"]
+                    .as_u64()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| Fault::refuse("missing_node"))?,
+            )
+        } else {
+            None
+        };
+        let after = self.document()?;
+        require(after.frame == doc.frame, "foreign_frame")?;
+        require(after == doc, "rotated_document")?;
+        Ok((doc, node))
+    }
+}
+
+fn ax_root(nodes: &[Value], frame: &str) -> Result<()> {
+    require(
+        nodes
+            .iter()
+            .filter(|n| {
+                n["ignored"] == false
+                    && matches!(n["role"]["value"].as_str(), Some("heading" | "link"))
+            })
+            .all(|n| n["name"]["value"].is_string()),
+        "invalid_ax_node",
+    )?;
+    let mut roots = nodes.iter().filter(|n| n["role"]["value"] == "RootWebArea");
+    require(
+        roots
+            .next()
+            .is_some_and(|root| root["frameId"] == frame && root["ignored"] == false)
+            && roots.next().is_none(),
+        "foreign_ax_root",
+    )
+}
+
+fn link_enabled(node: &Value) -> Result<()> {
+    if let Some(props) = node.get("properties") {
+        for p in props
+            .as_array()
+            .ok_or_else(|| Fault::refuse("invalid_link_state"))?
+        {
+            let name = field(p, "/name")?;
+            require(p["value"].is_object(), "invalid_link_state")?;
+            if name == "disabled" {
+                require(p["value"]["value"].is_boolean(), "invalid_link_state")?;
+                require(p["value"]["value"] == false, "disabled_link")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct Document {
+    generation: u64,
+    frame: String,
+    loader: String,
+    url: String,
+}
+
+pub(crate) fn browser_url(url: &str) -> Result<()> {
+    use tungstenite::http::Uri;
+    require(
+        url == "about:blank"
+            || (url.len() <= 8192
+                && !url.contains('\\')
+                && url.split('#').next().is_some_and(|s| {
+                    s.parse::<Uri>().is_ok_and(|uri| {
+                        matches!(uri.scheme_str(), Some("http" | "https"))
+                            && uri.authority().is_some_and(|a| {
+                                let host = a.host();
+                                let valid_host = if let Some(ip) =
+                                    host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                                {
+                                    ip.parse::<std::net::Ipv6Addr>().is_ok()
+                                } else {
+                                    !host.is_empty()
+                                        && host.bytes().all(|c| {
+                                            c.is_ascii_alphanumeric()
+                                                || matches!(c, b'.' | b'-' | b'_')
+                                        })
+                                };
+                                valid_host
+                                    && !a.as_str().contains('@')
+                                    && (a.as_str() == host || a.port_u16().is_some())
+                            })
+                    })
+                })
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace())),
+        "unsupported_browser_url",
+    )
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct OwnedDocument {
+    target: String,
+    window: i64,
+    context: String,
+    root: Document,
+    frames: Value,
+    world: i64,
+    visibility: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BrowserInput {
+    Click { target: String },
+    Type { target: String, text: String },
+    Key { target: String, keysym: String },
+}
+
+impl BrowserInput {
+    pub(crate) fn target(&self) -> &str {
+        match self {
+            Self::Click { target } | Self::Type { target, .. } | Self::Key { target, .. } => target,
+        }
+    }
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Type { .. } => "type",
+            Self::Key { .. } => "key",
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct BrowserField {
+    node: BrowserNode,
+    point: [i64; 2],
+    pub(crate) row: Value,
+}
+
+#[derive(PartialEq)]
+struct BrowserNode {
+    backend: i64,
+    name: String,
+    kind: BrowserControl,
+    activation: Value,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BrowserControl {
+    Field,
+    SingleLine,
+    Activate,
+}
+
+impl BrowserField {
+    pub(crate) fn editable(&self) -> bool {
+        self.node.kind != BrowserControl::Activate
+    }
+
+    pub(crate) fn enters(&self) -> bool {
+        self.node.kind == BrowserControl::SingleLine && safe_activation(&self.node.activation)
+    }
+
+    pub(crate) fn center(&self) -> [i64; 2] {
+        let b = &self.row["box"];
+        [
+            b[0].as_i64().unwrap() + b[2].as_i64().unwrap() / 2,
+            b[1].as_i64().unwrap() + b[3].as_i64().unwrap() / 2,
+        ]
+    }
+}
+
+fn safe_activation(activation: &Value) -> bool {
+    match activation["kind"].as_str() {
+        Some("script") => true,
+        Some("link" | "form") => activation["url"]
+            .as_str()
+            .is_some_and(|url| url != "about:blank" && browser_url(url).is_ok()),
+        _ => false,
+    }
+}
+
+#[derive(Deserialize)]
+struct FieldValue {
+    focused: bool,
+    value: String,
+    start: usize,
+    end: usize,
+}
+
+impl FieldValue {
+    fn replace(&self, text: &str) -> Result<String> {
+        let value: Vec<_> = self.value.encode_utf16().collect();
+        require(
+            self.start <= self.end && self.end <= value.len(),
+            "invalid_field_selection",
+        )?;
+        String::from_utf16(
+            &value[..self.start]
+                .iter()
+                .copied()
+                .chain(text.encode_utf16())
+                .chain(value[self.end..].iter().copied())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| Fault::refuse("invalid_field_selection"))
+    }
+}
+
+// One flattened session on one page. Only the fixed document projection escapes this module.
+pub(crate) struct ProfilePort {
+    port: Port,
+    logical: Option<i64>,
+    external: bool,
+    context: Option<String>,
+    need_path: bool,
+    owned_target: Option<String>,
+}
+impl ProfilePort {
+    pub(crate) fn pipe(cmd: &mut Command) -> Result<Self> {
+        let (writer, input) = UnixStream::pair()?;
+        let (reader, output) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        let input = rustix::io::fcntl_dupfd_cloexec(input, 5).map_err(Fault::runtime)?;
+        let output = rustix::io::fcntl_dupfd_cloexec(output, 5).map_err(Fault::runtime)?;
+        unsafe extern "C" {
+            fn dup2(old: i32, new: i32) -> i32;
+        }
+        // Both captured sources are CLOEXEC and above Chrome's destination descriptors.
+        unsafe {
+            cmd.pre_exec(move || {
+                if dup2(input.as_raw_fd(), 3) < 0 || dup2(output.as_raw_fd(), 4) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.args(["--remote-debugging-pipe", "--enable-automation"]);
+        let end = Instant::now();
+        Ok(Self::new(
+            Port::new(Transport::Pipe {
+                reader: BufReader::new(Timed {
+                    stream: reader,
+                    end,
+                }),
+                writer: Timed {
+                    stream: writer,
+                    end,
+                },
+            }),
+            false,
+        ))
+    }
+    fn new(port: Port, external: bool) -> Self {
+        Self {
+            port,
+            logical: None,
+            external,
+            context: None,
+            need_path: false,
+            owned_target: None,
+        }
+    }
+    pub(crate) fn invalidate(&mut self) {
+        self.port.valid = false;
+    }
+    pub(crate) fn connect(p: &crate::profile::Candidate, w: &x11::Witness) -> Result<Self> {
+        p.portable()?;
+        let endpoint = p.endpoint()?;
+        let port = Port::socket(
+            endpoint.0,
+            &endpoint.1,
+            w,
+            Instant::now() + Duration::from_secs(2),
+        )?;
+        require(p.endpoint()? == endpoint, "invalid_endpoint")?;
+        let mut view = Self::new(port, true);
+        let startup_proof = match p.external_switches(w)? {
+            Some(proof) => proof,
+            None => match view.command_line(p) {
+                Err(e) if e.code == "command_line_unavailable" => false,
+                result => result?,
+            },
+        };
+        view.need_path = !startup_proof || !p.sole_directory()?;
+        Ok(view)
+    }
+    fn command_line(&mut self, p: &crate::profile::Candidate) -> Result<bool> {
+        let cmd = self
+            .port
+            .rpc("Browser.getBrowserCommandLine", json!({}), false)?;
+        let args = cmd["arguments"]
+            .as_array()
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        require(
+            args.first()
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                && args.iter().all(Value::is_string),
+            "invalid_cdp_reply",
+        )?;
+        p.check_switches(
+            args.iter().filter_map(Value::as_str).map(str::as_bytes),
+            self.external,
+        )
+    }
+
+    fn profile_path(&mut self, p: &crate::profile::Candidate, doc: &Document) -> Result<()> {
+        require(doc.url == "chrome://version/", "window_profile_unproved")?;
+        let dom = self.port.call("DOM.getDocument", json!({"depth":0}))?;
+        let node = self.port.call(
+            "DOM.querySelector",
+            json!({"nodeId":dom["root"]["nodeId"],"selector":"#profile_path"}),
+        )?;
+        let value = self.port.call(
+            "DOM.describeNode",
+            json!({"nodeId":node["nodeId"],"depth":1}),
+        )?;
+        require(
+            value["node"]["children"].as_array().is_some_and(|c| {
+                c.len() == 1
+                    && c[0]["nodeType"] == 3
+                    && c[0]["nodeValue"]
+                        .as_str()
+                        .map(std::path::Path::new)
+                        .is_some_and(|path| {
+                            path.is_absolute()
+                                && path.file_name() == p.dir.file_name()
+                                && path.canonicalize().is_ok_and(|dir| dir == p.dir)
+                        })
+            }),
+            "window_profile_unproved",
+        )?;
+        p.recheck()
+    }
+
+    fn visible(&mut self, target: &str) -> Result<bool> {
+        let session = self.port.attach_page(target)?;
+        let mut call = |method, params| self.port.session_rpc(method, params, Some(&session));
+        let result = (|| {
+            let tree = call("Page.getFrameTree", json!({}))?;
+            let frame = field(&tree, "/frameTree/frame/id")?;
+            let world = call(
+                "Page.createIsolatedWorld",
+                json!({"frameId":frame,"worldName":"Standpoint visibility"}),
+            )?;
+            let id = world["executionContextId"]
+                .as_i64()
+                .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+            let evaluation = call(
+                "Runtime.evaluate",
+                json!({"contextId":id,"expression":"document.visibilityState",
+                "returnByValue":true,"throwOnSideEffect":true}),
+            )?;
+            match field(&evaluation, "/result/value")? {
+                "visible" => Ok(true),
+                "hidden" => Ok(false),
+                _ => Err(Fault::refuse("window_profile_unproved")),
+            }
+        })();
+        if self.port.valid {
+            self.port.rpc(
+                "Target.detachFromTarget",
+                json!({"sessionId":session}),
+                false,
+            )?;
+        }
+        result
+    }
+
+    fn sample(&mut self, x: &x11::X, w: &x11::Witness, context: &str) -> Result<(i64, Value)> {
+        let (window, pages) = self.port.pages(Some(context))?;
+        let id = window["windowId"]
+            .as_i64()
+            .ok_or_else(|| Fault::refuse("window_profile_unproved"))?;
+        require(
+            self.logical.is_none_or(|old| old == id),
+            "window_profile_unproved",
+        )?;
+        if self.external {
+            require(
+                profile_bounds(x, w, &window["bounds"])?,
+                "window_profile_unproved",
+            )?;
+        }
+        let mut selected = None;
+        let sole = pages.len() == 1;
+        for page in pages {
+            require(page.get("subtype").is_none(), "window_profile_unproved")?;
+            if sole || self.visible(field(&page, "/targetId")?)? {
+                require(selected.is_none(), "ambiguous_window")?;
+                selected = Some((id, page));
+            }
+        }
+        selected.ok_or_else(|| Fault::refuse("window_profile_unproved"))
+    }
+    pub(crate) fn read(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+    ) -> Result<Value> {
+        require(self.port.valid, "attachment_lost")?;
+        let end = Instant::now() + Duration::from_secs(2);
+        self.port.transport.deadline(end);
+        let starting = !self.external && self.context.is_none();
+        if starting {
+            self.command_line(p)?;
+        }
+        loop {
+            match self.bracket(p, x, w, |_, _| Ok(())) {
+                Err(e) if starting && e.code == "rotated_document" && Instant::now() < end => {
+                    continue;
+                }
+                result => return result.map(|(proof, ())| proof),
+            }
+        }
+    }
+
+    pub(crate) fn during_capture<T>(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        capture: impl FnOnce() -> Result<T>,
+    ) -> Result<(Value, T)> {
+        self.port
+            .transport
+            .deadline(Instant::now() + Duration::from_secs(2));
+        self.bracket(p, x, w, |_, _| capture())
+    }
+
+    /// The owned fixture shows its entry: the exact URL, then the page title, within 3 s.
+    pub(crate) fn ready(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        url: &str,
+        title: &str,
+    ) -> Result<Value> {
+        let end = Instant::now() + Duration::from_secs(3);
+        self.port.transport.deadline(end);
+        self.command_line(p)?;
+        loop {
+            match self.bracket(p, x, w, |_, doc| Ok(doc.url == url)) {
+                Ok((proof, true)) if proof["title"] == title => return Ok(proof),
+                Ok(_) => {}
+                Err(e) if e.code == "rotated_document" => {}
+                Err(e) => return Err(e),
+            }
+            require(crate::authority::retry_poll(end), "wrong_document")?;
+        }
+    }
+
+    pub(crate) fn owned_ready(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        url: &str,
+    ) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(3);
+        self.port.transport.deadline(end);
+        self.port.owned = true;
+        require(self.command_line(p)?, "window_profile_unproved")?;
+        loop {
+            match self.owned_document(p, x, w) {
+                Ok(doc) if (doc.root.url == "about:blank") == (url == "about:blank") => {
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "rotated_document" | "unsupported_browser_url"
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+            require(crate::authority::retry_poll(end), "wrong_document")?;
+        }
+    }
+
+    pub(crate) fn owned_deadline(&mut self) {
+        self.port
+            .transport
+            .deadline(Instant::now() + Duration::from_secs(2));
+    }
+
+    /// Keep a page attachment so navigation events contribute to the document identity.
+    pub(crate) fn owned_document(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+    ) -> Result<OwnedDocument> {
+        require(!self.external, "owned_browser_required")?;
+        p.recheck()?;
+        p.confirm(x, w, true)?;
+        let contexts = self.default_contexts()?;
+        let context = field(&contexts, "/defaultBrowserContextId")?;
+        let (window, page) = self.sample(x, w, context)?;
+        let target = field(&page, "/targetId")?;
+        if self.owned_target.as_deref() != Some(target) || self.port.session.is_none() {
+            self.owned_target = None;
+            if let Some(session) = self.port.session.take() {
+                self.port.root_frame = None;
+                self.port.rpc(
+                    "Target.detachFromTarget",
+                    json!({"sessionId":session}),
+                    false,
+                )?;
+            }
+            self.port.bind_target(target, false)?;
+            // The owned page can receive CDP input while Chrome's window has native UI focus.
+            self.port.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled":true}),
+            )?;
+            self.owned_target = Some(target.to_owned());
+            self.port.call("DOM.enable", json!({}))?;
+            self.port.call("Accessibility.enable", json!({}))?;
+        }
+        self.port.root_frame = None;
+        let frames = self.port.call("Page.getFrameTree", json!({}))?;
+        let root = self.port.document_from(&frames, false)?;
+        self.port.root_frame = Some(root.frame.clone());
+        browser_url(&root.url)?;
+        // CDP may keep a fragment separate from the frame URL.
+        let frame_url = format!(
+            "{}{}",
+            root.url,
+            frames["frameTree"]["frame"]["urlFragment"]
+                .as_str()
+                .unwrap_or("")
+        );
+        require(
+            page["url"] == root.url || page["url"] == frame_url,
+            "rotated_document",
+        )?;
+        let world = self.port.call(
+            "Page.createIsolatedWorld",
+            json!({"frameId": root.frame, "worldName":"Standpoint owned document"}),
+        )?["executionContextId"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        let status = self.port.call(
+            "Runtime.evaluate",
+            json!({
+                "contextId":world,"returnByValue":true,
+                "expression":r#"(() => {
+                    const key = Symbol.for("standpoint.owned.visibility");
+                    if (!(key in globalThis)) {
+                        let epoch = 0;
+                        document.addEventListener("visibilitychange", () => { epoch += 1; }, true);
+                        Object.defineProperty(globalThis, key, {value: () => epoch});
+                    }
+                    return {visible: document.visibilityState === "visible", epoch: globalThis[key]()};
+                })()"#
+            }),
+        )?;
+        let status = &status["result"]["value"];
+        require(status["visible"] == true, "foreign_target")?;
+        let visibility = status["epoch"]
+            .as_u64()
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        require(self.port.generation == root.generation, "rotated_document")?;
+        self.context = Some(context.to_owned());
+        self.logical = Some(window);
+        Ok(OwnedDocument {
+            target: target.to_owned(),
+            window,
+            context: context.to_owned(),
+            root,
+            frames,
+            world,
+            visibility,
+        })
+    }
+
+    pub(crate) fn owned_fields(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        frame_id: &str,
+        sequence: u64,
+    ) -> Result<Vec<BrowserField>> {
+        let ax = self.port.call(
+            "Accessibility.getFullAXTree",
+            json!({"frameId":doc.root.frame}),
+        )?;
+        ax_root(list(&ax, "nodes")?, &doc.root.frame)?;
+        let dom = self.port.call(
+            "DOMSnapshot.captureSnapshot",
+            json!({"computedStyles":["display","visibility","opacity"]}),
+        )?;
+        require(
+            string(list(&dom, "strings")?, &dom["documents"][0]["frameId"])? == doc.root.frame,
+            "foreign_frame",
+        )?;
+        let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
+        let (_, _, cx, cy) = viewport(f64::from(w.width), f64::from(w.height), &metrics)?;
+        let window = json!({"id":frame_id,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
+        let mut fields = HashMap::new();
+        let snapshot = element_projection(
+            window,
+            sequence,
+            [&ax, &dom, &metrics],
+            (None, None),
+            crate::ipc::result_room() / 2,
+            Some(&mut fields),
+        )?;
+        let result = (|| {
+            let mut projected = Vec::new();
+            for row in list(&snapshot, "elements")? {
+                let Some(mut node) = fields.remove(field(row, "/id")?) else {
+                    continue;
+                };
+                let b = list(row, "box")?;
+                let coordinate = |i: usize| b[i].as_i64().ok_or_else(invalid);
+                let point = [
+                    coordinate(0)? + coordinate(2)? / 2 - cx as i64,
+                    coordinate(1)? + coordinate(3)? / 2 - cy as i64,
+                ];
+                if node.kind == BrowserControl::Activate {
+                    node.activation =
+                        self.control_details(doc, node.backend, "activation", point)?;
+                    if !safe_activation(&node.activation) {
+                        continue;
+                    }
+                } else if node.kind == BrowserControl::SingleLine && row["focused"] == true {
+                    node.activation = self.control_details(doc, node.backend, "enter", point)?;
+                }
+                let mut row = row.clone();
+                row["enabled"] = json!(true);
+                row["editable"] = json!(node.kind != BrowserControl::Activate);
+                projected.push(BrowserField { node, point, row });
+            }
+            Ok(projected)
+        })();
+        self.release_controls(result)
+    }
+
+    fn release_controls<T>(&mut self, result: Result<T>) -> Result<T> {
+        let release = self.port.call(
+            "Runtime.releaseObjectGroup",
+            json!({"objectGroup":"standpoint-owned-control"}),
+        );
+        result.and_then(|value| release.map(|_| value))
+    }
+
+    fn control_details(
+        &mut self,
+        doc: &OwnedDocument,
+        backend: i64,
+        operation: &str,
+        point: [i64; 2],
+    ) -> Result<Value> {
+        let obj = self.port.call(
+            "DOM.resolveNode",
+            json!({"backendNodeId":backend,"executionContextId":doc.world,
+                   "objectGroup":"standpoint-owned-control"}),
+        )?;
+        let id = field(&obj, "/object/objectId")?;
+        let mut result = self.port.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId":id, "returnByValue":true,
+                "arguments":[{"value":operation},{"value":point[0]},{"value":point[1]}],
+                "functionDeclaration":r#"function (operation, x, y) {
+                    if (!this.isConnected || this.ownerDocument !== document ||
+                        this.matches(":disabled") || !document.hasFocus()) return null;
+                    if (operation === "hit") {
+                        for (let node = document.elementFromPoint(x, y); node; node = node.parentElement) {
+                            if (node === this) return true;
+                            if (!/^(span|div|b|i|em|strong|small|mark|s|u|img|svg|path|g)$/.test(node.localName) ||
+                                node.matches("[tabindex],[role],[contenteditable],[onclick],[onmousedown],[onmouseup]")) {
+                                return false;
+                            }
+                        }
+                        return false;
+                    }
+                    const base = document.querySelector("base[target]");
+                    const sameTab = target => !target || target.toLowerCase() === "_self";
+                    const baseTarget = base ? base.getAttribute("target") : "";
+                    if (this.localName === "a" && this.hasAttribute("href")) {
+                        const target = this.getAttribute("target") || baseTarget;
+                        if (!sameTab(target) || this.hasAttribute("download")) return null;
+                        return {kind:"link", url:this.href, href:this.getAttribute("href"), target,
+                                rel:this.getAttribute("rel"), ping:this.getAttribute("ping")};
+                    }
+                    const entering = operation === "enter";
+                    if (entering && document.activeElement !== this) return null;
+                    const form = this.form;
+                    let submit = this;
+                    if (entering && form) {
+                        submit = Array.from(document.querySelectorAll("button,input")).find(node =>
+                            node.form === form && /^(submit|image)$/.test(node.type)) || null;
+                        if (submit && submit.matches(":disabled")) return null;
+                    }
+                    if (!form || (!entering && this.type !== "submit")) return {kind:"script", type:this.type};
+                    const attr = name => submit && submit.hasAttribute("form" + name);
+                    const target = (attr("target") ? submit.formTarget : form.target) || baseTarget;
+                    const method = attr("method") ? submit.formMethod : form.method;
+                    if (!sameTab(target) || !/^(get|post)$/.test(method)) return null;
+                    return {kind:"form", url:attr("action") ? submit.formAction : form.action, target,
+                            method, encoding:attr("enctype") ? submit.formEnctype : form.enctype,
+                            noValidate:form.noValidate || !!(submit && submit.formNoValidate),
+                            name:submit && submit.name, value:submit && submit.value};
+                }"#
+            }),
+        )?;
+        require(
+            result.get("exceptionDetails").is_none(),
+            "stale_browser_target",
+        )?;
+        Ok(result["result"]["value"].take())
+    }
+
+    fn field_value(&mut self, doc: &OwnedDocument, control: &BrowserField) -> Result<FieldValue> {
+        let obj = self.port.call(
+            "DOM.resolveNode",
+            json!({
+                "backendNodeId":control.node.backend,"executionContextId":doc.world,
+                "objectGroup":"standpoint-owned-field"
+            }),
+        )?;
+        let id = field(&obj, "/object/objectId")?;
+        let result = self.port.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId":id, "returnByValue":true,
+                "functionDeclaration":r#"function () {
+                if (!this.isConnected || this.ownerDocument !== document ||
+                    !document.hasFocus() || this.matches(":disabled") || this.readOnly ||
+                    (this.localName !== "textarea" &&
+                     !(this.localName === "input" && /^(text|search|tel|url)$/.test(this.type))) ||
+                    this.value.length > 8192) return null;
+                for (let node = this; node; node = node.parentElement) {
+                    const hints = ["name", "id", "aria-label"].map(k => node.getAttribute(k) || "")
+                        .join("").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+                    const tokens = (node.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+                    if ((node.getAttribute("type") || "").toLowerCase() === "password" ||
+                        /password|creditcard|cardnumber|ccnumber|onetimecode|otp|cvv|cvc/.test(hints) ||
+                        tokens.some(t => /^(?:one-time-code|current-password|new-password)$/.test(t) ||
+                                         t.startsWith("cc-"))) return null;
+                }
+                return {focused:document.activeElement === this, value:this.value,
+                        start:this.selectionStart, end:this.selectionEnd};
+            }"#
+            }),
+        );
+        self.port.call(
+            "Runtime.releaseObjectGroup",
+            json!({"objectGroup":"standpoint-owned-field"}),
+        )?;
+        serde_json::from_value(result?["result"]["value"].take())
+            .map_err(|_| Fault::refuse("unproved_browser_field"))
+    }
+
+    pub(crate) fn owned_input(
+        &mut self,
+        surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        input: &BrowserInput,
+        attempted: &mut bool,
+    ) -> Result<(Value, Option<OwnedDocument>)> {
+        let (p, x, w) = surface;
+        let before = if field.editable() {
+            let before = self.field_value(doc, field)?;
+            require(
+                before.focused == (field.row["focused"] == true),
+                "stale_browser_target",
+            )?;
+            Some(before)
+        } else {
+            None
+        };
+        let navigates = !field.editable() || matches!(input, BrowserInput::Key { .. });
+        let wanted = match input {
+            BrowserInput::Click { .. } => {
+                require(
+                    before.as_ref().is_none_or(|value| !value.focused),
+                    "browser_effect_already_present",
+                )?;
+                let [x, y] = field.point;
+                let hit = self
+                    .port
+                    .call("DOM.getNodeForLocation", json!({"x":x,"y":y}))?;
+                require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
+                if hit["backendNodeId"] != field.node.backend {
+                    require(!field.editable(), "stale_browser_target")?;
+                    let hit = self.control_details(doc, field.node.backend, "hit", field.point);
+                    require(self.release_controls(hit)? == true, "stale_browser_target")?;
+                }
+                None
+            }
+            BrowserInput::Type { text, .. } => {
+                let before = before
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("unsupported_capability"))?;
+                require(
+                    before.focused
+                        && !text.is_empty()
+                        && text.len() <= 8192
+                        && !text.chars().any(char::is_control),
+                    "invalid_browser_text",
+                )?;
+                let next = before.replace(text)?;
+                require(next.encode_utf16().count() <= 8192, "invalid_browser_text")?;
+                require(next != before.value, "browser_effect_already_present")?;
+                Some(next)
+            }
+            BrowserInput::Key { keysym, .. } => {
+                require(
+                    keysym.eq_ignore_ascii_case("enter") || keysym.eq_ignore_ascii_case("return"),
+                    "unsupported_capability",
+                )?;
+                require(
+                    field.enters() && before.as_ref().is_some_and(|value| value.focused),
+                    "stale_browser_target",
+                )?;
+                None
+            }
+        };
+        require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
+        x11::grabbed(x, || {
+            let popups = x11::browser_surface(x, w)?;
+            if matches!(input, BrowserInput::Click { .. }) {
+                require(
+                    !popups.iter().any(|&rect| x11::covers(rect, field.center())),
+                    "stale_browser_target",
+                )?;
+            }
+            Ok(())
+        })?;
+        *attempted = true;
+        match input {
+            BrowserInput::Click { .. } => {
+                let [x, y] = field.point;
+                for kind in ["mousePressed", "mouseReleased"] {
+                    self.port.call(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type":kind,"x":x,"y":y,"button":"left","clickCount":1
+                        }),
+                    )?;
+                }
+            }
+            BrowserInput::Type { text, .. } => {
+                self.port.call("Input.insertText", json!({"text":text}))?;
+            }
+            BrowserInput::Key { .. } => {
+                for kind in ["keyDown", "keyUp"] {
+                    let mut event = json!({"type":kind,"key":"Enter","code":"Enter",
+                                           "windowsVirtualKeyCode":13,"modifiers":0});
+                    if kind == "keyDown" {
+                        event["text"] = json!("\r");
+                        event["unmodifiedText"] = json!("\r");
+                    }
+                    self.port.call("Input.dispatchKeyEvent", event)?;
+                }
+            }
+        }
+        if navigates {
+            let successor = self.navigation_successor(p, x, w, doc)?;
+            return Ok((json!({"kind":"document_changed"}), Some(successor)));
+        }
+        self.owned_deadline();
+        let end = Instant::now() + Duration::from_millis(450);
+        loop {
+            require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
+            let after = self.field_value(doc, field)?;
+            if after.focused && wanted.as_ref().is_none_or(|value| &after.value == value) {
+                require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
+                let effect = if let Some(value) = wanted {
+                    json!({"kind":"field_value","sha256":crate::frame::digest(value.as_bytes())})
+                } else {
+                    json!({"kind":"focused_control"})
+                };
+                return Ok((effect, None));
+            }
+            require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+        }
+    }
+
+    fn navigation_successor(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        before: &OwnedDocument,
+    ) -> Result<OwnedDocument> {
+        let end = Instant::now() + Duration::from_secs(5);
+        // Let the last in-flight proof finish without invalidating the attachment.
+        self.port.transport.deadline(end + Duration::from_secs(2));
+        let mut previous = None;
+        loop {
+            match self.owned_document(p, x, w) {
+                Ok(after) => {
+                    require(
+                        after.window == before.window
+                            && after.context == before.context
+                            && after.target == before.target
+                            && after.root.frame == before.root.frame,
+                        "foreign_target",
+                    )?;
+                    if after.root.loader != before.root.loader && after.root.url != "about:blank" {
+                        if previous.as_ref() == Some(&after) {
+                            return Ok(after);
+                        }
+                        previous = Some(after);
+                    } else {
+                        previous = None;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "rotated_document" | "foreign_or_failed_reply"
+                    ) =>
+                {
+                    previous = None;
+                }
+                Err(e) => return Err(e),
+            }
+            require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+        }
+    }
+
+    /// One element projection of the bound entry document, for publication `frame_seq`.
+    pub(crate) fn elements(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        entry: &str,
+        frame_seq: u64,
+        select: (Option<&str>, Option<&str>),
+    ) -> Result<(Value, Value)> {
+        let hex = |s: &str, max| {
+            (4..=max).contains(&s.len())
+                && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        require(
+            (1..=999_999).contains(&frame_seq)
+                && !(select.0.is_some() && select.1.is_some())
+                && select.0.is_none_or(|s| hex(s, 64))
+                && select.1.is_none_or(|s| hex(s, 128)),
+            "invalid_arguments",
+        )?;
+        self.port
+            .transport
+            .deadline(Instant::now() + Duration::from_secs(2));
+        let window =
+            json!({"id":w.xid.to_string(),"url":entry,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
+        self.bracket(p, x, w, |port, doc| {
+            require(doc.url == entry, "wrong_document")?;
+            port.call("Accessibility.enable", json!({}))?;
+            let ax = port.call("Accessibility.getFullAXTree", json!({}))?;
+            let dom = port.call(
+                "DOMSnapshot.captureSnapshot",
+                json!({"computedStyles":["display","visibility","opacity"]}),
+            )?;
+            let metrics = port.call("Page.getLayoutMetrics", json!({}))?;
+            let room = crate::ipc::result_room();
+            project_elements(window, frame_seq, [&ax, &dom, &metrics], select, room)
+        })
+    }
+
+    /// The entry origin's localStorage value for one exact key; absence is `null`.
+    pub(crate) fn storage(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        (entry, origin): (&str, &str),
+        frame_seq: u64,
+        key: &str,
+    ) -> Result<(Value, Value)> {
+        storage_key(key)?;
+        self.port
+            .transport
+            .deadline(Instant::now() + Duration::from_secs(2));
+        self.bracket(p, x, w, |port, doc| {
+            require(doc.url == entry, "wrong_document")?;
+            let items = port.call(
+                "DOMStorage.getDOMStorageItems",
+                json!({"storageId":{"securityOrigin":origin,"isLocalStorage":true}}),
+            )?;
+            stored(&items, origin, frame_seq, key, crate::ipc::result_room())
+        })
+    }
+
+    // The effect runs on the selected page session and sees the document it was bound to.
+    fn bracket<T>(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        effect: impl FnOnce(&mut Port, &Document) -> Result<T>,
+    ) -> Result<(Value, T)> {
+        let result = self.project(p, x, w, effect);
+        if let Err(e) = &result
+            && matches!(
+                e.code.as_str(),
+                "invalid_cdp_reply" | "invalid_target_list" | "missing_window"
+            )
+        {
+            self.port.valid = false;
+        }
+        if self.port.valid
+            && let Some(sid) = self.port.session.take()
+        {
+            self.port.root_frame = None;
+            self.port
+                .rpc("Target.detachFromTarget", json!({"sessionId":sid}), false)?;
+        }
+        result
+    }
+
+    fn default_contexts(&mut self) -> Result<Value> {
+        let contexts = self
+            .port
+            .rpc("Target.getBrowserContexts", json!({}), false)?;
+        let context = field(&contexts, "/defaultBrowserContextId")?;
+        require(
+            self.context.as_deref().is_none_or(|old| old == context),
+            "window_profile_unproved",
+        )?;
+        Ok(contexts)
+    }
+
+    fn project<T>(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        effect: impl FnOnce(&mut Port, &Document) -> Result<T>,
+    ) -> Result<(Value, T)> {
+        let contexts = self.default_contexts()?;
+        let context = field(&contexts, "/defaultBrowserContextId")?;
+        let (id, page) = self.sample(x, w, context)?;
+        self.port.generation = 0;
+        self.port.bind_target(field(&page, "/targetId")?, true)?;
+        let doc = self.port.root_document(false)?;
+        require(
+            page["url"].is_string() && page["title"].is_string(),
+            "rotated_document",
+        )?;
+        if self.need_path {
+            require(page["url"] == doc.url, "window_profile_unproved")?;
+            self.profile_path(p, &doc)?;
+        }
+        let output = effect(&mut self.port, &doc)?;
+        let (after_id, after) = self.sample(x, w, context)?;
+        require(
+            id == after_id
+                && page["targetId"] == after["targetId"]
+                && page["url"] == after["url"]
+                && page["title"] == after["title"]
+                && self.port.root_document(false)? == doc,
+            "rotated_document",
+        )?;
+        let final_contexts = self.default_contexts()?;
+        require(
+            field(&final_contexts, "/defaultBrowserContextId")? == context,
+            "window_profile_unproved",
+        )?;
+        require(self.port.generation == doc.generation, "rotated_document")?;
+        if self.external && self.context.is_none() && !self.need_path {
+            require(p.sole_directory()?, "window_profile_unproved")?;
+        }
+        self.need_path = false;
+        self.context = Some(context.to_owned());
+        self.logical = Some(id);
+        Ok((
+            json!({"xid":w.xid,"window_id":id,"target_id":page["targetId"],"document":doc.frame,
+                   "loader":doc.loader,"title":page["title"],"profile_id":p.id}),
+            output,
+        ))
+    }
+}
+
+const ACTIONS: [&str; 9] = [
+    "button", "link", "textbox", "combobox", "checkbox", "radio", "menuitem", "tab", "option",
+];
+const REPEATED: [&str; 3] = ["article", "listitem", "row"];
+const GRAPH_CAP: usize = 100_000;
+const ROW_CAP: usize = 300;
+const TEXT_CAP: usize = 64 * 1024;
+// Header room kept back from the rows for a selected text and its fields.
+const TEXT_RESERVE: usize = 1024;
+
+fn invalid() -> Fault {
+    Fault::refuse("invalid_snapshot")
+}
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
+    v[key].as_array().ok_or_else(invalid)
+}
+fn finite(v: &Value) -> Result<f64> {
+    v.as_f64().filter(|n| n.is_finite()).ok_or_else(invalid)
+}
+// DOMSnapshot writes -1 for an absent string, such as a boolean attribute's value.
+fn string<'a>(strings: &'a [Value], v: &Value) -> Result<&'a str> {
+    match v.as_i64() {
+        Some(-1) => Ok(""),
+        Some(i) => usize::try_from(i)
+            .ok()
+            .and_then(|i| strings.get(i))
+            .and_then(Value::as_str)
+            .ok_or_else(invalid),
+        None => Err(invalid()),
+    }
+}
+fn property<'a>(node: Option<&'a Value>, name: &str) -> &'a Value {
+    node.and_then(|n| n["properties"].as_array())
+        .and_then(|props| props.iter().find(|p| p["name"] == name))
+        .map_or(&Value::Null, |p| &p["value"]["value"])
+}
+fn tristate(v: &Value) -> Value {
+    match v {
+        Value::Bool(_) => v.clone(),
+        Value::String(s) if s == "true" || s == "false" => json!(s == "true"),
+        _ => Value::Null,
+    }
+}
+fn node_id(window: &str, backend: i64) -> String {
+    crate::frame::digest(format!("{window}:{backend}").as_bytes())[..24].to_owned()
+}
+// The longest char-boundary prefix whose JSON string cost fits `room` and the text cap.
+fn cut(text: &str, room: usize) -> (&str, bool) {
+    let mut cost = 0;
+    for (at, c) in text.char_indices() {
+        cost += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        };
+        if cost > room || at + c.len_utf8() > TEXT_CAP {
+            return (&text[..at], true);
+        }
+    }
+    (text, false)
+}
+fn sensitive(attrs: &BTreeMap<String, String>) -> bool {
+    let attr = |k: &str| attrs.get(k).map_or("", String::as_str);
+    let hints: String = [attr("name"), attr("id"), attr("aria-label")]
+        .concat()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    attr("type") == "password"
+        || attr("autocomplete").split_whitespace().any(|t| {
+            matches!(t, "one-time-code" | "current-password" | "new-password")
+                || t.starts_with("cc-")
+        })
+        || [
+            "password",
+            "creditcard",
+            "cardnumber",
+            "ccnumber",
+            "onetimecode",
+            "otp",
+            "cvv",
+            "cvc",
+        ]
+        .iter()
+        .any(|k| hints.contains(k))
+}
+
+/// Map the top document's AX tree, DOMSnapshot and layout metrics to window-local rows.
+fn project_elements(
+    window: Value,
+    frame_seq: u64,
+    [ax, snapshot, metrics]: [&Value; 3],
+    (text_of, text_container): (Option<&str>, Option<&str>),
+    room: usize,
+) -> Result<Value> {
+    element_projection(
+        window,
+        frame_seq,
+        [ax, snapshot, metrics],
+        (text_of, text_container),
+        room,
+        None,
+    )
+}
+
+fn viewport(ww: f64, wh: f64, metrics: &Value) -> Result<(f64, f64, f64, f64)> {
+    let view = &metrics["cssVisualViewport"];
+    let (vw, vh) = (
+        finite(&view["clientWidth"])?,
+        finite(&view["clientHeight"])?,
+    );
+    // Chrome's frame draws equal left, right and bottom borders; the rest is its toolbar.
+    let cx = ((ww - vw) / 2.0).floor();
+    let cy = wh - vh - cx;
+    require(
+        0.0 < vw
+            && vw <= ww
+            && 0.0 < vh
+            && vh <= wh
+            && cy >= 0.0
+            && view["scale"].as_f64() == Some(1.0)
+            && view["offsetX"].as_f64() == Some(0.0)
+            && view["offsetY"].as_f64() == Some(0.0),
+        "invalid_viewport",
+    )?;
+    Ok((vw, vh, cx, cy))
+}
+
+fn element_projection(
+    window: Value,
+    frame_seq: u64,
+    [ax, snapshot, metrics]: [&Value; 3],
+    (text_of, text_container): (Option<&str>, Option<&str>),
+    room: usize,
+    mut owned_fields: Option<&mut HashMap<String, BrowserNode>>,
+) -> Result<Value> {
+    let (vw, vh, cx, cy) = viewport(finite(&window["w"])?, finite(&window["h"])?, metrics)?;
+    let strings = list(snapshot, "strings")?;
+    let documents = list(snapshot, "documents")?;
+    let doc = documents.first().ok_or_else(invalid)?;
+    let nodes = &doc["nodes"];
+    let (backends, parents) = (list(nodes, "backendNodeId")?, list(nodes, "parentIndex")?);
+    let (names, attributes) = (list(nodes, "nodeName")?, list(nodes, "attributes")?);
+    let tree = list(ax, "nodes")?;
+    let count = backends.len();
+    require(
+        count <= GRAPH_CAP && tree.len() <= GRAPH_CAP,
+        "snapshot_limit",
+    )?;
+    require(
+        [parents.len(), names.len(), attributes.len()] == [count; 3],
+        "invalid_snapshot",
+    )?;
+
+    let mut by_backend = HashMap::new();
+    for n in tree {
+        let role = &n["role"]["value"];
+        require(
+            n["ignored"].is_boolean() && (role.is_null() || role.is_string()),
+            "invalid_snapshot",
+        )?;
+        // Line boxes repeat their StaticText; the first node per backend ID wins.
+        if let Some(b) = n["backendDOMNodeId"].as_i64()
+            && role != "InlineTextBox"
+        {
+            by_backend.entry(b).or_insert(n);
+        }
+    }
+    let mut backend = Vec::with_capacity(count);
+    let mut parent: Vec<Option<usize>> = Vec::with_capacity(count);
+    let mut attrs = Vec::with_capacity(count);
+    let mut forbidden = vec![false; count];
+    let mut depth = vec![0usize; count];
+    let mut unique = HashSet::new();
+    for i in 0..count {
+        let b = backends[i].as_i64().ok_or_else(invalid)?;
+        let up = parents[i].as_i64().ok_or_else(invalid)?;
+        require(
+            unique.insert(b) && (-1..i as i64).contains(&up),
+            "invalid_snapshot",
+        )?;
+        let up = usize::try_from(up).ok();
+        if let Some(u) = up {
+            depth[i] = depth[u] + 1;
+        }
+        require(depth[i] <= 256, "snapshot_limit")?;
+        let pairs = attributes[i].as_array().ok_or_else(invalid)?;
+        require(pairs.len() % 2 == 0, "invalid_snapshot")?;
+        let mut map = BTreeMap::new();
+        for pair in pairs.chunks(2) {
+            map.insert(
+                string(strings, &pair[0])?.to_lowercase(),
+                string(strings, &pair[1])?.to_lowercase(),
+            );
+        }
+        forbidden[i] = sensitive(&map)
+            || property(by_backend.get(&b).copied(), "protected") == true
+            || up.is_some_and(|u| forbidden[u]);
+        backend.push(b);
+        parent.push(up);
+        attrs.push(map);
+    }
+    // A node at or above a sensitive one encloses it.
+    let mut tainted = forbidden.clone();
+    for i in (0..count).rev() {
+        if let (true, Some(u)) = (tainted[i], parent[i]) {
+            tainted[u] = true;
+        }
+    }
+    let captured: HashSet<i64> = nodes["contentDocumentIndex"]["index"]
+        .as_array()
+        .map(|v| v.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let mut skipped_frames = documents.len() - 1;
+    for (i, name) in names.iter().enumerate() {
+        let name = string(strings, name)?;
+        if (name.eq_ignore_ascii_case("iframe") || name.eq_ignore_ascii_case("frame"))
+            && !captured.contains(&(i as i64))
+        {
+            skipped_frames += 1;
+        }
+    }
+
+    let layout = &doc["layout"];
+    let (index, styles, bounds) = (
+        list(layout, "nodeIndex")?,
+        list(layout, "styles")?,
+        list(layout, "bounds")?,
+    );
+    require(
+        styles.len() == index.len() && bounds.len() == index.len(),
+        "invalid_snapshot",
+    )?;
+    // DOMSnapshot may omit a scroll offset; a present one must be finite.
+    let scroll = |k: &str| doc.get(k).map_or(Ok(0.0), finite);
+    let (sx, sy) = (scroll("scrollOffsetX")?, scroll("scrollOffsetY")?);
+    let mut hidden = vec![false; count];
+    let mut boxes: Vec<Option<[i64; 4]>> = vec![None; count];
+    for j in 0..index.len() {
+        let i = index[j]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < count)
+            .ok_or_else(invalid)?;
+        let style = styles[j].as_array().ok_or_else(invalid)?;
+        // Text and document nodes carry no computed styles; their ancestors hide them.
+        require(style.is_empty() || style.len() == 3, "invalid_snapshot")?;
+        if let [display, visibility, opacity] = style.as_slice() {
+            let opacity = match string(strings, opacity)? {
+                "" => 1.0,
+                s => s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|o| o.is_finite())
+                    .ok_or_else(invalid)?,
+            };
+            if string(strings, display)? == "none"
+                || !matches!(string(strings, visibility)?, "visible" | "")
+                || opacity <= 0.0
+            {
+                hidden[i] = true;
+                continue;
+            }
+        }
+        let b = bounds[j]
+            .as_array()
+            .filter(|b| b.len() == 4)
+            .ok_or_else(invalid)?;
+        let b = [
+            finite(&b[0])?,
+            finite(&b[1])?,
+            finite(&b[2])?,
+            finite(&b[3])?,
+        ];
+        let (x, y) = (b[0] - sx, b[1] - sy);
+        let (right, bottom) = ((x + b[2]).min(vw), (y + b[3]).min(vh));
+        let (x, y) = (x.max(0.0), y.max(0.0));
+        if boxes[i].is_some() || right <= x || bottom <= y {
+            continue;
+        }
+        // Round inward so every box stays inside the witnessed window.
+        let (left, top) = ((x + cx).ceil(), (y + cy).ceil());
+        let (w, h) = ((right + cx).floor() - left, (bottom + cy).floor() - top);
+        if w > 0.0 && h > 0.0 {
+            boxes[i] = Some([left as i64, top as i64, w as i64, h as i64]);
+        }
+    }
+    // Display, visibility and opacity hide descendants too; an empty box alone does not.
+    let mut visible = vec![false; count];
+    for i in 0..count {
+        hidden[i] |= parent[i].is_some_and(|u| hidden[u]);
+        visible[i] = boxes[i].is_some() && !hidden[i];
+    }
+
+    let role = |i: usize| {
+        by_backend
+            .get(&backend[i])
+            .and_then(|n| n["role"]["value"].as_str())
+            .unwrap_or("")
+    };
+    let mut peers: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    for (i, &up) in parent.iter().enumerate() {
+        *peers.entry((up, role(i))).or_default() += 1;
+    }
+    let within = |root: usize, mut i: usize| loop {
+        if i == root {
+            return true;
+        }
+        match parent[i] {
+            Some(u) => i = u,
+            None => return false,
+        }
+    };
+    let window_id = window["id"].as_str().ok_or_else(invalid)?.to_owned();
+    let mut rows = Vec::new();
+    let mut text = Vec::new();
+    for i in (0..count).filter(|&i| visible[i] && !forbidden[i]) {
+        let Some(n) = by_backend
+            .get(&backend[i])
+            .copied()
+            .filter(|n| n["ignored"] == false)
+        else {
+            continue;
+        };
+        let r = role(i);
+        // The document is the page itself, never a target.
+        if parent[i].is_none() || r == "RootWebArea" {
+            continue;
+        }
+        let name = match &n["name"]["value"] {
+            Value::Null => "",
+            Value::String(s) => s.as_str(),
+            _ => return Err(invalid()),
+        };
+        let prop = |k| property(Some(n), k);
+        let mut container = Value::Null;
+        // The nearest enclosing repeated item; a node never contains itself.
+        let mut a = parent[i];
+        while let Some(at) = a {
+            let ra = role(at);
+            if REPEATED.contains(&ra) || (!ra.is_empty() && peers[&(parent[at], ra)] >= 2) {
+                container = json!({"id":node_id(&window_id, backend[at])});
+                break;
+            }
+            a = parent[at];
+        }
+        let value_len = match (&n["value"]["value"], r) {
+            (Value::String(v), "textbox" | "searchbox" | "combobox") => json!(v.chars().count()),
+            _ => Value::Null,
+        };
+        let [left, top, w, h] = boxes[i].expect("visible box");
+        let actionable = ACTIONS.contains(&r) || prop("focusable") == true;
+        let id = node_id(&window_id, backend[i]);
+        if let Some(fields) = owned_fields.as_deref_mut() {
+            let native = string(strings, &names[i])?.to_ascii_lowercase();
+            let attr = |name| attrs[i].get(name).map(String::as_str);
+            if !tainted[i] && prop("disabled") != true && attr("disabled").is_none() {
+                let kind = if matches!(r, "textbox" | "searchbox")
+                    && prop("readonly") != true
+                    && attr("readonly").is_none()
+                {
+                    match native.as_str() {
+                        "textarea" => Some(BrowserControl::Field),
+                        "input"
+                            if matches!(
+                                attr("type").unwrap_or("text"),
+                                "text" | "search" | "tel" | "url"
+                            ) =>
+                        {
+                            Some(BrowserControl::SingleLine)
+                        }
+                        _ => None,
+                    }
+                } else if !name.trim().is_empty()
+                    && match (r, native.as_str()) {
+                        ("link", "a") => attr("href").is_some() && attr("download").is_none(),
+                        ("button", "button") => attr("type") != Some("reset"),
+                        ("button", "input") => attr("type") == Some("submit"),
+                        _ => false,
+                    }
+                {
+                    Some(BrowserControl::Activate)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    fields.insert(
+                        id.clone(),
+                        BrowserNode {
+                            backend: backend[i],
+                            kind,
+                            name: name.to_owned(),
+                            activation: Value::Null,
+                        },
+                    );
+                }
+            }
+        }
+        rows.push((
+            i,
+            actionable,
+            w * h,
+            json!({"id":id,"role":r,"name":name.chars().take(120).collect::<String>(),
+                   "box":[left,top,w,h],"focused":prop("focused") == true,"actionable":actionable,
+                   "states":{"enabled":prop("disabled").as_bool().map(|d| !d),"expanded":tristate(prop("expanded")),
+                             "checked":tristate(prop("checked")),"selected":tristate(prop("selected"))},
+                   "container":container,"value_len":value_len}),
+        ));
+        if r == "StaticText" {
+            text.push((i, name));
+        }
+    }
+
+    let mut out = json!({"frame_seq":frame_seq,"window":window,"elements":[],"truncated":false,
+                         "skipped_frames":skipped_frames});
+    let budget = room.saturating_sub(serde_json::to_vec(&out)?.len() + TEXT_RESERVE);
+    let sizes = rows
+        .iter()
+        .map(|r| serde_json::to_vec(&r.3).map(|v| v.len() + 1))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let truncated = rows.len() > ROW_CAP || sizes.iter().sum::<usize>() > budget;
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    if truncated {
+        // Actionable rows first, then larger boxes; ties keep document order.
+        order.sort_by_key(|&k| (!rows[k].1, std::cmp::Reverse(rows[k].2)));
+        let mut used = 0;
+        let kept = order
+            .iter()
+            .take(ROW_CAP)
+            .take_while(|&&k| {
+                used += sizes[k];
+                used <= budget
+            })
+            .count();
+        order.truncate(kept);
+    }
+    out["truncated"] = json!(truncated);
+    out["elements"] = order.iter().map(|&k| rows[k].3.clone()).collect();
+    let fit = |out: &Value| serde_json::to_vec(out).map(|v| room.saturating_sub(v.len() + 5));
+    if let Some(id) = text_of {
+        let i = order
+            .iter()
+            .map(|&k| rows[k].0)
+            .find(|&i| node_id(&window_id, backend[i]) == id)
+            .ok_or_else(|| Fault::refuse("invalid_selector"))?;
+        let n = by_backend[&backend[i]];
+        let prop = |k| property(Some(n), k);
+        let attr = |k: &str| attrs[i].get(k).map(String::as_str);
+        let editable = match string(strings, &names[i])?.to_ascii_uppercase().as_str() {
+            "TEXTAREA" => true,
+            "INPUT" => matches!(
+                attr("type").unwrap_or("text"),
+                "text" | "search" | "email" | "url" | "tel" | "number"
+            ),
+            _ => matches!(
+                attr("contenteditable"),
+                Some("" | "true" | "plaintext-only")
+            ),
+        } || matches!(prop("editable").as_str(), Some("plaintext" | "richtext"));
+        let value = n["value"]["value"].as_str();
+        require(
+            matches!(role(i), "textbox" | "combobox")
+                && editable
+                && prop("readonly") != true
+                && prop("disabled") != true
+                && attr("readonly").is_none()
+                && attr("disabled").is_none()
+                && attr("contenteditable") != Some("false")
+                && value.is_some(),
+            "invalid_selector",
+        )?;
+        require(!tainted[i], "sensitive_text")?;
+        let value = value.unwrap_or_default();
+        out["editable_text"] = json!({"id":id,"text":"","bytes":0,"value_len":value.chars().count(),
+                                      "length_unit":"unicode_code_points","truncated":false});
+        let (kept, short) = cut(value, fit(&out)?);
+        out["editable_text"]["text"] = json!(kept);
+        out["editable_text"]["bytes"] = json!(kept.len());
+        out["editable_text"]["truncated"] = json!(short);
+    }
+    if let Some(id) = text_container {
+        let mut found = (0..count).filter(|&i| visible[i] && node_id(&window_id, backend[i]) == id);
+        let (Some(root), None) = (found.next(), found.next()) else {
+            return Err(Fault::refuse("invalid_selector"));
+        };
+        require(!tainted[root], "sensitive_text")?;
+        let joined = text
+            .iter()
+            .filter(|(i, _)| within(root, *i))
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join("\n");
+        out["text"] = json!({"container_id":id,"text":"","bytes":0,"truncated":false});
+        let (kept, short) = cut(&joined, fit(&out)?);
+        out["text"]["text"] = json!(kept);
+        out["text"]["bytes"] = json!(kept.len());
+        out["text"]["truncated"] = json!(short);
+    }
+    require(serde_json::to_vec(&out)?.len() <= room, "reply_too_large")?;
+    Ok(out)
+}
+
+fn storage_key(key: &str) -> Result<()> {
+    require(crate::action::valid_id(key), "invalid_storage_key")
+}
+/// One exact localStorage key of the bound origin, whole or refused.
+fn stored(items: &Value, origin: &str, frame_seq: u64, key: &str, room: usize) -> Result<Value> {
+    let mut value = Value::Null;
+    for entry in list(items, "entries").map_err(|_| Fault::refuse("invalid_cdp_reply"))? {
+        let pair = entry
+            .as_array()
+            .filter(|p| p.len() == 2 && p.iter().all(Value::is_string))
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        if pair[0] == key {
+            require(value.is_null(), "invalid_cdp_reply")?;
+            value = pair[1].clone();
+        }
+    }
+    require(
+        value.as_str().is_none_or(|v| v.len() <= TEXT_CAP),
+        "storage_value_too_large",
+    )?;
+    let out = json!({"frame_seq":frame_seq,"origin":origin,"key":key,"value":value});
+    require(
+        serde_json::to_vec(&out)?.len() <= room,
+        "storage_value_too_large",
+    )?;
+    Ok(out)
+}
+
+fn profile_bounds(x: &x11::X, w: &x11::Witness, b: &Value) -> Result<bool> {
+    let matches = |x: i64, y: i64, width: i64, height: i64| {
+        b["left"] == x && b["top"] == y && b["width"] == width && b["height"] == height
+    };
+    let (left, top, width, height) = (
+        i64::from(w.x),
+        i64::from(w.y),
+        i64::from(w.width),
+        i64::from(w.height),
+    );
+    if matches(left, top, width, height) {
+        return Ok(true);
+    }
+    let atom = x.intern_atom(true, b"_NET_FRAME_EXTENTS")?.reply()?.atom;
+    if w.parent == x11::root(x) || atom == 0 {
+        return Ok(false);
+    }
+    let ext = x
+        .get_property(false, w.xid, atom, AtomEnum::CARDINAL, 0, 4)?
+        .reply()?;
+    let Some(mut values) = ext.value32().filter(|_| {
+        ext.type_ == u32::from(AtomEnum::CARDINAL) && ext.value_len == 4 && ext.bytes_after == 0
+    }) else {
+        return Ok(false);
+    };
+    let [l, r, t, d] = std::array::from_fn(|_| i64::from(values.next().unwrap()));
+    let (left, top, width, height) = (left - l, top - t, width + l + r, height + t + d);
+    if !matches(left, top, width, height) {
+        return Ok(false);
+    }
+    let root = x11::root(x);
+    let mut frame = w.parent;
+    for _ in 0..32 {
+        let tree = x.query_tree(frame)?.reply()?;
+        if tree.root != root || tree.parent == 0 {
+            return Ok(false);
+        }
+        if tree.parent == root {
+            let g = x.get_geometry(frame)?.reply()?;
+            let xy = x.translate_coordinates(frame, root, 0, 0)?.reply()?;
+            let border = i64::from(g.border_width);
+            return Ok(xy.same_screen
+                && i64::from(xy.dst_x) - border == left
+                && i64::from(xy.dst_y) - border == top
+                && i64::from(g.width) + 2 * border == width
+                && i64::from(g.height) + 2 * border == height);
+        }
+        frame = tree.parent;
+    }
+    Ok(false)
+}
+
+struct Foreground {
+    sentinel: x11::Witness,
+    active: Atom,
+}
+impl Foreground {
+    fn arm(r: &Registration, x: &x11::X, browser: &x11::Witness) -> Result<Self> {
+        require(browser.pid != r.sentinel_pid, "invalid_display_binding")?;
+        let sentinel = x11::witness(x, r.sentinel, r.sentinel_pid, r.sentinel_start)?;
+        require(
+            browser.executable == r.exe
+                && browser.parent == x11::root(x)
+                && sentinel.parent == browser.parent,
+            "ambiguous_window",
+        )?;
+        let active = x.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+        for (window, mask) in [
+            (
+                r.sentinel,
+                EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY,
+            ),
+            (browser.xid, EventMask::STRUCTURE_NOTIFY),
+            (browser.parent, EventMask::PROPERTY_CHANGE),
+        ] {
+            x.change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(mask))?
+                .check()?;
+        }
+        let guard = Self { sentinel, active };
+        guard.check(x, browser)?;
+        Ok(guard)
+    }
+    fn check(&self, x: &x11::X, browser: &x11::Witness) -> Result<()> {
+        for w in [&self.sentinel, browser] {
+            require(
+                x11::witness(x, w.xid, w.pid, w.start_time)? == *w,
+                "window_changed",
+            )?;
+        }
+        // The private bare X server has one viewable browser toplevel. Reject
+        // another qualifying window, even if it belongs to the same process.
+        let children = x.query_tree(browser.parent)?.reply()?.children;
+        require(children.len() <= 256, "window_limit")?;
+        for id in children
+            .into_iter()
+            .filter(|id| *id != browser.xid && *id != self.sentinel.xid)
+        {
+            if x11::sibling_reply(id, x.get_window_attributes(id)?.reply())?
+                .is_some_and(|attr| attr.map_state == MapState::VIEWABLE)
+                && let Some(class) = x11::sibling_reply(
+                    id,
+                    x.get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
+                        .reply(),
+                )?
+            {
+                require(
+                    class.value.as_slice() != browser.class.as_bytes(),
+                    "ambiguous_window",
+                )?;
+            }
+        }
+        require(
+            x11::focus(x, self.sentinel.xid)? == self.sentinel.xid,
+            "foreground_changed",
+        )?;
+        let p = x
+            .get_property(false, browser.parent, self.active, AtomEnum::WINDOW, 0, 1)?
+            .reply()?;
+        require(
+            p.type_ == 0
+                || (p.type_ == u32::from(AtomEnum::WINDOW)
+                    && p.value_len == 1
+                    && p.bytes_after == 0
+                    && p.value32().and_then(|mut i| i.next()) == Some(self.sentinel.xid)),
+            "foreground_changed",
+        )?;
+        let mut active_events = 0;
+        for _ in 0..256 {
+            match x.poll_for_event()? {
+                None => return Ok(()),
+                Some(Event::PropertyNotify(e)) if e.atom == self.active => {
+                    active_events += 1;
+                    require(
+                        active_events == 1 && e.sequence < p.sequence && p.type_ != 0,
+                        "foreground_transition",
+                    )?;
+                }
+                Some(Event::FocusOut(e)) if e.event == self.sentinel.xid => {
+                    return Err(Fault::refuse("foreground_transition"));
+                }
+                Some(Event::UnmapNotify(e))
+                    if [browser.xid, self.sentinel.xid].contains(&e.window) =>
+                {
+                    return Err(Fault::refuse("foreground_transition"));
+                }
+                Some(Event::DestroyNotify(e))
+                    if [browser.xid, self.sentinel.xid].contains(&e.window) =>
+                {
+                    return Err(Fault::refuse("foreground_transition"));
+                }
+                Some(Event::ReparentNotify(e))
+                    if [browser.xid, self.sentinel.xid].contains(&e.window) =>
+                {
+                    return Err(Fault::refuse("foreground_transition"));
+                }
+                Some(Event::Error(e)) => return Err(Fault::runtime(format!("{e:?}"))),
+                Some(_) => (),
+            }
+        }
+        Err(Fault::refuse("foreground_event_limit"))
+    }
+}
+
+const LINK: &str = r#"function(url, destination, submit) {
+    if (!(this instanceof HTMLAnchorElement) || !this.isConnected || this.ownerDocument !== document ||
+        document.URL !== url || this.href !== destination || !['','_self'].includes(this.target) ||
+        document.querySelector('base[target]') || this.hasAttribute('download') ||
+        this.closest('[inert],[aria-disabled="true"]') || !this.getClientRects().length ||
+        !this.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
+    if (submit) HTMLElement.prototype.click.call(this);
+    return true;
+}"#;
+
+const PREFERENCE: &str = r#"function(url, key, label, wanted, baseline) {
+    if (document.URL !== url || !(this instanceof HTMLButtonElement) || this.type !== 'submit' ||
+        !this.isConnected || this.ownerDocument !== document || this.disabled ||
+        this.closest('[inert],[aria-disabled="true"]') || !this.getClientRects().length ||
+        !this.checkVisibility({opacityProperty:true, visibilityProperty:true}) ||
+        !this.form || this.form.action !== url || !['','_self'].includes(this.form.target) ||
+        document.querySelector('base[target]') || this.hasAttribute('formaction') ||
+        this.hasAttribute('formtarget')) return null;
+    const text = node => node.textContent.trim().replace(/\s+/g,' ');
+    const caption = node => {
+        const copy = node.cloneNode(true);
+        copy.querySelectorAll('select,input,textarea,button').forEach(child => child.remove());
+        return text(copy);
+    };
+    const inputs = Array.from(this.form.elements).filter(node =>
+        node instanceof HTMLSelectElement && !node.disabled && !node.multiple && node.name &&
+        Array.from(node.labels).some(item => caption(item) === label));
+    if (inputs.length !== 1) return null;
+    const input = inputs[0];
+    const options = Array.from(input.options).filter(option =>
+        !option.disabled && !option.closest('optgroup[disabled]') && text(option) === wanted);
+    if (options.length !== 1) return null;
+    const entries = Array.from(new FormData(this.form).entries());
+    const values = Object.fromEntries(entries);
+    if (Object.keys(values).length !== entries.length || entries.some(([,value]) => typeof value !== 'string'))
+        return null;
+    const sample = {name:input.name,wanted:options[0].value,values,stored:JSON.parse(localStorage.getItem(key))};
+    if (baseline !== null) {
+        const equal = (a,b) => a === b || (a !== null && b !== null &&
+            typeof a === 'object' && typeof b === 'object' &&
+            Object.keys(a).length === Object.keys(b).length &&
+            Object.keys(a).every(name => Object.hasOwn(b,name) && a[name] === b[name]));
+        if (sample.name !== baseline.name || sample.wanted !== baseline.wanted ||
+            !equal(sample.values,baseline.values) || !equal(sample.stored,baseline.stored)) return null;
+        input.value = sample.wanted;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+        if (document.URL !== url || !this.isConnected || this.disabled || input.form !== this.form ||
+            this.form.action !== url) return null;
+        HTMLElement.prototype.click.call(this);
+    }
+    return sample;
+}"#;
+
+pub(crate) struct Browser {
+    port: Port,
+    guard: Foreground,
+    criteria: Criteria,
+    pub(crate) run: String,
+    pub(crate) grant: Option<Grant>,
+}
+pub(crate) struct Grant {
+    doc: Document,
+    node: u64,
+    frame: String,
+    target: String,
+    element: String,
+    preference: Option<PreferenceSample>,
+}
+impl Browser {
+    pub(crate) fn open(r: Registration, x: &x11::X, w: &x11::Witness) -> Result<Self> {
+        r.criteria.validate()?;
+        let end = Instant::now() + Duration::from_secs(3);
+        x11::deadline(end);
+        let guard = Foreground::arm(&r, x, w)?;
+        let port = Port::attach(&r, w, end)?;
+        Ok(Self {
+            port,
+            guard,
+            criteria: r.criteria,
+            run: r.run,
+            grant: None,
+        })
+    }
+    fn deadline(&mut self, time: Duration) -> Instant {
+        let end = Instant::now() + time;
+        x11::deadline(end);
+        self.port.transport.deadline(end);
+        end
+    }
+    fn resolve(&mut self, doc: &Document, node: u64) -> Result<String> {
+        let world = self.port.call(
+            "Page.createIsolatedWorld",
+            json!({"frameId":doc.frame,"worldName":"standpoint-link"}),
+        )?;
+        let context = world["executionContextId"]
+            .as_u64()
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        let v = self.port.call(
+            "DOM.resolveNode",
+            json!({"backendNodeId":node,"executionContextId":context}),
+        )?;
+        Ok(field(&v, "/object/objectId")?.into())
+    }
+    fn link(&mut self, object: &str, submit: bool) -> Result<bool> {
+        let c = &self.criteria;
+        let v=self.port.call("Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":LINK,
+            "arguments":[{"value":c.initial},{"value":c.destination},{"value":submit}],"returnByValue":true}))?;
+        require(v.get("exceptionDetails").is_none(), "click_unconfirmed")?;
+        v["result"]["value"]
+            .as_bool()
+            .ok_or_else(|| Fault::refuse("click_unconfirmed"))
+    }
+    fn preference(
+        &mut self,
+        object: &str,
+        baseline: Option<&PreferenceSample>,
+    ) -> Result<PreferenceSample> {
+        let c = &self.criteria;
+        let p = c
+            .preference
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("invalid_criteria"))?;
+        let v = self.port.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId":object, "functionDeclaration":PREFERENCE,
+                "arguments":[{"value":c.initial},{"value":p.storage_key},{"value":p.label},
+                             {"value":p.value},{"value":baseline}],"returnByValue":true,
+            }),
+        )?;
+        require(
+            v.get("exceptionDetails").is_none(),
+            "preference_unavailable",
+        )?;
+        serde_json::from_value(v["result"]["value"].clone())
+            .map_err(|_| Fault::refuse("preference_unavailable"))
+    }
+
+    pub(crate) fn observe(&mut self, x: &x11::X, w: &x11::Witness) -> Result<Value> {
+        self.grant = None;
+        self.deadline(Duration::from_secs(2));
+        self.guard.check(x, w)?;
+        let (doc, node) = self.port.snapshot(&self.criteria, false, None)?;
+        let node = node.ok_or_else(|| Fault::refuse("missing_node"))?;
+        let object = self.resolve(&doc, node)?;
+        let preference = if self.criteria.preference.is_some() {
+            let state = self.preference(&object, None)?;
+            require(
+                state.values.get(&state.name) != Some(&state.wanted)
+                    || state.stored != json!(state.values),
+                "effect_already_present",
+            )?;
+            Some(state)
+        } else {
+            require(self.link(&object, false)?, "link_changed")?;
+            None
+        };
+        require(self.port.document()? == doc, "rotated_document")?;
+        self.guard.check(x, w)?;
+        let grant = Grant {
+            doc,
+            node,
+            frame: crate::token()?,
+            target: crate::token()?,
+            element: if preference.is_some() { "save" } else { "link" }.into(),
+            preference,
+        };
+        let mut result = json!({"frame":grant.frame,"target":grant.target,"element_id":grant.element,
+            "heading":self.criteria.heading,"name":self.criteria.link,"url":grant.doc.url,
+            "role":if grant.preference.is_some() {"button"} else {"link"}});
+        if let Some(state) = &grant.preference {
+            result["preference"] = json!(state);
+        }
+        self.grant = Some(grant);
+        Ok(result)
+    }
+    pub(crate) fn execute(
+        &mut self,
+        x: &x11::X,
+        w: &x11::Witness,
+        p: &crate::action::Proposal,
+        record: &mut Value,
+    ) -> Result<()> {
+        let issued = self
+            .grant
+            .take()
+            .ok_or_else(|| Fault::refuse("target_not_issued"))?;
+        require(
+            p.frame == issued.frame
+                && p.target == issued.target
+                && p.decision.action.element_id.as_ref() == Some(&issued.element),
+            "invalid_target",
+        )?;
+        let end = self.deadline(Duration::from_secs(3));
+        self.guard.check(x, w)?;
+        let (doc, node) = self
+            .port
+            .snapshot(&self.criteria, false, Some(&issued.doc.frame))?;
+        require(
+            doc == issued.doc && node == Some(issued.node),
+            "rotated_document",
+        )?;
+        let object = self.resolve(&doc, issued.node)?;
+        if let Some(before) = &issued.preference {
+            require(
+                self.preference(&object, None)? == *before,
+                "preference_changed",
+            )?;
+            require(self.port.document()? == doc, "rotated_document")?;
+            self.guard.check(x, w)?;
+            record["before"] = json!(doc);
+            record["dispatch_begin_mono_ns"] = json!(mono_ns());
+            record["dispatch_count"] = Value::Null;
+            self.preference(&object, Some(before))?;
+            record["dispatch_end_mono_ns"] = json!(mono_ns());
+            record["dispatch_count"] = json!(1);
+            record["ack"] = json!(true);
+            return self.preference_reload(x, w, record, &issued, &object, end);
+        }
+        require(self.link(&object, false)?, "link_changed")?;
+        require(self.port.document()? == issued.doc, "rotated_document")?;
+        self.guard.check(x, w)?;
+        record["before"] = json!(doc);
+        record["dispatch_begin_mono_ns"] = json!(mono_ns());
+        record["dispatch_count"] = Value::Null;
+        let clicked = self.link(&object, true)?;
+        record["dispatch_end_mono_ns"] = json!(mono_ns());
+        record["dispatch_count"] = json!(u8::from(clicked));
+        require(clicked, "link_changed")?;
+        record["ack"] = json!(true);
+        let until = end - Duration::from_millis(50);
+        let mut poll = 0;
+        loop {
+            poll += 1;
+            self.guard.check(x, w)?;
+            match self.port.snapshot(&self.criteria, true, Some(&doc.frame)) {
+                Ok((later, _)) => {
+                    require(later.loader != doc.loader, "wrong_navigation")?;
+                    self.guard.check(x, w)?;
+                    record["effect"] = json!({"heading":self.criteria.effect_heading,"document":later,
+                        "focus":self.guard.sentinel.xid,"polls":poll,"verified_mono_ns":mono_ns()});
+                    return Ok(());
+                }
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "wrong_document" | "wrong_heading" | "rotated_document"
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+            require(crate::authority::retry_poll(until), "effect_timeout")?;
+        }
+    }
+
+    fn preference_reload(
+        &mut self,
+        x: &x11::X,
+        w: &x11::Witness,
+        record: &mut Value,
+        issued: &Grant,
+        object: &str,
+        end: Instant,
+    ) -> Result<()> {
+        let doc = &issued.doc;
+        let before = issued
+            .preference
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("invalid_criteria"))?;
+        let mut expected = before.values.clone();
+        expected.insert(before.name.clone(), before.wanted.clone());
+        let saved = self.preference(object, None)?;
+        require(self.port.document()? == *doc, "rotated_document")?;
+        self.guard.check(x, w)?;
+        self.port
+            .call("Page.reload", json!({"loaderId":doc.loader}))?;
+        let mut replacement_loader = None;
+        loop {
+            self.guard.check(x, w)?;
+            match self.port.snapshot(&self.criteria, false, Some(&doc.frame)) {
+                Ok((later, Some(node))) if later.loader != doc.loader => {
+                    require(
+                        replacement_loader.get_or_insert_with(|| later.loader.clone())
+                            == &later.loader,
+                        "rotated_document",
+                    )?;
+                    let object = self.resolve(&later, node)?;
+                    let ready = self.port.call(
+                        "Runtime.callFunctionOn",
+                        json!({"objectId":object,"returnByValue":true,
+                               "functionDeclaration":"function(){return this.isConnected && this.ownerDocument === document && document.readyState === 'complete'}"}),
+                    )?;
+                    require(self.port.document()? == later, "rotated_document")?;
+                    let complete = ready["result"]["value"]
+                        .as_bool()
+                        .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+                    if !complete {
+                        require(
+                            crate::authority::retry_poll(end - Duration::from_millis(50)),
+                            "effect_timeout",
+                        )?;
+                        continue;
+                    }
+                    let state = self.preference(&object, None)?;
+                    require(self.port.document()? == later, "rotated_document")?;
+                    self.guard.check(x, w)?;
+                    require(
+                        saved.values == expected
+                            && saved.stored == json!(expected)
+                            && state == saved,
+                        "preference_not_persisted",
+                    )?;
+                    record["effect"] = json!({"document":later,"stored":state.stored,"planner_reload":true,
+                                              "focus":self.guard.sentinel.xid,"verified_mono_ns":mono_ns()});
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "wrong_heading" | "ambiguous_link" | "rotated_document"
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+            require(
+                crate::authority::retry_poll(end - Duration::from_millis(50)),
+                "effect_timeout",
+            )?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pipe() -> (Port, UnixStream) {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        client.set_nonblocking(true).unwrap();
+        let port = Port::new(Transport::Pipe {
+            reader: BufReader::new(Timed {
+                stream: client.try_clone().unwrap(),
+                end,
+            }),
+            writer: Timed {
+                stream: client,
+                end,
+            },
+        });
+        (port, peer)
+    }
+
+    fn document_port(frames: Vec<Value>) -> (Port, UnixStream) {
+        let (mut port, mut peer) = test_pipe();
+        for (index, frame) in frames.into_iter().enumerate() {
+            let reply = json!({
+                "id": index + 1,
+                "sessionId": "session",
+                "result": {"frameTree": {"frame": frame}},
+            });
+            write!(peer, "{reply}\0").unwrap();
+        }
+        // Keep the peer open for the request writes.
+        port.session = Some("session".into());
+        port.root_frame = Some("root".into());
+        (port, peer)
+    }
+
+    #[test]
+    fn root_document_pending_then_valid() {
+        let entry = "http://localhost/entry";
+        let (mut port, _peer) = document_port(vec![
+            json!({"id": "root", "loaderId": "loader", "url": ""}),
+            json!({"id": "root", "loaderId": "loader", "url": entry}),
+        ]);
+        assert_eq!(port.document().unwrap_err().code, "rotated_document");
+        assert_eq!(port.document().unwrap().url, entry);
+    }
+
+    #[test]
+    fn root_document_rejects_malformed_and_foreign_replies() {
+        let mut frames = vec![json!({"id": "root", "loaderId": "loader"})];
+        frames.extend(
+            [Value::Null, json!(7), json!(false)]
+                .map(|url| json!({"id": "root", "loaderId": "loader", "url": url})),
+        );
+        frames.push(json!({"id": "root", "loaderId": "", "url": ""}));
+        frames.push(json!({"id": "foreign", "loaderId": "loader", "url": ""}));
+        let (mut port, _peer) = document_port(frames);
+        for _ in 0..5 {
+            assert_eq!(port.document().unwrap_err().code, "invalid_cdp_reply");
+        }
+        assert_eq!(port.document().unwrap_err().code, "foreign_frame");
+    }
+
+    #[test]
+    #[ignore = "uses the packaged Chrome identity and private Xvfb"]
+    fn fixture_ready_retries_rotation_and_keeps_url_title_and_deadline() {
+        const ENTRY: &str = "http://localhost/entry";
+        const TITLE: &str = "Fixture";
+        let seat = x11::tests::TestDisplay::new();
+        fs::create_dir(seat.work.join("Default")).unwrap();
+        let profile = crate::profile::fixture(&seat.work).unwrap();
+        let x = seat.connect();
+        let (_, _, (pid, start_time)) = seat.identity();
+        let window = x11::Witness {
+            xid: x11::root(&x),
+            pid,
+            start_time,
+            executable: "/usr/bin/Xvfb".into(),
+            class: String::new(),
+            parent: 0,
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+            depth: 24,
+            visual: 0,
+        };
+        for (empty_first, url, title) in [
+            (true, ENTRY, TITLE),
+            (false, "", TITLE),
+            (false, "http://localhost/other", TITLE),
+            (false, ENTRY, "Other title"),
+        ] {
+            let (port, mut peer) = test_pipe();
+            let root = profile.root.clone();
+            let server = std::thread::spawn(move || {
+                let mut requests = BufReader::new(peer.try_clone().unwrap());
+                let mut input = Vec::new();
+                let mut trees = 0;
+                let mut detaches = 0;
+                while requests.read_until(0, &mut input).unwrap() > 0 {
+                    let request: Value = serde_json::from_slice(&input[..input.len() - 1]).unwrap();
+                    let result = match request["method"].as_str().unwrap() {
+                        "Browser.getBrowserCommandLine" => json!({"arguments": [
+                            "chrome", format!("--user-data-dir={}", root.display()), "--profile-directory=Default"
+                        ]}),
+                        "Target.getBrowserContexts" => {
+                            json!({"defaultBrowserContextId": "context"})
+                        }
+                        "Target.getTargets" => json!({"targetInfos": [
+                            {"type": "page", "targetId": "target", "browserContextId": "context", "url": url, "title": title}
+                        ]}),
+                        "Browser.getWindowForTarget" => json!({"windowId": 1}),
+                        "Target.attachToTarget" => json!({"sessionId": "session"}),
+                        "Target.getTargetInfo" => {
+                            json!({"targetInfo": {"type": "page", "targetId": "target"}})
+                        }
+                        "Page.getFrameTree" => {
+                            let url = if empty_first && trees == 0 { "" } else { url };
+                            trees += 1;
+                            json!({"frameTree": {"frame": {"id": "root", "loaderId": "loader", "url": url}}})
+                        }
+                        "Page.enable" => json!({}),
+                        "Target.detachFromTarget" => {
+                            detaches += 1;
+                            json!({})
+                        }
+                        method => panic!("unexpected CDP request {method}"),
+                    };
+                    let mut reply = json!({"id": request["id"], "result": result});
+                    if let Some(session) = request.get("sessionId") {
+                        reply["sessionId"] = session.clone();
+                    }
+                    write!(peer, "{reply}\0").unwrap();
+                    input.clear();
+                }
+                detaches
+            });
+            let started = Instant::now();
+            let mut profile_port = ProfilePort::new(port, false);
+            let result = profile_port.ready(&profile, &x, &window, ENTRY, TITLE);
+            let elapsed = started.elapsed();
+            drop(profile_port);
+            let detaches = server.join().unwrap();
+            if empty_first {
+                assert_eq!(result.unwrap()["title"], TITLE);
+                assert_eq!(detaches, 2);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    "wrong_document",
+                    "{url:?} {title}"
+                );
+                assert!(elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(5));
+            }
+        }
+    }
+
+    type Layout = Option<([f64; 4], [&'static str; 3])>;
+    type Node = (
+        i64,
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        Layout,
+        Value,
+    );
+    const SHOWN: [&str; 3] = ["block", "visible", "1"];
+
+    fn shown(b: [f64; 4]) -> Layout {
+        Some((b, SHOWN))
+    }
+    fn ax(role: &str, name: &str, props: &[(&str, Value)]) -> Value {
+        let props: Vec<Value> = props
+            .iter()
+            .map(|(k, v)| json!({"name":k,"value":{"type":"boolean","value":v}}))
+            .collect();
+        json!({"ignored":false,"role":{"type":"role","value":role},
+               "name":{"type":"computedString","value":name},"properties":props})
+    }
+    fn valued(mut node: Value, value: &str) -> Value {
+        node["value"] = json!({"type":"string","value":value});
+        node
+    }
+    fn ignored() -> Value {
+        json!({"ignored":true,"role":{"type":"role","value":"none"}})
+    }
+    // Builds Accessibility.getFullAXTree and DOMSnapshot replies; node i has backend 100 + i.
+    // As in Chrome, only element nodes carry computed styles.
+    fn page(nodes: &[Node]) -> (Value, Value) {
+        let mut strings: Vec<String> = Vec::new();
+        let mut at = |s: &str| {
+            strings.iter().position(|v| v == s).unwrap_or_else(|| {
+                strings.push(s.into());
+                strings.len() - 1
+            })
+        };
+        let (mut parents, mut names, mut attributes, mut backends) =
+            (vec![], vec![], vec![], vec![]);
+        let (mut index, mut styles, mut bounds, mut tree) = (vec![], vec![], vec![], vec![]);
+        for (i, (parent, name, attrs, layout, node)) in nodes.iter().enumerate() {
+            parents.push(*parent);
+            names.push(at(name));
+            backends.push(100 + i);
+            attributes.push(
+                attrs
+                    .iter()
+                    .flat_map(|(k, v)| [at(k), at(v)])
+                    .collect::<Vec<_>>(),
+            );
+            if let Some((b, style)) = layout {
+                index.push(i);
+                styles.push(if name.starts_with('#') {
+                    vec![]
+                } else {
+                    style.iter().map(|s| at(s)).collect()
+                });
+                bounds.push(b.to_vec());
+            }
+            if !node.is_null() {
+                let mut node = node.clone();
+                node["backendDOMNodeId"] = json!(100 + i);
+                tree.push(node);
+            }
+        }
+        let dom = json!({"strings":strings,"documents":[{"scrollOffsetX":0,"scrollOffsetY":0,
+            "nodes":{"parentIndex":parents,"nodeName":names,"backendNodeId":backends,"attributes":attributes},
+            "layout":{"nodeIndex":index,"styles":styles,"bounds":bounds}}]});
+        (json!({ "nodes": tree }), dom)
+    }
+    fn metrics(vw: f64, vh: f64, scale: f64) -> Value {
+        json!({"cssVisualViewport":{"clientWidth":vw,"clientHeight":vh,"scale":scale,"offsetX":0,"offsetY":0}})
+    }
+    fn window() -> Value {
+        json!({"id":"4194305","url":"http://127.0.0.1:8000/","x":0,"y":0,"w":1280,"h":900})
+    }
+    fn golden() -> Vec<Node> {
+        let focus = [("focusable", json!(true))];
+        vec![
+            (
+                -1,
+                "#document",
+                vec![],
+                shown([0.0, 0.0, 1272.0, 809.0]),
+                ax("RootWebArea", "Local catalogue", &[]),
+            ),
+            (
+                0,
+                "HTML",
+                vec![],
+                shown([0.0, 0.0, 1272.0, 809.0]),
+                ignored(),
+            ),
+            (
+                1,
+                "BODY",
+                vec![],
+                shown([0.0, 0.0, 1272.0, 809.0]),
+                ignored(),
+            ),
+            (
+                2,
+                "BUTTON",
+                vec![],
+                shown([0.0, 0.0, 10.0, 10.0]),
+                ax("button", "Go", &focus),
+            ),
+            (
+                3,
+                "#text",
+                vec![],
+                shown([1.0, 1.0, 8.0, 8.0]),
+                ax("StaticText", "Go", &[]),
+            ),
+            (
+                2,
+                "INPUT",
+                vec![("type", "password")],
+                shown([0.0, 20.0, 100.0, 10.0]),
+                valued(ax("textbox", "Pin", &focus), "secret"),
+            ),
+            (
+                2,
+                "INPUT",
+                vec![],
+                shown([10.5, 20.2, 10.4, 5.9]),
+                valued(
+                    ax(
+                        "textbox",
+                        "Q",
+                        &[("focusable", json!(true)), ("editable", json!("plaintext"))],
+                    ),
+                    "a\"b\n",
+                ),
+            ),
+            (
+                2,
+                "DIV",
+                vec![],
+                Some(([0.0, 40.0, 50.0, 50.0], ["block", "hidden", "1"])),
+                ax("generic", "Hidden", &[]),
+            ),
+            (
+                7,
+                "SPAN",
+                vec![],
+                shown([0.0, 40.0, 10.0, 10.0]),
+                ax("StaticText", "child", &[]),
+            ),
+            (
+                2,
+                "UL",
+                vec![],
+                shown([0.0, 100.0, 200.0, 40.0]),
+                ax("list", "", &[]),
+            ),
+            (
+                9,
+                "LI",
+                vec![],
+                shown([0.0, 100.0, 200.0, 20.0]),
+                ax("listitem", "One", &[]),
+            ),
+            (
+                10,
+                "#text",
+                vec![],
+                shown([0.0, 100.0, 30.0, 20.0]),
+                ax("StaticText", "One", &[]),
+            ),
+            (
+                2,
+                "IFRAME",
+                vec![],
+                shown([0.0, 200.0, 100.0, 100.0]),
+                Value::Null,
+            ),
+            (
+                2,
+                "DIV",
+                vec![],
+                shown([300.0, 0.0, 100.0, 100.0]),
+                ax("generic", &"x".repeat(200), &focus),
+            ),
+            (
+                2,
+                "DIV",
+                vec![],
+                shown([0.0, 400.0, 100.0, 50.0]),
+                ax("generic", "Form", &[]),
+            ),
+            (
+                14,
+                "INPUT",
+                vec![("autocomplete", "cc-number")],
+                shown([0.0, 400.0, 50.0, 10.0]),
+                valued(ax("textbox", "Card", &[]), "4111"),
+            ),
+            (
+                2,
+                "INPUT",
+                vec![("readonly", "")],
+                shown([0.0, 500.0, 100.0, 10.0]),
+                valued(ax("textbox", "Ro", &[("readonly", json!(true))]), "ro"),
+            ),
+        ]
+    }
+    fn project(nodes: &[Node], select: (Option<&str>, Option<&str>), room: usize) -> Result<Value> {
+        let (tree, dom) = page(nodes);
+        project_elements(
+            window(),
+            7,
+            [&tree, &dom, &metrics(1272.0, 809.0, 1.0)],
+            select,
+            room,
+        )
+    }
+    fn code(r: Result<Value>) -> String {
+        r.err().map(|e| e.code).unwrap_or_default()
+    }
+    fn many(rows: usize) -> Vec<Node> {
+        let mut nodes = golden()[..3].to_vec();
+        for k in 0..rows {
+            let (role, side) = if k % 2 == 0 {
+                ("button", 10.0)
+            } else {
+                ("generic", 20.0)
+            };
+            nodes.push((
+                2,
+                "DIV",
+                vec![],
+                shown([0.0, k as f64, side, side]),
+                ax(role, "r", &[]),
+            ));
+        }
+        nodes
+    }
+
+    #[test]
+    fn elements_maps_golden() {
+        let room = crate::ipc::result_room();
+        let out = project(&golden(), (None, None), room).unwrap();
+        assert_eq!(
+            (out["frame_seq"].clone(), out["skipped_frames"].clone()),
+            (json!(7), json!(1))
+        );
+        assert_eq!(out["truncated"], false);
+        assert_eq!(out["window"], window());
+        let rows = out["elements"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 9);
+        assert_eq!(
+            [ids[0], ids[2], ids[4], ids[5]],
+            [
+                "1e9066ef8a53b3ec9df8692a",
+                "141ea6791312f50abccd8ff2",
+                "beee91126de932e9f3443d48",
+                "93aaa8994b501b39f561c64a"
+            ]
+        );
+        assert_eq!(
+            rows[0],
+            json!({"id":"1e9066ef8a53b3ec9df8692a","role":"button","name":"Go","box":[4,87,10,10],
+                   "focused":false,"actionable":true,"container":null,"value_len":null,
+                   "states":{"enabled":null,"expanded":null,"checked":null,"selected":null}})
+        );
+        assert_eq!(
+            (rows[2]["box"].clone(), rows[2]["value_len"].clone()),
+            (json!([15, 108, 9, 5]), json!(4))
+        );
+        assert_eq!(
+            rows[5]["container"],
+            json!({"id":"beee91126de932e9f3443d48"})
+        );
+        assert_eq!(
+            (rows[1]["actionable"].clone(), rows[6]["actionable"].clone()),
+            (json!(false), json!(true))
+        );
+        assert_eq!(rows[6]["name"].as_str().unwrap().chars().count(), 120);
+        // Sensitive and hidden nodes never become rows.
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| ["Pin", "Card", "Hidden", "child"].contains(n))
+        );
+        // Unstyled text nodes stay rows; the document itself never does.
+        assert_eq!(
+            (&rows[1]["role"], &rows[1]["name"]),
+            (&json!("StaticText"), &json!("Go"))
+        );
+        assert!(rows.iter().all(|r| r["role"] != "RootWebArea"));
+
+        let text = project(&golden(), (Some("141ea6791312f50abccd8ff2"), None), room).unwrap();
+        assert_eq!(text["elements"], out["elements"]);
+        assert_eq!(
+            text["editable_text"],
+            json!({"id":"141ea6791312f50abccd8ff2","text":"a\"b\n","bytes":4,"value_len":4,
+                   "length_unit":"unicode_code_points","truncated":false})
+        );
+        let list = project(&golden(), (None, Some("96bc533f2177f37ea7db215f")), room).unwrap();
+        assert_eq!(
+            list["text"],
+            json!({"container_id":"96bc533f2177f37ea7db215f","text":"One","bytes":3,"truncated":false})
+        );
+        // Protected text, a bad selector or a non-editable target refuses.
+        for (select, refusal) in [
+            ((Some("214942673b27425bcdbeafb5"), None), "invalid_selector"),
+            ((Some("1e9066ef8a53b3ec9df8692a"), None), "invalid_selector"),
+            ((Some("ba5a7986a1558e13cbe517db"), None), "invalid_selector"),
+            ((Some("abcd"), None), "invalid_selector"),
+            ((None, Some("be93e1882ab4de0359b52d88")), "sensitive_text"),
+            ((None, Some("e6a2478ad7474e694d5f06e4")), "invalid_selector"),
+        ] {
+            assert_eq!(code(project(&golden(), select, room)), refusal);
+        }
+
+        // A dropped row is never flagged complete.
+        let capped = project(&many(301), (None, None), usize::MAX).unwrap();
+        let rows = capped["elements"].as_array().unwrap();
+        assert!(capped["truncated"] == true && rows.len() == 300);
+        assert_eq!(
+            rows.iter().take_while(|r| r["actionable"] == true).count(),
+            151
+        );
+        assert_eq!(
+            (rows[151]["box"][3].clone(), rows[151]["box"][1].clone()),
+            (json!(20), json!(88))
+        );
+        let fitted = project(&many(301), (None, None), room).unwrap();
+        let rows = fitted["elements"].as_array().unwrap();
+        assert!(fitted["truncated"] == true && rows.iter().all(|r| r["actionable"] == true));
+        let whole = project(&many(20), (None, None), room).unwrap();
+        assert!(whole["truncated"] == false && whole["elements"].as_array().unwrap().len() == 20);
+        let tight = project(&many(20), (None, None), 2500).unwrap();
+        assert!(tight["truncated"] == true && tight["elements"].as_array().unwrap().len() < 20);
+        assert!(serde_json::to_vec(&tight).unwrap().len() <= 2500);
+
+        // Worst-case escaping is cut on a character boundary inside the reply room.
+        let mut nodes = golden();
+        nodes[6].4 = valued(
+            ax("textbox", "Q", &[("editable", json!("plaintext"))]),
+            &"\"\u{1}é".repeat(3000),
+        );
+        let cut = project(&nodes, (Some("141ea6791312f50abccd8ff2"), None), room).unwrap();
+        let row = &cut["editable_text"];
+        assert!(row["truncated"] == true && row["value_len"] == 9000);
+        assert_eq!(row["bytes"], row["text"].as_str().unwrap().len());
+        let size = serde_json::to_vec(&cut).unwrap().len();
+        assert!(size <= room && size + 8 > room, "{size}");
+
+        // Sibling controls resolve to their enclosing item, never to themselves.
+        let button = |x: f64, name| {
+            (
+                3,
+                "BUTTON",
+                vec![],
+                shown([x, 0.0, 50.0, 20.0]),
+                ax("button", name, &[]),
+            )
+        };
+        let mut card = golden()[..3].to_vec();
+        card.push((
+            2,
+            "LI",
+            vec![],
+            shown([0.0, 0.0, 200.0, 40.0]),
+            ax("listitem", "", &[]),
+        ));
+        card.extend([button(0.0, "Save"), button(60.0, "Drop")]);
+        let card = project(&card, (None, None), room).unwrap();
+        let item = json!({"id": node_id("4194305", 103)});
+        let buttons: Vec<&Value> = card["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["role"] == "button")
+            .map(|r| &r["container"])
+            .collect();
+        assert_eq!(buttons, [&item, &item]);
+    }
+
+    #[test]
+    fn elements_repeat_identical() {
+        let room = crate::ipc::result_room();
+        let select = (Some("141ea6791312f50abccd8ff2"), None);
+        let first = serde_json::to_vec(&project(&golden(), select, room).unwrap()).unwrap();
+        let again = serde_json::to_vec(&project(&golden(), select, room).unwrap()).unwrap();
+        assert_eq!(first, again);
+        let (tree, dom) = page(&golden());
+        let view = metrics(1272.0, 809.0, 1.0);
+        let other_frame =
+            project_elements(window(), 8, [&tree, &dom, &view], select, room).unwrap();
+        assert_ne!(serde_json::to_vec(&other_frame).unwrap(), first);
+        let mut moved = window();
+        moved["x"] = json!(5);
+        let moved = project_elements(moved, 7, [&tree, &dom, &view], select, room).unwrap();
+        assert_ne!(serde_json::to_vec(&moved).unwrap(), first);
+        let narrower = project_elements(
+            window(),
+            7,
+            [&tree, &dom, &metrics(1270.0, 809.0, 1.0)],
+            select,
+            room,
+        )
+        .unwrap();
+        assert_ne!(narrower["elements"], json!(first));
+        assert_eq!(narrower["elements"][0]["box"], json!([5, 86, 10, 10]));
+    }
+
+    #[test]
+    fn storage_key_regex_and_cap() {
+        let room = crate::ipc::result_room();
+        let origin = "http://127.0.0.1:8000";
+        let items =
+            json!({"entries":[["standpoint.fixture.B1","done"],["standpoint.fixture.B2",""]]});
+        let read = |key| stored(&items, origin, 3, key, room).unwrap()["value"].clone();
+        assert_eq!(read("standpoint.fixture.B1"), "done");
+        assert_eq!(read("standpoint.fixture.B2"), "");
+        assert_eq!(read("standpoint.fixture.B3"), Value::Null);
+        assert!(
+            storage_key("standpoint.fixture.B1").is_ok() && storage_key(&"a".repeat(128)).is_ok()
+        );
+        for key in ["", &"a".repeat(129), "a b", "a/b", "clé", "a:b"] {
+            assert_eq!(
+                code(storage_key(key).map(|()| Value::Null)),
+                "invalid_storage_key"
+            );
+        }
+        let duplicate = json!({"entries":[["k","a"],["k","b"]]});
+        assert_eq!(
+            code(stored(&duplicate, origin, 3, "k", room)),
+            "invalid_cdp_reply"
+        );
+        assert_eq!(
+            code(stored(&json!({"entries":[["k",1]]}), origin, 3, "k", room)),
+            "invalid_cdp_reply"
+        );
+        let large = |n: usize| json!({"entries":[["k","a".repeat(n)]]});
+        assert!(stored(&large(TEXT_CAP), origin, 3, "k", usize::MAX).is_ok());
+        assert_eq!(
+            code(stored(&large(TEXT_CAP + 1), origin, 3, "k", usize::MAX)),
+            "storage_value_too_large"
+        );
+        // An indivisible value refuses when the reply header cannot carry it whole.
+        assert_eq!(
+            code(stored(&large(TEXT_CAP), origin, 3, "k", room)),
+            "storage_value_too_large"
+        );
+        let escaped = json!({"entries":[["k","\"\u{1}".repeat(1000)]]});
+        let exact = serde_json::to_vec(&stored(&escaped, origin, 3, "k", usize::MAX).unwrap())
+            .unwrap()
+            .len();
+        assert_eq!(
+            exact,
+            8000 + serde_json::to_vec(&json!({"frame_seq":3,"origin":origin,"key":"k","value":""}))
+                .unwrap()
+                .len()
+        );
+        assert!(stored(&escaped, origin, 3, "k", exact).is_ok());
+        assert_eq!(
+            code(stored(&escaped, origin, 3, "k", exact - 1)),
+            "storage_value_too_large"
+        );
+        assert_eq!(room, 16_271);
+    }
+
+    #[test]
+    fn chrome_offsets_1280x900() {
+        let room = crate::ipc::result_room();
+        let nodes = |extra: Vec<Node>| [golden()[..4].to_vec(), extra].concat();
+        let out = project(&nodes(vec![]), (None, None), room).unwrap();
+        assert_eq!(out["elements"][0]["box"], json!([4, 87, 10, 10]));
+        // Fractional edges round inward; boxes clipped to nothing yield no target.
+        let edges = vec![
+            (
+                2,
+                "A",
+                vec![],
+                shown([10.5, 20.2, 10.4, 5.9]),
+                ax("link", "in", &[]),
+            ),
+            (
+                2,
+                "A",
+                vec![],
+                shown([1272.0, 0.0, 10.0, 10.0]),
+                ax("link", "right", &[]),
+            ),
+            (
+                2,
+                "A",
+                vec![],
+                shown([5.0, 5.0, 0.5, 0.5]),
+                ax("link", "thin", &[]),
+            ),
+            (
+                2,
+                "A",
+                vec![],
+                shown([-20.0, 0.0, 10.0, 10.0]),
+                ax("link", "left", &[]),
+            ),
+        ];
+        let out = project(&nodes(edges), (None, None), room).unwrap();
+        let boxes: Vec<&Value> = out["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["box"])
+            .collect();
+        assert_eq!(boxes, [&json!([4, 87, 10, 10]), &json!([15, 108, 9, 5])]);
+        let (tree, dom) = page(&nodes(vec![]));
+        for view in [
+            metrics(1272.0, 809.0, 2.0),
+            metrics(1272.0, 900.0, 1.0),
+            metrics(1281.0, 809.0, 1.0),
+            metrics(0.0, 809.0, 1.0),
+        ] {
+            assert_eq!(
+                code(project_elements(
+                    window(),
+                    7,
+                    [&tree, &dom, &view],
+                    (None, None),
+                    room
+                )),
+                "invalid_viewport"
+            );
+        }
+
+        // DOMSnapshot may omit zero scroll offsets; present ones and styles must be well formed.
+        let (tree, mut dom) = page(&nodes(vec![]));
+        let view = metrics(1272.0, 809.0, 1.0);
+        let at =
+            |dom: &Value| project_elements(window(), 7, [&tree, dom, &view], (None, None), room);
+        let whole = at(&dom).unwrap();
+        let document = dom["documents"][0].as_object_mut().unwrap();
+        document.remove("scrollOffsetX");
+        document.remove("scrollOffsetY");
+        assert_eq!(at(&dom).unwrap(), whole);
+        dom["documents"][0]["scrollOffsetY"] = json!("0");
+        assert_eq!(code(at(&dom)), "invalid_snapshot");
+        dom["documents"][0]["scrollOffsetY"] = json!(0);
+        dom["documents"][0]["layout"]["styles"][3] = json!([0, 1]);
+        assert_eq!(code(at(&dom)), "invalid_snapshot");
+    }
+}

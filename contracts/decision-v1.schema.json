@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standpoint external live decision",
+  "$ref": "#/$defs/Decision",
+  "$defs": {
+    "Region": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "y": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "w": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "h": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "Expectation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "region"],
+          "properties": {"kind": {"const": "changed_region"}, "region": {"$ref": "#/$defs/Region"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "region"],
+          "properties": {"kind": {"enum": ["state_change", "none"]}, "region": {"type": "null"}}
+        }
+      ]
+    },
+    "Click": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "click"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {"type": "null"},
+        "text": {"type": "null"},
+        "ms": {"type": "null"},
+        "element_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.-]+(?![\\s\\S])"
+        },
+        "mark_id": {"type": "null"}
+      }
+    },
+    "Key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "key"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[cC][tT][rR][lL]\\+[aA]|[cC][tT][rR][lL]\\+[sS]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
+        },
+        "text": {"type": "null"},
+        "ms": {"type": "null"},
+        "element_id": {"type": "null"},
+        "mark_id": {"type": "null"}
+      }
+    },
+    "Type": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "type"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {"type": "null"},
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[\\u0020-\\u007e\\n]+(?![\\s\\S])"
+        },
+        "ms": {"type": "null"},
+        "element_id": {"type": "null"},
+        "mark_id": {"type": "null"}
+      }
+    },
+    "Decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "observation", "action", "expectation", "confidence", "need_reasoning"],
+      "properties": {
+        "schema": {"const": "cu.action/v1"},
+        "observation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Must equal the enclosing request's observation_id."
+        },
+        "action": {"oneOf": [{"$ref": "#/$defs/Click"}, {"$ref": "#/$defs/Key"}, {"$ref": "#/$defs/Type"}]},
+        "expectation": {"$ref": "#/$defs/Expectation"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "need_reasoning": {"type": "null"}
+      }
+    }
+  }
+}

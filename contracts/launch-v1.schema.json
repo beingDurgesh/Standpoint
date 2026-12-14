@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standpoint launch specification",
+  "$ref": "#/$defs/Launch",
+  "$defs": {
+    "Executable": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?:/[^\\u0000]+|[A-Za-z0-9_.+-]+)(?![\\s\\S])"
+    },
+    "Argv": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 0, "maxLength": 8192, "pattern": "^[^\\u0000]*(?![\\s\\S])"},
+      "minItems": 1,
+      "maxItems": 128,
+      "prefixItems": [{"$ref": "#/$defs/Executable"}],
+      "description": "The combined UTF-8 argument lengths including one separator per argument must not exceed 8192 bytes."
+    },
+    "Program": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "argv"],
+      "properties": {"kind": {"const": "program"}, "argv": {"$ref": "#/$defs/Argv"}}
+    },
+    "FreshProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {"mode": {"const": "fresh"}}
+    },
+    "UserDataDir": {
+      "type": "string", "minLength": 2, "maxLength": 4096,
+      "pattern": "^/(?!/)[^\\u0000]+(?![\\s\\S])",
+      "description": "Chrome user-data root holding the source profile."
+    },
+    "SecretsAccess": {
+      "type": "boolean",
+      "description": "Whether the clone may reach the account's session keyring, so its stored sign-ins stay usable. On unless false."
+    },
+    "ProfileLabel": {
+      "type": "string", "minLength": 7, "maxLength": 39,
+      "pattern": "^(?:Default|Profile [0-9]+)(?![\\s\\S])",
+      "description": "Directory name of the source profile inside its user-data root."
+    },
+    "CloneProfile": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "profile_id"],
+          "properties": {
+            "mode": {"const": "private_clone"},
+            "profile_id": {"type": "string", "minLength": 1, "maxLength": 256,
+              "description": "Identity of a listed profile of the account's own user-data root."},
+            "secrets_access": {"$ref": "#/$defs/SecretsAccess"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "user_data_dir", "profile_label"],
+          "properties": {
+            "mode": {"const": "private_clone"},
+            "user_data_dir": {"$ref": "#/$defs/UserDataDir"},
+            "profile_label": {"$ref": "#/$defs/ProfileLabel"},
+            "profile_id": {"type": "string", "minLength": 1, "maxLength": 256,
+              "description": "Optional identity the resolved profile must still have."},
+            "secrets_access": {"$ref": "#/$defs/SecretsAccess"}
+          }
+        }
+      ]
+    },
+    "Browser": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "executable", "profile", "url"],
+      "properties": {
+        "kind": {"const": "browser"},
+        "executable": {"$ref": "#/$defs/Executable"},
+        "profile": {"oneOf": [{"$ref": "#/$defs/FreshProfile"}, {"$ref": "#/$defs/CloneProfile"}]},
+        "url": {"type": "string", "minLength": 1, "maxLength": 8192, "pattern": "^[^\\u0000]+(?![\\s\\S])"}
+      }
+    },
+    "PreparedVm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "preparation_id", "revision"],
+      "properties": {
+        "kind": {"const": "vm"},
+        "preparation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    },
+    "Launch": {
+      "oneOf": [{"$ref": "#/$defs/Program"}, {"$ref": "#/$defs/Browser"}, {"$ref": "#/$defs/PreparedVm"}]
+    }
+  }
+}

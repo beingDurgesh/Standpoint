@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'; form-action 'none'">
+  <link rel="stylesheet" href="fixture.css">
+  <title>Parts catalogue</title>
+</head>
+<body>
+  <main>
+    <h1>Parts catalogue</h1>
+    <label><input id="in-stock" type="checkbox"> In-stock parts only</label>
+    <ul id="parts" aria-label="Parts"></ul>
+    <output id="part" aria-live="polite"></output>
+  </main>
+  <script src="storage.js"></script>
+  <script>
+    "use strict";
+
+    const parts = [
+      {sku: "blue-clamp", title: "blue clamp", inStock: true},
+      {sku: "red-clamp", title: "red clamp", inStock: true},
+      {sku: "green-clamp", title: "green clamp", inStock: false}
+    ];
+    const state = fixtureStorage.read("B3", {inStockOnly: false, openSku: null});
+    const filter = document.getElementById("in-stock");
+    const list = document.getElementById("parts");
+    const detail = document.getElementById("part");
+
+    function showPart() {
+      const part = parts.find(item => item.sku === state.openSku);
+      detail.textContent = part ? "Open part: " + part.title : "";
+    }
+
+    function showParts() {
+      list.replaceChildren();
+      for (const part of parts) {
+        if (state.inStockOnly && !part.inStock) continue;
+        const entry = document.createElement("li");
+        const button = document.createElement("button");
+        button.textContent = part.title;
+        button.addEventListener("click", () => {
+          state.openSku = part.sku;
+          fixtureStorage.write("B3", state);
+          showPart();
+        });
+        entry.append(button, part.inStock ? " In stock" : " Out of stock");
+        list.append(entry);
+      }
+    }
+
+    filter.checked = state.inStockOnly;
+    showParts();
+    showPart();
+    filter.addEventListener("change", () => {
+      state.inStockOnly = filter.checked;
+      if (state.inStockOnly && parts.some(part => part.sku === state.openSku && !part.inStock)) {
+        state.openSku = null;
+      }
+      fixtureStorage.write("B3", state);
+      showParts();
+      showPart();
+    });
+  </script>
+</body>
+</html>

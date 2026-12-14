@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'; form-action 'none'">
+  <link rel="stylesheet" href="fixture.css">
+  <title>Local catalogue</title>
+</head>
+<body>
+  <main>
+    <h1>Local catalogue</h1>
+    <form id="search-form">
+      <label for="query">Search catalogue</label>
+      <input id="query" type="search" autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    <ul id="records" aria-label="Catalogue results"></ul>
+    <output id="record" aria-live="polite"></output>
+  </main>
+  <script src="storage.js"></script>
+  <script>
+    "use strict";
+
+    const records = [
+      {id: "amber-lens", title: "amber lens"},
+      {id: "amber-filter", title: "amber filter"},
+      {id: "clear-lens", title: "clear lens"}
+    ];
+    const state = fixtureStorage.read("B1", {query: "", openRecord: null});
+    const query = document.getElementById("query");
+    const list = document.getElementById("records");
+    const detail = document.getElementById("record");
+
+    function showRecord() {
+      const record = records.find(item => item.id === state.openRecord);
+      detail.textContent = record ? "Open record: " + record.title : "";
+    }
+
+    function showResults() {
+      list.replaceChildren();
+      for (const record of records) {
+        if (!record.title.includes(state.query.trim().toLowerCase())) continue;
+        const entry = document.createElement("li");
+        const button = document.createElement("button");
+        button.textContent = record.title;
+        button.addEventListener("click", () => {
+          state.openRecord = record.id;
+          fixtureStorage.write("B1", state);
+          showRecord();
+        });
+        entry.append(button);
+        list.append(entry);
+      }
+    }
+
+    query.value = state.query;
+    showResults();
+    showRecord();
+    document.getElementById("search-form").addEventListener("submit", event => {
+      event.preventDefault();
+      state.query = query.value;
+      state.openRecord = null;
+      fixtureStorage.write("B1", state);
+      showResults();
+      showRecord();
+    });
+  </script>
+</body>
+</html>

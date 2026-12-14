@@ -1,0 +1,6903 @@
+#[path = "custody.rs"]
+pub mod custody;
+use crate::{
+    Fault, Result,
+    action::{Action, FocusProgram, History, Ledger, Proposal},
+    atspi::{
+        Checkbox, ClickTarget, EditSnapshot, Editable, ProgramReader, ProgramSnapshot,
+        Registration as AxRegistration,
+    },
+    cdp::{Browser, BrowserField, BrowserInput, OwnedDocument, ProfilePort, Registration},
+    effect::Document,
+    environment::{self, Owned},
+    frame::{self, Frame, ns},
+    provider::{Agreement, Capability, Surface},
+    require, token,
+    x11::{self, Witness, X},
+};
+use custody::Holder;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
+    time::{Duration, Instant},
+};
+use x11rb::{
+    connection::Connection,
+    protocol::{Event, xproto::*},
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "op",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Operation {
+    Profiles {
+        app: Option<String>,
+        user_data_dir: Option<PathBuf>,
+    },
+    ProfileOpen(Box<crate::profile::Open>),
+    Open {
+        display: String,
+        seed: String,
+    },
+    OpenAct {
+        run: String,
+        display: String,
+        seed: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        visual: bool,
+    },
+    OpenFixture {
+        run: String,
+        display: String,
+        url: String,
+        title: String,
+    },
+    OpenProgram(Box<ProgramOpen>),
+    OpenOwnedBrowser(Box<OwnedBrowserOpen>),
+    BrowserObserve {
+        session: String,
+        frame: String,
+    },
+    BrowserInput {
+        session: String,
+        frame: String,
+        input: BrowserInput,
+    },
+    FocusProgram {
+        session: String,
+        host: String,
+        control_epoch: u64,
+    },
+    ProgramWindow {
+        session: String,
+        frame: String,
+    },
+    ProgramEditable {
+        session: String,
+        frame: String,
+    },
+    Issue {
+        session: String,
+        frame: String,
+    },
+    Propose {
+        proposal: Box<Proposal>,
+    },
+    Rejoin {
+        proposal: Box<Proposal>,
+    },
+    Attach {
+        display: String,
+        xauthority: PathBuf,
+        xid: u32,
+        pid: u32,
+        start_time: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<Box<Registration>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ax: Option<Box<AxRegistration>>,
+    },
+    ProviderAttach(Box<crate::provider::Registration>),
+    CaptureGuest {
+        session: String,
+    },
+    ObserveViewerWidget {
+        session: String,
+    },
+    ObserveCheckbox {
+        session: String,
+    },
+    ObserveProfile {
+        session: String,
+    },
+    ObserveLink {
+        session: String,
+    },
+    Capture {
+        session: String,
+    },
+    GroundPublication {
+        session: String,
+        frame: String,
+    },
+    Elements {
+        session: String,
+        frame: u64,
+        text_of: Option<String>,
+        text_container: Option<String>,
+    },
+    Storage {
+        session: String,
+        frame: u64,
+        key: String,
+    },
+    ViewStatus {
+        session: String,
+    },
+    ViewCapture {
+        session: String,
+    },
+    HumanControl {
+        session: String,
+        host: String,
+        geometry: u64,
+        epoch: u64,
+    },
+    HumanInput {
+        epoch: u64,
+        input: custody::Input,
+    },
+    Type {
+        session: String,
+        frame: String,
+        text: String,
+    },
+    Key {
+        session: String,
+        frame: String,
+        chord: String,
+    },
+    Close {
+        session: String,
+    },
+    Detach {
+        session: String,
+    },
+    Cancel {
+        session: String,
+        frame: String,
+    },
+    Release {
+        session: String,
+        frame: String,
+    },
+}
+#[derive(Clone, PartialEq)]
+pub(crate) enum Observation {
+    Frame,
+    View,
+    Link,
+    Checkbox,
+    ViewerWidget,
+    Guest,
+    Profile,
+    GroundPublication(String),
+    OwnedBrowser(String),
+    Fixture(u64, FixtureRead),
+}
+/// A fixture read scoped to one visual publication sequence.
+#[derive(Clone, PartialEq)]
+pub(crate) enum FixtureRead {
+    Elements {
+        text_of: Option<String>,
+        text_container: Option<String>,
+    },
+    Storage {
+        key: String,
+    },
+}
+impl Operation {
+    pub(crate) fn observation_kind(&self) -> Option<(String, Observation)> {
+        let (session, kind) = match self {
+            Self::ViewCapture { session } => (session, Observation::View),
+            Self::Capture { session } => (session, Observation::Frame),
+            Self::GroundPublication { session, frame } => {
+                (session, Observation::GroundPublication(frame.clone()))
+            }
+            Self::ObserveProfile { session } => (session, Observation::Profile),
+            Self::BrowserObserve { session, frame } => {
+                (session, Observation::OwnedBrowser(frame.clone()))
+            }
+            Self::ObserveLink { session } => (session, Observation::Link),
+            Self::CaptureGuest { session } => (session, Observation::Guest),
+            Self::ObserveViewerWidget { session } => (session, Observation::ViewerWidget),
+            Self::ObserveCheckbox { session } => (session, Observation::Checkbox),
+            Self::Elements {
+                session,
+                frame,
+                text_of,
+                text_container,
+            } => (
+                session,
+                Observation::Fixture(
+                    *frame,
+                    FixtureRead::Elements {
+                        text_of: text_of.clone(),
+                        text_container: text_container.clone(),
+                    },
+                ),
+            ),
+            Self::Storage {
+                session,
+                frame,
+                key,
+            } => (
+                session,
+                Observation::Fixture(*frame, FixtureRead::Storage { key: key.clone() }),
+            ),
+            _ => return None,
+        };
+        Some((session.clone(), kind))
+    }
+}
+/// Open an owned X11 program on a new private display or beside a live program.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramOpen {
+    pub run: String,
+    pub placement: Placement,
+    pub launch: environment::Launch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_identity: Option<environment::FileIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeds: Option<environment::SeedRef>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedBrowserOpen {
+    pub run: String,
+    pub placement: Placement,
+    pub executable_identity: environment::FileIdentity,
+    pub browser_family: String,
+    pub profile_mode: String,
+    pub source_profile_identity: Option<String>,
+    /// The session bus a clone of a real profile may reach the keyring on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_bus: Option<String>,
+    /// `Some(false)` keeps a clone of a real profile from the keyring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_access: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_label: Option<String>,
+    pub initial_url: String,
+    pub requested_capabilities: Vec<String>,
+}
+
+impl OwnedBrowserOpen {
+    pub(crate) fn display(&self) -> &str {
+        match &self.placement {
+            Placement::New { display, .. } | Placement::Join { display, .. } => display,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Placement {
+    New {
+        display: String,
+        screen: String,
+    },
+    Join {
+        display: String,
+        host: String,
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen: Option<String>,
+    },
+}
+impl ProgramOpen {
+    pub(crate) fn display(&self) -> &str {
+        match &self.placement {
+            Placement::New { display, .. } | Placement::Join { display, .. } => display,
+        }
+    }
+}
+pub type Output = (Value, Vec<u8>);
+#[derive(Default)]
+struct ProfileView {
+    // A borrowed session cannot keep its owner's connection alive.
+    owner: Option<Arc<Mutex<ProfilePort>>>,
+    reader: Option<Weak<Mutex<ProfilePort>>>,
+}
+impl ProfileView {
+    fn own(port: ProfilePort) -> Self {
+        let owner = Arc::new(Mutex::new(port));
+        Self {
+            reader: Some(Arc::downgrade(&owner)),
+            owner: Some(owner),
+        }
+    }
+    fn port(&self) -> Result<Arc<Mutex<ProfilePort>>> {
+        self.reader
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Fault::refuse("missing_endpoint"))
+    }
+    fn read(&self, p: &crate::profile::Candidate, x: &X, w: &Witness) -> Result<Value> {
+        self.port()?.lock().map_err(Fault::runtime)?.read(p, x, w)
+    }
+    fn invalidate(&self) {
+        if let Some(port) = self.reader.as_ref().and_then(Weak::upgrade) {
+            port.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        }
+    }
+}
+/// A launched program's custody link. Its binding's `w` is the active drawable: the main
+/// window, or an owned transient chained to it that holds display focus.
+struct Program {
+    display: environment::Display,
+    group: rustix::process::Pid,
+    main: Witness,
+    /// The last observed display revision and explicit focus stamp.
+    focus: (u64, u64),
+    path: x11::FocusPath,
+}
+type Watch = (u32, EventMask);
+type Owners = HashMap<u32, (u64, PathBuf)>;
+
+#[derive(PartialEq, Eq)]
+enum TransientValue {
+    Parent(Option<u32>),
+    Malformed,
+}
+
+fn transient_value(x: &X, id: u32) -> Result<TransientValue> {
+    match x11::transient(x, id) {
+        Ok(parent) => Ok(TransientValue::Parent(parent)),
+        Err(e) if e.code == "invalid_transient" => Ok(TransientValue::Malformed),
+        Err(e) => Err(e),
+    }
+}
+
+struct WindowState {
+    geometry: (i16, i16, u16, u16, u16),
+    transient_for: TransientValue,
+}
+
+#[derive(Default)]
+struct WatchedWindows {
+    main_lost: bool,
+    transient: Option<Watch>,
+    observed: HashMap<u32, WindowState>,
+}
+
+impl WatchedWindows {
+    fn enroll(&mut self, x: &X, id: u32) -> Result<()> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.observed.entry(id) {
+            let g = x
+                .get_geometry(id)?
+                .reply()
+                .map_err(|e| x11::target_error(id, e))?;
+            slot.insert(WindowState {
+                geometry: (g.x, g.y, g.width, g.height, g.border_width),
+                transient_for: transient_value(x, id)?,
+            });
+        }
+        Ok(())
+    }
+
+    fn retain_active(&mut self, main: u32) {
+        self.observed
+            .retain(|&id, _| id == main || self.transient.is_some_and(|(active, _)| id == active));
+    }
+}
+
+fn owners(x: &X, member: impl Fn(u32) -> bool) -> Result<Owners> {
+    let mut owners = HashMap::new();
+    for pid in x11::client_pids(x, 0)?.filter(|&pid| member(pid)) {
+        match x11::process_identity(pid) {
+            Ok(identity) => {
+                owners.insert(pid, identity);
+            }
+            Err(e) if e.code == "stale_process" => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(owners)
+}
+
+impl Program {
+    fn owned(&self, pid: u32) -> bool {
+        environment::member(pid, self.group)
+    }
+    fn focused(&self, x: &X, owned: impl Fn(u32) -> bool) -> Result<()> {
+        require(
+            x11::owned_focus(x, self.main.xid, owned)? == self.path,
+            "stale_focus",
+        )
+    }
+    fn pixels(&self, x: &X, w: &Witness, owned: impl Fn(u32) -> bool) -> Result<()> {
+        self.focused(x, &owned)?;
+        x11::live(x, w, true)?;
+        x11::owned_pixels(x, w.xid, owned)
+    }
+    fn owners(&self, x: &X, w: &Witness) -> Result<Owners> {
+        let owners = owners(x, |pid| self.owned(pid))?;
+        require(
+            [&self.main, w].into_iter().all(|t| {
+                owners
+                    .get(&t.pid)
+                    .is_some_and(|(birth, exe)| *birth == t.start_time && *exe == t.executable)
+            }),
+            "stale_process",
+        )?;
+        Ok(owners)
+    }
+}
+/// A program's active drawable. Focus outside the instance leaves the main window active.
+fn active(x: &X, p: &Program) -> Result<(Witness, x11::FocusPath)> {
+    let main = &p.main;
+    require(p.owned(main.pid), "foreign_transient")?;
+    require(x11::start(main.pid)? == main.start_time, "stale_process")?;
+    let path = match x11::owned_focus(x, main.xid, |pid| p.owned(pid)) {
+        Ok(path) => path,
+        Err(e) if e.code == "focus_mismatch" => vec![],
+        Err(e) => return Err(e),
+    };
+    let &(id, pid, _) = path.first().unwrap_or(&(main.xid, main.pid, None));
+    let since = if id == main.xid {
+        main.start_time
+    } else {
+        x11::start(pid)?
+    };
+    Ok((x11::witness_with(x, id, pid, since, false)?, path))
+}
+fn same_target(w: &Witness, known: &Witness) -> Result<()> {
+    require(
+        w.pid == known.pid
+            && w.start_time == known.start_time
+            && w.class == known.class
+            && w.parent == known.parent
+            && w.executable == known.executable,
+        "target_mismatch",
+    )
+}
+fn joined(before: &Frame, after: &Frame, ack: &Value) -> bool {
+    let drawable = |f: &Frame| (f.xid, f.pid, f.start_time, f.width, f.height);
+    before.host == after.host
+        && before.session == after.session
+        && ack["frame_id"].as_str() == Some(&before.frame_id)
+        && ack["control_epoch"].as_u64() == Some(after.control_epoch)
+        && before.control_epoch.checked_add(1) == Some(after.control_epoch)
+        && after.sequence > before.sequence
+        && after.geometry_epoch == before.geometry_epoch
+        && drawable(before) == drawable(after)
+}
+struct Binding {
+    program: Option<Program>,
+    program_edit: Option<ProgramEdit>,
+    activation: Option<Activation>,
+    view: ProfileView,
+    profile: Option<crate::profile::Candidate>,
+    retired: bool,
+    editor: Option<Editor>,
+    visual: Option<Visual>,
+    fixture: Option<Fixture>,
+    owned_browser: Option<OwnedBrowser>,
+    browser: Option<Browser>,
+    ax: Option<Checkbox>,
+    viewer: Option<crate::vm::Viewer>,
+    provider: Option<Agreement>,
+    x: X,
+    w: Witness,
+    owned: Option<Owned>,
+    geometry: u64,
+    control: u64,
+    sequence: u64,
+    grant: Option<(String, (u64, u64))>,
+    holder: Holder,
+    human_return: Option<(u64, u64)>,
+    view_sequence: u64,
+    view_credit: Option<String>,
+    view_bytes: usize,
+    view_peak: usize,
+    view_releases: u64,
+    credits: HashSet<String>,
+    uncertain: bool,
+    dead: WatchedWindows,
+}
+
+struct ProgramPublication {
+    frame: String,
+    drawable: Witness,
+    snapshot: ProgramSnapshot,
+}
+
+enum ProgramTarget<'a> {
+    Editable(&'a Editable),
+    Click(&'a ClickTarget),
+}
+
+struct ProgramEdit {
+    reader: Option<ProgramReader>,
+    publication: Option<ProgramPublication>,
+}
+
+impl ProgramEdit {
+    fn read(&mut self, w: &Witness, title: Option<&str>, main: u32) -> ProgramSnapshot {
+        let modal = w.xid != main;
+        let snapshot = match (&mut self.reader, title) {
+            (Some(reader), Some(title)) => reader
+                .read(w, title, modal, None)
+                .map_err(|error| error.code),
+            (None, _) => Err("ax_bridge_unavailable".into()),
+            (_, None) => Err("ax_window_mismatch".into()),
+        };
+        snapshot.unwrap_or_else(|reason| ProgramSnapshot {
+            editable: Err(if modal {
+                "ax_modal_replacement".into()
+            } else {
+                reason
+            }),
+            targets: Vec::new(),
+        })
+    }
+
+    fn published(&self, frame: &str) -> Option<&EditSnapshot> {
+        self.publication
+            .as_ref()
+            .filter(|view| view.frame == frame)
+            .map(|view| &view.snapshot.editable)
+    }
+
+    fn click(&self, frame: &str, w: &Witness, id: &str) -> Option<&ClickTarget> {
+        let view = self.publication.as_ref()?;
+        if view.frame != frame || &view.drawable != w {
+            return None;
+        }
+        let (issued, index) = id.strip_prefix("click-")?.rsplit_once('-')?;
+        let target = index.parse::<usize>().ok()?;
+        (issued == frame && index == target.to_string())
+            .then(|| view.snapshot.targets.get(target))
+            .flatten()
+    }
+
+    fn view(&self, frame: &str) -> Option<Value> {
+        let view = self
+            .publication
+            .as_ref()
+            .filter(|view| view.frame == frame)?;
+        let mut reply = match &view.snapshot.editable {
+            Ok(edit) => edit.view(frame),
+            Err(reason) => json!({"status":"unavailable","frame_id":frame,"reason":reason}),
+        };
+        if !view.snapshot.targets.is_empty() {
+            reply["click_targets"] = view.snapshot.click_views();
+        }
+        Some(reply)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusCut {
+    Source,
+    Unmapped,
+    Reverting,
+    Root,
+    Leaving,
+    Entering,
+    Destination,
+}
+
+struct DeliveryOutcome {
+    dispatch_end: Instant,
+    dispatch_end_mono_ns: u64,
+    proved: bool,
+}
+
+struct Activation {
+    direction: FocusProgram,
+    main: Witness,
+    source: Witness,
+    root: u32,
+    stamp: (u64, u64),
+    revert: InputFocus,
+    cut: FocusCut,
+    root_watch: Option<Watch>,
+    dialog_watch: Option<Watch>,
+    delivery: Option<DeliveryOutcome>,
+    dialog_owner: Option<(u32, u64, PathBuf)>,
+    dialog_destroyed: bool,
+    created: HashSet<u32>,
+    mapped: HashSet<u32>,
+    input_only: HashSet<u32>,
+    destination: Option<Witness>,
+    restack: bool,
+    pointer_in: bool,
+    pointer_out: bool,
+    probing: bool,
+    invalid: bool,
+}
+
+impl Activation {
+    fn new(
+        x: &X,
+        p: &Program,
+        source: &Witness,
+        direction: FocusProgram,
+        owners: &Owners,
+    ) -> Result<Self> {
+        let root = x11::root(x);
+        let focus = x.get_input_focus()?.reply()?;
+        let opening = direction == FocusProgram::Dialog;
+        require(focus.focus == source.xid, "stale_focus")?;
+        let main = x11::drawable(
+            x,
+            p.main.xid,
+            (p.main.pid, p.main.start_time, p.main.executable.clone()),
+            !p.main.class.is_empty(),
+            true,
+        )?;
+        same_target(&main, &p.main)?;
+        let dialog = x11::direct_modal(x, p.main.xid, |pid| owners.contains_key(&pid))?;
+        require(
+            if opening {
+                source.xid == p.main.xid && dialog.is_none()
+            } else {
+                dialog == Some(source.xid)
+                    && source.parent == root
+                    && focus.revert_to == InputFocus::PARENT
+            },
+            "unjoined_effect",
+        )?;
+        Ok(Self {
+            direction,
+            main,
+            source: source.clone(),
+            root,
+            stamp: p.focus,
+            revert: focus.revert_to,
+            cut: FocusCut::Source,
+            root_watch: None,
+            dialog_watch: None,
+            delivery: None,
+            dialog_owner: None,
+            dialog_destroyed: false,
+            created: HashSet::new(),
+            mapped: HashSet::new(),
+            input_only: HashSet::new(),
+            destination: None,
+            restack: false,
+            pointer_in: false,
+            pointer_out: false,
+            probing: false,
+            invalid: false,
+        })
+    }
+
+    fn arm(&mut self, x: &X) -> Result<()> {
+        add_watch(
+            x,
+            self.root,
+            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE,
+            &mut self.root_watch,
+        )?;
+        if !self.opening() {
+            add_watch(x, self.source.xid, window_events(), &mut self.dialog_watch)?;
+        }
+        Ok(())
+    }
+
+    fn opening(&self) -> bool {
+        self.direction == FocusProgram::Dialog
+    }
+
+    fn dialog(&self) -> Option<u32> {
+        if self.opening() {
+            self.dialog_watch.map(|(id, _)| id)
+        } else {
+            Some(self.source.xid)
+        }
+    }
+
+    fn source_focus(&self) -> u32 {
+        if self.opening() {
+            self.main.xid
+        } else {
+            self.root
+        }
+    }
+
+    fn focus_event(&mut self, enter: bool, id: u32, mode: NotifyMode, detail: NotifyDetail) {
+        use FocusCut::*;
+        if mode != NotifyMode::NORMAL {
+            self.invalid = true;
+            return;
+        }
+        let main = self.main.xid;
+        let next = match (self.cut, enter, detail) {
+            (Unmapped, false, NotifyDetail::ANCESTOR) if self.dialog() == Some(id) => Reverting,
+            (Reverting, true, NotifyDetail::INFERIOR) if id == self.root => Root,
+            (Leaving, false, NotifyDetail::NONLINEAR) if self.opening() && id == main => Entering,
+            (Leaving, false, NotifyDetail::INFERIOR) if !self.opening() && id == self.root => {
+                Entering
+            }
+            (Entering, true, NotifyDetail::NONLINEAR)
+                if self.opening() && self.dialog() == Some(id) =>
+            {
+                Destination
+            }
+            (Entering, true, NotifyDetail::ANCESTOR) if !self.opening() && id == main => {
+                Destination
+            }
+            (Root, true, NotifyDetail::POINTER)
+                if !self.opening() && id == main && !self.pointer_in =>
+            {
+                self.pointer_in = true;
+                Root
+            }
+            (Leaving, false, NotifyDetail::POINTER)
+                if !self.opening() && id == main && !self.pointer_out =>
+            {
+                self.pointer_out = true;
+                Leaving
+            }
+            _ => {
+                self.invalid = true;
+                return;
+            }
+        };
+        self.cut = next;
+    }
+
+    fn observe(&mut self, event: &Event) {
+        let dialog = self.dialog();
+        let main = self.main.xid;
+        let protected = |id| id == main || dialog == Some(id);
+        match event {
+            Event::FocusIn(e) => self.focus_event(true, e.event, e.mode, e.detail),
+            Event::FocusOut(e) => self.focus_event(false, e.event, e.mode, e.detail),
+            Event::CreateNotify(e) if e.parent == self.root => {
+                self.invalid |= protected(e.window) || self.mapped.contains(&e.window);
+                if self.opening() && !e.override_redirect {
+                    self.invalid |= !self.created.insert(e.window);
+                }
+            }
+            Event::MapNotify(e) if e.event == self.root => {
+                if e.override_redirect {
+                    self.created.remove(&e.window);
+                }
+                self.invalid |= !self.mapped.insert(e.window)
+                    || e.window == main
+                    || dialog == Some(e.window)
+                        && (e.override_redirect || !self.opening() || self.cut != FocusCut::Source);
+            }
+            Event::UnmapNotify(e) if e.event == self.root => {
+                self.created.remove(&e.window);
+                self.mapped.remove(&e.window);
+                let input_only = self.input_only.remove(&e.window);
+                if dialog == Some(e.window)
+                    && !self.opening()
+                    && self.cut == FocusCut::Source
+                    && !e.from_configure
+                {
+                    self.cut = FocusCut::Unmapped;
+                } else {
+                    self.invalid |= protected(e.window) || !input_only;
+                }
+            }
+            Event::DestroyNotify(e) if e.event == self.root || e.event == e.window => {
+                if dialog == Some(e.window) {
+                    self.dialog_destroyed = true;
+                    self.invalid |= self.opening()
+                        || matches!(
+                            self.cut,
+                            FocusCut::Source | FocusCut::Unmapped | FocusCut::Reverting
+                        );
+                } else {
+                    self.created.remove(&e.window);
+                    self.input_only.remove(&e.window);
+                    self.invalid |= e.window == main || self.mapped.remove(&e.window);
+                }
+            }
+            Event::ReparentNotify(e) if e.event == self.root || e.event == e.window => {
+                self.created.remove(&e.window);
+                self.input_only.remove(&e.window);
+                self.invalid |= protected(e.window) || self.mapped.remove(&e.window);
+            }
+            Event::PropertyNotify(e)
+                if protected(e.window) && e.atom == u32::from(AtomEnum::WM_TRANSIENT_FOR) =>
+            {
+                self.invalid = true;
+            }
+            Event::CirculateNotify(e) if protected(e.window) => self.invalid = true,
+            Event::ConfigureNotify(e) if e.event == e.window && protected(e.window) => {
+                if self.opening() && dialog == Some(e.window) && !self.mapped.contains(&e.window) {
+                    // The client may finish laying out its unmapped window before the map cut.
+                    return;
+                }
+                let expected = self.restack
+                    && self.destination.as_ref().is_some_and(|w| {
+                        w.xid == e.window
+                            && w.width == e.width
+                            && w.height == e.height
+                            && i32::from(w.x) == i32::from(e.x) + i32::from(e.border_width)
+                            && i32::from(w.y) == i32::from(e.y) + i32::from(e.border_width)
+                    });
+                self.restack = false;
+                self.invalid |= !expected;
+            }
+            _ => (),
+        }
+    }
+
+    fn valid(&self) -> Result<()> {
+        require(!self.invalid, "unjoined_effect")
+    }
+
+    fn check_competitors(&mut self, x: &X, expected: Option<u32>) -> Result<()> {
+        for &id in &self.mapped {
+            if Some(id) != expected {
+                let a = x
+                    .get_window_attributes(id)?
+                    .reply()
+                    .map_err(|e| x11::target_error(id, e))?;
+                // Window class cannot change during a generation. A vanished mapping
+                // or a mutable transient hint cannot prove this exclusion.
+                require(a.class == WindowClass::INPUT_ONLY, "unjoined_effect")?;
+                self.input_only.insert(id);
+            }
+        }
+        self.mapped.retain(|&id| Some(id) == expected);
+        Ok(())
+    }
+
+    fn ready(
+        &mut self,
+        x: &X,
+        owners: &Owners,
+        windows: &mut WatchedWindows,
+    ) -> Result<Option<Witness>> {
+        self.valid()?;
+        x11::live(x, &self.main, true)?;
+        let focus = x.get_input_focus()?.reply()?;
+        let owned = |pid| owners.contains_key(&pid);
+        let modal = x11::direct_modal(x, self.main.xid, owned)?;
+        self.check_competitors(x, if self.opening() { modal } else { None })?;
+        if !self.opening() {
+            if self.cut == FocusCut::Source {
+                require(
+                    focus.focus == self.source.xid
+                        && focus.revert_to == self.revert
+                        && modal == Some(self.source.xid)
+                        && owners.get(&self.source.pid).is_some_and(|(birth, exe)| {
+                            *birth == self.source.start_time && *exe == self.source.executable
+                        }),
+                    "unjoined_effect",
+                )?;
+                x11::live(x, &self.source, true)?;
+                return Ok(None);
+            }
+            require(
+                self.cut == FocusCut::Root
+                    && focus.focus == self.root
+                    && focus.revert_to == InputFocus::NONE
+                    && modal.is_none(),
+                "unjoined_effect",
+            )?;
+            let id = self.source.xid;
+            let a = x11::sibling_reply(id, x.get_window_attributes(id)?.reply())?;
+            require(
+                if self.dialog_destroyed {
+                    a.is_none()
+                } else {
+                    a.is_some_and(|a| a.map_state == MapState::UNMAPPED)
+                        && x11::transient(x, id)? == Some(self.main.xid)
+                },
+                "unjoined_effect",
+            )?;
+            return Ok(Some(self.main.clone()));
+        }
+
+        require(
+            focus.focus == self.main.xid && focus.revert_to == self.revert,
+            "unjoined_effect",
+        )?;
+        if self.dialog_watch.is_none() {
+            let mut candidate = modal;
+            for &id in &self.created {
+                if self.mapped.contains(&id) {
+                    continue;
+                }
+                let Some(a) = x11::sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
+                    continue;
+                };
+                if a.class == WindowClass::INPUT_OUTPUT
+                    && !a.override_redirect
+                    && x11::client_pid(x, id)?.is_some_and(owned)
+                    && x11::transient(x, id)? == Some(self.main.xid)
+                {
+                    require(candidate.replace(id).is_none(), "unjoined_effect")?;
+                }
+            }
+            if let Some(id) = candidate {
+                require(
+                    self.created.contains(&id) && x11::top(x, id)? == id,
+                    "unjoined_effect",
+                )?;
+                let pid =
+                    x11::client_pid(x, id)?.ok_or_else(|| Fault::refuse("foreign_transient"))?;
+                let (birth, executable) = owners
+                    .get(&pid)
+                    .ok_or_else(|| Fault::refuse("foreign_transient"))?;
+                self.dialog_owner = Some((pid, *birth, executable.clone()));
+                windows.enroll(x, id)?;
+                add_watch(x, id, window_events(), &mut self.dialog_watch)?;
+            }
+        }
+        let Some((id, _)) = self.dialog_watch else {
+            return Ok(None);
+        };
+        let (pid, birth, exe) = self.dialog_owner.as_ref().unwrap();
+        require(
+            owners
+                .get(pid)
+                .is_some_and(|(since, path)| since == birth && path == exe),
+            "stale_process",
+        )?;
+        require(
+            x11::client_pid(x, id)? == Some(*pid) && x11::transient(x, id)? == Some(self.main.xid),
+            "unjoined_effect",
+        )?;
+        if modal.is_none() {
+            require(
+                self.created.contains(&id) && !self.mapped.contains(&id),
+                "unjoined_effect",
+            )?;
+            return Ok(None);
+        }
+        require(
+            modal == Some(id) && self.mapped.contains(&id),
+            "unjoined_effect",
+        )?;
+        Ok(Some(x11::drawable(
+            x,
+            id,
+            (*pid, *birth, exe.clone()),
+            false,
+            true,
+        )?))
+    }
+
+    fn receipt(&self, after: &Frame) -> Value {
+        let endpoint =
+            |w: &Witness| json!({"xid":w.xid,"rect":[w.x,w.y,w.width,w.height],"parent":w.parent});
+        let target = self.destination.as_ref().unwrap();
+        json!({
+            "operation":"FocusProgram","trigger":if self.opening() {"map"} else {"unmap"},
+            "root":self.root,"main":self.main.xid,"from_focus":self.source_focus(),"to_focus":target.xid,
+            "before":endpoint(&self.source),"after":endpoint(target),"revision_before":self.stamp.0,
+            "revision_after":self.stamp.0 + 1,"control_epoch":after.control_epoch
+        })
+    }
+}
+
+/// Drain watched events. Structure changes of `main` keep their meaning; those of another
+/// watched window (a program transient) only advance control.
+fn drain(
+    x: &X,
+    main: u32,
+    geometry: &mut u64,
+    control: &mut u64,
+    windows: &mut WatchedWindows,
+) -> Result<()> {
+    drain_events(x, main, (geometry, control, windows), None)
+}
+
+fn drain_events(
+    x: &X,
+    main: u32,
+    epochs: (&mut u64, &mut u64, &mut WatchedWindows),
+    mut activation: Option<&mut Activation>,
+) -> Result<()> {
+    drain_observing(x, main, epochs, |event| {
+        if let Some(a) = activation.as_deref_mut() {
+            // The input availability probes run under our server grab, between drains.
+            if a.probing
+                && match event {
+                    Event::FocusIn(e) | Event::FocusOut(e) => {
+                        matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
+                            && matches!(e.detail, NotifyDetail::NONLINEAR | NotifyDetail::POINTER)
+                    }
+                    _ => false,
+                }
+            {
+                return false;
+            }
+            a.observe(event);
+        }
+        true
+    })
+}
+
+fn drain_observing(
+    x: &X,
+    main: u32,
+    (geometry, control, windows): (&mut u64, &mut u64, &mut WatchedWindows),
+    mut observe: impl FnMut(&Event) -> bool,
+) -> Result<()> {
+    if !windows.main_lost {
+        windows.enroll(x, main)?;
+    }
+    while let Some(event) = x.poll_for_event()? {
+        if event.raw_response_type() & 0x80 != 0 || !observe(&event) {
+            continue;
+        }
+        let window = match event {
+            Event::DestroyNotify(e) if e.event == e.window => {
+                if windows.observed.remove(&e.window).is_some() {
+                    windows.main_lost |= e.window == main;
+                    *control += u64::from(e.window != main);
+                    if windows.transient.is_some_and(|(id, _)| id == e.window) {
+                        windows.transient = None;
+                    }
+                }
+                continue;
+            }
+            Event::ReparentNotify(e) if e.event == e.window => e.window,
+            Event::UnmapNotify(e) if e.event == e.window => e.window,
+            Event::ConfigureNotify(e) if e.event == e.window => {
+                if let Some(state) = windows.observed.get_mut(&e.window) {
+                    let next = (e.x, e.y, e.width, e.height, e.border_width);
+                    *geometry += u64::from(next != state.geometry);
+                    state.geometry = next;
+                }
+                continue;
+            }
+            Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_TRANSIENT_FOR) => {
+                if let Some(state) = windows.observed.get_mut(&e.window) {
+                    // PropertyNotify carries the deletion, but a write requires reading the value.
+                    let next = if e.state == Property::DELETE {
+                        Ok(TransientValue::Parent(None))
+                    } else {
+                        transient_value(x, e.window)
+                    };
+                    match next {
+                        Ok(next) => {
+                            *control += u64::from(next != state.transient_for);
+                            state.transient_for = next;
+                        }
+                        Err(e) if e.code == "stale_target" => (), // The destroy event accounts for loss.
+                        Err(e) => return Err(e),
+                    }
+                }
+                continue;
+            }
+            Event::FocusOut(e)
+                if windows.observed.contains_key(&e.event)
+                    && matches!(
+                        e.mode,
+                        NotifyMode::NORMAL
+                            | NotifyMode::WHILE_GRABBED
+                            | NotifyMode::GRAB
+                            | NotifyMode::UNGRAB
+                    )
+                    && matches!(
+                        e.detail,
+                        NotifyDetail::ANCESTOR
+                            | NotifyDetail::NONLINEAR
+                            | NotifyDetail::INFERIOR
+                            | NotifyDetail::NONLINEAR_VIRTUAL
+                            | NotifyDetail::VIRTUAL
+                    ) =>
+            {
+                // Count direct departures and focus leaving a watched window's descendants.
+                *control += 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if windows.observed.contains_key(&window) {
+            windows.main_lost |= window == main;
+            *control += u64::from(window != main);
+        }
+    }
+    require(!windows.main_lost, "stale_target")
+}
+fn same_publication(before: (u64, u64), after: (u64, u64)) -> Result<()> {
+    require(before == after, "late_frame")
+}
+fn release(credits: &mut HashSet<String>, frame: &str) -> Result<()> {
+    require(credits.remove(frame), "already_released")
+}
+fn set_watch(x: &X, xid: u32, mask: EventMask) -> Result<()> {
+    let attributes = ChangeWindowAttributesAux::new().event_mask(mask);
+    x.change_window_attributes(xid, &attributes)?
+        .check()
+        .map_err(|e| x11::target_error(xid, e))
+}
+fn event_mask(x: &X, xid: u32) -> Result<EventMask> {
+    Ok(x.get_window_attributes(xid)?
+        .reply()
+        .map_err(|e| x11::target_error(xid, e))?
+        .your_event_mask)
+}
+fn restore_watch(x: &X, (xid, mask): Watch) -> Result<()> {
+    set_watch(x, xid, mask)?;
+    require(event_mask(x, xid)? == mask, "watch_restore_failed")
+}
+fn window_events() -> EventMask {
+    EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE | EventMask::PROPERTY_CHANGE
+}
+
+fn add_watch(x: &X, xid: u32, watched: EventMask, saved: &mut Option<Watch>) -> Result<()> {
+    let prior = event_mask(x, xid)?;
+    *saved = Some((xid, prior));
+    set_watch(x, xid, prior | watched)
+}
+fn watch(x: &X, xid: u32) -> Result<EventMask> {
+    let mut saved = None;
+    add_watch(x, xid, window_events(), &mut saved)?;
+    Ok(saved.unwrap().1)
+}
+struct WatchRollback<'a> {
+    x: &'a X,
+    outgoing: Option<Watch>,
+    incoming: Option<Watch>,
+}
+impl Drop for WatchRollback<'_> {
+    fn drop(&mut self) {
+        let incoming = self
+            .incoming
+            .map(|mask| restore_watch(self.x, mask))
+            .transpose();
+        let outgoing = self
+            .outgoing
+            .map(|mask| restore_watch(self.x, mask))
+            .transpose();
+        if incoming.and(outgoing).is_err() {
+            x11::disconnect(self.x);
+        }
+    }
+}
+
+fn switch_watch<T>(
+    x: &X,
+    previous: Option<Watch>,
+    next: Option<u32>,
+    transfer: impl FnOnce() -> Result<T>,
+) -> Result<(Option<Watch>, T)> {
+    if previous.map(|(id, _)| id) == next {
+        return Ok((previous, transfer()?));
+    }
+    let outgoing = previous
+        .map(|(id, _)| event_mask(x, id).map(|mask| (id, mask)))
+        .transpose()
+        .inspect_err(|_| x11::disconnect(x))?;
+    let mut rollback = WatchRollback {
+        x,
+        outgoing,
+        incoming: None,
+    };
+    if let Some(id) = next {
+        add_watch(x, id, window_events(), &mut rollback.incoming)?;
+    }
+    #[cfg(test)]
+    if rollback.incoming.is_some() && tests::LOSE_WATCH_CONNECTION.replace(false) {
+        x11::disconnect(x);
+    }
+    let result = transfer()?;
+    if let Some(previous) = previous {
+        restore_watch(x, previous)?;
+    }
+    if x11::disconnected(x) {
+        return Err(Fault::refuse("watch_restore_failed"));
+    }
+    rollback.outgoing = None;
+    Ok((rollback.incoming.take(), result))
+}
+fn owned_drawable(x: &X, id: u32, owners: &Owners) -> Result<Witness> {
+    let pid = x11::client_pid(x, id)?.ok_or_else(|| Fault::refuse("foreign_transient"))?;
+    let (birth, executable) = owners
+        .get(&pid)
+        .ok_or_else(|| Fault::refuse("foreign_transient"))?;
+    x11::drawable(x, id, (pid, *birth, executable.clone()), false, true)
+}
+
+fn checked_focus_program(
+    x: &X,
+    w: &Witness,
+    d: &mut environment::DisplayCustody,
+    members: &Owners,
+) -> Result<(u16, u16)> {
+    x11::overlapped(x, w, |id| {
+        Ok(x11::client_pid(x, id)?.is_some_and(|pid| members.contains_key(&pid)))
+    })?;
+    d.activate()?;
+    let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+    let raise = x.configure_window(w.xid, &above)?;
+    let raise_sequence = raise.sequence_number() as u16;
+    raise.check().map_err(|e| x11::target_error(w.xid, e))?;
+    #[cfg(test)]
+    require(!tests::FAIL_PROGRAM_RAISE.replace(false), "stale_focus")?;
+    let set = x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?;
+    let set_sequence = set.sequence_number() as u16;
+    set.check().map_err(|e| x11::target_error(w.xid, e))?;
+    x11::live(x, w, true)?;
+    x11::unobscured(x, w)?;
+    let focus = x.get_input_focus()?.reply()?;
+    require(
+        focus.focus == w.xid && focus.revert_to == InputFocus::PARENT,
+        "stale_focus",
+    )?;
+    Ok((raise_sequence, set_sequence))
+}
+impl Binding {
+    fn holder_name(&self) -> &'static str {
+        if self.uncertain {
+            "fenced"
+        } else {
+            self.holder.name()
+        }
+    }
+
+    fn new(x: X, w: Witness, owned: Option<Owned>) -> Self {
+        Self {
+            program: None,
+            program_edit: None,
+            activation: None,
+            view: ProfileView::default(),
+            profile: None,
+            retired: false,
+            editor: None,
+            visual: None,
+            fixture: None,
+            owned_browser: None,
+            browser: None,
+            ax: None,
+            viewer: None,
+            provider: None,
+            x,
+            w,
+            owned,
+            geometry: 1,
+            control: 1,
+            sequence: 0,
+            grant: None,
+            holder: Holder::default(),
+            human_return: None,
+            view_sequence: 0,
+            view_credit: None,
+            view_bytes: 0,
+            view_peak: 0,
+            view_releases: 0,
+            credits: HashSet::new(),
+            uncertain: false,
+            dead: WatchedWindows::default(),
+        }
+    }
+    fn retire(&mut self) {
+        self.retired = true;
+        if self.view.owner.is_some() {
+            self.view.invalidate();
+        }
+        if let Some(f) = &mut self.fixture {
+            f.port.invalidate();
+        }
+        self.owned_browser.take();
+        self.browser.take();
+        self.ax.take();
+        self.viewer.take();
+        self.revoke();
+    }
+    fn revoke(&mut self) {
+        self.grant = None;
+        if let Some(editor) = &mut self.program_edit {
+            editor.publication = None;
+        }
+        if let Some(viewer) = &mut self.viewer {
+            viewer.revoke();
+        }
+        if let Some(ax) = &mut self.ax {
+            ax.revoke();
+        }
+        if let Some(browser) = &mut self.browser {
+            browser.grant = None;
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.targets = None;
+        }
+        if let Some(browser) = &mut self.owned_browser {
+            browser.publication = None;
+        }
+    }
+    fn main(&self) -> u32 {
+        self.program.as_ref().map_or(self.w.xid, |p| p.main.xid)
+    }
+    /// Release display-wide HUMAN input that this lease holds.
+    fn release_input(&self, lease: &str) {
+        if let Some(p) = &self.program
+            && let Ok(mut d) = p.display.lock()
+        {
+            d.give(lease);
+        }
+    }
+    fn drain(&mut self) -> Result<()> {
+        let epoch = (self.geometry, self.control);
+        let result = drain_events(
+            &self.x,
+            self.main(),
+            (&mut self.geometry, &mut self.control, &mut self.dead),
+            self.activation.as_mut(),
+        );
+        if self.program.is_some() && (result.is_err() || epoch != (self.geometry, self.control)) {
+            self.revoke();
+        }
+        result
+    }
+    fn refresh(&mut self) -> Result<()> {
+        let before = self
+            .program
+            .as_ref()
+            .map(|p| (p.focus, self.geometry, self.control));
+        let result = self.refresh_target();
+        let after = self
+            .program
+            .as_ref()
+            .map(|p| (p.focus, self.geometry, self.control));
+        if before.is_some() && x11::disconnected(&self.x) {
+            self.retire();
+        } else if before.is_some() && (before != after || result.is_err()) {
+            self.revoke();
+        }
+        result
+    }
+    fn refresh_target(&mut self) -> Result<()> {
+        require(!self.retired, "retired_session")?;
+        self.drain()?;
+        let Some(p) = &mut self.program else {
+            let w = x11::witness(&self.x, self.w.xid, self.w.pid, self.w.start_time)?;
+            same_target(&w, &self.w)?;
+            self.geometry += u64::from(w != self.w);
+            self.w = w;
+            if let Some(p) = &self.profile {
+                p.witness(&self.x, &self.w, self.view.reader.is_some())?;
+            }
+            if let Some(f) = &self.fixture {
+                f.profile.witness(&self.x, &self.w, true)?;
+            }
+            if let Some(b) = &self.owned_browser {
+                b.profile.witness(&self.x, &self.w, true)?;
+            }
+            return self.drain();
+        };
+        let display = p.display.clone();
+        let stamp = {
+            let d = display.lock().map_err(Fault::runtime)?;
+            (d.revision, d.focus)
+        };
+        require(stamp.0 != u64::MAX, "epoch_exhausted")?;
+        let (w, path) = active(&self.x, p)?;
+        let main = p.main.xid;
+        if w.xid == main {
+            same_target(&w, &p.main)?;
+        } else if w.xid == self.w.xid {
+            same_target(&w, &self.w)?;
+        }
+        let owners = p.owners(&self.x, &w)?;
+        let d = display.lock().map_err(Fault::runtime)?;
+        require((d.revision, d.focus) == stamp, "stale_focus")?;
+        let x = &self.x;
+        let next = (w.xid != main).then_some(w.xid);
+        x11::grabbed(x, || {
+            let at = x.get_input_focus()?.reply()?.focus;
+            drain_events(
+                x,
+                main,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                self.activation.as_mut(),
+            )?;
+            x11::live(x, &w, true)?;
+            let actual = match x11::owned_focus(x, main, |pid| owners.contains_key(&pid)) {
+                Ok(path) => path,
+                Err(e) if e.code == "focus_mismatch" => vec![],
+                Err(e) => return Err(e),
+            };
+            require(
+                actual == path && x.get_input_focus()?.reply()?.focus == at,
+                "stale_focus",
+            )?;
+            if self.activation.is_none() {
+                (self.dead.transient, ()) = switch_watch(x, self.dead.transient, next, || {
+                    if let Some(id) = next {
+                        self.dead.enroll(x, id)?;
+                    }
+                    Ok(())
+                })
+                .inspect_err(|_| self.dead.retain_active(main))?;
+                self.dead.retain_active(main);
+            }
+            self.control += u64::from(p.focus.1 != stamp.1)
+                + u64::from(w.xid != self.w.xid || (self.sequence != 0 && p.path != path));
+            self.geometry += u64::from(w.xid == self.w.xid && w != self.w);
+            p.focus = stamp;
+            p.path = path;
+            self.w = w;
+            Ok(())
+        })
+    }
+    fn viewer_guard(&mut self) -> Result<Value> {
+        self.refresh()?;
+        let viewer = self
+            .viewer
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("viewer_required"))?;
+        require(
+            viewer.epoch == (self.geometry, self.control),
+            "viewer_geometry_changed",
+        )?;
+        viewer.observe(&self.x, &self.w)
+    }
+    fn project(&self) -> Result<Value> {
+        self.view.read(
+            self.profile
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("profile_required"))?,
+            &self.x,
+            &self.w,
+        )
+    }
+
+    fn browser_publication(&mut self, id: &str) -> Result<()> {
+        require(!self.retired, "retired_session")?;
+        require(self.owned_browser.is_some(), "owned_browser_required")?;
+        self.holder.ai()?;
+        require(!self.uncertain, "delivery_uncertain")?;
+        self.owned.as_ref().unwrap().check_profile_roots()?;
+        self.refresh()?;
+        require(
+            self.grant.as_ref().is_some_and(|(frame, epoch)| {
+                frame == id && *epoch == (self.geometry, self.control)
+            }) && self.credits.contains(id),
+            "stale_frame",
+        )
+    }
+
+    fn browser_observe(&mut self, id: &str) -> Result<Value> {
+        self.browser_publication(id)?;
+        let b = self.owned_browser.as_mut().unwrap();
+        let at = b
+            .publication
+            .as_mut()
+            .filter(|at| at.frame == id)
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        b.port.owned_deadline();
+        require(
+            b.port.owned_document(&b.profile, &self.x, &self.w)? == at.document,
+            "rotated_document",
+        )?;
+        let fields = b
+            .port
+            .owned_fields(&at.document, &self.w, id, self.sequence)?;
+        require(
+            b.port.owned_document(&b.profile, &self.x, &self.w)? == at.document,
+            "rotated_document",
+        )?;
+        require(
+            at.fields.as_ref().is_none_or(|old| old == &fields),
+            "stale_browser_target",
+        )?;
+        let targets = fields
+            .iter()
+            .map(|field| {
+                let mut row = field.row.clone();
+                let covered = at
+                    .popups
+                    .iter()
+                    .any(|&rect| x11::covers(rect, field.center()));
+                row["actions"] = json!(browser_actions(
+                    b.click && !covered,
+                    b.type_text,
+                    b.key,
+                    field
+                ));
+                row
+            })
+            .collect::<Vec<_>>();
+        at.fields = Some(fields);
+        let document_id = at.document_id.clone();
+        self.browser_publication(id)?;
+        // Join the existing credit without offering another credit on this reply.
+        Ok(
+            json!({"publication":id,"sequence":self.sequence,"document_id":document_id,"targets":targets}),
+        )
+    }
+
+    fn browser_input(&mut self, id: &str, input: BrowserInput) -> Result<Output> {
+        self.browser_publication(id)?;
+        self.owned.as_mut().unwrap().sample_source_access();
+        let epoch = (self.geometry, self.control);
+        let next = self
+            .control
+            .checked_add(1)
+            .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
+        self.grant.take();
+        let mut attempted = false;
+        let result = (|| {
+            let b = self.owned_browser.as_mut().unwrap();
+            let at = b
+                .publication
+                .take()
+                .filter(|at| at.frame == id)
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            let field = at
+                .fields
+                .as_ref()
+                .and_then(|fields| fields.iter().find(|f| f.row["id"] == input.target()))
+                .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+            require(
+                input.kind() != "click"
+                    || !at
+                        .popups
+                        .iter()
+                        .any(|&rect| x11::covers(rect, field.center())),
+                "stale_browser_target",
+            )?;
+            require(
+                browser_actions(b.click, b.type_text, b.key, field).contains(&input.kind()),
+                "unsupported_capability",
+            )?;
+            b.port.owned_deadline();
+            let surface = (&b.profile, &self.x, &self.w);
+            require(
+                b.port.owned_document(surface.0, surface.1, surface.2)? == at.document,
+                "rotated_document",
+            )?;
+            let current = b
+                .port
+                .owned_fields(&at.document, &self.w, id, self.sequence)?;
+            require(current.iter().any(|f| f == field), "stale_browser_target")?;
+            let (mut effect, successor) =
+                b.port
+                    .owned_input(surface, &at.document, field, &input, &mut attempted)?;
+            if let Some(successor) = successor {
+                let after_id = b.document_id(&successor)?;
+                require(after_id != at.document_id, "rotated_document")?;
+                effect["before_document_id"] = json!(at.document_id);
+                effect["after_document_id"] = json!(after_id);
+            }
+            self.refresh()?;
+            require((self.geometry, self.control) == epoch, "stale_frame")?;
+            self.control = next;
+            Ok((
+                json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
+                       "control_epoch":next,"effect":effect}),
+                vec![],
+            ))
+        })();
+        if attempted && result.is_err() {
+            self.uncertain = true;
+            self.revoke();
+            return Err(Fault::refuse("delivery_uncertain"));
+        }
+        result
+    }
+    /// Read the fixture entry for the current visual publication; it issues no credit or grant.
+    fn fixture_read(&mut self, frame: u64, read: &FixtureRead) -> Result<Value> {
+        require(!self.retired, "retired_session")?;
+        require(!self.uncertain, "delivery_uncertain")?;
+        self.refresh()?;
+        let epoch = (self.geometry, self.control);
+        let Binding {
+            x,
+            w,
+            visual,
+            fixture,
+            ..
+        } = &mut *self;
+        let f = fixture
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("fixture_required"))?;
+        let published = visual
+            .as_ref()
+            .and_then(|v| v.publication.as_ref())
+            .map(|(p, _, _)| (p.sequence, (p.geometry_epoch, p.control_epoch)));
+        require(
+            published.is_some_and(|(sequence, _)| sequence == frame) && f.document.is_some(),
+            "stale_frame",
+        )?;
+        require(
+            published.is_some_and(|(_, at)| at == epoch),
+            "geometry_changed",
+        )?;
+        let (proof, out) = match read {
+            FixtureRead::Elements {
+                text_of,
+                text_container,
+            } => f.port.elements(
+                &f.profile,
+                x,
+                w,
+                &f.entry,
+                frame,
+                (text_of.as_deref(), text_container.as_deref()),
+            )?,
+            FixtureRead::Storage { key } => {
+                f.port
+                    .storage(&f.profile, x, w, (&f.entry, &f.origin), frame, key)?
+            }
+        };
+        require(f.document == Some(loaded(&proof)), "rotated_document")?;
+        self.refresh()?;
+        require((self.geometry, self.control) == epoch, "geometry_changed")?;
+        Ok(out)
+    }
+    fn capture(&mut self, session: &str, host: &str) -> Result<Output> {
+        require(self.credits.len() < 2, "frame_credit_exhausted")?;
+        let out = self.sample(session, host, false)?;
+        self.credits
+            .insert(out.0["frame_id"].as_str().unwrap().into());
+        Ok(out)
+    }
+    /// Read the current owned publication without taking a frame credit or an input grant.
+    fn ground_publication(&mut self, id: &str) -> Result<Value> {
+        require(self.owned.is_some(), "borrowed_read_only")?;
+        require(!self.retired, "retired_session")?;
+        require(!self.uncertain, "delivery_uncertain")?;
+        self.refresh()?;
+        let epoch = (self.geometry, self.control);
+        let (run, frame) = self
+            .visual
+            .as_ref()
+            .and_then(|v| v.publication.as_ref().map(|(f, _, _)| (&v.run, f)))
+            .or_else(|| {
+                let e = self.editor.as_ref()?;
+                Some((&e.run, e.publication.as_ref()?))
+            })
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        require(
+            id == frame.frame_id
+                && frame.sequence == self.sequence
+                && frame.xid == self.w.xid
+                && (frame.geometry_epoch, frame.control_epoch) == epoch
+                && self
+                    .grant
+                    .as_ref()
+                    .is_some_and(|(f, at)| f == id && *at == epoch),
+            "stale_frame",
+        )?;
+        x11::unobscured(&self.x, &self.w)?;
+        let seq = frame.sequence;
+        let mut publication = json!({"run":run,"frame":frame,"targets":[],"choices":[]});
+        if self.fixture.is_some() {
+            let snapshot = self.fixture_read(
+                seq,
+                &FixtureRead::Elements {
+                    text_of: None,
+                    text_container: None,
+                },
+            )?;
+            require(
+                snapshot["truncated"] == false && snapshot["skipped_frames"] == 0,
+                "incomplete_ground_targets",
+            )?;
+            let rows = crate::planner::fixture_targets(&snapshot)?;
+            // Read a unique combobox in the bounded fixture path. The CDP text read
+            // checks editability and sensitivity before returning a label.
+            let mut choices = rows.iter().filter(|row| {
+                row["purpose"] == "form-choice"
+                    && row["states"]["expanded"] != true
+                    && row["states"]["enabled"] == true
+                    && row["actionable"] == true
+            });
+            if let (Some(target), None) = (choices.next(), choices.next()) {
+                let choice_id = target["id"].as_str().expect("projected element id");
+                match self.fixture_read(
+                    seq,
+                    &FixtureRead::Elements {
+                        text_of: Some(choice_id.into()),
+                        text_container: None,
+                    },
+                ) {
+                    Ok(readback) => {
+                        require(
+                            readback["elements"] == snapshot["elements"],
+                            "changed_ground_publication",
+                        )?;
+                        let text = &readback["editable_text"];
+                        if let Some(label) = text["text"].as_str().filter(|s| !s.trim().is_empty())
+                            && text["id"] == choice_id
+                            && text["truncated"] == false
+                            && text["length_unit"] == "unicode_code_points"
+                            && text["bytes"].as_u64() == Some(label.len() as u64)
+                            && text["value_len"].as_u64() == Some(label.chars().count() as u64)
+                            && text["value_len"] == target["value_len"]
+                        {
+                            publication["choices"] =
+                                json!([{"element_id":choice_id,"label":label}]);
+                        }
+                    }
+                    Err(e) if matches!(e.code.as_str(), "invalid_selector" | "sensitive_text") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            publication["targets"] = Value::Array(rows);
+        }
+        require(
+            serde_json::to_vec(&publication)?.len() <= crate::ipc::result_room(),
+            "ground_publication_limit",
+        )?;
+        Ok(publication)
+    }
+    fn sample(&mut self, session: &str, host: &str, passive: bool) -> Result<Output> {
+        let result = self.sample_frame(session, host, passive);
+        if self.program.is_some() && result.is_err() {
+            self.revoke();
+        }
+        result
+    }
+    fn sample_frame(&mut self, session: &str, host: &str, passive: bool) -> Result<Output> {
+        if self.owned_browser.is_some()
+            && let Some(owned) = &mut self.owned
+        {
+            owned.sample_source_access();
+        }
+        if self.activation.is_none() {
+            self.refresh()?;
+        }
+        let w = self.w.clone();
+        let main = self.main();
+        let edit_before = if !passive && let Some(editor) = &mut self.program_edit {
+            let title = x11::title(&self.x, w.xid)?;
+            Some(editor.read(&w, Some(&title), main))
+        } else {
+            None
+        };
+        let (g, c) = (self.geometry, self.control);
+        let owners = self
+            .program
+            .as_ref()
+            .map(|p| p.owners(&self.x, &w))
+            .transpose()?;
+        let display = self.program.as_ref().map(|p| p.display.clone());
+        let d = display
+            .as_ref()
+            .map(|d| d.lock())
+            .transpose()
+            .map_err(Fault::runtime)?;
+        let mut window = None;
+        let capture = || {
+            x11::unobscured(&self.x, &w)?;
+            x11::captured(&self.x, &w)
+        };
+        let mut pixels = || {
+            if let (Some(p), Some(d), Some(owners)) = (&self.program, &d, &owners) {
+                require(d.revision == p.focus.0, "late_frame")?;
+                if !passive {
+                    d.idle()?;
+                }
+                x11::grabbed(&self.x, || {
+                    let owned = |pid| owners.contains_key(&pid);
+                    p.pixels(&self.x, &w, owned)?;
+                    let mut covered = false;
+                    x11::overlapped(&self.x, &w, |id| {
+                        let modal = x11::modal_above(&self.x, p.main.xid, w.xid, id, owned)?;
+                        covered |= modal;
+                        Ok(modal)
+                    })?;
+                    require(!covered, "unjoined_effect")?;
+                    let result = x11::captured(&self.x, &w)?;
+                    let title = x11::title(&self.x, w.xid)?;
+                    window = Some((p.focus.0, p.main.xid, title, p.path[0].2));
+                    Ok(result)
+                })
+            } else if self.owned.is_some() && self.profile.is_none() {
+                x11::grabbed(&self.x, || {
+                    x11::focus(&self.x, w.xid)?;
+                    capture()
+                })
+            } else {
+                let result = capture()?;
+                x11::unobscured(&self.x, &w)?;
+                Ok(result)
+            }
+        };
+        let mut document = None;
+        let mut owned_document = None;
+        let mut browser_popups = Vec::new();
+        let result = match (&self.profile, &mut self.fixture) {
+            (Some(p), _) if self.view.reader.is_some() => self
+                .view
+                .port()?
+                .lock()
+                .map_err(Fault::runtime)?
+                .during_capture(p, &self.x, &w, pixels)
+                .map(|(_, frame)| frame),
+            // Settle polls inside `Visual::execute` run with `visual` taken and bind no document.
+            (None, Some(f)) if !passive && self.visual.is_some() => f
+                .port
+                .during_capture(&f.profile, &self.x, &w, pixels)
+                .map(|(proof, frame)| {
+                    document = Some(loaded(&proof));
+                    frame
+                }),
+            _ => match &mut self.owned_browser {
+                Some(b) if !passive => {
+                    b.publication = None;
+                    b.port.owned_deadline();
+                    let before = b.port.owned_document(&b.profile, &self.x, &w)?;
+                    let result = x11::capture_browser(&self.x, &w, &mut browser_popups)?;
+                    require(
+                        b.port.owned_document(&b.profile, &self.x, &w)? == before,
+                        "rotated_document",
+                    )?;
+                    owned_document = Some(before);
+                    Ok(result)
+                }
+                Some(_) => x11::capture_browser(&self.x, &w, &mut browser_popups),
+                _ => pixels(),
+            },
+        };
+        if d.is_some() {
+            self.x.get_input_focus()?.reply()?;
+            self.drain()?;
+        } else if result.is_ok() {
+            self.refresh()?;
+        }
+        let (rgb, bpp, capture_ns, normalize_ns) = result?;
+        same_publication((g, c), (self.geometry, self.control))?;
+        drop(d);
+        let program_snapshot = edit_before.map(|before| {
+            let title = window.as_ref().map(|(_, _, title, _)| title.as_str());
+            let after = self.program_edit.as_mut().unwrap().read(&w, title, main);
+            let editable = match (before.editable, after.editable) {
+                (Ok(first), Ok(second)) if first == second => Ok(second),
+                (Err(reason), _) | (_, Err(reason)) => Err(reason),
+                _ => Err("ax_editable_changed".into()),
+            };
+            let targets = if before.targets == after.targets {
+                after.targets
+            } else {
+                Vec::new()
+            };
+            ProgramSnapshot { editable, targets }
+        });
+        let t = Instant::now();
+        let sha256 = frame::digest(&rgb);
+        let hash_ns = ns(t);
+        let visual_rgb = (!passive && self.visual.is_some()).then(|| rgb.clone());
+        #[cfg(test)]
+        tests::interpose(&tests::BEFORE_PROGRAM_PUBLICATION);
+        let t = Instant::now();
+        let id = token()?;
+        let mut owners = owners;
+        if let (Some(p), Some(owners)) = (&self.program, &mut owners) {
+            let current = p.owners(&self.x, &w)?;
+            owners.retain(|pid, birth| current.get(pid) == Some(birth));
+        }
+        let d = display
+            .as_ref()
+            .map(|d| d.lock().map_err(Fault::runtime))
+            .transpose()?;
+        if let (Some(p), Some(d), Some(owners)) = (&mut self.program, &d, &owners) {
+            require((d.revision, d.focus) == p.focus, "late_frame")?;
+            if !passive {
+                d.idle()?;
+            }
+            let x = &self.x;
+            x11::grabbed(x, || {
+                let focus = x.get_input_focus()?.reply()?.focus;
+                drain_events(
+                    x,
+                    p.main.xid,
+                    (&mut self.geometry, &mut self.control, &mut self.dead),
+                    self.activation.as_mut(),
+                )?;
+                same_publication((g, c), (self.geometry, self.control))?;
+                if let Some(a) = &self.activation {
+                    a.valid()?;
+                    require(
+                        a.cut == FocusCut::Destination && focus == w.xid,
+                        "unjoined_effect",
+                    )?;
+                }
+                let owned = |pid| owners.contains_key(&pid);
+                p.pixels(x, &w, owned)?;
+                x11::unobscured(x, &w)?;
+                if program_snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.editable.is_ok() || !snapshot.targets.is_empty()
+                }) {
+                    require(
+                        window.as_ref().is_some_and(|(_, _, title, _)| {
+                            x11::title(x, w.xid).is_ok_and(|current| current == *title)
+                        }),
+                        "late_frame",
+                    )?;
+                }
+                require(x.get_input_focus()?.reply()?.focus == focus, "late_frame")
+            })?;
+        }
+        let sequence = if passive {
+            &mut self.view_sequence
+        } else {
+            &mut self.sequence
+        };
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| Fault::refuse("sequence_exhausted"))?;
+        if !passive
+            && !self.uncertain
+            && self.activation.is_none()
+            && self.profile.is_none()
+            && self.provider.is_none()
+        {
+            self.grant = Some((id.clone(), (g, c)));
+        }
+
+        let f = Frame {
+            session: session.into(),
+            host: host.into(),
+            pid: w.pid,
+            start_time: w.start_time,
+            frame_id: id,
+            sequence: *sequence,
+            geometry_epoch: g,
+            control_epoch: c,
+            xid: w.xid,
+            width: w.width,
+            height: w.height,
+            stride: usize::from(w.width) * 3,
+            depth: if self.owned_browser.is_some() {
+                self.x.setup().roots[0].root_depth
+            } else {
+                w.depth
+            },
+            bpp,
+            source: "x11.GetImage".into(),
+            guest: None,
+            sha256,
+            capture_ns,
+            normalize_ns,
+            hash_ns,
+            publish_ns: ns(t),
+        };
+        let metadata = serde_json::to_value(&f)?;
+        if let (Some(b), Some(document)) = (&mut self.owned_browser, owned_document) {
+            let document_id = b.document_id(&document)?;
+            b.publication = Some(BrowserPublication {
+                frame: f.frame_id.clone(),
+                document,
+                document_id,
+                popups: browser_popups,
+                fields: None,
+            });
+        }
+        if let Some(snapshot) = program_snapshot {
+            self.program_edit.as_mut().unwrap().publication = Some(ProgramPublication {
+                frame: f.frame_id.clone(),
+                drawable: w.clone(),
+                snapshot,
+            });
+        }
+        if !passive && let Some(editor) = &mut self.editor {
+            editor.publication = Some(f);
+            editor.targets = None;
+        } else if let (Some(visual), Some(rgb)) = (&mut self.visual, visual_rgb) {
+            let window = window.map(|(revision, main, title, parent)| (revision, json!({
+                "frame_id":f.frame_id,"active":w.xid,"main":main,"title":title,"parent":parent,
+                "root_origin":[w.x,w.y],"size":[w.width,w.height],"dialog":w.xid != main
+            })));
+            visual.publication = Some((f, rgb, window));
+            if let Some(fixture) = &mut self.fixture {
+                fixture.document = document;
+            }
+        }
+        Ok((metadata, rgb))
+    }
+    fn act(&mut self, frame: &str, g: &Gesture) -> Result<Output> {
+        self.dispatch(frame, g, None, None)
+    }
+    fn dispatch(
+        &mut self,
+        frame: &str,
+        g: &Gesture,
+        focus: Option<FocusProgram>,
+        program_target: Option<ProgramTarget<'_>>,
+    ) -> Result<Output> {
+        self.holder.ai()?;
+        require(self.owned.is_some(), "borrowed_read_only")?;
+        require(self.profile.is_none(), "observation_only")?;
+        require(
+            self.owned_browser.is_none(),
+            "owned_browser_target_required",
+        )?;
+        require(!self.uncertain, "delivery_uncertain")?;
+        let issued = self
+            .grant
+            .as_ref()
+            .filter(|(id, _)| id == frame)
+            .map(|(_, epoch)| *epoch)
+            .ok_or_else(|| Fault::refuse("invalid_grant"))?;
+        self.refresh()?;
+        let strokes = match g {
+            Gesture::Text(text) => x11::strokes(&self.x, Some(text))?,
+            Gesture::VisualText(text) => x11::text(&self.x, text)?,
+            Gesture::Save => x11::strokes(&self.x, None)?,
+            Gesture::Chord(keysyms) => vec![x11::chord(&self.x, keysyms)?],
+            Gesture::Click(..) => vec![],
+        };
+        let owners = self
+            .program
+            .as_ref()
+            .map(|p| p.owners(&self.x, &self.w))
+            .transpose()?;
+        let display = self.program.as_ref().map(|p| p.display.clone());
+        #[cfg(test)]
+        tests::interpose(&tests::BEFORE_DISPATCH_CUSTODY);
+        let d = display
+            .as_ref()
+            .map(|d| d.lock().map_err(Fault::runtime))
+            .transpose()?;
+        if let (Some(d), Some(p)) = (&d, &self.program) {
+            d.idle()?;
+            if (d.revision, d.focus) != p.focus {
+                self.revoke();
+            }
+            require(self.grant.is_some(), "invalid_grant")?;
+        }
+        require(self.geometry == issued.0, "stale_geometry")?;
+        require(self.control == issued.1, "stale_focus")?;
+        require(issued.1 != u64::MAX, "epoch_exhausted")?;
+        if let Some(issued) = program_target {
+            let main = self.main();
+            let title = x11::title(&self.x, self.w.xid)?;
+            let reader = self.program_edit.as_mut().expect("issued Program target");
+            match issued {
+                ProgramTarget::Editable(edit) => {
+                    let current = reader.read(&self.w, Some(&title), main);
+                    require(current.editable.as_ref() == Ok(edit), "ax_editable_changed")?;
+                }
+                ProgramTarget::Click(target) => {
+                    reader.reader.as_mut().expect("issued click reader").read(
+                        &self.w,
+                        &title,
+                        self.w.xid != main,
+                        Some(target),
+                    )?;
+                }
+            }
+        }
+        // The observer must round-trip on its own X connection before the server grab.
+        let recording = focus
+            .zip(d.as_ref())
+            .map(|(_, d)| x11::InputRecord::start(|| d.observe_display()));
+        let mut attempted = false;
+        let (main, target) = (self.main(), self.w.xid);
+        let outcome = x11::grabbed(&self.x, || {
+            let owned = |pid| {
+                owners
+                    .as_ref()
+                    .map_or(pid == self.w.pid, |set| set.contains_key(&pid))
+            };
+            if let Some(p) = &self.program {
+                p.pixels(&self.x, &self.w, owned)?;
+                x11::unobscured(&self.x, &self.w)?;
+            } else {
+                x11::live(&self.x, &self.w, false)?;
+                x11::unobscured(&self.x, &self.w)?;
+                x11::focus(&self.x, target)?;
+            }
+            let program_hit = match *g {
+                Gesture::Click(px, py) if self.program.is_some() => {
+                    Some(x11::program_hit(&self.x, &self.w, px, py, owned)?)
+                }
+                _ => None,
+            };
+            let hit = match (g, &program_hit) {
+                (_, Some(hit)) => Some(hit.point),
+                (Gesture::Click(px, py), None) => {
+                    Some(x11::hit(&self.x, &self.w, *px, *py, owned)?)
+                }
+                _ => None,
+            };
+            if let Some(direction) = focus {
+                let p = self
+                    .program
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("not_program"))?;
+                self.activation
+                    .insert(Activation::new(
+                        &self.x,
+                        p,
+                        &self.w,
+                        direction,
+                        owners.as_ref().unwrap(),
+                    )?)
+                    .arm(&self.x)?;
+            }
+            let focus = self.x.get_input_focus()?.reply()?;
+            drain_events(
+                &self.x,
+                main,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                self.activation.as_mut(),
+            )?;
+            if let Some(a) = &mut self.activation {
+                a.valid()?;
+                require(
+                    focus.focus == target && focus.revert_to == a.revert,
+                    "stale_focus",
+                )?;
+                a.probing = true;
+                let idle = x11::input_idle(&self.x, target);
+                let events = drain_events(
+                    &self.x,
+                    main,
+                    (&mut self.geometry, &mut self.control, &mut self.dead),
+                    Some(a),
+                );
+                a.probing = false;
+                idle.and(events)?;
+                a.valid()?;
+            }
+            require(self.geometry == issued.0, "stale_geometry")?;
+            require(self.control == issued.1, "stale_focus")?;
+            let delivery = recording
+                .map(|record| {
+                    record?.begin(&self.x, &self.w, program_hit.as_ref(), &strokes, owned)
+                })
+                .transpose()?;
+            self.grant.take();
+            attempted = true;
+            match hit {
+                Some(pos) => x11::click_at(&self.x, pos)?,
+                None => x11::deliver(&self.x, &strokes)?,
+            }
+            #[cfg(test)]
+            require(!tests::FAIL_XTEST_ACK.replace(false), "delivery_uncertain")?;
+            let delivery = delivery.and_then(|delivery| delivery.end(&self.x).ok());
+            if d.is_none() {
+                x11::focus(&self.x, target)?;
+            }
+            Ok(delivery)
+        });
+        let result = outcome.and_then(|delivery| {
+            if d.is_none() {
+                self.refresh()?;
+                require(
+                    (self.geometry, self.control, self.w.xid) == (issued.0, issued.1, target),
+                    "delivery_uncertain",
+                )?;
+            }
+            Ok(delivery)
+        });
+        if attempted && result.is_err() {
+            self.uncertain = true;
+            self.revoke();
+            return Err(Fault::refuse("delivery_uncertain"));
+        }
+        let delivery = result?;
+        self.control = issued.1 + 1;
+        let ack = json!({"frame_id":frame,"control_epoch":self.control,"native":"checked_xtest","strokes":strokes.len()});
+        if let Some(a) = self.activation.as_mut() {
+            let dispatch_end = Instant::now();
+            let dispatch_end_mono_ns = crate::action::mono_ns();
+            // Prove after ungrabbing X, with display custody still held.
+            #[cfg(test)]
+            tests::interpose(&tests::BEFORE_DELIVERY_PROOF);
+            let proved = delivery.is_some_and(|delivery| delivery.prove().is_ok());
+            a.delivery = Some(DeliveryOutcome {
+                dispatch_end,
+                dispatch_end_mono_ns,
+                proved,
+            });
+        }
+        Ok((ack, vec![]))
+    }
+
+    fn advance_activation(&mut self) -> Result<bool> {
+        self.holder.ai()?;
+        let p = self.program.as_mut().unwrap();
+        let a = self.activation.as_mut().unwrap();
+        let mut d = p.display.lock().map_err(Fault::runtime)?;
+        d.idle()?;
+        require((d.revision, d.focus) == a.stamp, "unjoined_effect")?;
+        let x = &self.x;
+        let members = owners(x, |pid| p.owned(pid) || d.owns(pid))?;
+        let mut owned = members.clone();
+        owned.retain(|pid, _| p.owned(*pid));
+        require(
+            owned.get(&a.main.pid) == Some(&(a.main.start_time, a.main.executable.clone())),
+            "stale_process",
+        )?;
+        let mut drain = |a: &mut Activation, windows: &mut WatchedWindows| {
+            drain_events(
+                x,
+                p.main.xid,
+                (&mut self.geometry, &mut self.control, windows),
+                Some(a),
+            )
+        };
+        let next = x11::grabbed(x, || {
+            x.get_input_focus()?.reply()?;
+            drain(a, &mut self.dead)?;
+            let Some(w) = a.ready(x, &owned, &mut self.dead)? else {
+                return Ok(None);
+            };
+            let from = a.source_focus();
+            require(
+                x.get_input_focus()?.reply()?.focus == from,
+                "unjoined_effect",
+            )?;
+            a.probing = true;
+            let idle = x11::input_idle(x, from);
+            let events = drain(a, &mut self.dead);
+            a.probing = false;
+            idle.and(events)?;
+            a.valid()?;
+            x11::owned_pixels(x, w.xid, |pid| owned.contains_key(&pid))?;
+            a.destination = Some(w.clone());
+            a.cut = FocusCut::Leaving;
+            a.restack = true;
+            checked_focus_program(x, &w, &mut d, &members)?;
+            drain(a, &mut self.dead)?;
+            a.restack = false;
+            a.valid()?;
+            require(a.cut == FocusCut::Destination, "unjoined_effect")?;
+            let path = x11::owned_focus(x, p.main.xid, |pid| owned.contains_key(&pid))?;
+            require(
+                path.first().is_some_and(|entry| entry.0 == w.xid)
+                    && x.get_input_focus()?.reply()?.focus == w.xid,
+                "unjoined_effect",
+            )?;
+            Ok(Some((w, path)))
+        })?;
+        let Some((w, path)) = next else {
+            return Ok(false);
+        };
+        self.control += 1 + u64::from(w.xid != self.w.xid || p.path != path);
+        p.focus = (d.revision, d.focus);
+        p.path = path;
+        self.w = w;
+        Ok(true)
+    }
+
+    fn finish_activation(&mut self, after: Option<&Frame>) -> Result<Option<Value>> {
+        if self.activation.is_none() {
+            return Ok(None);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.restore_activation(after)
+        }));
+        let proof = match result {
+            Ok(Ok(proof)) => proof,
+            Ok(Err(e)) => {
+                x11::disconnect(&self.x);
+                self.retire();
+                self.activation.take();
+                return Err(e);
+            }
+            Err(panic) => {
+                x11::disconnect(&self.x);
+                self.retire();
+                Err(panic)
+            }
+        };
+        self.activation.take();
+        match proof {
+            Ok(result) => result,
+            Err(panic) => {
+                self.uncertain = true;
+                self.revoke();
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    fn restore_activation(
+        &mut self,
+        after: Option<&Frame>,
+    ) -> Result<std::thread::Result<Result<Option<Value>>>> {
+        let a = self.activation.as_mut().unwrap();
+        let p = self.program.as_ref().unwrap();
+        let x = &self.x;
+        let w = &self.w;
+        let owned = after.map(|_| p.owners(x, w)).transpose();
+        let custody = p.display.lock().map_err(Fault::runtime)?;
+        x11::grabbed(x, || {
+            let focus = x.get_input_focus()?.reply()?;
+            let drained = match drain_events(
+                x,
+                p.main.xid,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                Some(a),
+            ) {
+                Err(e) if e.code != "stale_target" => return Err(e),
+                result => result,
+            };
+            let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(f) = after else {
+                    return Ok(None);
+                };
+                #[cfg(test)]
+                tests::interpose(&tests::BEFORE_ACTIVATION_RESTORE);
+                drained?;
+                a.valid()?;
+                self.holder.ai()?;
+                custody.idle()?;
+                require(
+                    (custody.revision, custody.focus) == p.focus
+                        && custody.revision == a.stamp.0 + 1
+                        && a.cut == FocusCut::Destination
+                        && focus.focus == w.xid
+                        && focus.revert_to == InputFocus::PARENT
+                        && a.destination.as_ref() == Some(w)
+                        && f.xid == w.xid
+                        && (f.geometry_epoch, f.control_epoch) == (self.geometry, self.control),
+                    "unjoined_effect",
+                )?;
+                let owners = owned?.unwrap();
+                let owned = |pid| owners.contains_key(&pid);
+                p.pixels(x, w, owned)?;
+                let expected_dialog = a.opening().then_some(w.xid);
+                a.check_competitors(x, expected_dialog)?;
+                require(
+                    x11::direct_modal(x, p.main.xid, owned)? == expected_dialog,
+                    "unjoined_effect",
+                )?;
+                x11::unobscured(x, w)?;
+                require(
+                    x.get_input_focus()?.reply()?.focus == focus.focus,
+                    "unjoined_effect",
+                )?;
+                Ok(Some(a.receipt(f)))
+            }));
+
+            let dialog = match a.dialog_watch {
+                Some(mask) if !a.dialog_destroyed => restore_watch(x, mask),
+                _ => Ok(()),
+            };
+            let root = match a.root_watch {
+                Some(mask) => restore_watch(x, mask),
+                None => Ok(()),
+            };
+            dialog.and(root)?;
+            if matches!(proof, Ok(Ok(Some(_)))) {
+                let next = (w.xid != p.main.xid).then_some(w.xid);
+                match switch_watch(x, self.dead.transient, next, || Ok(())) {
+                    Ok((watch, ())) => self.dead.transient = watch,
+                    Err(e) if x11::disconnected(x) => return Err(e),
+                    Err(e) => {
+                        self.dead.retain_active(p.main.xid);
+                        return Ok(Ok(Err(e)));
+                    }
+                }
+            }
+            self.dead.retain_active(p.main.xid);
+            Ok(proof)
+        })
+    }
+    /// Give display focus back to this program: its deepest live modal first, raised only
+    /// across windows of the display's members. Foreign focus or overlap refuses.
+    fn focus_program(&mut self, epoch: u64) -> Result<Output> {
+        require(self.program.is_some(), "not_program")?;
+        self.holder.ai()?;
+        require(!self.uncertain, "delivery_uncertain")?;
+        let result = self.focus_program_at(epoch);
+        if x11::disconnected(&self.x) {
+            self.retire();
+        } else {
+            self.revoke();
+        }
+        result
+    }
+
+    fn focus_program_at(&mut self, epoch: u64) -> Result<Output> {
+        self.refresh()?;
+        require(self.control == epoch, "stale_focus")?;
+        let (x, p) = (&self.x, self.program.as_mut().unwrap());
+        let display = p.display.clone();
+        let mut d = display.lock().map_err(Fault::runtime)?;
+        d.idle()?;
+        require((d.revision, d.focus) == p.focus, "stale_focus")?;
+        let root = x11::root(x);
+        let members = owners(x, |pid| p.owned(pid) || d.owns(pid))?;
+        let mut owned = members.clone();
+        owned.retain(|pid, _| p.owned(*pid));
+        let member = |id| -> Result<bool> {
+            Ok(x11::client_pid(x, id)?.is_some_and(|pid| members.contains_key(&pid)))
+        };
+        let main = p.main.xid;
+        let geometry = self.geometry;
+        let (stamp, settled) = x11::grabbed(x, || {
+            let focus = x.get_input_focus()?.reply()?.focus;
+            drain_events(
+                x,
+                main,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                None,
+            )?;
+            require(
+                (self.geometry, self.control) == (geometry, epoch),
+                "stale_focus",
+            )?;
+            let target = x11::owned_modal(x, main, |pid| owned.contains_key(&pid))?;
+            let w = owned_drawable(x, target, &owned)?;
+            if target == main {
+                same_target(&w, &p.main)?;
+            } else if target == self.w.xid {
+                same_target(&w, &self.w)?;
+            }
+            // Focus may leave only the root or a window of the display's members.
+            require(
+                focus <= 1 || focus == root || member(x11::top(x, focus)?)? && member(focus)?,
+                "foreign_focus",
+            )?;
+            x11::owned_pixels(x, target, |pid| owned.contains_key(&pid))?;
+            let (watch, path) = switch_watch(
+                x,
+                self.dead.transient,
+                (target != main).then_some(target),
+                || {
+                    self.dead.enroll(x, target)?;
+                    let (raised, set) = checked_focus_program(x, &w, &mut d, &members)?;
+                    let mut expected = true;
+                    drain_observing(
+                        x,
+                        main,
+                        (&mut self.geometry, &mut self.control, &mut self.dead),
+                        |event| {
+                            expected &= match event {
+                                Event::FocusIn(e) | Event::FocusOut(e) => {
+                                    e.mode == NotifyMode::NORMAL
+                                        && (e.sequence == set || e.sequence == raised)
+                                }
+                                Event::ConfigureNotify(e) => {
+                                    e.window == target
+                                        && e.sequence == raised
+                                        && e.width == w.width
+                                        && e.height == w.height
+                                        && i32::from(e.x) + i32::from(e.border_width)
+                                            == i32::from(w.x)
+                                        && i32::from(e.y) + i32::from(e.border_width)
+                                            == i32::from(w.y)
+                                }
+                                Event::PropertyNotify(e) => {
+                                    e.atom != u32::from(AtomEnum::WM_TRANSIENT_FOR)
+                                }
+                                Event::MapNotify(_)
+                                | Event::UnmapNotify(_)
+                                | Event::DestroyNotify(_)
+                                | Event::ReparentNotify(_)
+                                | Event::CirculateNotify(_) => false,
+                                _ => true,
+                            };
+                            true
+                        },
+                    )?;
+                    require(expected, "stale_focus")?;
+                    let path = x11::owned_focus(x, main, |pid| owned.contains_key(&pid))?;
+                    require(
+                        path.first().is_some_and(|entry| entry.0 == target),
+                        "stale_focus",
+                    )?;
+                    Ok(path)
+                },
+            )
+            .inspect_err(|_| self.dead.retain_active(main))?;
+            self.dead.transient = watch;
+            self.dead.retain_active(main);
+            let stamp = (d.revision, d.focus);
+            self.control += u64::from(p.focus.1 != stamp.1)
+                + u64::from(target != self.w.xid || (self.sequence != 0 && p.path != path));
+            self.geometry += u64::from(target == self.w.xid && w != self.w);
+            p.focus = stamp;
+            p.path = path;
+            self.w = w;
+            Ok((stamp, (self.geometry, self.control)))
+        })?;
+        drop(d);
+        #[cfg(test)]
+        tests::interpose(&tests::AFTER_PROGRAM_FOCUS);
+        let p = self.program.as_mut().unwrap();
+        let w = &self.w;
+        let after = p.owners(&self.x, w)?;
+        let d = display.lock().map_err(Fault::runtime)?;
+        d.idle()?;
+        let x = &self.x;
+        x11::grabbed(x, || {
+            let focus = x.get_input_focus()?.reply()?;
+            drain_events(
+                x,
+                p.main.xid,
+                (&mut self.geometry, &mut self.control, &mut self.dead),
+                None,
+            )?;
+            require(
+                focus.focus == w.xid
+                    && focus.revert_to == InputFocus::PARENT
+                    && p.focus == stamp
+                    && (d.revision, d.focus) == stamp
+                    && (self.geometry, self.control) == settled,
+                "stale_focus",
+            )?;
+            let owned = |pid| {
+                after
+                    .get(&pid)
+                    .is_some_and(|identity| members.get(&pid) == Some(identity))
+            };
+            p.pixels(x, w, owned)?;
+            x11::unobscured(x, w)
+        })?;
+        Ok((json!({"focus":w.xid,"control_epoch":self.control}), vec![]))
+    }
+    /// Describe the drawable this binding's latest frame shows.
+    fn program_window(&mut self, frame: &str) -> Result<Output> {
+        self.refresh()?;
+        let p = self
+            .program
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("not_program"))?;
+        let d = p.display.lock().map_err(Fault::runtime)?;
+        let at = (self.geometry, self.control, self.w.xid);
+        let (_, _, window) = self
+            .visual
+            .as_ref()
+            .and_then(|v| v.publication.as_ref())
+            .filter(|(f, _, _)| {
+                f.frame_id == frame && (f.geometry_epoch, f.control_epoch, f.xid) == at
+            })
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        let (_, projection) = window
+            .as_ref()
+            .filter(|(revision, _)| *revision == d.revision)
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        Ok((projection.clone(), vec![]))
+    }
+
+    fn program_editable(&mut self, frame: &str) -> Result<Output> {
+        self.holder.ai()?;
+        self.program_window(frame)?;
+        require(
+            self.grant.as_ref().is_some_and(|(id, _)| id == frame),
+            "stale_frame",
+        )?;
+        x11::unobscured(&self.x, &self.w)?;
+        let view = self
+            .program_edit
+            .as_ref()
+            .and_then(|edit| edit.view(frame))
+            .unwrap_or_else(|| json!({"status":"unavailable","frame_id":frame,"reason":"ax_bridge_unavailable"}));
+        Ok((view, vec![]))
+    }
+}
+struct Live {
+    display: u16,
+    pid: u32,
+    start_time: u64,
+    xid: u32,
+    provider: bool,
+    owned: bool,
+    private_display: bool,
+    group: Option<rustix::process::Pid>,
+    binding: Arc<Mutex<Binding>>,
+}
+
+struct Pending {
+    close_epoch: Option<u64>,
+    env: Owned,
+    remove_staging: bool,
+}
+
+struct Retired {
+    session: String,
+    owned: bool,
+    close_epoch: Option<u64>,
+    receipt: Result<Value>,
+}
+
+pub struct Service {
+    work: PathBuf,
+    pub incarnation: String,
+    ledger: Arc<Ledger>,
+    live: HashMap<String, Live>,
+    retired: VecDeque<Retired>,
+    pending: HashMap<String, Pending>,
+}
+impl Service {
+    pub fn new(work: &Path) -> Result<Self> {
+        Ok(Self {
+            work: work.into(),
+            ledger: Arc::new(Ledger::new(work)?),
+            incarnation: token()?,
+            live: HashMap::new(),
+            retired: VecDeque::new(),
+            pending: HashMap::new(),
+        })
+    }
+    fn publish(&mut self, display: u16, b: Binding, mut info: Value, id: String) -> Output {
+        let mode = if b.owned.is_some() {
+            "owned"
+        } else {
+            "borrowed"
+        };
+        info["binding"] = json!(b.w);
+        info["mode"] = json!(mode);
+        info["session"] = json!(id);
+        info["host"] = json!(self.incarnation);
+        self.live.insert(
+            id,
+            Live {
+                display,
+                pid: b.w.pid,
+                start_time: b.w.start_time,
+                xid: b.w.xid,
+                provider: b.provider.is_some(),
+                owned: b.owned.is_some(),
+                private_display: b
+                    .owned
+                    .as_ref()
+                    .is_some_and(|env| env.owns_display(display)),
+                group: b.program.as_ref().map(|p| p.group),
+                binding: Arc::new(Mutex::new(b)),
+            },
+        );
+        (info, vec![])
+    }
+    fn start_run(&self, run: &str, id: &str) -> Result<()> {
+        require(crate::action::valid_id(run), "invalid_run")?;
+        self.ledger.write(
+            &History {
+                run: run.into(),
+                session: id.into(),
+                host: self.incarnation.clone(),
+                entries: vec![],
+            },
+            true,
+        )
+    }
+    fn profile_open(&mut self, q: crate::profile::Open) -> Result<Output> {
+        require(!q.proof_page, "invalid_arguments")?;
+        let mut p =
+            crate::profile::select(&q.app, q.profile_id.as_deref(), q.user_data_dir.as_deref())?;
+        require(q.viewer == "none", "viewer_unavailable")?;
+        let cdp = q.route == "cdp";
+        require(cdp || q.route == "observe", "route_unavailable")?;
+        if cdp {
+            p.portable()?;
+        }
+        let mut view = ProfileView::default();
+        let n = x11::display_number(&q.display)?;
+        require(
+            !self.pending.values().any(|p| p.env.owns_display(n)),
+            "cleanup_pending",
+        )?;
+        let private = self
+            .live
+            .values()
+            .any(|entry| entry.display == n && entry.private_display);
+        let desktop = match (q.placement.as_deref(), q.mode.as_str()) {
+            (Some("desktop"), _) if !private => true,
+            (Some("private"), _) | (None, "launch") => false,
+            _ => return Err(Fault::refuse("placement_unavailable")),
+        };
+        require(self.live.len() < 8, "session_limit")?;
+        let id = token()?;
+        let (x, w, mut info, owned) = match q.mode.as_str() {
+            "attach" => {
+                require(desktop || private, "placement_unavailable")?;
+                let (Some(a), Some(xid), Some(pid), Some(start)) =
+                    (&q.xauthority, q.xid, q.pid, q.start_time)
+                else {
+                    return Err(Fault::refuse("missing_witness"));
+                };
+                let (x, w) = environment::attach(n, a, xid, pid, start)?;
+                self.admit_attachment(n, &w, false, false)?;
+                watch(&x, xid)?;
+                let mut known = false;
+                for entry in self.live.values().filter(|e| {
+                    e.owned && (e.display, e.xid, e.pid, e.start_time) == (n, xid, pid, start)
+                }) {
+                    let mut b = entry
+                        .binding
+                        .try_lock()
+                        .map_err(|_| Fault::refuse("session_busy"))?;
+                    if let Some(candidate) = &b.profile {
+                        candidate.recheck()?;
+                        require(candidate.same_profile(&p), "window_profile_unproved")?;
+                        p = candidate.clone();
+                        b.refresh()?;
+                        if cdp {
+                            view.reader = b.view.reader.clone();
+                        }
+                        known = true;
+                        break;
+                    }
+                }
+                let mut info = json!({"display":q.display});
+                if !known {
+                    let clients = environment::profile_clients(&x, pid, start)?;
+                    require(clients.len() <= 1, "ambiguous_window")?;
+                    require(clients.first() == Some(&w), "window_profile_unproved")?;
+                    let seal = p.native_seal(&w)?;
+                    let mut port = ProfilePort::connect(&p, &w).map_err(|e| {
+                        if !cdp
+                            && matches!(
+                                e.code.as_str(),
+                                "missing_endpoint" | "chrome_debugging_policy"
+                            )
+                        {
+                            Fault::refuse("window_profile_unproved")
+                        } else {
+                            e
+                        }
+                    })?;
+                    let proof = port.read(&p, &x, &w)?;
+                    if cdp {
+                        info["cdp"] = proof;
+                        view = ProfileView::own(port);
+                    }
+                    p.seal(seal);
+                } else if cdp {
+                    info["cdp"] = view.read(&p, &x, &w)?;
+                }
+                p.confirm(&x, &w, !known || cdp)?;
+                (x, w, info, None)
+            }
+            "launch" => {
+                require(
+                    q.xid.is_none()
+                        && q.pid.is_none()
+                        && q.start_time.is_none()
+                        && desktop == q.xauthority.is_some(),
+                    "invalid_launch",
+                )?;
+                require(!private, "display_occupied")?;
+                self.admit_owned()?;
+                let lease = if desktop {
+                    Some(p.lease()?)
+                } else {
+                    p.clone_allowed(&self.work)?;
+                    None
+                };
+                p.prepare()?;
+                let mut owned = Owned::new(&self.work, n)?;
+                let mut port = None;
+                let outcome = match owned.open_profile(
+                    &mut p,
+                    lease,
+                    q.xauthority.as_deref(),
+                    cdp,
+                    &mut port,
+                    None,
+                ) {
+                    Err(e) => Err((e, owned.rollback())),
+                    Ok((x, w, mut info)) => {
+                        let check = (|| {
+                            watch(&x, w.xid)?;
+                            if let Some(port) = port {
+                                view = ProfileView::own(port);
+                                info["cdp"] = view.read(&p, &x, &w)?;
+                            }
+                            p.confirm(&x, &w, cdp)
+                        })();
+                        match check {
+                            Ok(()) => Ok((x, w, info)),
+                            Err(e) => Err((e, owned.finish(&x, &w))),
+                        }
+                    }
+                };
+                match outcome {
+                    Ok((x, w, info)) => (x, w, info, Some(owned)),
+                    Err((e, Ok(_))) => return Err(e),
+                    Err((e, Err(clean))) => {
+                        self.keep_custody(id, owned, true, None);
+                        return Err(Fault::cleanup(format!("{e}; {clean}")));
+                    }
+                }
+            }
+            _ => return Err(Fault::refuse("invalid_mode")),
+        };
+        info["profile_id"] = json!(p.id);
+        info["placement"] = json!(if desktop { "desktop" } else { "private" });
+        info["viewer"] = json!(q.viewer);
+        info["route"] = json!(q.route);
+        let mut binding = Binding::new(x, w, owned);
+        binding.profile = Some(p);
+        binding.view = view;
+        Ok(self.publish(n, binding, info, id))
+    }
+    fn open_owned_browser(&mut self, q: OwnedBrowserOpen) -> Result<Output> {
+        require(crate::action::valid_id(&q.run), "invalid_run")?;
+        require(q.browser_family == "chrome", "unsupported_browser_family")?;
+        crate::cdp::browser_url(&q.initial_url)?;
+        require(
+            crate::profile::browser_identity("google-chrome")? == q.executable_identity,
+            "executable_replaced",
+        )?;
+        let caps: HashSet<_> = q
+            .requested_capabilities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        require(
+            caps.len() == q.requested_capabilities.len()
+                && caps.contains("observe")
+                && caps
+                    .iter()
+                    .all(|cap| matches!(*cap, "observe" | "click" | "type" | "key")),
+            "unsupported_capability",
+        )?;
+        let Placement::New { display, screen } = &q.placement else {
+            return Err(Fault::refuse("placement_unavailable"));
+        };
+        let n = x11::display_number(display)?;
+        let screen = environment::screen(screen)?;
+        require(n > 0, "invalid_display")?;
+        require(
+            !self.pending.values().any(|p| p.env.owns_display(n)),
+            "cleanup_pending",
+        )?;
+        require(
+            !self.live.values().any(|e| e.display == n),
+            "display_occupied",
+        )?;
+        let (mode, id, root, label) = (
+            q.profile_mode.as_str(),
+            q.source_profile_identity.as_deref(),
+            q.user_data_dir.as_deref(),
+            q.profile_label.as_deref(),
+        );
+        let (source, seeded) = match (mode, id, root, label) {
+            ("fresh", None, None, None) => Ok((None, false)),
+            // The handle names a profile seeded at an explicit root, which is not one of the
+            // account's own: its clone is never given the account's keyring.
+            ("private_clone", Some(handle), None, None) => {
+                crate::profile::Candidate::owned_source(handle, &self.work)
+                    .map(|source| (Some(source), true))
+            }
+            // A named root clones the profile its label selects, or the one an identity selects.
+            ("private_clone", _, Some(root), label) if id.is_some() || label.is_some() => {
+                crate::profile::Candidate::owned_profile(id, root, label, &self.work)
+                    .map(|source| (Some(source), false))
+            }
+            _ => Err(Fault::refuse("invalid_arguments")),
+        }
+        .map_err(|e| environment::browser_open_stage(e, "profile_source", None))?;
+        self.admit_owned()?;
+        require(self.live.len() < 8, "session_limit")?;
+        let id = token()?;
+        let mut owned = Owned::new(&self.work, n)?;
+        let mut port = None;
+        let outcome = match owned.open_owned_browser(
+            source,
+            &q.initial_url,
+            &screen,
+            &q.executable_identity,
+            &mut port,
+            q.secrets_access.unwrap_or(true),
+            // The session bus a caller named is not passed on for a seeded profile.
+            q.secrets_bus.filter(|_| !seeded),
+            seeded,
+        ) {
+            Err(e) => Err((e, owned.rollback())),
+            Ok((x, w, profile, mut info, mut clone)) => {
+                let check = (|| {
+                    watch(&x, w.xid)?;
+                    x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?
+                        .check()?;
+                    let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
+                    port.owned_ready(&profile, &x, &w, &q.initial_url)?;
+                    Ok(port)
+                })();
+                match check {
+                    Ok(port) => {
+                        info["cdp"] = json!({"status":"verified"});
+                        info["profile_id"] = json!(profile.id);
+                        info["profile_mode"] = json!(q.profile_mode);
+                        // The caller receives the copy's receipt.
+                        if let Some(copy) = &mut clone {
+                            owned.confirm_clone_argv();
+                            if let Some(sample) = owned.sample_source_access() {
+                                for (key, value) in sample.as_object().unwrap() {
+                                    copy["source_access"][key] = value.clone();
+                                }
+                            }
+                            info["clone"] = copy.clone();
+                        }
+                        info["secrets"] = owned.secrets_receipt();
+                        Ok((
+                            x,
+                            w,
+                            info,
+                            OwnedBrowser {
+                                profile,
+                                port,
+                                publication: None,
+                                _clone_receipt: clone,
+                                click: caps.contains("click"),
+                                type_text: caps.contains("type"),
+                                key: caps.contains("key"),
+                                identity: id.clone(),
+                                serial: 0,
+                                current_document: None,
+                            },
+                        ))
+                    }
+                    Err(e) => Err((
+                        environment::browser_open_stage(e, "cdp_attach", None),
+                        owned.finish(&x, &w),
+                    )),
+                }
+            }
+        };
+        let (x, w, info, browser) = match outcome {
+            Ok(opened) => opened,
+            Err((mut e, Ok(_))) => {
+                if let Ok(mut attempt) = serde_json::from_str::<Value>(&e.detail)
+                    && attempt.is_object()
+                {
+                    attempt["rollback_proved"] = json!(true);
+                    e.detail = attempt.to_string();
+                }
+                return Err(e);
+            }
+            Err((e, Err(clean))) => {
+                self.keep_custody(id, owned, true, None);
+                let mut fault = Fault::cleanup(format!("{e}; {clean}"));
+                if let Ok(mut attempt) = serde_json::from_str::<Value>(&e.detail)
+                    && attempt.is_object()
+                {
+                    attempt["cleanup_reason"] = json!(clean.code);
+                    fault.detail = attempt.to_string();
+                }
+                return Err(fault);
+            }
+        };
+        let mut binding = Binding::new(x, w, Some(owned));
+        binding.owned_browser = Some(browser);
+        Ok(self.publish(n, binding, info, id))
+    }
+
+    fn open_program(&mut self, q: ProgramOpen) -> Result<Output> {
+        require(crate::action::valid_id(&q.run), "invalid_run")?;
+        require(
+            q.executable_identity.is_none()
+                || (matches!(&q.placement, Placement::New { .. }) && q.seeds.is_none()),
+            "invalid_arguments",
+        )?;
+        let n = x11::display_number(q.display())?;
+        require(
+            !self.pending.values().any(|p| p.env.owns_display(n)),
+            "cleanup_pending",
+        )?;
+        let seat = match &q.placement {
+            Placement::New { screen, .. } => {
+                require(
+                    !self.live.values().any(|e| e.display == n),
+                    "display_occupied",
+                )?;
+                environment::Seat::New(environment::screen(screen)?)
+            }
+            Placement::Join {
+                host,
+                session,
+                screen,
+                ..
+            } => {
+                require(host == &self.incarnation, "foreign_host")?;
+                let b = self
+                    .live
+                    .get(session)
+                    .filter(|e| e.display == n && e.owned)
+                    .ok_or_else(|| Fault::refuse("not_program"))?
+                    .binding
+                    .try_lock()
+                    .map_err(|_| Fault::refuse("session_busy"))?;
+                let p = b
+                    .program
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("not_program"))?;
+                environment::Seat::Join(p.display.clone(), screen.as_deref())
+            }
+        };
+        self.admit_owned()?;
+        let id = token()?;
+        let mut owned = Owned::new(&self.work, n)?;
+        let opened = owned
+            .open_program(
+                seat,
+                &q.launch,
+                q.seeds.as_ref(),
+                q.executable_identity.as_ref(),
+            )
+            .and_then(|opened| {
+                watch(&opened.0, opened.1.xid).map_err(|error| {
+                    if q.executable_identity.is_some() && error.code == "stale_target" {
+                        Fault::refuse("window_unproved")
+                    } else {
+                        error
+                    }
+                })?;
+                Ok(opened)
+            });
+        let (x, main, display, group, info) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                return match owned.rollback() {
+                    Ok(_) => Err(e),
+                    Err(clean) => {
+                        self.keep_custody(id, owned, true, None);
+                        Err(Fault::cleanup(format!("{e}; {clean}")))
+                    }
+                };
+            }
+        };
+        let program_edit = q.executable_identity.is_some().then(|| ProgramEdit {
+            reader: owned
+                .take_program_access()
+                .and_then(|service| ProgramReader::new(service).ok()),
+            publication: None,
+        });
+        let mut b = Binding::new(x, main.clone(), Some(owned));
+        b.program_edit = program_edit;
+        let focus = {
+            let d = display.lock().map_err(Fault::runtime)?;
+            (d.revision, d.focus)
+        };
+        b.program = Some(Program {
+            display,
+            group,
+            main,
+            focus,
+            path: vec![],
+        });
+        b.visual = Some(Visual {
+            run: q.run.clone(),
+            publication: None,
+        });
+        let mut out = self.publish(n, b, info, id.clone());
+        out.0["instance"] = json!(id);
+        if let Err(e) = self.start_run(&q.run, &id) {
+            self.close(&id, true, None).map_err(Fault::cleanup)?;
+            return Err(e);
+        }
+        Ok(out)
+    }
+    fn admit_attachment(
+        &self,
+        display: u16,
+        w: &Witness,
+        provider: bool,
+        receiver: bool,
+    ) -> Result<()> {
+        let process = self
+            .live
+            .values()
+            .filter(|e| (e.pid, e.start_time) == (w.pid, w.start_time));
+        for e in process.clone() {
+            let same_surface = (e.display, e.xid) == (display, w.xid);
+            require(
+                !((same_surface && (provider || e.provider)) || (e.owned && receiver)),
+                "target_already_bound",
+            )?;
+        }
+        // Every window of an owned program, dialogs included, belongs to its instance.
+        require(
+            !receiver
+                || !self
+                    .live
+                    .values()
+                    .any(|e| e.group.is_some_and(|g| environment::member(w.pid, g))),
+            "target_already_bound",
+        )?;
+        if receiver {
+            for e in process {
+                e.binding
+                    .try_lock()
+                    .map_err(|_| Fault::refuse("session_busy"))?
+                    .holder
+                    .ai()?;
+            }
+        }
+        Ok(())
+    }
+    fn attach(
+        &mut self,
+        surface: Surface,
+        browser: Option<Box<Registration>>,
+        ax: Option<Box<AxRegistration>>,
+        provider: Option<Agreement>,
+        viewer: Option<crate::vm::Registration>,
+    ) -> Result<Output> {
+        let Surface {
+            display,
+            xauthority,
+            xid,
+            pid,
+            start_time,
+        } = surface;
+        require(browser.is_none() || ax.is_none(), "ambiguous_receiver")?;
+        if let Some(registration) = &browser {
+            self.ledger.check_unused(&registration.run)?;
+        }
+        require(self.live.len() < 8, "session_limit")?;
+        let n = if browser.is_some() {
+            x11::local_display(&display)?
+        } else {
+            x11::display_number(&display)?
+        };
+        if let Some(r) = &viewer {
+            r.validate_pin()?;
+        }
+        let (x, w) = environment::attach(n, &xauthority, xid, pid, start_time)?;
+        let receiver = browser.is_some() || ax.is_some() || viewer.is_some();
+        self.admit_attachment(n, &w, provider.is_some(), receiver)?;
+        let id = token()?;
+        let mut ax = ax.map(|r| Checkbox::new(*r, &x, &w)).transpose()?;
+        let (browser, mut info) = if let Some(registration) = browser {
+            let browser = Browser::open(*registration, &x, &w)?;
+            self.start_run(&browser.run, &id)?;
+            (
+                Some(browser),
+                json!({"display":display,"receiver":"browser"}),
+            )
+        } else {
+            watch(&x, w.xid)?;
+            if ax.is_some() {
+                (None, json!({"display":display,"receiver":"atspi"}))
+            } else {
+                (None, json!({"display":display}))
+            }
+        };
+        let mut b = Binding::new(x, w, None);
+        let mut provider = provider;
+        if let Some(viewer) = viewer {
+            b.refresh()?;
+            let epoch = (b.geometry, b.control);
+            let viewer = crate::vm::Viewer::new(viewer, &b.x, &b.w, epoch)?;
+            b.refresh()?;
+            same_publication(epoch, (b.geometry, b.control))?;
+            self.start_run(&viewer.registration.run, &id)?;
+            b.viewer = Some(viewer);
+            info["receiver"] = json!("remote_viewer");
+        }
+        if let Some(ax) = &mut ax {
+            if let Some(agreement) = &mut provider {
+                b.refresh()?;
+                let epoch = (b.geometry, b.control);
+                let proof = ax.observe(&b.x, &b.w, epoch)?;
+                ax.revoke();
+                b.refresh()?;
+                same_publication(epoch, (b.geometry, b.control))?;
+                agreement.check_action(proof["node"]["action"].is_number())?;
+            }
+            self.start_run(&ax.registration.run, &id)?;
+        }
+        if let Some(agreement) = provider {
+            info["provider"] = json!(agreement);
+            b.provider = Some(agreement);
+        }
+        b.browser = browser;
+        b.ax = ax;
+        Ok(self.publish(n, b, info, id))
+    }
+    pub fn request(&mut self, op: Operation) -> Result<Output> {
+        use Operation::*;
+        match op {
+            Profiles { app, user_data_dir } => Ok((
+                crate::profile::discover(app.as_deref(), user_data_dir.as_deref())?,
+                vec![],
+            )),
+            ProfileOpen(q) => self.profile_open(*q),
+            OpenOwnedBrowser(q) => self.open_owned_browser(*q),
+            BrowserInput {
+                session,
+                frame,
+                input,
+            } => self.binding(&session)?.browser_input(&frame, input),
+            OpenAct {
+                run,
+                display,
+                seed,
+                visual,
+            } => {
+                require(crate::action::valid_id(&run), "invalid_run")?;
+                let (info, body) = self.request(Open {
+                    display,
+                    seed: seed.clone(),
+                })?;
+                let id = info["session"]
+                    .as_str()
+                    .ok_or_else(|| Fault::runtime("missing session"))?;
+                let setup = (|| -> Result<()> {
+                    if visual {
+                        self.start_run(&run, id)?;
+                        self.binding(id)?.visual = Some(Visual {
+                            run,
+                            publication: None,
+                        });
+                        return Ok(());
+                    }
+                    let doc = Document::new(
+                        Path::new(
+                            info["output_path"]
+                                .as_str()
+                                .ok_or_else(|| Fault::refuse("invalid_document"))?,
+                        ),
+                        &seed,
+                    )?;
+                    self.start_run(&run, id)?;
+                    self.binding(id)?.editor = Some(Editor {
+                        run,
+                        doc,
+                        disk: seed,
+                        publication: None,
+                        projection: None,
+                        targets: None,
+                    });
+                    Ok(())
+                })();
+                if let Err(e) = setup {
+                    self.close(id, true, None).map_err(Fault::cleanup)?;
+                    return Err(e);
+                }
+                Ok((info, body))
+            }
+            OpenFixture {
+                run,
+                display,
+                url,
+                title,
+            } => {
+                require(crate::action::valid_id(&run), "invalid_run")?;
+                let origin = fixture_origin(&url)?;
+                require(!title.is_empty(), "invalid_arguments")?;
+                self.admit_owned()?;
+                require(self.live.len() < 8, "session_limit")?;
+                let id = token()?;
+                let n = x11::display_number(&display)?;
+                let mut owned = Owned::new(&self.work, n)?;
+                let mut port = None;
+                let outcome = match owned.open_fixture(&url, &mut port) {
+                    Err(e) => Err((e, owned.rollback())),
+                    Ok((x, w, profile, mut info)) => {
+                        let check = (|| {
+                            watch(&x, w.xid)?;
+                            let mut port =
+                                port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
+                            info["cdp"] = port.ready(&profile, &x, &w, &url, &title)?;
+                            profile.confirm(&x, &w, true)?;
+                            Ok(port)
+                        })();
+                        match check {
+                            Ok(port) => Ok((x, w, info, profile, port)),
+                            Err(e) => Err((e, owned.finish(&x, &w))),
+                        }
+                    }
+                };
+                let (x, w, info, profile, port) = match outcome {
+                    Ok(opened) => opened,
+                    Err((e, Ok(_))) => return Err(e),
+                    Err((e, Err(clean))) => {
+                        self.keep_custody(id, owned, true, None);
+                        return Err(Fault::cleanup(format!("{e}; {clean}")));
+                    }
+                };
+                let mut b = Binding::new(x, w, Some(owned));
+                b.visual = Some(Visual {
+                    run: run.clone(),
+                    publication: None,
+                });
+                b.fixture = Some(Fixture {
+                    origin,
+                    entry: url,
+                    profile,
+                    port,
+                    document: None,
+                });
+                let out = self.publish(n, b, info, id.clone());
+                if let Err(e) = self.start_run(&run, &id) {
+                    self.close(&id, true, None).map_err(Fault::cleanup)?;
+                    return Err(e);
+                }
+                Ok(out)
+            }
+            OpenProgram(q) => self.open_program(*q),
+            FocusProgram {
+                session,
+                host,
+                control_epoch,
+            } => {
+                require(host == self.incarnation, "foreign_host")?;
+                self.binding(&session)?.focus_program(control_epoch)
+            }
+            ProgramWindow { session, frame } => self.binding(&session)?.program_window(&frame),
+            ProgramEditable { session, frame } => self.binding(&session)?.program_editable(&frame),
+            Issue { session, frame } => self.binding(&session)?.issue(&frame),
+            Propose { .. } | Rejoin { .. } => Err(Fault::refuse("proposal_requires_journal")),
+            Open { display, seed } => {
+                self.admit_owned()?;
+                require(self.live.len() < 8, "session_limit")?;
+                require(seed.len() <= 4096, "invalid_seed")?;
+                let id = token()?;
+                let n = x11::display_number(&display)?;
+                let mut owned = Owned::new(&self.work, n)?;
+                match owned.open(&seed).and_then(|(x, w, v)| {
+                    watch(&x, w.xid)?;
+                    Ok((x, w, v))
+                }) {
+                    Ok((x, w, info)) => {
+                        Ok(self.publish(n, Binding::new(x, w, Some(owned)), info, id))
+                    }
+                    Err(e) => match owned.rollback() {
+                        Ok(receipt) => {
+                            let mut e = e;
+                            e.detail = receipt.to_string();
+                            Err(e)
+                        }
+                        Err(clean) => {
+                            self.keep_custody(id, owned, true, None);
+                            Err(Fault::cleanup(clean))
+                        }
+                    },
+                }
+            }
+            Attach {
+                display,
+                xauthority,
+                xid,
+                pid,
+                start_time,
+                browser,
+                ax,
+            } => self.attach(
+                Surface {
+                    display,
+                    xauthority,
+                    xid,
+                    pid,
+                    start_time,
+                },
+                browser,
+                ax,
+                None,
+                None,
+            ),
+            ProviderAttach(registration) => {
+                use crate::provider::{Adapter, Registration::*};
+                match *registration {
+                    X11Atspi {
+                        surface,
+                        ax,
+                        required,
+                    } => self.attach(
+                        surface,
+                        None,
+                        Some(Box::new(ax)),
+                        Some(Agreement::new(Adapter::X11Atspi, required, false)?),
+                        None,
+                    ),
+                    RemoteViewer {
+                        surface,
+                        viewer,
+                        required,
+                    } => self.attach(
+                        surface,
+                        None,
+                        None,
+                        Some(Agreement::new(
+                            Adapter::RemoteViewer,
+                            required,
+                            viewer.bridge.is_some(),
+                        )?),
+                        Some(viewer),
+                    ),
+                }
+            }
+            ViewStatus { session } => {
+                let mut b = self.binding(&session)?;
+                // A program reports the epoch after the focus moves its display has seen; a
+                // refusal here returns on its next operation.
+                if b.program.is_some() {
+                    let _ = b.refresh();
+                }
+                let mut status = json!({"host":self.incarnation,"session":session,"holder":b.holder_name(),"control_epoch":b.control,
+                 "frames":b.view_releases+u64::from(b.view_credit.is_some()),"charged_bytes":b.view_bytes,
+                 "peak_charged_bytes":b.view_peak,"released":b.view_releases});
+                if b.uncertain && matches!(b.holder, Holder::Ai) {
+                    status["input_fenced"] = json!(true);
+                }
+                if let Holder::Human { epoch, .. } = &b.holder {
+                    status["human_take_epoch"] = json!(epoch);
+                }
+                if let Some((take, returned)) = b.human_return {
+                    status["human_return"] = json!({"take_epoch":take,"control_epoch":returned});
+                }
+                if let Some(provider) = &b.provider {
+                    status["provider"] = json!(provider);
+                }
+                Ok((status, vec![]))
+            }
+            HumanControl { .. } | HumanInput { .. } => {
+                Err(Fault::refuse("invalid_control_channel"))
+            }
+            ViewCapture { .. }
+            | Capture { .. }
+            | ObserveProfile { .. }
+            | BrowserObserve { .. }
+            | ObserveLink { .. }
+            | CaptureGuest { .. }
+            | ObserveViewerWidget { .. }
+            | ObserveCheckbox { .. }
+            | GroundPublication { .. }
+            | Elements { .. }
+            | Storage { .. } => {
+                let (session, kind) = op.observation_kind().unwrap();
+                self.observation(session, kind)?(None)
+            }
+            Type {
+                session,
+                frame,
+                text,
+            } => self.input(&session, &frame, Gesture::Text(text)),
+            Key {
+                session,
+                frame,
+                chord,
+            } => {
+                require(chord == "ctrl+s", "unsupported_chord")?;
+                self.input(&session, &frame, Gesture::Save)
+            }
+            Close { session } => self.close(&session, true, None),
+            Detach { session } => self.close(&session, false, None),
+            Cancel { session, frame } => {
+                let mut b = self.binding(&session)?;
+                require(
+                    b.grant.as_ref().is_some_and(|(id, _)| id == &frame),
+                    "already_terminal",
+                )?;
+                b.revoke();
+                Ok((json!({"cancelled":frame}), vec![]))
+            }
+            Release { .. } => Err(Fault::refuse("invalid_credit_channel")),
+        }
+    }
+    pub(crate) fn observation(
+        &self,
+        session: String,
+        kind: Observation,
+    ) -> Result<impl FnOnce(Option<Instant>) -> Result<Output> + use<>> {
+        let binding = self
+            .live
+            .get(&session)
+            .map(|e| e.binding.clone())
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        let host = self.incarnation.clone();
+        Ok(move |end| {
+            let mut b = if kind == Observation::View {
+                binding.try_lock().map_err(|error| match error {
+                    TryLockError::WouldBlock => Fault::refuse("session_busy"),
+                    error => Fault::runtime(error),
+                })?
+            } else if let Some(end) = end {
+                loop {
+                    require(Instant::now() < end, "deadline")?;
+                    match binding.try_lock() {
+                        Ok(guard) => break guard,
+                        Err(TryLockError::WouldBlock) => require(retry_poll(end), "deadline")?,
+                        Err(error) => return Err(Fault::runtime(error)),
+                    }
+                }
+            } else {
+                binding.lock().map_err(Fault::runtime)?
+            };
+            if let Some(end) = end {
+                require(Instant::now() < end, "deadline")?;
+            }
+            if let Some(provider) = &b.provider {
+                let capability = match kind {
+                    Observation::View | Observation::Frame => Capability::PackedRgb,
+                    Observation::Checkbox => Capability::ObserveCheckbox,
+                    Observation::Guest => Capability::GuestFrame,
+                    Observation::ViewerWidget => Capability::ObserveViewerWidget,
+                    _ => return Err(Fault::refuse("unsupported_capability")),
+                };
+                require(provider.allows(capability), "unsupported_capability")?;
+                b.revoke();
+            }
+            if kind == Observation::View {
+                require(b.view_credit.is_none(), "view_credit_exhausted")?;
+                let out = b.sample(&session, &host, true)?;
+                b.view_bytes = out.1.len();
+                b.view_peak = b.view_peak.max(b.view_bytes);
+                b.view_credit = Some(out.0["frame_id"].as_str().unwrap().into());
+                return Ok(out);
+            }
+            b.holder.ai()?;
+            if let Observation::GroundPublication(id) = &kind {
+                return b.ground_publication(id).map(|v| (v, vec![]));
+            }
+            if let Observation::Fixture(frame, read) = &kind {
+                return b.fixture_read(*frame, read).map(|v| (v, vec![]));
+            }
+            if let Observation::OwnedBrowser(frame) = &kind {
+                return b.browser_observe(frame).map(|v| (v, vec![]));
+            }
+            if kind == Observation::Frame {
+                if let Some(ax) = &mut b.ax {
+                    ax.revoke();
+                }
+                if b.profile.is_some() {
+                    return b.capture(&session, &host);
+                }
+                return b.observe(&session, &host);
+            }
+            if matches!(kind, Observation::ViewerWidget | Observation::Guest) {
+                require(!b.retired, "retired_session")?;
+                require(!b.uncertain, "delivery_uncertain")?;
+                require(b.viewer.is_some(), "viewer_required")?;
+                if kind == Observation::Guest {
+                    require(b.credits.len() < 2, "frame_credit_exhausted")?;
+                }
+                let result = (|| {
+                    let widget = b.viewer_guard()?;
+                    let Binding {
+                        w,
+                        viewer,
+                        sequence,
+                        provider,
+                        ..
+                    } = &mut *b;
+                    let viewer = viewer
+                        .as_mut()
+                        .ok_or_else(|| Fault::refuse("viewer_required"))?;
+                    let out = if kind == Observation::Guest {
+                        *sequence = sequence
+                            .checked_add(1)
+                            .ok_or_else(|| Fault::refuse("sequence_exhausted"))?;
+                        viewer.publish(
+                            &session,
+                            &host,
+                            w,
+                            *sequence,
+                            provider
+                                .as_ref()
+                                .is_some_and(|p| p.allows(Capability::GuestGesture)),
+                        )?
+                    } else {
+                        (widget, vec![])
+                    };
+                    b.viewer_guard()?;
+                    if kind == Observation::Guest {
+                        b.credits.insert(out.0["frame_id"].as_str().unwrap().into());
+                    }
+                    Ok(out)
+                })();
+                if result.is_err() {
+                    b.retire();
+                }
+                return result;
+            }
+            require(!b.uncertain && !b.retired, "delivery_uncertain")?;
+            if kind == Observation::Profile {
+                b.refresh()?;
+                let before = (b.geometry, b.control);
+                let projection = b.project()?;
+                b.refresh()?;
+                same_publication(before, (b.geometry, b.control))?;
+                return Ok((projection, vec![]));
+            }
+            if kind == Observation::Checkbox {
+                b.refresh()?;
+                let epoch = (b.geometry, b.control);
+                let Binding { x, w, ax, .. } = &mut *b;
+                let mut view = ax
+                    .as_mut()
+                    .ok_or_else(|| Fault::refuse("ax_required"))?
+                    .observe(x, w, epoch)?;
+                b.refresh()?;
+                if let Err(e) = same_publication(epoch, (b.geometry, b.control)) {
+                    b.revoke();
+                    return Err(e);
+                }
+                if b.provider
+                    .as_ref()
+                    .is_some_and(|p| !p.allows(Capability::ToggleWithEffect))
+                {
+                    b.revoke();
+                    view["target"] = Value::Null;
+                    view["element_id"] = Value::Null;
+                }
+                b.grant = view["target"]
+                    .as_str()
+                    .map(|_| (view["frame"].as_str().unwrap().into(), epoch));
+                return Ok((view, vec![]));
+            }
+            require(b.profile.is_none(), "observation_only")?;
+            let Binding { x, w, browser, .. } = &mut *b;
+            let browser = browser
+                .as_mut()
+                .ok_or_else(|| Fault::refuse("browser_required"))?;
+            let view = browser.observe(x, w)?;
+            Ok((view, vec![]))
+        })
+    }
+    pub(crate) fn release_credit(
+        &self,
+        id: &str,
+        frame: String,
+    ) -> Result<impl FnOnce() -> Result<Output> + use<>> {
+        let binding = self
+            .live
+            .get(id)
+            .map(|e| e.binding.clone())
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        Ok(move || {
+            let mut b = binding.lock().map_err(Fault::runtime)?;
+            if b.view_credit.as_ref() == Some(&frame) {
+                b.view_credit = None;
+                b.view_bytes = 0;
+                b.view_releases += 1;
+            } else {
+                release(&mut b.credits, &frame)?;
+            }
+            if b.provider.is_some() {
+                b.revoke();
+            }
+            Ok((json!({"released":frame}), vec![]))
+        })
+    }
+    fn binding(&self, id: &str) -> Result<MutexGuard<'_, Binding>> {
+        self.live
+            .get(id)
+            .ok_or_else(|| Fault::refuse("retired_session"))?
+            .binding
+            .try_lock()
+            .map_err(|_| Fault::refuse("session_busy"))
+    }
+    pub(crate) fn job(&self, p: &Proposal) -> Job {
+        Job {
+            ledger: self.ledger.clone(),
+            binding: self.live.get(&p.session).map(|e| e.binding.clone()),
+            host: self.incarnation.clone(),
+        }
+    }
+    fn input(&mut self, s: &str, f: &str, g: Gesture) -> Result<Output> {
+        let mut b = self.binding(s)?;
+        require(
+            b.editor.is_none() && b.visual.is_none(),
+            "act_requires_proposal",
+        )?;
+        b.act(f, &g)
+    }
+    pub fn uncertain(&mut self, session: &str) {
+        if let Some(binding) = self.live.get(session) {
+            let mut b = binding
+                .binding
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            b.uncertain = true;
+            b.revoke();
+        }
+    }
+    fn check_close(&self, id: &str, owned: bool, epoch: u64) -> Result<()> {
+        if let Some(entry) = self.live.get(id) {
+            require(entry.owned == owned, "wrong_custody")?;
+            let b = self.binding(id)?;
+            return require(
+                (b.holder_name() == "ai" || (!owned && b.holder_name() == "fenced"))
+                    && b.control == epoch,
+                "stale_lease",
+            );
+        }
+        if let Some(pending) = self.pending.get(id) {
+            require(owned, "wrong_custody")?;
+            return require(pending.close_epoch == Some(epoch), "stale_lease");
+        }
+        let retired = self
+            .retired
+            .iter()
+            .find(|item| item.session == id)
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        require(retired.owned == owned, "wrong_custody")?;
+        let epoch_at_close = retired
+            .close_epoch
+            .or_else(|| {
+                retired
+                    .receipt
+                    .as_ref()
+                    .ok()?
+                    .get("control_epoch")?
+                    .as_u64()
+            })
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        require(epoch_at_close == epoch, "stale_lease")
+    }
+    pub(crate) fn close(&mut self, s: &str, owned: bool, epoch: Option<u64>) -> Result<Output> {
+        if let Some(epoch) = epoch {
+            self.check_close(s, owned, epoch)?;
+        }
+        if let Some(retired) = self.retired.iter().find(|item| item.session == s) {
+            require(retired.owned == owned, "wrong_custody")?;
+            return retired.receipt.clone().map(|v| (v, vec![]));
+        }
+        if self.pending.contains_key(s) {
+            require(owned, "wrong_custody")?;
+            let mut pending = self.pending.remove(s).unwrap();
+            let receipt = if pending.remove_staging {
+                pending.env.rollback()
+            } else {
+                pending.env.close()
+            }
+            .map_err(Fault::cleanup);
+            if receipt.is_err()
+                && self.keep_custody(
+                    s.into(),
+                    pending.env,
+                    pending.remove_staging,
+                    pending.close_epoch,
+                )
+            {
+                return receipt.map(|v| (v, vec![]));
+            }
+            return self.remember_close(s, true, pending.close_epoch, receipt);
+        }
+        let mut b = self.binding(s)?;
+        require(b.owned.is_some() == owned, "wrong_custody")?;
+        // Chrome may start exiting when its CDP pipe closes. Keep the pipe until
+        // finish has sampled the live browser and completed ordinary teardown.
+        let owned_browser = b.owned_browser.take();
+        b.retire();
+        let result = if let Some(mut env) = b.owned.take() {
+            let result = env.finish(&b.x, &b.w);
+            result.map_err(|e| (env, e))
+        } else {
+            Ok(json!({"detached":b.w, "control_epoch":b.control}))
+        };
+        drop(owned_browser);
+        drop(b);
+        self.live.remove(s);
+        match result {
+            Ok(receipt) => self.remember_close(s, owned, epoch, Ok(receipt)),
+            Err((env, e)) => {
+                let remove_staging = env.is_profile() || env.is_program();
+                let fault = Fault::cleanup(e);
+                if self.keep_custody(s.into(), env, remove_staging, epoch) {
+                    return Err(fault);
+                }
+                self.remember_close(s, owned, epoch, Err(fault))
+            }
+        }
+    }
+
+    fn keep_custody(
+        &mut self,
+        id: String,
+        env: Owned,
+        remove_staging: bool,
+        close_epoch: Option<u64>,
+    ) -> bool {
+        if env.has_custody(remove_staging) {
+            self.pending.insert(
+                id,
+                Pending {
+                    close_epoch,
+                    env,
+                    remove_staging,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    fn remember_close(
+        &mut self,
+        s: &str,
+        owned: bool,
+        close_epoch: Option<u64>,
+        receipt: Result<Value>,
+    ) -> Result<Output> {
+        if self.retired.len() == 128 {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(Retired {
+            session: s.into(),
+            owned,
+            close_epoch,
+            receipt: receipt.clone(),
+        });
+        receipt.map(|v| (v, vec![]))
+    }
+
+    fn admit_owned(&mut self) -> Result<()> {
+        if self.live.len() + self.pending.len() >= 8 {
+            let _ = self.retry_rollback();
+        }
+        require(self.live.len() + self.pending.len() < 8, "session_limit")
+    }
+
+    fn retry_rollback(&mut self) -> Result<()> {
+        let mut first = None;
+        for id in self.pending.keys().cloned().collect::<Vec<_>>() {
+            if let Err(e) = self.close(&id, true, None) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+    pub fn shutdown(&mut self) -> Result<()> {
+        let mut first = None;
+        let retry = self.retry_rollback();
+        for id in self.live.keys().cloned().collect::<Vec<_>>() {
+            if let Err(e) = self.close(&id, self.live[&id].owned, None) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(retry, Err)
+    }
+}
+
+enum Gesture {
+    /// Editor typing: Ctrl+End, then the text appended at end of document.
+    Text(String),
+    /// Visual typing at the guest's caret, without moving it first.
+    VisualText(String),
+    Save,
+    Chord(Vec<u32>),
+    Click(u16, u16),
+}
+struct Editor {
+    run: String,
+    doc: Document,
+    disk: String,
+    publication: Option<Frame>,
+    projection: Option<Value>,
+    targets: Option<Value>,
+}
+impl Binding {
+    fn observe(&mut self, session: &str, host: &str) -> Result<Output> {
+        self.observe_with(session, host, Document::buffer)
+    }
+    fn observe_with(
+        &mut self,
+        session: &str,
+        host: &str,
+        mut buffer: impl FnMut(&Frame, &[u8], &str) -> Result<Value>,
+    ) -> Result<Output> {
+        require(!self.retired, "retired_session")?;
+        require(self.browser.is_none(), "structured_observation_required")?;
+        if self.editor.is_none() {
+            return self.capture(session, host);
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let out = self.capture(session, host)?;
+            let editor = self.editor.as_mut().expect("owned editor");
+            let f = editor
+                .publication
+                .as_ref()
+                .expect("captured editor publication");
+            if let Some(proof) = &mut editor.projection
+                && proof["sha256"] == f.sha256
+                && proof["geometry_epoch"] == f.geometry_epoch
+                && proof["text"] == editor.doc.expected.trim_end_matches('\n')
+            {
+                proof["frame_id"] = json!(f.frame_id);
+                proof["sequence"] = json!(f.sequence);
+                return Ok(out);
+            }
+            match buffer(f, &out.1, &editor.doc.expected) {
+                Ok(proof) => {
+                    editor.projection = Some(proof);
+                    return Ok(out);
+                }
+                Err(e) => {
+                    release(&mut self.credits, &f.frame_id)?;
+                    self.grant.take();
+                    if e.code != "buffer_mismatch" || !retry_poll(until) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    fn issue(&mut self, frame: &str) -> Result<Output> {
+        self.holder.ai()?;
+        require(self.editor.is_some(), "act_owned_only")?;
+        self.refresh()?;
+        x11::focus(&self.x, self.w.xid)?;
+        let editor = self
+            .editor
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("act_owned_only"))?;
+        require(
+            self.grant.as_ref() == Some(&(frame.into(), (self.geometry, self.control)))
+                && !self.uncertain,
+            "invalid_grant",
+        )?;
+        let proof = editor
+            .projection
+            .as_ref()
+            .filter(|v| v["frame_id"] == frame)
+            .ok_or_else(|| Fault::refuse("missing_projection"))?;
+        let mut table = json!({});
+        for kind in ["type", "key", "wait", "done"] {
+            table[kind] = json!({"target":token()?,"element_id":match kind {"type"=>Some("editor.text"),"key"=>Some("editor.save"),_=>None}});
+        }
+        editor.targets = Some(table.clone());
+        Ok((json!({"targets":table,"observation":proof}), vec![]))
+    }
+}
+pub(crate) struct Job {
+    ledger: Arc<Ledger>,
+    binding: Option<Arc<Mutex<Binding>>>,
+    host: String,
+}
+
+fn bound_editable_reply(reply: &mut Value) -> Result<()> {
+    if reply["terminal"]["effect"].get("editable").is_some()
+        && serde_json::to_vec(reply)?.len() > crate::ipc::result_room()
+    {
+        let count = reply["terminal"]["dispatch_count"].take();
+        reply["terminal"] =
+            json!({"status":"unknown","dispatch_count":count,"reason":"ax_text_extent"});
+    }
+    Ok(())
+}
+
+impl Job {
+    pub(crate) fn run(self, mut p: Proposal, rejoin: bool) -> Result<Output> {
+        let click = p.decision.action.kind == "click";
+        let mut guard = self
+            .binding
+            .as_ref()
+            .map(|b| b.lock().map_err(Fault::runtime))
+            .transpose()?;
+        let visual = guard.as_ref().map(|b| b.visual.is_some());
+        let digest = if p.focus_program.is_some() || visual == Some(true) {
+            p.normalize_visual()?
+        } else {
+            let normalized = if click {
+                p.normalize_browser_click()
+            } else {
+                p.normalize()
+            };
+            match normalized {
+                // Without a binding only a replay can answer; every route canonicalizes alike.
+                Err(e) if visual.is_none() => p.normalize_visual().map_err(|_| e)?,
+                digest => digest?,
+            }
+        };
+        let mut h = self.ledger.read(&p.run)?;
+        let answer = |terminal: Value| -> Result<Value> {
+            let mut reply = json!({"run":p.run,"proposal_id":p.proposal_id,"body_sha256":digest,"original_host":p.host,"reply_host":self.host,"terminal":terminal});
+            bound_editable_reply(&mut reply)?;
+            Ok(reply)
+        };
+        if let Some(t) = h.lookup(&p.proposal_id, &digest)? {
+            return Ok((answer(t)?, vec![]));
+        }
+        require(!rejoin, "unknown_proposal")?;
+        require(
+            h.host == p.host && p.host == self.host && h.session == p.session,
+            "foreign_proposal",
+        )?;
+        let binding = guard
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        require(!binding.retired, "retired_session")?;
+        require(binding.profile.is_none(), "observation_only")?;
+        require(
+            p.focus_program.is_none() || binding.program.is_some() && visual == Some(true),
+            "unsupported_action",
+        )?;
+        let guest = matches!(p.decision.action.kind.as_str(), "guest_click" | "guest_key");
+        if let Some(viewer) = &binding.viewer {
+            require(viewer.registration.run == p.run, "foreign_run")?;
+            require(guest, "unsupported_action")?;
+            require(
+                binding
+                    .provider
+                    .as_ref()
+                    .is_some_and(|v| v.allows(Capability::GuestGesture)),
+                "unsupported_capability",
+            )?;
+        } else {
+            require(!guest, "viewer_required")?;
+            require(
+                binding.editor.as_ref().is_some_and(|e| e.run == p.run)
+                    || binding.visual.as_ref().is_some_and(|v| v.run == p.run)
+                    || binding.browser.as_ref().is_some_and(|b| b.run == p.run)
+                    || binding
+                        .ax
+                        .as_ref()
+                        .is_some_and(|a| a.registration.run == p.run),
+                "foreign_run",
+            )?;
+            require(
+                binding.visual.is_some()
+                    || click == (binding.browser.is_some() || binding.ax.is_some()),
+                "unsupported_action",
+            )?;
+            if let Some(provider) = &binding.provider {
+                require(
+                    provider.allows(Capability::ToggleWithEffect),
+                    "unsupported_capability",
+                )?;
+            }
+        }
+        binding.holder.ai()?;
+        let guest_intent = if guest {
+            h.settled()?;
+            require(!binding.uncertain, "delivery_uncertain")?;
+            if let Err(e) = binding.viewer_guard() {
+                binding.retire();
+                return Err(e);
+            }
+            let w = binding.w.clone();
+            let result = binding.viewer.as_mut().unwrap().prepare(&p, &w);
+            if let Err(e) = result {
+                binding.retire();
+                return Err(e);
+            }
+            Some(result?)
+        } else {
+            None
+        };
+        h.admit(&p, &digest)?;
+        require(!binding.uncertain, "delivery_uncertain")?;
+        let start = Instant::now();
+        self.ledger.write(&h, false)?;
+        let sync_ns = ns(start);
+        let mut observation = json!({"dispatch_count":0,"journal_sync_ns":sync_ns,"admitted_mono_ns":crate::action::mono_ns()});
+        let result = if let Some(intent) = guest_intent {
+            let w = binding.w.clone();
+            let result = binding
+                .viewer_guard()
+                .and_then(|_| {
+                    binding
+                        .viewer
+                        .as_ref()
+                        .unwrap()
+                        .deliver(&p, &w, intent, &mut observation)
+                })
+                .and_then(|_| binding.viewer_guard().map(drop));
+            if result.is_err() {
+                binding.retire();
+            }
+            result
+        } else if let Some(mut visual) = binding.visual.take() {
+            let result = visual.execute(binding, &p, &mut observation);
+            binding.visual = Some(visual);
+            result
+        } else if let Some(mut editor) = binding.editor.take() {
+            let result = editor.execute(binding, &p, &mut observation);
+            binding.editor = Some(editor);
+            result
+        } else if let Some(mut ax) = binding.ax.take() {
+            binding.grant = None;
+            let result = ax.execute(&p, &mut observation, binding.w.pid, |r| {
+                binding.refresh()?;
+                r.window(&binding.x, &binding.w)?;
+                Ok((binding.geometry, binding.control))
+            });
+            binding.ax = Some(ax);
+            result
+        } else {
+            let Binding { x, w, browser, .. } = &mut **binding;
+            browser
+                .as_mut()
+                .ok_or_else(|| Fault::refuse("browser_required"))?
+                .execute(x, w, &p, &mut observation)
+        };
+        match result {
+            Ok(()) => observation["status"] = json!("settled"),
+            Err(e) => {
+                observation["status"] = json!(if observation["dispatch_count"] == 0 {
+                    "refused"
+                } else {
+                    "unknown"
+                });
+                observation["reason"] = json!(e.code);
+            }
+        }
+        let reply = answer(observation)?;
+        let terminal = &reply["terminal"];
+        if terminal["status"] == "unknown" {
+            binding.uncertain = true;
+            binding.revoke();
+        }
+        h.entries.last_mut().expect("admitted entry").terminal = Some(terminal.clone());
+        if let Err(e) = self.ledger.write(&h, false) {
+            binding.uncertain = true;
+            binding.revoke();
+            return Err(e);
+        }
+        Ok((reply, vec![]))
+    }
+}
+pub(crate) fn retry_poll(until: Instant) -> bool {
+    let remaining = until.saturating_duration_since(Instant::now());
+    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    Instant::now() < until
+}
+impl Editor {
+    fn execute(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
+        let a = &p.decision.action;
+        let table = self
+            .targets
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("target_not_issued"))?;
+        let grant = &table[&a.kind];
+        require(
+            grant["target"] == p.target && grant["element_id"].as_str() == a.element_id.as_deref(),
+            "invalid_target",
+        )?;
+        let before = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("missing_publication"))?;
+        b.refresh()?;
+        x11::focus(&b.x, b.w.xid)?;
+        require(
+            b.grant.as_ref() == Some(&(p.frame.clone(), (b.geometry, b.control)))
+                && before.host == p.host
+                && before.session == p.session
+                && before.frame_id == p.frame
+                && before.sequence == b.sequence
+                && before.geometry_epoch == b.geometry
+                && before.control_epoch == b.control,
+            "stale_target",
+        )?;
+        p.check_extent(before.width, before.height)?;
+        record["before"] = json!(before);
+        match a.kind.as_str() {
+            "wait" | "done" => {
+                if a.kind == "wait" {
+                    std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(0).into()));
+                } else {
+                    let (bytes, proof) = self.doc.read()?;
+                    require(
+                        bytes == self.doc.expected.as_bytes()
+                            && self.doc.saved.as_ref() == Some(&proof),
+                        "goal_unproved",
+                    )?;
+                    record["effect"] = proof;
+                }
+                b.grant.take();
+                self.targets = None;
+                return Ok(());
+            }
+            _ => (),
+        }
+        let old = self.doc.expected.clone();
+        let wanted = if let Some(text) = &a.text {
+            let expected = format!("{old}{text}");
+            require(
+                expected.len() <= 8192
+                    && expected.trim_end_matches('\n') != old.trim_end_matches('\n'),
+                "unobservable_edit",
+            )?;
+            record["prior_effect"] = self
+                .projection
+                .as_ref()
+                .filter(|v| v["frame_id"] == before.frame_id)
+                .ok_or_else(|| Fault::refuse("missing_projection"))?
+                .clone();
+            expected
+        } else {
+            let (bytes, proof) = self.doc.read()?;
+            require(
+                bytes == self.disk.as_bytes() && bytes != old.as_bytes(),
+                "save_precondition",
+            )?;
+            record["prior_effect"] = proof;
+            old.clone()
+        };
+        let dispatch = Instant::now();
+        let ack = b.act(
+            &p.frame,
+            &a.text.clone().map_or(Gesture::Save, Gesture::Text),
+        );
+        if b.grant.is_none() {
+            self.targets = None;
+        }
+        record["dispatch_ns"] = json!(ns(dispatch));
+        record["dispatch_end_mono_ns"] = json!(crate::action::mono_ns());
+        if ack.is_ok() || b.uncertain {
+            record["dispatch_count"] = json!(1);
+        }
+        record["ack"] = ack?.0;
+        let start = Instant::now();
+        let until = start + Duration::from_secs(2);
+        let mut polls = 0;
+        let effect = (|| -> Result<Value> {
+            loop {
+                polls += 1;
+                let (meta, bytes) = b.capture(&p.session, &p.host)?;
+                b.grant.take();
+                let f: Frame = serde_json::from_value(meta)?;
+                release(&mut b.credits, &f.frame_id)?;
+                require(
+                    f.sequence > before.sequence
+                        && f.geometry_epoch == before.geometry_epoch
+                        && f.control_epoch == before.control_epoch + 1
+                        && f.xid == before.xid
+                        && f.pid == before.pid
+                        && f.start_time == before.start_time,
+                    "unjoined_effect",
+                )?;
+                let probe = if a.kind == "type" {
+                    Document::buffer(&f, &bytes, &wanted)
+                } else {
+                    self.doc.read().and_then(|(disk, proof)| {
+                        require(disk == wanted.as_bytes(), "saved_bytes_missing")?;
+                        Ok(proof)
+                    })
+                };
+                match probe {
+                    Ok(v) => {
+                        b.refresh()?;
+                        x11::focus(&b.x, b.w.xid)?;
+                        require(
+                            b.geometry == f.geometry_epoch && b.control == f.control_epoch,
+                            "unjoined_effect",
+                        )?;
+                        record["after"] = json!(f);
+                        break Ok(v);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.code.as_str(),
+                            "buffer_mismatch" | "saved_bytes_missing" | "unstable_document"
+                        ) && retry_poll(until) => {}
+                    Err(e) => break Err(e),
+                }
+            }
+        })();
+        record["effect_wait_ns"] = json!(ns(start));
+        record["settle_end_mono_ns"] = json!(crate::action::mono_ns());
+        record["polls"] = json!(polls);
+        let proof = effect?;
+        self.doc.expected = wanted;
+        self.doc.saved = if a.kind == "key" {
+            self.disk = self.doc.expected.clone();
+            Some(proof.clone())
+        } else {
+            None
+        };
+        record["effect"] = proof;
+        Ok(())
+    }
+}
+/// The owned Chrome fixture: its admitted origin and entry, launch candidate and CDP pipe.
+struct Fixture {
+    origin: String,
+    entry: String,
+    profile: crate::profile::Candidate,
+    port: ProfilePort,
+    // The entry document the current visual publication was captured on.
+    document: Option<Value>,
+}
+struct OwnedBrowser {
+    profile: crate::profile::Candidate,
+    port: ProfilePort,
+    publication: Option<BrowserPublication>,
+    _clone_receipt: Option<Value>,
+    click: bool,
+    type_text: bool,
+    key: bool,
+    identity: String,
+    serial: u64,
+    current_document: Option<OwnedDocument>,
+}
+
+impl OwnedBrowser {
+    fn document_id(&mut self, document: &OwnedDocument) -> Result<String> {
+        if self.current_document.as_ref() != Some(document) {
+            self.serial = self
+                .serial
+                .checked_add(1)
+                .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
+            self.current_document = Some(document.clone());
+        }
+        Ok(frame::digest(
+            format!("{}:{}", self.identity, self.serial).as_bytes(),
+        ))
+    }
+}
+
+struct BrowserPublication {
+    frame: String,
+    document: OwnedDocument,
+    document_id: String,
+    popups: Vec<x11::SurfaceRect>,
+    fields: Option<Vec<BrowserField>>,
+}
+
+fn browser_actions(
+    click: bool,
+    type_text: bool,
+    key: bool,
+    field: &BrowserField,
+) -> Vec<&'static str> {
+    if field.editable() && field.row["focused"] == true {
+        [
+            type_text.then_some("type"),
+            (key && field.enters()).then_some("key"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        click.then_some("click").into_iter().collect()
+    }
+}
+
+fn loaded(proof: &Value) -> Value {
+    json!([proof["target_id"], proof["document"], proof["loader"]])
+}
+/// The loopback origin of an entry URL without userinfo, query or fragment.
+fn fixture_origin(url: &str) -> Result<String> {
+    let rest = url.strip_prefix("http://127.0.0.1:").unwrap_or_default();
+    let (port, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    require(
+        url.len() <= 2048
+            && (1..=5).contains(&port.len())
+            && port.bytes().all(|c| c.is_ascii_digit())
+            && !port.starts_with('0')
+            && port.parse::<u16>().is_ok()
+            && path.starts_with('/')
+            && path
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/._-~".contains(&c)),
+        "invalid_arguments",
+    )?;
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+type VisualPublication = (Frame, Vec<u8>, Option<(u64, Value)>);
+/// The owned visual executor: one gesture on the granted frame, joined by the next capture.
+struct Visual {
+    run: String,
+    publication: Option<VisualPublication>,
+}
+fn crop(rgb: &[u8], width: u16, (x, y, w, h): (u16, u16, u16, u16)) -> impl Iterator<Item = &[u8]> {
+    let stride = usize::from(width) * 3;
+    (usize::from(y)..usize::from(y) + usize::from(h)).map(move |row| {
+        let start = row * stride + usize::from(x) * 3;
+        &rgb[start..start + usize::from(w) * 3]
+    })
+}
+/// The one input a visual click, key or type delivers; typing lands at the caret.
+fn visual_gesture(a: &Action) -> Result<Gesture> {
+    Ok(match a.kind.as_str() {
+        "click" => {
+            let (x, y) = a
+                .point()
+                .ok_or_else(|| Fault::refuse("invalid_visual_click"))?;
+            Gesture::Click(x, y)
+        }
+        "key" => Gesture::Chord(a.chord()?),
+        _ => Gesture::VisualText(a.text.clone().unwrap_or_default()),
+    })
+}
+impl Visual {
+    fn execute(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
+        if p.focus_program.is_none() {
+            let result = self.execute_visual(b, p, record);
+            if p.decision.action.program_click_id().is_some()
+                && let Err(error) = &result
+            {
+                record["error_detail"] = json!({"stage":"program_input","reason":error.code});
+            }
+            return result;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_visual(b, p, record)
+        }));
+        let cleanup = b.finish_activation(None);
+        match result {
+            Ok(result) => result.and(cleanup.map(drop)),
+            Err(panic) => {
+                b.uncertain = true;
+                b.revoke();
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    fn execute_visual(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
+        let a = &p.decision.action;
+        let (before, pixels, _) = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("missing_publication"))?;
+        b.refresh()?;
+        x11::focus(&b.x, b.w.xid)?;
+        require(
+            p.target == p.frame
+                && b.grant.as_ref() == Some(&(p.frame.clone(), (b.geometry, b.control)))
+                && before.host == p.host
+                && before.session == p.session
+                && before.frame_id == p.frame
+                && before.sequence == b.sequence
+                && before.geometry_epoch == b.geometry
+                && before.control_epoch == b.control,
+            "stale_target",
+        )?;
+        p.check_extent(before.width, before.height)?;
+        let (source, revision) = (b.w.clone(), b.program.as_ref().map(|p| p.focus.0));
+        record["before"] = json!(before);
+        let save = a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
+        require(
+            a.kind == "type"
+                || save
+                || !a
+                    .element_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("edit-"))
+                || b.program_edit.is_none(),
+            "invalid_editable_target",
+        )?;
+        let editable = if (a.kind == "type" && a.element_id.is_some()
+            || save
+                && a.element_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("edit-")))
+            && let Some(editor) = &b.program_edit
+        {
+            require(
+                a.element_id.as_deref() == Some(&Editable::element_id(&p.frame))
+                    && p.focus_program.is_none()
+                    && (save || a.text.as_ref().is_some_and(|text| !text.contains('\n'))),
+                "invalid_editable_target",
+            )?;
+            let issued = editor
+                .published(&p.frame)
+                .and_then(|view| view.as_ref().ok())
+                .filter(|target| {
+                    if save {
+                        target.focused
+                    } else {
+                        target.insertable()
+                    }
+                })
+                .cloned()
+                .ok_or_else(|| Fault::refuse("ax_editable_unavailable"))?;
+            Some(issued)
+        } else {
+            None
+        };
+        let click = a
+            .program_click_id()
+            .map(|id| {
+                b.program_edit
+                    .as_ref()
+                    .and_then(|editor| editor.click(&p.frame, &b.w, id))
+                    .cloned()
+                    .ok_or_else(|| Fault::refuse("ax_target_not_issued"))
+            })
+            .transpose()?;
+        let gesture = if let Some(target) = &click {
+            let (x, y) = target.point()?;
+            Gesture::Click(x, y)
+        } else {
+            match a.kind.as_str() {
+                "wait" | "done" => {
+                    if a.kind == "wait" {
+                        std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(0).into()));
+                    } else {
+                        record["effect"] = json!({});
+                    }
+                    b.grant.take();
+                    return Ok(());
+                }
+                _ => visual_gesture(a)?,
+            }
+        };
+        let dispatch = Instant::now();
+        let program_target = click
+            .as_ref()
+            .map(ProgramTarget::Click)
+            .or_else(|| editable.as_ref().map(ProgramTarget::Editable));
+        let ack = b.dispatch(&p.frame, &gesture, p.focus_program, program_target);
+        let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
+        let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
+            || (ns(dispatch), crate::action::mono_ns()),
+            |d| {
+                (
+                    d.dispatch_end.duration_since(dispatch).as_nanos() as u64,
+                    d.dispatch_end_mono_ns,
+                )
+            },
+        );
+        record["dispatch_ns"] = json!(dispatch_ns);
+        record["dispatch_end_mono_ns"] = json!(dispatch_end_mono_ns);
+        if ack.is_ok() || b.uncertain {
+            record["dispatch_count"] = json!(1);
+        }
+        record["ack"] = ack?.0;
+        if click.is_some() {
+            return Ok(());
+        }
+        if p.focus_program.is_some() && !delivery.is_some_and(|d| d.proved) {
+            b.uncertain = true;
+            b.revoke();
+            return Err(Fault::refuse("delivery_uncertain"));
+        }
+        #[cfg(test)]
+        tests::interpose(&tests::BEFORE_SETTLE);
+        let expected = p.expected_change(before.width, before.height);
+        let region = expected.unwrap_or((0, 0, before.width, before.height));
+        let start = Instant::now();
+        let until = start + Duration::from_secs(2);
+        let mut polls = 0;
+        let effect = (|| -> Result<Option<Frame>> {
+            let modal = p.focus_program.is_some();
+            let mut active = false;
+            loop {
+                polls += 1;
+                if modal && !active {
+                    active = b
+                        .advance_activation()
+                        .map_err(|_| Fault::refuse("unjoined_effect"))?;
+                    if !active {
+                        require(retry_poll(until), "unjoined_effect")?;
+                        continue;
+                    }
+                }
+                #[cfg(not(test))]
+                let capture = b.capture(&p.session, &p.host);
+                #[cfg(test)]
+                let capture = if tests::DROP_SETTLE_FRAME.replace(false) {
+                    Err(Fault::refuse("window_not_viewable"))
+                } else {
+                    b.capture(&p.session, &p.host)
+                };
+                let (meta, bytes) = match capture {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        if e.code == "stale_target" && !b.dead.main_lost && b.program.is_some() {
+                            let main = b.main();
+                            if let Ok(attributes) = b.x.get_window_attributes(main)
+                                && matches!(x11::sibling_reply(main, attributes.reply()), Ok(None))
+                            {
+                                b.dead.main_lost = true;
+                            }
+                        }
+                        let pending = matches!(
+                            e.code.as_str(),
+                            "unjoined_effect" | "late_frame" | "window_not_viewable"
+                        );
+                        if b.program.is_some() && !pending {
+                            return Err(e);
+                        }
+                        let coherent = if let Some(a) = &b.activation {
+                            a.valid().is_ok()
+                                && a.cut == FocusCut::Destination
+                                && b.program.as_ref().unwrap().focus.0 == a.stamp.0 + 1
+                        } else {
+                            b.w == source
+                                && b.geometry == before.geometry_epoch
+                                && record["ack"]["control_epoch"].as_u64() == Some(b.control)
+                        };
+                        let custody = if let Some(q) = &b.program {
+                            let d = q.display.lock().map_err(Fault::runtime)?;
+                            d.idle().is_ok()
+                                && (d.revision, d.focus) == q.focus
+                                && (modal || revision == Some(d.revision))
+                        } else {
+                            true
+                        };
+                        if coherent && custody && !b.dead.main_lost && pending && retry_poll(until)
+                        {
+                            continue;
+                        }
+                        return Err(
+                            if b.program.is_some() || b.dead.main_lost || !coherent || !custody {
+                                Fault::refuse("unjoined_effect")
+                            } else {
+                                e
+                            },
+                        );
+                    }
+                };
+                b.grant.take();
+                release(&mut b.credits, meta["frame_id"].as_str().unwrap())?;
+                let f: Frame = serde_json::from_value(meta)?;
+                if modal {
+                    return Ok(Some(f));
+                }
+                let same_drawable = source == b.w;
+                let joined = same_drawable
+                    && revision == b.program.as_ref().map(|p| p.focus.0)
+                    && joined(before, &f, &record["ack"]);
+                let changed = same_drawable
+                    && !crop(pixels, before.width, region).eq(crop(&bytes, f.width, region));
+                record["effect"] = json!({"after":f});
+                if same_drawable {
+                    record["effect"]["region_changed"] = json!(changed);
+                }
+                require(joined, "unjoined_effect")?;
+                if let Some(issued) = editable.as_ref().filter(|_| !save) {
+                    if let Some(Ok(after)) = b
+                        .program_edit
+                        .as_ref()
+                        .and_then(|e| e.published(&f.frame_id))
+                        && issued.proves_insert(after, a.text.as_deref().unwrap_or_default())
+                    {
+                        record["effect"]["kind"] = json!("visible-buffer-insert");
+                        record["effect"]["editable"] = after.view(&f.frame_id);
+                        return Ok(None);
+                    }
+                    require(retry_poll(until), "ax_edit_unproved")?;
+                    continue;
+                }
+                if changed || expected.is_none() || !retry_poll(until) {
+                    return Ok(None);
+                }
+            }
+        })();
+        let effect = if p.focus_program.is_some() {
+            let receipt = b.finish_activation(effect.as_ref().ok().and_then(Option::as_ref));
+            effect.and_then(|frame| {
+                let activation = receipt
+                    .map_err(|_| Fault::refuse("unjoined_effect"))?
+                    .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+                record["effect"] = json!({"after":frame,"activation":activation});
+                Ok(())
+            })
+        } else {
+            effect.map(drop)
+        };
+        record["effect_wait_ns"] = json!(ns(start));
+        record["settle_end_mono_ns"] = json!(crate::action::mono_ns());
+        record["polls"] = json!(polls);
+        effect
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        thread::LocalKey,
+    };
+    use x11::tests::{TestDisplay, window};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    type Interposition = RefCell<Option<Box<dyn FnOnce()>>>;
+    thread_local! {
+        pub(super) static BEFORE_PROGRAM_PUBLICATION: Interposition = const { RefCell::new(None) };
+        pub(super) static AFTER_PROGRAM_FOCUS: Interposition = const { RefCell::new(None) };
+        pub(super) static BEFORE_DISPATCH_CUSTODY: Interposition = const { RefCell::new(None) };
+        pub(super) static BEFORE_DELIVERY_PROOF: Interposition = const { RefCell::new(None) };
+        pub(super) static BEFORE_SETTLE: Interposition = const { RefCell::new(None) };
+        pub(super) static BEFORE_ACTIVATION_RESTORE: Interposition = const { RefCell::new(None) };
+        pub(super) static LOSE_WATCH_CONNECTION: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_XTEST_ACK: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_PROGRAM_RAISE: Cell<bool> = const { Cell::new(false) };
+        pub(super) static DROP_SETTLE_FRAME: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn interpose(hook: &'static LocalKey<Interposition>) {
+        if let Some(after) = hook.take() {
+            after();
+        }
+    }
+
+    fn action(kind: &str, fields: Value) -> Action {
+        let mut action = json!({"kind":kind,"x":null,"y":null,"keysym":null,"text":null,"ms":null,"element_id":null,"mark_id":null});
+        for (k, v) in fields.as_object().unwrap() {
+            action[k] = v.clone();
+        }
+        let body = json!({"run":"run-1","proposal_id":"step-1","host":"h","session":"s","frame":"f","target":"f",
+            "decision":{"schema":"cu.action/v1","observation":"o","action":action,
+                "expectation":{"kind":"state_change","region":null},"confidence":0.5,"need_reasoning":null}});
+        Proposal::decode(&body.to_string()).unwrap().decision.action
+    }
+
+    #[test]
+    fn program_editable_oversized_terminal_keeps_the_dispatch_count() {
+        let reply = |text| {
+            json!({"run":"r","proposal_id":"p","body_sha256":"d","original_host":"h","reply_host":"h",
+                "terminal":{"status":"settled","dispatch_count":1,"before":{"frame_id":"f"},
+                    "ack":{"control_epoch":2},"effect":{"after":{"frame_id":"next"},
+                        "kind":"visible-buffer-insert","editable":{"text":text}}}})
+        };
+        let short = reply("Quartz 742".to_owned());
+        let mut bounded = short.clone();
+        bound_editable_reply(&mut bounded).unwrap();
+        assert_eq!(bounded, short);
+
+        let room = crate::ipc::result_room();
+        let mut oversized = reply("\"".repeat(room / 2));
+        assert!(serde_json::to_vec(&oversized).unwrap().len() > room);
+        bound_editable_reply(&mut oversized).unwrap();
+        assert!(serde_json::to_vec(&oversized).unwrap().len() <= room);
+        assert_eq!(
+            oversized["terminal"],
+            json!({"status":"unknown","dispatch_count":1,"reason":"ax_text_extent"})
+        );
+    }
+
+    #[test]
+    fn visual_type_stays_at_the_caret() {
+        let typed = visual_gesture(&action("type", json!({"text":"Approved\n"}))).unwrap();
+        assert!(matches!(typed, Gesture::VisualText(ref t) if t == "Approved\n"));
+        let click = visual_gesture(&action("click", json!({"x":3,"y":4}))).unwrap();
+        assert!(matches!(click, Gesture::Click(3, 4)));
+        let key = visual_gesture(&action("key", json!({"keysym":"ctrl+a"}))).unwrap();
+        assert!(matches!(key, Gesture::Chord(ref k) if k.len() == 2));
+        let refused = visual_gesture(&action("click", json!({"element_id":"e3"})));
+        assert_eq!(refused.err().unwrap().code, "invalid_visual_click");
+    }
+
+    #[test]
+    fn program_modal_frame_and_epoch() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let before: Frame = serde_json::from_value(b.capture("s", "h").unwrap().0).unwrap();
+        let id = &before.frame_id;
+        let ack = b.act(id, &Gesture::Click(12, 12)).unwrap().0;
+        let after = b.capture("s", "h").unwrap().0;
+        let check = |field: &str, value: Value| {
+            let mut f = after.clone();
+            f[field] = value;
+            joined(&before, &serde_json::from_value(f).unwrap(), &ack)
+        };
+        assert!(check("sequence", json!(before.sequence + 1)));
+        for (field, value) in [
+            ("sequence", json!(before.sequence)),
+            ("control_epoch", json!(before.control_epoch + 2)),
+            ("geometry_epoch", json!(before.geometry_epoch + 1)),
+            ("xid", json!(before.xid + 1)),
+            ("pid", json!(before.pid + 1)),
+            ("start_time", json!(before.start_time + 1)),
+            ("width", json!(before.width + 1)),
+            ("host", json!("foreign-h")),
+            ("session", json!("foreign-s")),
+        ] {
+            assert!(!check(field, value), "{field}");
+        }
+        let after = serde_json::from_value(after).unwrap();
+        assert!(!joined(&before, &after, &Value::Null));
+        assert!(!joined(
+            &before,
+            &after,
+            &json!({"frame_id":"wrong","control_epoch":before.control_epoch + 1})
+        ));
+        release(&mut b.credits, id).unwrap();
+        release(&mut b.credits, &after.frame_id).unwrap();
+        for (kind, fields, expect, region) in [
+            ("click", json!({"x":12,"y":12}), "state_change", Value::Null),
+            (
+                "click",
+                json!({"x":12,"y":12}),
+                "changed_region",
+                json!({"x":0,"y":0,"w":8,"h":8}),
+            ),
+            ("wait", json!({"ms":0}), "none", Value::Null),
+            ("done", json!({}), "none", Value::Null),
+        ] {
+            let before = b.capture("s", "h").unwrap().0;
+            let id = before["frame_id"].as_str().unwrap();
+            let body = json!({"run":"run-1","proposal_id":"ordinary","host":"h","session":"s","frame":id,"target":id,
+                "decision":{"schema":"cu.action/v1","observation":"o","action":action(kind,fields),
+                    "expectation":{"kind":expect,"region":region},"confidence":0.5,"need_reasoning":null}});
+            let p = Proposal::decode(&body.to_string()).unwrap();
+            let mut visual = b.visual.take().unwrap();
+            let mut record = json!({"dispatch_count":0});
+            let credits = b.credits.len();
+            visual.execute(&mut b, &p, &mut record).unwrap();
+            b.visual = Some(visual);
+            assert_eq!(record["dispatch_count"], u8::from(kind == "click"));
+            if kind == "click" {
+                assert!(record["polls"].as_u64().unwrap() > 1);
+                assert_eq!(record["effect"]["region_changed"], false);
+                assert_eq!(b.credits.len(), credits);
+            } else {
+                assert!(record.get("ack").is_none());
+            }
+            release(&mut b.credits, id).unwrap();
+        }
+        observation_uses_original_deadline(&display, b);
+    }
+
+    fn observation_uses_original_deadline(display: &TestDisplay, binding: Binding) {
+        use std::{sync::mpsc, thread};
+
+        let mut service = Service::new(&display.work).unwrap();
+        let session = "s".to_owned();
+        service.publish(display.identity().0, binding, json!({}), session.clone());
+        let binding = &service.live[&session].binding;
+        let observe = |kind| service.observation(session.clone(), kind).unwrap();
+        let state = |b: &Binding| {
+            let publication = b.visual.as_ref().unwrap().publication.as_ref();
+            (
+                b.sequence,
+                b.credits.clone(),
+                b.grant.clone(),
+                publication.map(|(frame, _, _)| frame.frame_id.clone()),
+            )
+        };
+        let held = binding.lock().unwrap();
+        let before = state(&held);
+        assert_eq!(
+            observe(Observation::View)(Some(Instant::now() + Duration::from_secs(2)))
+                .unwrap_err()
+                .code,
+            "session_busy",
+        );
+        let (started, waiting) = mpsc::sync_channel(0);
+        let (outcome, result) = mpsc::channel();
+        let expired = observe(Observation::Frame);
+        let worker = thread::spawn(move || {
+            let end = Instant::now() + Duration::from_millis(100);
+            x11::deadline(end);
+            started.send(()).unwrap();
+            outcome.send(expired(Some(end))).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let while_held = result.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(
+            while_held
+                .expect("observation waited past its deadline with the binding held")
+                .unwrap_err()
+                .code,
+            "deadline",
+        );
+        assert_eq!(state(&binding.lock().unwrap()), before);
+        assert_eq!(
+            observe(Observation::Frame)(Some(Instant::now()))
+                .unwrap_err()
+                .code,
+            "deadline",
+        );
+        assert_eq!(state(&binding.lock().unwrap()), before);
+
+        let held = binding.lock().unwrap();
+        let (started, waiting) = mpsc::sync_channel(0);
+        let fresh = observe(Observation::Frame);
+        let worker = thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(2);
+            x11::deadline(end);
+            started.send(()).unwrap();
+            fresh(Some(end))
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(state(&held), before);
+        drop(held);
+        let (captured, pixels) = worker.join().unwrap().unwrap();
+        assert!(!pixels.is_empty());
+        assert_eq!(captured["sequence"], before.0 + 1);
+        let credit = captured["frame_id"].as_str().unwrap();
+        assert!(binding.lock().unwrap().credits.contains(credit));
+        service.release_credit(&session, credit.to_owned()).unwrap()().unwrap();
+        assert_eq!(binding.lock().unwrap().credits, before.1);
+    }
+
+    fn program_fixture(display: &TestDisplay, actor: &X) -> Binding {
+        let main = window(actor, x11::root(actor), 10, WindowClass::INPUT_OUTPUT);
+        actor
+            .set_input_focus(InputFocus::PARENT, main, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        let pid = std::process::id();
+        let x = display.connect();
+        let initial = x11::witness_with(&x, main, pid, x11::start(pid).unwrap(), false).unwrap();
+        watch(&x, main).unwrap();
+        let env = Owned::new(&display.work, 200).unwrap();
+        let mut b = Binding::new(x, initial.clone(), Some(env));
+        b.program = Some(Program {
+            display: environment::tests::authenticated_custody(display),
+            group: rustix::process::getpgrp(),
+            main: initial,
+            focus: (0, 0),
+            path: vec![],
+        });
+        b.visual = Some(Visual {
+            run: "run-1".into(),
+            publication: None,
+        });
+        b
+    }
+
+    #[test]
+    fn program_human_blocks_sibling() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let frame = b.capture("s", "h").unwrap().0;
+        let id = frame["frame_id"].as_str().unwrap();
+        let d = b.program.as_ref().unwrap().display.clone();
+        d.lock().unwrap().take("human").unwrap();
+        assert_eq!(
+            b.act(id, &Gesture::Click(12, 12)).unwrap_err().code,
+            "custody_unavailable"
+        );
+        d.lock().unwrap().give("human");
+        assert!(b.act(id, &Gesture::Click(12, 12)).is_err());
+        assert_eq!(b.control, frame["control_epoch"].as_u64().unwrap());
+        let new = b.capture("s", "h").unwrap().0;
+        let fresh = new["frame_id"].as_str().unwrap();
+        let cover = window(&actor, x11::root(&actor), 10, WindowClass::INPUT_ONLY);
+        assert_eq!(
+            b.act(fresh, &Gesture::Click(12, 12)).unwrap_err().code,
+            "foreign_receiver"
+        );
+        assert_eq!(b.control, frame["control_epoch"].as_u64().unwrap());
+        actor.destroy_window(cover).unwrap().check().unwrap();
+        b.act(fresh, &Gesture::Click(12, 12)).unwrap();
+        release(&mut b.credits, id).unwrap();
+        let frame = b.capture("s", "h").unwrap().0;
+        let id = frame["frame_id"].as_str().unwrap();
+        let mut custody = d.lock().unwrap();
+        custody.advance();
+        custody.advance();
+        drop(custody);
+        assert_eq!(
+            b.act(id, &Gesture::Click(12, 12)).unwrap_err().code,
+            "invalid_grant",
+        );
+        assert_eq!(b.control, frame["control_epoch"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn view_status_witnesses_input_fence_only_for_ai_custody() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut service = Service::new(&display.work).unwrap();
+        let session = "s".to_owned();
+        let main = window(&actor, x11::root(&actor), 10, WindowClass::INPUT_OUTPUT);
+        let pid = std::process::id();
+        let target = x11::witness_with(&actor, main, pid, x11::start(pid).unwrap(), false).unwrap();
+        let binding = Binding::new(display.connect(), target.clone(), None);
+        service.publish(display.identity().0, binding, json!({}), session.clone());
+        let human = Holder::Human {
+            lease: "lease".into(),
+            geometry: 1,
+            epoch: 1,
+            target,
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+        };
+        for (holder, uncertain, name, input_fenced) in [
+            (Holder::Ai, false, "ai", None),
+            (Holder::Ai, true, "fenced", Some(json!(true))),
+            (Holder::Fenced, false, "fenced", None),
+            (Holder::Fenced, true, "fenced", None),
+            (Holder::Taking("lease".into()), true, "fenced", None),
+            (human, true, "fenced", None),
+        ] {
+            {
+                let mut b = service.binding(&session).unwrap();
+                b.holder = holder;
+                b.uncertain = uncertain;
+            }
+            let (status, _) = service
+                .request(Operation::ViewStatus {
+                    session: session.clone(),
+                })
+                .unwrap();
+            assert_eq!(status["holder"], name);
+            assert_eq!(
+                status.get("input_fenced"),
+                input_fenced.as_ref(),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_human_return_witness_requires_matching_native_lease() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut service = Service::new(&display.work).unwrap();
+        let session = "s".to_owned();
+        let host = service.incarnation.clone();
+        let mut binding = program_fixture(&display, &actor);
+        let frame = binding.capture(&session, &host).unwrap().0;
+        service.publish(display.identity().0, binding, json!({}), session.clone());
+        let status = |service: &mut Service| {
+            service
+                .request(Operation::ViewStatus {
+                    session: session.clone(),
+                })
+                .unwrap()
+                .0
+        };
+        assert!(status(&mut service).get("human_return").is_none());
+        let reservation = service.reserve(&session, &host).unwrap();
+        let (lease, take) = reservation
+            .acquire(
+                frame["geometry_epoch"].as_u64().unwrap(),
+                frame["control_epoch"].as_u64().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(status(&mut service)["holder"], "human");
+        assert_eq!(status(&mut service)["human_take_epoch"], take);
+        assert!(service.binding(&session).unwrap().grant.is_none());
+        assert!(
+            !lease
+                .reply(take - 1, super::custody::Input::Return, |reply| {
+                    assert_eq!(reply.unwrap_err().code, "stale_lease");
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert!(status(&mut service).get("human_return").is_none());
+        assert!(
+            lease
+                .reply(take, super::custody::Input::Return, |reply| {
+                    assert_eq!(reply.unwrap().0["holder"], "ai");
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let returned = status(&mut service);
+        assert_eq!(returned["holder"], "ai");
+        assert_eq!(returned["control_epoch"], take + 1);
+        assert_eq!(
+            returned["human_return"],
+            json!({"take_epoch": take, "control_epoch": take + 1})
+        );
+    }
+
+    #[test]
+    fn program_modal_transition_reply() {
+        modal_reply(false, false);
+        modal_reply(true, false);
+        modal_reply(false, true);
+    }
+
+    fn modal_proposal(frame: &Value, id: &str, focus: &str) -> Value {
+        let frame = &frame["frame_id"];
+        let mut body = json!({"run":"run-1","proposal_id":id,"host":"h","session":"s","frame":frame,"target":frame,
+            "decision":{"schema":"cu.action/v1","observation":"o",
+                "action":action("click", json!({"x":12,"y":12})),
+                "expectation":{"kind":"state_change","region":null},"confidence":0.5,"need_reasoning":null}});
+        if !focus.is_empty() {
+            body["focus_program"] = json!(focus);
+        }
+        body
+    }
+
+    fn modal_ledger(display: &TestDisplay) -> Arc<Ledger> {
+        let ledger = Arc::new(Ledger::new(&display.work).unwrap());
+        ledger
+            .write(
+                &History {
+                    run: "run-1".into(),
+                    session: "s".into(),
+                    host: "h".into(),
+                    entries: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        ledger
+    }
+
+    fn modal_job(ledger: &Arc<Ledger>, binding: Option<&Arc<Mutex<Binding>>>) -> Job {
+        Job {
+            ledger: ledger.clone(),
+            binding: binding.cloned(),
+            host: "h".into(),
+        }
+    }
+
+    fn ordinary(ledger: &Arc<Ledger>, b: &Arc<Mutex<Binding>>, frame: &Value, id: &str) -> Value {
+        let body = modal_proposal(frame, id, "");
+        let terminal = modal_job(ledger, Some(b))
+            .run(*Proposal::decode(&body.to_string()).unwrap(), false)
+            .unwrap()
+            .0["terminal"]
+            .take();
+        release(
+            &mut b.lock().unwrap().credits,
+            frame["frame_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        terminal
+    }
+
+    fn focus_window(x: &X, id: u32) {
+        x.set_input_focus(InputFocus::PARENT, id, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn with_foreign_window<T>(display: &TestDisplay, x: &X, test: impl FnOnce(u32) -> T) -> T {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = std::process::Command::new("/usr/bin/xmessage")
+            .env_clear()
+            .env("DISPLAY", format!(":{}", display.identity().0))
+            .env("XAUTHORITY", display.work.join("auth"))
+            .process_group(0)
+            .args([
+                "-geometry",
+                "100x100+350+350",
+                "-timeout",
+                "8",
+                "Foreign client",
+            ])
+            .spawn()
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                for id in x
+                    .query_tree(x11::root(x))
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .children
+                {
+                    if x11::client_pid(x, id).ok().flatten() == Some(child.id())
+                        && x.get_window_attributes(id)
+                            .unwrap()
+                            .reply()
+                            .unwrap()
+                            .map_state
+                            == MapState::VIEWABLE
+                    {
+                        return test(id);
+                    }
+                }
+                assert!(retry_poll(until), "foreign window did not map");
+            }
+        }));
+        let _ = child.kill();
+        child.wait().unwrap();
+        match outcome {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    fn cover_main(x: &X, cover: u32) {
+        x.configure_window(cover, &ConfigureWindowAux::new().x(10).y(10))
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    fn program_epochs_track_owned_changes() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let main = b.main();
+        let root = x11::root(&actor);
+        let synchronize = |b: &mut Binding| {
+            b.x.get_input_focus().unwrap().reply().unwrap();
+            b.drain().unwrap();
+        };
+        focus_window(&actor, root);
+        actor
+            .warp_pointer(0u32, main, 0, 0, 0, 0, 12, 12)
+            .unwrap()
+            .check()
+            .unwrap();
+        synchronize(&mut b);
+        let control = b.control;
+        focus_window(&actor, main); // The main receives FocusOut(Pointer) and FocusIn(Ancestor).
+        synchronize(&mut b);
+        let pointer_bumps = b.control - control;
+
+        let control = b.control;
+        with_foreign_window(&display, &actor, |foreign| {
+            set_watch(&b.x, foreign, EventMask::PROPERTY_CHANGE).unwrap();
+            set_parent(&actor, foreign, main).unwrap();
+            synchronize(&mut b);
+        });
+        let foreign_bumps = b.control - control;
+
+        let control = b.control;
+        set_parent(&actor, main, root).unwrap();
+        synchronize(&mut b);
+        assert_eq!(b.control, control + 1, "owned transient change");
+        set_parent(&actor, main, root).unwrap();
+        synchronize(&mut b);
+        let property_bumps = b.control - (control + 1);
+        assert_eq!((pointer_bumps, foreign_bumps, property_bumps), (0, 0, 0));
+        actor
+            .delete_property(main, AtomEnum::WM_TRANSIENT_FOR.into())
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let frame = b.capture("s", "h").unwrap().0;
+        let before = b.geometry;
+        actor
+            .configure_window(main, &ConfigureWindowAux::new().width(128))
+            .unwrap()
+            .check()
+            .unwrap();
+        synchronize(&mut b);
+        assert_eq!(b.geometry, before + 1, "real resize");
+        let b = Arc::new(Mutex::new(b));
+        let ledger = modal_ledger(&display);
+        let terminal = ordinary(&ledger, &b, &frame, "resized");
+        assert_eq!(terminal["status"], "refused", "{terminal}");
+        assert_eq!(terminal["reason"], "stale_target", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+
+        let capture = || b.lock().unwrap().capture("s", "h").unwrap().0;
+        let mut contrasts = Vec::new();
+        let mut check = |frame: &Value, id| {
+            // A broken contrast can dispatch and spend the full settle deadline.
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            let control = {
+                let mut b = b.lock().unwrap();
+                synchronize(&mut b);
+                b.control
+            };
+            let bumps = control - frame["control_epoch"].as_u64().unwrap();
+            let terminal = ordinary(&ledger, &b, frame, id);
+            contrasts.push(json!({
+                "id": id,
+                "bumps": bumps,
+                "status": terminal["status"],
+                "reason": terminal["reason"],
+                "dispatch_count": terminal["dispatch_count"],
+            }));
+        };
+        let grabber = display.connect();
+        let grab = |id| {
+            let reply = grabber
+                .grab_keyboard(
+                    false,
+                    id,
+                    x11rb::CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(reply.status, GrabStatus::SUCCESS);
+        };
+        let ungrab = || {
+            grabber
+                .ungrab_keyboard(x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let child = window(&actor, main, 40, WindowClass::INPUT_OUTPUT);
+        with_foreign_window(&display, &actor, |foreign| {
+            let frame = capture();
+            grab(foreign);
+            ungrab();
+            check(&frame, "keyboard-grab");
+
+            focus_window(&actor, child);
+            for (id, outside) in [("child-to-foreign", foreign), ("child-to-root", root)] {
+                let frame = capture();
+                focus_window(&actor, outside);
+                focus_window(&actor, child);
+                check(&frame, id);
+            }
+        });
+        grab(main);
+        let frame = capture();
+        ungrab();
+        check(&frame, "keyboard-ungrab");
+
+        assert!(
+            contrasts.iter().all(|case| {
+                case["bumps"] == 1
+                    && case["status"] == "refused"
+                    && case["reason"] == "stale_target"
+                    && case["dispatch_count"] == 0
+            }),
+            "{contrasts:?}"
+        );
+    }
+
+    #[test]
+    fn program_ordinary_capture_retains_refusal() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let b = Arc::new(Mutex::new(program_fixture(&display, &actor)));
+        let ledger = modal_ledger(&display);
+        let terminal = with_foreign_window(&display, &actor, |cover| {
+            let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+            let mover = display.connect();
+            BEFORE_SETTLE.set(Some(Box::new(move || cover_main(&mover, cover))));
+            ordinary(&ledger, &b, &frame, "covered-in-settlement")
+        });
+        assert_eq!(terminal["status"], "unknown", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+        assert_eq!(terminal["reason"], "drawable_obscured", "{terminal}");
+    }
+
+    fn modal_candidate(x: &X, main: u32, at: i16) -> Result<u32> {
+        let id = x.generate_id().map_err(Fault::runtime)?;
+        x.create_window(
+            0,
+            id,
+            x11::root(x),
+            at,
+            at,
+            120,
+            120,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0x446622),
+        )?
+        .check()?;
+        set_parent(x, id, main)?;
+        Ok(id)
+    }
+
+    fn modal_step<T: Send>(
+        x: &X,
+        b: &Arc<Mutex<Binding>>,
+        ledger: &Arc<Ledger>,
+        id: &str,
+        focus: &str,
+        app: impl FnOnce() -> T + Send,
+    ) -> (Value, Value, T) {
+        let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+        x.change_window_attributes(
+            frame["xid"].as_u64().unwrap() as u32,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let body = modal_proposal(&frame, id, focus);
+        let proposal = Proposal::decode(&body.to_string()).unwrap();
+        let (reply, result) = std::thread::scope(|s| {
+            let app = s.spawn(|| {
+                x11::deadline(Instant::now() + Duration::from_secs(5));
+                while !matches!(x.wait_for_event().unwrap(), Event::ButtonRelease(_)) {}
+                app()
+            });
+            let reply = modal_job(ledger, Some(b)).run(*proposal, false).unwrap().0;
+            assert_eq!(reply["terminal"]["dispatch_count"], 1, "{reply}");
+            (reply, app.join().unwrap())
+        });
+        release(
+            &mut b.lock().unwrap().credits,
+            frame["frame_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        (body, reply, result)
+    }
+
+    #[test]
+    fn program_modal_explicit_open_and_dismiss() {
+        for pre_map in [false, true] {
+            let display = TestDisplay::new();
+            let actor = display.connect();
+            let b = Arc::new(Mutex::new(program_fixture(&display, &actor)));
+            let ledger = modal_ledger(&display);
+            let (main, root) = (b.lock().unwrap().main(), x11::root(&actor));
+            let create = || modal_candidate(&actor, main, 80);
+            DROP_SETTLE_FRAME.set(true);
+            let (open, opened, dialog) = modal_step(&actor, &b, &ledger, "open", "dialog", || {
+                let helper = modal_candidate(&actor, root, 350).unwrap();
+                actor.destroy_window(helper).unwrap().check().unwrap();
+                if pre_map {
+                    let id = create().unwrap();
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while !actor
+                        .get_window_attributes(id)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .all_event_masks
+                        .contains(EventMask::PROPERTY_CHANGE)
+                    {
+                        assert!(retry_poll(until), "dialog was not watched before map");
+                    }
+                    for width in [124, 120] {
+                        actor
+                            .configure_window(id, &ConfigureWindowAux::new().width(width))
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                    }
+                    actor.map_window(id).unwrap().check().unwrap();
+                    id
+                } else {
+                    x11::grabbed(&actor, || {
+                        let id = create()?;
+                        actor.map_window(id)?.check()?;
+                        Ok(id)
+                    })
+                    .unwrap()
+                }
+            });
+            let (close, closed, _) = modal_step(&actor, &b, &ledger, "close", "main", || {
+                x11::grabbed(&actor, || {
+                    actor.unmap_window(dialog)?.check()?;
+                    assert_eq!(actor.get_input_focus()?.reply()?.focus, root);
+                    if !pre_map {
+                        actor.destroy_window(dialog)?.check()?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert!(opened["terminal"]["polls"].as_u64().unwrap() > 1);
+            assert!(
+                Duration::from_nanos(opened["terminal"]["effect_wait_ns"].as_u64().unwrap())
+                    < Duration::from_secs(2)
+            );
+            let endpoint = |xid, at| json!({"xid":xid,"rect":[at,at,120,120],"parent":root});
+            for (reply, trigger, from, to, before, after, revision) in [
+                (
+                    &opened,
+                    "map",
+                    main,
+                    dialog,
+                    endpoint(main, 10),
+                    endpoint(dialog, 80),
+                    0,
+                ),
+                (
+                    &closed,
+                    "unmap",
+                    root,
+                    main,
+                    endpoint(dialog, 80),
+                    endpoint(main, 10),
+                    1,
+                ),
+            ] {
+                let t = &reply["terminal"];
+                assert_eq!(t["status"], "settled", "{t}");
+                assert_eq!(t["dispatch_count"], 1);
+                assert_eq!(t["ack"]["frame_id"], t["before"]["frame_id"]);
+                assert_eq!(t["ack"]["native"], "checked_xtest");
+                assert_eq!(
+                    t["ack"]["control_epoch"],
+                    t["before"]["control_epoch"].as_u64().unwrap() + 1
+                );
+                assert_eq!(t["effect"]["after"]["xid"], to);
+                assert_eq!(t["before"]["xid"], before["xid"]);
+                assert_eq!(
+                    t["effect"],
+                    json!({"after":t["effect"]["after"],
+                    "activation":{"operation":"FocusProgram","trigger":trigger,"root":root,"main":main,
+                        "from_focus":from,"to_focus":to,"before":before,"after":after,
+                        "revision_before":revision,"revision_after":revision+1,
+                        "control_epoch":t["effect"]["after"]["control_epoch"]}})
+                );
+            }
+            let guard = b.lock().unwrap();
+            assert!(guard.credits.is_empty());
+            if pre_map {
+                assert_eq!(
+                    guard
+                        .x
+                        .get_window_attributes(dialog)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .your_event_mask,
+                    EventMask::NO_EVENT
+                );
+            }
+            assert_eq!(
+                guard
+                    .x
+                    .get_window_attributes(root)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .your_event_mask,
+                EventMask::NO_EVENT
+            );
+            assert_eq!(
+                guard
+                    .x
+                    .get_window_attributes(main)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .your_event_mask,
+                EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE | EventMask::PROPERTY_CHANGE
+            );
+            drop(guard);
+            let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+            let sibling = window(&actor, root, 350, WindowClass::INPUT_OUTPUT);
+            focus_window(&actor, sibling);
+            focus_window(&actor, main);
+            let stale = ordinary(&ledger, &b, &frame, "stale-after-dismiss");
+            assert_eq!(stale["status"], "refused", "{stale}");
+            assert_eq!(stale["reason"], "stale_target", "{stale}");
+            assert_eq!(stale["dispatch_count"], 0, "{stale}");
+            assert_eq!(
+                b.lock().unwrap().control,
+                frame["control_epoch"].as_u64().unwrap() + 1,
+                "one real focus loss"
+            );
+
+            let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+            let restack = display.connect();
+            BEFORE_SETTLE.set(Some(Box::new(move || {
+                restack
+                    .configure_window(
+                        main,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            })));
+            let next = ordinary(&ledger, &b, &frame, "ordinary-after-dismiss");
+            assert_eq!(next["status"], "settled", "{next}");
+            assert_eq!(next["dispatch_count"], 1, "{next}");
+            let after = &next["effect"]["after"];
+            assert_eq!(after["xid"], main);
+            assert_eq!(after["geometry_epoch"], frame["geometry_epoch"]);
+            assert_eq!(
+                after["control_epoch"],
+                frame["control_epoch"].as_u64().unwrap() + 1
+            );
+
+            let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+            let covered = with_foreign_window(&display, &actor, |cover| {
+                cover_main(&actor, cover);
+                ordinary(&ledger, &b, &frame, "covered-after-dismiss")
+            });
+            assert_eq!(covered["status"], "refused", "{covered}");
+            assert_eq!(covered["reason"], "drawable_obscured", "{covered}");
+            assert_eq!(covered["dispatch_count"], 0, "{covered}");
+
+            let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+            let display_custody = b.lock().unwrap().program.as_ref().unwrap().display.clone();
+            let take = display_custody.clone();
+            BEFORE_DISPATCH_CUSTODY.set(Some(Box::new(move || {
+                take.lock().unwrap().take("human").unwrap();
+            })));
+            let held = ordinary(&ledger, &b, &frame, "held-after-dismiss");
+            display_custody.lock().unwrap().give("human");
+            assert_eq!(held["status"], "refused", "{held}");
+            assert_eq!(held["reason"], "custody_unavailable", "{held}");
+            assert_eq!(held["dispatch_count"], 0, "{held}");
+            for (body, reply) in [(open, opened), (close, closed)] {
+                let p = Proposal::decode(&body.to_string()).unwrap();
+                assert_eq!(modal_job(&ledger, None).run(*p, true).unwrap().0, reply);
+            }
+        }
+    }
+
+    #[test]
+    fn program_modal_rejects_focus_and_parent_aba() {
+        for case in [
+            "child",
+            "other",
+            "repaint",
+            "hint",
+            "resize",
+            "early_dismiss",
+            "root_detour",
+            "synthetic",
+            "reuse",
+            "existing",
+            "revision",
+            "raise",
+            "main_lost",
+            "dismiss_competitor",
+            "dismiss_existing_competitor",
+            "open_competitor",
+            "preexisting_competitor",
+        ] {
+            let display = TestDisplay::new();
+            let actor = display.connect();
+            let b = Arc::new(Mutex::new(program_fixture(&display, &actor)));
+            let ledger = modal_ledger(&display);
+            let (main, custody) = {
+                let b = b.lock().unwrap();
+                (b.main(), b.program.as_ref().unwrap().display.clone())
+            };
+            let root = x11::root(&actor);
+            let existing =
+                (case == "existing").then(|| window(&actor, root, 350, WindowClass::INPUT_OUTPUT));
+            let dismiss = [
+                "hint",
+                "early_dismiss",
+                "root_detour",
+                "synthetic",
+                "reuse",
+                "dismiss_competitor",
+                "dismiss_existing_competitor",
+            ]
+            .contains(&case);
+            let preexisting = match case {
+                "preexisting_competitor" => Some(modal_candidate(&actor, main, 350).unwrap()),
+                "dismiss_existing_competitor" => {
+                    Some(window(&actor, root, 350, WindowClass::INPUT_OUTPUT))
+                }
+                _ => None,
+            };
+            let focus = |id| {
+                actor
+                    .set_input_focus(InputFocus::PARENT, id, 0u32)?
+                    .check()
+                    .map_err(Fault::from)
+            };
+            let source = if dismiss {
+                let d = window(&actor, root, 80, WindowClass::INPUT_OUTPUT);
+                set_parent(&actor, d, main).unwrap();
+                focus(d).unwrap();
+                d
+            } else {
+                main
+            };
+            if case == "raise" {
+                FAIL_PROGRAM_RAISE.set(true);
+            }
+            let (_, reply, ()) = modal_step(
+                &actor,
+                &b,
+                &ledger,
+                "reject",
+                if dismiss { "main" } else { "dialog" },
+                || {
+                    if case == "revision" {
+                        let mut d = custody.lock().unwrap();
+                        d.take("human").unwrap();
+                        d.give("human");
+                    }
+                    x11::grabbed(&actor, || {
+                        match case {
+                            "child" => {
+                                let child = window(&actor, main, 50, WindowClass::INPUT_OUTPUT);
+                                focus(child)?;
+                                focus(main)?;
+                            }
+                            "other" | "early_dismiss" => {
+                                focus(window(&actor, root, 330, WindowClass::INPUT_OUTPUT))?
+                            }
+                            "repaint" => {
+                                actor
+                                    .change_window_attributes(
+                                        main,
+                                        &ChangeWindowAttributesAux::new()
+                                            .background_pixel(0x332255),
+                                    )?
+                                    .check()?;
+                                actor.clear_area(false, main, 0, 0, 0, 0)?.check()?;
+                                return Ok(());
+                            }
+                            "hint" => {
+                                set_parent(&actor, source, root)?;
+                                set_parent(&actor, source, main)?;
+                            }
+                            "resize" => {
+                                for width in [130, 120] {
+                                    actor
+                                        .configure_window(
+                                            main,
+                                            &ConfigureWindowAux::new().width(width),
+                                        )?
+                                        .check()?;
+                                }
+                            }
+                            "synthetic" => {
+                                actor
+                                    .send_event(
+                                        false,
+                                        root,
+                                        EventMask::SUBSTRUCTURE_NOTIFY,
+                                        UnmapNotifyEvent {
+                                            response_type: UNMAP_NOTIFY_EVENT,
+                                            sequence: 0,
+                                            event: root,
+                                            window: source,
+                                            from_configure: false,
+                                        },
+                                    )?
+                                    .check()?;
+                                return Ok(());
+                            }
+                            "main_lost" => {
+                                actor.destroy_window(main)?.check()?;
+                                return Ok(());
+                            }
+                            "dismiss_existing_competitor" => {
+                                let id = preexisting.unwrap();
+                                set_parent(&actor, id, main)?;
+                                actor.unmap_window(id)?.check()?;
+                                actor.destroy_window(id)?.check()?;
+                            }
+                            "dismiss_competitor" | "open_competitor" | "preexisting_competitor" => {
+                                let id = preexisting
+                                    .map_or_else(|| modal_candidate(&actor, main, 350), Ok)?;
+                                actor.map_window(id)?.check()?;
+                                actor.unmap_window(id)?.check()?;
+                                actor.destroy_window(id)?.check()?;
+                            }
+                            _ => (),
+                        }
+                        if dismiss {
+                            actor.unmap_window(source)?.check()?;
+                            if case == "root_detour" {
+                                focus(main)?;
+                                focus(root)?;
+                            } else if case == "early_dismiss" {
+                                focus(root)?;
+                            } else if case == "reuse" {
+                                actor.destroy_window(source)?.check()?;
+                                actor
+                                    .create_window(
+                                        0,
+                                        source,
+                                        root,
+                                        80,
+                                        80,
+                                        120,
+                                        120,
+                                        0,
+                                        WindowClass::INPUT_OUTPUT,
+                                        0,
+                                        &CreateWindowAux::new(),
+                                    )?
+                                    .check()?;
+                                set_parent(&actor, source, main)?;
+                            }
+                        } else {
+                            let dialog = existing.unwrap_or_else(|| {
+                                window(&actor, root, 80, WindowClass::INPUT_OUTPUT)
+                            });
+                            set_parent(&actor, dialog, main)?;
+                            if case == "other" {
+                                focus(dialog)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                },
+            );
+            let t = &reply["terminal"];
+            assert_eq!(t["status"], "unknown", "{case}: {t}");
+            assert_eq!(t["reason"], "unjoined_effect", "{case}: {t}");
+            assert_eq!(t["dispatch_count"], 1);
+            assert_eq!(t["ack"]["native"], "checked_xtest");
+            assert!(t["effect"].get("activation").is_none());
+            let b = b.lock().unwrap();
+            assert!(b.uncertain && b.grant.is_none());
+            if case == "reuse" {
+                assert_eq!(
+                    b.x.get_window_attributes(source)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .your_event_mask,
+                    EventMask::NO_EVENT
+                );
+            }
+            assert_eq!(
+                b.x.get_window_attributes(root)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .your_event_mask,
+                EventMask::NO_EVENT
+            );
+        }
+    }
+
+    #[test]
+    fn program_dialog_owner_executable_is_pinned_before_map() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let main = b.main();
+        let p = b.program.as_ref().unwrap();
+        let mut owners = p.owners(&b.x, &b.w).unwrap();
+        let mut a = Activation::new(&b.x, p, &b.w, FocusProgram::Dialog, &owners).unwrap();
+        a.arm(&b.x).unwrap();
+        let dialog = modal_candidate(&actor, main, 80).unwrap();
+        b.activation = Some(a);
+        b.x.get_input_focus().unwrap().reply().unwrap();
+        b.drain().unwrap();
+        let a = b.activation.as_mut().unwrap();
+        assert!(a.ready(&b.x, &owners, &mut b.dead).unwrap().is_none());
+        assert_eq!(a.dialog(), Some(dialog));
+        actor.map_window(dialog).unwrap().check().unwrap();
+        b.x.get_input_focus().unwrap().reply().unwrap();
+        b.drain().unwrap();
+        let identity = owners.get_mut(&b.w.pid).unwrap();
+        identity.1 = identity.1.with_extension("replaced");
+        assert_eq!(
+            b.activation
+                .as_mut()
+                .unwrap()
+                .ready(&b.x, &owners, &mut b.dead)
+                .unwrap_err()
+                .code,
+            "stale_process"
+        );
+        b.finish_activation(None).unwrap();
+    }
+
+    #[test]
+    fn program_focus_after_replay() {
+        let display = TestDisplay::new();
+        let ledger = modal_ledger(&display);
+        let frame = json!({"frame_id":"f"});
+        let absent = modal_proposal(&frame, "historic", "");
+        let mut historic = *Proposal::decode(&absent.to_string()).unwrap();
+        let original = historic.normalize_visual().unwrap();
+        let old_body = concat!(
+            r#"{"run":"run-1","proposal_id":"historic","host":"h","session":"s","frame":"f","target":"f","#,
+            r#""decision":{"schema":"cu.action/v1","observation":"o","action":{"kind":"click","x":12,"y":12,"#,
+            r#""keysym":null,"text":null,"ms":null,"element_id":null,"mark_id":null},"#,
+            r#""expectation":{"kind":"state_change","region":null},"confidence":0.5,"need_reasoning":null}}"#,
+        );
+        assert_eq!(original, frame::digest(old_body.as_bytes()));
+        assert!(
+            serde_json::to_value(&historic)
+                .unwrap()
+                .get("focus_program")
+                .is_none()
+        );
+        let mut dialog =
+            *Proposal::decode(&modal_proposal(&frame, "focus", "dialog").to_string()).unwrap();
+        assert!(dialog.clone().normalize().is_err());
+        let digest = dialog.normalize_visual().unwrap();
+        assert_ne!(original, digest);
+        for invalid in [Value::Null, json!("none"), json!(1)] {
+            let mut body = modal_proposal(&frame, "focus", "dialog");
+            body["focus_program"] = invalid;
+            assert!(Proposal::decode(&body.to_string()).is_err());
+        }
+        let mut history = ledger.read("run-1").unwrap();
+        history.admit(&historic, &original).unwrap();
+        history.entries.last_mut().unwrap().terminal = Some(json!({"status":"settled"}));
+        history.admit(&dialog, &digest).unwrap();
+        let mut corrupt = serde_json::to_value(&history).unwrap();
+        corrupt["entries"][1]["proposal"]["focus_program"] = Value::Null;
+        assert!(serde_json::from_value::<History>(corrupt).is_err());
+        let duplicate = modal_proposal(&frame, "focus", "dialog")
+            .to_string()
+            .replace(
+                r#""focus_program":"dialog""#,
+                r#""focus_program":"dialog","focus_program":"main""#,
+            );
+        assert!(Proposal::decode(&duplicate).is_err());
+        ledger.write(&history, false).unwrap();
+        assert_eq!(
+            modal_job(&ledger, None).run(historic, true).unwrap().0["body_sha256"],
+            original
+        );
+        assert_eq!(
+            modal_job(&ledger, None).run(dialog, true).unwrap().0["terminal"],
+            json!({"status":"unknown","reason":"intent_without_terminal","dispatch_count":null})
+        );
+        let changed =
+            *Proposal::decode(&modal_proposal(&frame, "focus", "main").to_string()).unwrap();
+        assert_eq!(
+            modal_job(&ledger, None)
+                .run(changed, true)
+                .unwrap_err()
+                .code,
+            "proposal_body_changed"
+        );
+    }
+
+    #[test]
+    fn program_focus_delivery_uncertain() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let frame = b.capture("s", "h").unwrap().0;
+        let epoch = b.control;
+        let binding = Arc::new(Mutex::new(b));
+        let ledger = modal_ledger(&display);
+        let body = modal_proposal(&frame, "uncertain", "dialog");
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        FAIL_XTEST_ACK.set(true);
+        let reply = modal_job(&ledger, Some(&binding))
+            .run(proposal.clone(), false)
+            .unwrap()
+            .0;
+        let t = &reply["terminal"];
+        assert_eq!(t["status"], "unknown");
+        assert_eq!(t["reason"], "delivery_uncertain");
+        assert_eq!(t["dispatch_count"], 1);
+        assert!(t.get("ack").is_none());
+        {
+            let b = binding.lock().unwrap();
+            assert!(b.uncertain && b.grant.is_none());
+            assert_eq!(b.control, epoch);
+            assert_eq!(
+                b.x.get_window_attributes(x11::root(&actor))
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .your_event_mask,
+                EventMask::NO_EVENT
+            );
+        }
+        assert_eq!(
+            modal_job(&ledger, None).run(proposal, true).unwrap().0,
+            reply
+        );
+    }
+
+    #[test]
+    fn program_focus_pre_dispatch_input_state() {
+        pre_dispatch_record_refusal(&TestDisplay::new(), "input_state_changed");
+    }
+
+    #[test]
+    fn program_focus_pre_dispatch_record_unavailable() {
+        pre_dispatch_record_refusal(&TestDisplay::without_record(), "record_unavailable");
+    }
+
+    fn pre_dispatch_record_refusal(display: &TestDisplay, reason: &str) {
+        let actor = display.connect();
+        let mut b = program_fixture(display, &actor);
+        let (root, main) = (x11::root(&actor), b.main());
+        let dialog = modal_candidate(&actor, main, 80).unwrap();
+        actor.map_window(dialog).unwrap().check().unwrap();
+        actor
+            .set_input_focus(InputFocus::PARENT, dialog, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        let frame = b.capture("s", "h").unwrap().0;
+        assert_eq!(frame["xid"], dialog);
+        let epochs = (b.geometry, b.control);
+        let permanent_dialog_mask = event_mask(&b.x, dialog).unwrap();
+        let masks = [
+            (root, EventMask::EXPOSURE),
+            (
+                dialog,
+                EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE | EventMask::EXPOSURE,
+            ),
+        ];
+        for &(id, mask) in &masks {
+            set_watch(&b.x, id, mask).unwrap();
+        }
+        set_watch(
+            &actor,
+            dialog,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        )
+        .unwrap();
+        let held = (reason == "input_state_changed").then(|| x11::tests::key_for(&actor, b'a'));
+        if let Some(key) = held {
+            x11::inject(&actor, KEY_PRESS_EVENT, key, (0, 0)).unwrap();
+        }
+        let binding = Arc::new(Mutex::new(b));
+        let ledger = modal_ledger(display);
+        let body = modal_proposal(&frame, "preflight-refused", "main");
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        let reply = modal_job(&ledger, Some(&binding))
+            .run(proposal.clone(), false)
+            .unwrap()
+            .0;
+        if let Some(key) = held {
+            x11::inject(&actor, KEY_RELEASE_EVENT, key, (0, 0)).unwrap();
+        }
+        let t = &reply["terminal"];
+        assert_eq!(t["status"], "refused", "{t}");
+        assert_eq!(t["reason"], reason, "{t}");
+        assert_eq!(t["dispatch_count"], 0);
+        assert!(t.get("ack").is_none());
+        assert!(t["effect"].get("activation").is_none());
+        assert_eq!(
+            actor.get_input_focus().unwrap().reply().unwrap().focus,
+            dialog
+        );
+        assert!(
+            std::iter::from_fn(|| actor.poll_for_event().unwrap())
+                .all(|e| !matches!(e, Event::ButtonPress(_) | Event::ButtonRelease(_)))
+        );
+        {
+            let mut b = binding.lock().unwrap();
+            assert!(!b.uncertain && b.activation.is_none());
+            assert_eq!((b.geometry, b.control), epochs);
+            for &(id, mask) in &masks {
+                assert_eq!(event_mask(&b.x, id).unwrap(), mask);
+            }
+            set_watch(&b.x, dialog, permanent_dialog_mask).unwrap();
+            release(&mut b.credits, frame["frame_id"].as_str().unwrap()).unwrap();
+        }
+        assert_eq!(
+            modal_job(&ledger, None).run(proposal, true).unwrap().0,
+            reply
+        );
+        if held.is_some() {
+            let (_, retry, ()) =
+                modal_step(&actor, &binding, &ledger, "after-key-up", "main", || {
+                    actor.unmap_window(dialog).unwrap().check().unwrap();
+                });
+            let t = &retry["terminal"];
+            assert_eq!(t["status"], "settled", "{t}");
+            assert_eq!(t["ack"]["native"], "checked_xtest");
+            assert_eq!(t["effect"]["activation"]["trigger"], "unmap");
+            assert_eq!(t["effect"]["after"]["xid"], main);
+        }
+    }
+
+    #[test]
+    fn program_focus_sibling_recording_custody() {
+        use std::{
+            rc::Rc,
+            sync::{TryLockError, mpsc::sync_channel},
+        };
+
+        fn sibling_chord(b: &mut Binding, symbol: u8, stamp: (u64, u64)) {
+            let frame = b.capture("s", "h").unwrap().0;
+            let frame = frame["frame_id"].as_str().unwrap();
+            let issued = b.control;
+            let (ack, _) = b
+                .act(frame, &Gesture::Chord(vec![u32::from(symbol)]))
+                .unwrap();
+            assert_eq!(ack["native"], "checked_xtest");
+            assert_eq!(ack["frame_id"], frame);
+            assert_eq!(ack["control_epoch"], issued + 1);
+            assert_eq!(ack["strokes"], 1);
+            release(&mut b.credits, frame).unwrap();
+            let p = b.program.as_ref().unwrap();
+            let d = p.display.lock().unwrap();
+            assert_eq!((d.revision, d.focus), stamp);
+        }
+
+        let display = TestDisplay::new();
+        let actor = Arc::new(display.connect());
+        let mut primary = program_fixture(&display, &actor);
+        let (root, main) = (x11::root(&actor), primary.main());
+        let p = primary.program.as_ref().unwrap();
+        let (custody, stamp) = (p.display.clone(), p.focus);
+        let mut sibling = Binding::new(
+            display.connect(),
+            p.main.clone(),
+            Some(Owned::new(&display.work, 200).unwrap()),
+        );
+        watch(&sibling.x, main).unwrap();
+        sibling.program = Some(Program {
+            display: custody.clone(),
+            group: p.group,
+            main: p.main.clone(),
+            focus: stamp,
+            path: vec![],
+        });
+        let sibling = Arc::new(Mutex::new(sibling));
+        let probe = display.connect();
+        let (first_key, last_key) = (
+            x11::tests::key_for(&actor, b'a'),
+            x11::tests::key_for(&actor, b'b'),
+        );
+        set_watch(
+            &actor,
+            main,
+            EventMask::KEY_PRESS
+                | EventMask::KEY_RELEASE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE,
+        )
+        .unwrap();
+        let frame = primary.capture("s", "h").unwrap().0;
+        let binding = Arc::new(Mutex::new(primary));
+        let ledger = modal_ledger(&display);
+        let body = modal_proposal(&frame, "sibling-input", "dialog");
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        let timeout = Duration::from_secs(3);
+        let proof_cut = Rc::new(Cell::new(None));
+        let dialog = Rc::new(Cell::new(None));
+        let reply = std::thread::scope(|s| {
+            let (start_trailing, wait_to_start) = sync_channel(1);
+            let (trailing_done, wait_for_trailing) = sync_channel(1);
+            let trailing = sibling.clone();
+            s.spawn(move || {
+                if wait_to_start.recv_timeout(timeout).is_ok() {
+                    x11::deadline(Instant::now() + timeout);
+                    sibling_chord(&mut trailing.lock().unwrap(), b'b', stamp);
+                    trailing_done.send(()).unwrap();
+                }
+            });
+            BEFORE_DISPATCH_CUSTODY.set(Some(Box::new(move || {
+                sibling_chord(&mut sibling.lock().unwrap(), b'a', stamp);
+            })));
+            let cut = proof_cut.clone();
+            BEFORE_DELIVERY_PROOF.set(Some(Box::new(move || {
+                let locked = matches!(custody.try_lock(), Err(TryLockError::WouldBlock));
+                assert_eq!(
+                    probe.get_input_focus().unwrap().reply().unwrap().focus,
+                    main
+                );
+                cut.set(Some((locked, crate::action::mono_ns())));
+                start_trailing.send(()).unwrap();
+            })));
+            let actor = actor.clone();
+            let opened = dialog.clone();
+            BEFORE_SETTLE.set(Some(Box::new(move || {
+                wait_for_trailing.recv_timeout(timeout).unwrap();
+                assert_eq!(
+                    actor.get_input_focus().unwrap().reply().unwrap().focus,
+                    main
+                );
+                let received: Vec<_> = std::iter::from_fn(|| actor.poll_for_event().unwrap())
+                    .filter_map(|event| match event {
+                        Event::KeyPress(e) | Event::KeyRelease(e) => {
+                            Some((e.response_type, e.detail))
+                        }
+                        Event::ButtonPress(e) | Event::ButtonRelease(e) => {
+                            Some((e.response_type, e.detail))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    received,
+                    [
+                        (KEY_PRESS_EVENT, first_key),
+                        (KEY_RELEASE_EVENT, first_key),
+                        (BUTTON_PRESS_EVENT, 1),
+                        (BUTTON_RELEASE_EVENT, 1),
+                        (KEY_PRESS_EVENT, last_key),
+                        (KEY_RELEASE_EVENT, last_key),
+                    ]
+                );
+                opened.set(Some(
+                    x11::grabbed(&actor, || {
+                        let id = modal_candidate(&actor, main, 80)?;
+                        actor.map_window(id)?.check()?;
+                        Ok(id)
+                    })
+                    .unwrap(),
+                ));
+            })));
+            modal_job(&ledger, Some(&binding))
+                .run(proposal.clone(), false)
+                .unwrap()
+                .0
+        });
+        let t = &reply["terminal"];
+        assert_eq!(t["status"], "settled", "{t}");
+        let (locked, proof_mono_ns) = proof_cut.get().unwrap();
+        assert!(locked, "delivery proof must hold display custody");
+        assert!(t["dispatch_end_mono_ns"].as_u64().unwrap() <= proof_mono_ns);
+        assert_eq!(t["dispatch_count"], 1);
+        assert_eq!(t["ack"]["native"], "checked_xtest");
+        let dialog = dialog.get().unwrap();
+        let after: Frame = serde_json::from_value(t["effect"]["after"].clone()).unwrap();
+        assert_eq!(after.xid, dialog);
+        assert_eq!(
+            t["effect"]["activation"],
+            json!({
+                "operation":"FocusProgram","trigger":"map","root":root,"main":main,
+                "before":{"xid":main,"rect":[10,10,120,120],"parent":root},
+                "after":{"xid":dialog,"rect":[80,80,120,120],"parent":root},
+                "from_focus":main,"to_focus":dialog,"revision_before":stamp.0,
+                "revision_after":stamp.0+1,"control_epoch":after.control_epoch
+            })
+        );
+        drop(binding);
+        assert_eq!(
+            modal_job(&ledger, None).run(proposal, true).unwrap().0,
+            reply
+        );
+    }
+
+    #[test]
+    fn program_focus_passive_button_grab() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let grabber = display.connect();
+        let b = Arc::new(Mutex::new(program_fixture(&display, &actor)));
+        let main = b.lock().unwrap().main();
+        grabber
+            .grab_button(
+                false,
+                main,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                ButtonIndex::M1,
+                ModMask::ANY,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let ledger = modal_ledger(&display);
+        let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+        set_watch(
+            &actor,
+            main,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        )
+        .unwrap();
+        let body = modal_proposal(&frame, "grab", "dialog");
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        let reply = std::thread::scope(|s| {
+            let app = s.spawn(|| {
+                x11::deadline(Instant::now() + Duration::from_secs(5));
+                while !matches!(grabber.wait_for_event().unwrap(), Event::ButtonRelease(_)) {}
+                x11::grabbed(&actor, || {
+                    assert_eq!(actor.get_input_focus()?.reply()?.focus, main);
+                    let dialog = modal_candidate(&actor, main, 80)?;
+                    actor.map_window(dialog)?.check()?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            let reply = modal_job(&ledger, Some(&b))
+                .run(proposal.clone(), false)
+                .unwrap()
+                .0;
+            app.join().unwrap();
+            reply
+        });
+        let t = &reply["terminal"];
+        assert_eq!(t["status"], "unknown", "{t}");
+        assert_eq!(t["reason"], "delivery_uncertain", "{t}");
+        assert_eq!(t["dispatch_count"], 1);
+        assert_eq!(t["ack"]["native"], "checked_xtest");
+        assert!(t["effect"].get("activation").is_none());
+        assert_eq!(
+            actor.get_input_focus().unwrap().reply().unwrap().focus,
+            main
+        );
+        let b = b.lock().unwrap();
+        assert!(b.uncertain && b.grant.is_none());
+        assert_eq!(
+            modal_job(&ledger, None).run(proposal, true).unwrap().0,
+            reply
+        );
+    }
+
+    #[test]
+    fn program_focus_terminal_persistence() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let main = b.main();
+        let frame = b.capture("s", "h").unwrap().0;
+        actor
+            .change_window_attributes(
+                main,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let binding = Arc::new(Mutex::new(b));
+        let ledger = modal_ledger(&display);
+        let proposal =
+            *Proposal::decode(&modal_proposal(&frame, "lost", "dialog").to_string()).unwrap();
+        let path = display
+            .work
+            .join(format!("act-{}.json", frame::digest(b"run-1")));
+        let intent = display.work.join("admitted");
+        // Settlement may poll between a map and a later WM_TRANSIENT_FOR, then rightly refuse
+        // the bare window as a competitor. Hint before map and settle once the dialog is open.
+        let end = Instant::now() + Duration::from_secs(5);
+        let (opened, wait_for_dialog) = std::sync::mpsc::channel();
+        BEFORE_SETTLE.set(Some(Box::new(move || {
+            wait_for_dialog
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .expect("dialog opened before the actor deadline");
+        })));
+        let (reply, dialog) = std::thread::scope(|s| {
+            let app = s.spawn(|| {
+                x11::deadline(end);
+                while !matches!(actor.wait_for_event().unwrap(),
+                    Event::ButtonRelease(e) if e.detail == 1 && e.event == main)
+                {}
+                std::fs::rename(&path, &intent).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                let dialog = modal_candidate(&actor, main, 80).unwrap();
+                actor.map_window(dialog).unwrap().check().unwrap();
+                let _ = opened.send(());
+                dialog
+            });
+            let reply = modal_job(&ledger, Some(&binding)).run(proposal.clone(), false);
+            BEFORE_SETTLE.take();
+            (reply, app.join().unwrap())
+        });
+        let error = reply.unwrap_err();
+        assert_eq!(error.code, "runtime", "{error:?}");
+        {
+            let b = binding.lock().unwrap();
+            assert!(b.uncertain && b.grant.is_none());
+            assert_eq!((b.w.xid, b.program.as_ref().unwrap().focus.0), (dialog, 1));
+        }
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&intent, &path).unwrap();
+        let digest = proposal.clone().normalize_visual().unwrap();
+        let h = ledger.read(&proposal.run).unwrap();
+        assert!(matches!(&h.entries[..], [e]
+            if e.proposal.proposal_id == proposal.proposal_id
+                && e.digest == digest
+                && e.terminal.is_none()));
+        assert_eq!(
+            modal_job(&ledger, None)
+                .run(proposal.clone(), true)
+                .unwrap(),
+            (
+                json!({"run":proposal.run,"proposal_id":proposal.proposal_id,"body_sha256":digest,
+                    "original_host":proposal.host,"reply_host":"h",
+                    "terminal":{"status":"unknown","reason":"intent_without_terminal","dispatch_count":null}}),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn program_modal_watch_rollback() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let root = x11::root(&actor);
+        let dialog = window(&actor, root, 80, WindowClass::INPUT_OUTPUT);
+        set_parent(&actor, dialog, b.main()).unwrap();
+        actor
+            .set_input_focus(InputFocus::PARENT, dialog, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        b.capture("s", "h").unwrap();
+        set_watch(&b.x, root, EventMask::EXPOSURE).unwrap();
+        let p = b.program.as_ref().unwrap();
+        let owners = p.owners(&b.x, &b.w).unwrap();
+        let a = x11::grabbed(&b.x, || {
+            Activation::new(&b.x, p, &b.w, FocusProgram::Main, &owners)
+        })
+        .unwrap();
+        actor.destroy_window(dialog).unwrap().check().unwrap();
+        let a = b.activation.insert(a);
+        assert_eq!(
+            x11::grabbed(&b.x, || a.arm(&b.x)).unwrap_err().code,
+            "stale_target"
+        );
+        assert!(b.finish_activation(None).unwrap().is_none());
+        assert_eq!(
+            b.x.get_window_attributes(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask,
+            EventMask::EXPOSURE
+        );
+        assert!(b.dead.transient.is_none());
+    }
+
+    #[test]
+    fn program_watch_finish_panic_restores_masks() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let root = x11::root(&actor);
+        let dialog = modal_candidate(&actor, b.main(), 80).unwrap();
+        actor.map_window(dialog).unwrap().check().unwrap();
+        actor
+            .set_input_focus(InputFocus::PARENT, dialog, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        set_watch(&b.x, root, EventMask::EXPOSURE).unwrap();
+        set_watch(&b.x, dialog, EventMask::EXPOSURE).unwrap();
+        let f: Frame = serde_json::from_value(b.capture("s", "h").unwrap().0).unwrap();
+        let mask = |x: &X, id| {
+            x.get_window_attributes(id)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask
+        };
+        let dialog_mask = mask(&b.x, dialog);
+        let p = b.program.as_ref().unwrap();
+        let owners = p.owners(&b.x, &b.w).unwrap();
+        let mut a = Activation::new(&b.x, p, &b.w, FocusProgram::Main, &owners).unwrap();
+        a.arm(&b.x).unwrap();
+        assert!(mask(&b.x, root).contains(EventMask::SUBSTRUCTURE_NOTIFY));
+        b.activation = Some(a);
+        BEFORE_ACTIVATION_RESTORE.set(Some(Box::new(|| panic!("proof interposition"))));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                b.finish_activation(Some(&f))
+            }))
+            .is_err()
+        );
+        assert!(b.activation.is_none() && !b.retired && b.grant.is_none());
+        assert_eq!(mask(&b.x, root), EventMask::EXPOSURE);
+        assert_eq!(mask(&b.x, dialog), dialog_mask);
+    }
+
+    #[test]
+    fn program_watch_unprovable_handoff_retires() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        b.capture("s", "h").unwrap();
+        let dialog = modal_candidate(&actor, b.main(), 80).unwrap();
+        actor.map_window(dialog).unwrap().check().unwrap();
+        actor
+            .set_input_focus(InputFocus::PARENT, dialog, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        LOSE_WATCH_CONNECTION.set(true);
+        assert!(b.refresh().is_err());
+        assert!(b.retired && b.grant.is_none());
+        assert_eq!(b.refresh().unwrap_err().code, "retired_session");
+    }
+
+    #[test]
+    fn program_capture_revoke_and_progress() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let display_custody = b.program.as_ref().unwrap().display.clone();
+        let stale = b.capture("s", "h").unwrap().0;
+        let custody = display_custody.clone();
+        BEFORE_PROGRAM_PUBLICATION.set(Some(Box::new(move || {
+            let mut d = custody.try_lock().expect("display was held during hashing");
+            d.take("human").unwrap();
+            d.give("human");
+        })));
+        assert_eq!(b.capture("s", "h").unwrap_err().code, "late_frame");
+        assert!(b.grant.is_none());
+        let id = stale["frame_id"].as_str().unwrap();
+        assert_eq!(b.program_window(id).unwrap_err().code, "stale_frame");
+        release(&mut b.credits, id).unwrap();
+
+        let mut sibling = program_fixture(&display, &actor);
+        let (root, main) = (x11::root(&actor), b.main());
+        actor
+            .configure_window(sibling.main(), &ConfigureWindowAux::new().x(400))
+            .unwrap()
+            .check()
+            .unwrap();
+        actor
+            .set_input_focus(InputFocus::PARENT, main, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        sibling.program.as_mut().unwrap().display = display_custody;
+        let binding = Arc::new(Mutex::new(b));
+        let ledger = modal_ledger(&display);
+        let (_, reply, ()) = modal_step(&actor, &binding, &ledger, "open", "dialog", || {
+            sibling.refresh().unwrap();
+            set_parent(
+                &actor,
+                window(&actor, root, 80, WindowClass::INPUT_OUTPUT),
+                main,
+            )
+            .unwrap();
+        });
+        assert_eq!(reply["terminal"]["status"], "settled", "{reply}");
+        assert!(binding.lock().unwrap().credits.is_empty());
+    }
+
+    #[test]
+    fn program_window_not_program() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let id = window(&actor, x11::root(&actor), 10, WindowClass::INPUT_OUTPUT);
+        let (class, string) = (AtomEnum::WM_CLASS, AtomEnum::STRING);
+        let set = actor.change_property8(PropMode::REPLACE, id, class, string, b"t\0T\0");
+        set.unwrap().check().unwrap();
+        let (x, pid) = (display.connect(), std::process::id());
+        let w = x11::witness(&x, id, pid, x11::start(pid).unwrap()).unwrap();
+        let mut b = Binding::new(x, w, None);
+        assert_eq!(b.program_window("f").unwrap_err().code, "not_program");
+    }
+
+    #[test]
+    fn program_focus_program_races() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let main = b.main();
+        let child = window(&actor, main, 30, WindowClass::INPUT_OUTPUT);
+        let unrelated = display.connect();
+        let root = x11::root(&actor);
+        window(&unrelated, root, 360, WindowClass::INPUT_OUTPUT);
+        b.capture("s", "h").unwrap();
+        AFTER_PROGRAM_FOCUS.set(Some(Box::new(move || {
+            drop(unrelated);
+        })));
+        assert_eq!(b.focus_program(b.control).unwrap().0["focus"], main);
+        let focus = b.x.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!((focus.focus, focus.revert_to), (main, InputFocus::PARENT));
+        for drift in [
+            vec![(InputFocus::PARENT, child)],
+            vec![(InputFocus::NONE, main)],
+            vec![(InputFocus::PARENT, child), (InputFocus::PARENT, main)],
+        ] {
+            let setter = display.connect();
+            AFTER_PROGRAM_FOCUS.set(Some(Box::new(move || {
+                for (revert, id) in drift {
+                    setter
+                        .set_input_focus(revert, id, 0u32)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+            })));
+            assert_eq!(b.focus_program(b.control).unwrap_err().code, "stale_focus");
+            assert!(b.grant.is_none());
+            actor
+                .set_input_focus(InputFocus::PARENT, main, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+            b.refresh().unwrap();
+        }
+        let other = window(&actor, root, 350, WindowClass::INPUT_OUTPUT);
+        let setter = display.connect();
+        AFTER_PROGRAM_FOCUS.set(Some(Box::new(move || {
+            setter
+                .set_input_focus(InputFocus::PARENT, other, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+        })));
+        assert_eq!(b.focus_program(b.control).unwrap_err().code, "stale_focus");
+        assert!(b.grant.is_none());
+        actor
+            .set_input_focus(InputFocus::PARENT, main, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        b.refresh().unwrap();
+        let blocker = Arc::new(display.connect());
+        let new_client = blocker.clone();
+        AFTER_PROGRAM_FOCUS.set(Some(Box::new(move || {
+            window(&new_client, root, 20, WindowClass::INPUT_OUTPUT);
+        })));
+        assert_eq!(
+            b.focus_program(b.control).unwrap_err().code,
+            "drawable_obscured"
+        );
+        drop(blocker);
+        let setter = display.connect();
+        AFTER_PROGRAM_FOCUS.set(Some(Box::new(move || {
+            setter.destroy_window(main).unwrap().check().unwrap();
+        })));
+        assert_eq!(b.focus_program(b.control).unwrap_err().code, "stale_target");
+    }
+
+    #[test]
+    fn program_state_change_settle() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let b = Arc::new(Mutex::new(program_fixture(&display, &actor)));
+        let ledger = modal_ledger(&display);
+        let main = b.lock().unwrap().main();
+        DROP_SETTLE_FRAME.set(true);
+        let (_, reply, ()) = modal_step(&actor, &b, &ledger, "repaint", "", || {
+            actor
+                .change_window_attributes(
+                    main,
+                    &ChangeWindowAttributesAux::new().background_pixel(0x664422),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            actor
+                .clear_area(false, main, 0, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        });
+        let t = &reply["terminal"];
+        assert_eq!(t["status"], "settled", "{t}");
+        assert_eq!(t["effect"]["region_changed"], true);
+        assert!((2..12).contains(&t["polls"].as_u64().unwrap()), "{t}");
+        assert!(b.lock().unwrap().credits.is_empty());
+    }
+
+    fn set_parent(x: &X, dialog: u32, main: u32) -> Result<()> {
+        x.change_property32(
+            PropMode::REPLACE,
+            dialog,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[main],
+        )?
+        .check()?;
+        Ok(())
+    }
+
+    fn modal_reply(dismiss: bool, destroy_main: bool) {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let main = b.main();
+        let initial_modal = dismiss.then(|| {
+            let xid = window(&actor, x11::root(&actor), 80, WindowClass::INPUT_OUTPUT);
+            set_parent(&actor, xid, main).unwrap();
+            set_watch(&b.x, xid, EventMask::EXPOSURE).unwrap();
+            actor
+                .set_input_focus(InputFocus::PARENT, xid, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+            xid
+        });
+        actor
+            .change_window_attributes(
+                initial_modal.unwrap_or(main),
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let host = token().unwrap();
+        let frame = b.capture("s", &host).unwrap().0;
+        let id = frame["frame_id"].as_str().unwrap();
+        let body = json!({"run":"run-1","proposal_id":"step-1","host":host,"session":"s","frame":id,"target":id,
+            "decision":{"schema":"cu.action/v1","observation":"o",
+                "action":action("click", json!({"x":12,"y":12})),
+                "expectation":{"kind":"state_change","region":null},"confidence":0.5,"need_reasoning":null}});
+        let p = *Proposal::decode(&body.to_string()).unwrap();
+        let ledger = Arc::new(Ledger::new(&display.work).unwrap());
+        ledger
+            .write(
+                &History {
+                    run: p.run.clone(),
+                    session: "s".into(),
+                    host: host.clone(),
+                    entries: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        let binding = Arc::new(Mutex::new(b));
+        let (completed, wait_for_app) = std::sync::mpsc::channel();
+        BEFORE_SETTLE.set(Some(Box::new(move || wait_for_app.recv().unwrap())));
+        let app = std::thread::spawn(move || {
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            while !matches!(actor.wait_for_event().unwrap(), Event::ButtonRelease(_)) {}
+            let after = x11::grabbed(&actor, || {
+                if destroy_main {
+                    actor.destroy_window(main)?.check()?;
+                    return Ok(None);
+                }
+                if let Some(dialog) = initial_modal {
+                    actor
+                        .configure_window(dialog, &ConfigureWindowAux::new().width(128))?
+                        .check()?;
+                    actor
+                        .set_input_focus(InputFocus::PARENT, main, 0u32)?
+                        .check()?;
+                    actor.unmap_window(dialog)?.check()?;
+                    return Ok(Some(main));
+                }
+                actor
+                    .change_window_attributes(
+                        main,
+                        &ChangeWindowAttributesAux::new().background_pixel(0x664422),
+                    )?
+                    .check()?;
+                actor.clear_area(false, main, 0, 0, 0, 0)?.check()?;
+                for width in [130, 120] {
+                    actor
+                        .configure_window(main, &ConfigureWindowAux::new().width(width))?
+                        .check()?;
+                }
+                let dialog = window(&actor, x11::root(&actor), 80, WindowClass::INPUT_OUTPUT);
+                set_parent(&actor, dialog, main)?;
+                let detour = window(&actor, x11::root(&actor), 300, WindowClass::INPUT_OUTPUT);
+                actor
+                    .set_input_focus(InputFocus::PARENT, detour, 0u32)?
+                    .check()?;
+                for width in [126, 128] {
+                    actor
+                        .configure_window(dialog, &ConfigureWindowAux::new().width(width))?
+                        .check()?;
+                }
+                actor
+                    .set_input_focus(InputFocus::PARENT, dialog, 0u32)?
+                    .check()?;
+                Ok(Some(dialog))
+            })
+            .unwrap();
+            completed.send(()).unwrap();
+            (actor, after)
+        });
+        let run = |binding, rejoin| {
+            Job {
+                ledger: ledger.clone(),
+                binding,
+                host: host.clone(),
+            }
+            .run(p.clone(), rejoin)
+            .unwrap()
+            .0
+        };
+        let first = run(Some(binding.clone()), false);
+        let (_actor, after) = app.join().unwrap();
+        let terminal = &first["terminal"];
+        {
+            let b = binding.lock().unwrap();
+            assert_eq!(b.credits.len(), 1);
+            if let Some(dialog) = initial_modal {
+                let attr = b.x.get_window_attributes(dialog).unwrap().reply().unwrap();
+                assert_eq!(attr.your_event_mask, EventMask::EXPOSURE, "{terminal}");
+            }
+        }
+        assert_eq!(terminal["status"], "unknown");
+        assert_eq!(
+            terminal["reason"],
+            if destroy_main {
+                "stale_target"
+            } else {
+                "unjoined_effect"
+            },
+            "{terminal}"
+        );
+        assert!(terminal["effect"].get("transition").is_none());
+        assert!(terminal["effect"].get("activation").is_none());
+        assert!(terminal["polls"].as_u64().unwrap() < 12, "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1);
+        assert_eq!(
+            terminal["ack"]["control_epoch"],
+            frame["control_epoch"].as_u64().unwrap() + 1
+        );
+        {
+            let b = binding.lock().unwrap();
+            let before: Frame = serde_json::from_value(frame.clone()).unwrap();
+            let verify = |value: &Value| -> Result<()> {
+                let f: Frame = serde_json::from_value(value.clone())?;
+                f.verify(&before.session, frame::extent(f.width, f.height)?)?;
+                require(
+                    !destroy_main
+                        && Some(f.xid) == after
+                        && f.host == before.host
+                        && (f.pid, f.start_time) == (before.pid, before.start_time)
+                        && (f.xid, f.width, f.height) == (b.w.xid, b.w.width, b.w.height)
+                        && (f.geometry_epoch, f.control_epoch, f.sequence)
+                            == (b.geometry, b.control, b.sequence)
+                        && f.sequence > before.sequence,
+                    "invalid_frame",
+                )
+            };
+            if let Some(value) = terminal["effect"].get("after") {
+                verify(value).unwrap();
+                assert!(verify(&Value::Null).is_err());
+                let mut malformed = value.clone();
+                malformed.as_object_mut().unwrap().remove("xid");
+                assert!(verify(&malformed).is_err());
+                malformed["xid"] = json!(b.w.xid.to_string());
+                assert!(verify(&malformed).is_err());
+                malformed["xid"] = json!(x11::root(&b.x));
+                assert!(verify(&malformed).is_err());
+            } else {
+                assert!(destroy_main && after.is_none());
+                assert_eq!(b.sequence, before.sequence);
+                assert!(
+                    x11::sibling_reply(main, b.x.get_window_attributes(main).unwrap().reply())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        drop(binding);
+        assert_eq!(first, run(None, true));
+    }
+
+    #[test]
+    fn program_watch_vanished_target() {
+        let display = TestDisplay::new();
+        let x = display.connect();
+        let previous = window(&x, x11::root(&x), 10, WindowClass::INPUT_OUTPUT);
+        set_watch(&x, previous, EventMask::EXPOSURE).unwrap();
+        let prior = watch(&x, previous).unwrap();
+        let mask = || {
+            x.get_window_attributes(previous)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask
+        };
+        let watched = mask();
+        let target = window(&x, x11::root(&x), 10, WindowClass::INPUT_OUTPUT);
+        x.destroy_window(target).unwrap().check().unwrap();
+        assert_eq!(
+            switch_watch(&x, Some((previous, prior)), Some(target), || Ok(()))
+                .unwrap_err()
+                .code,
+            "stale_target",
+        );
+        assert_eq!(mask(), watched);
+        switch_watch(&x, Some((previous, prior)), None, || Ok(())).unwrap();
+        assert_eq!(mask(), EventMask::EXPOSURE);
+    }
+
+    #[test]
+    fn browser_publication_reports_retirement_before_binding_kind() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut binding = program_fixture(&display, &actor);
+        assert_eq!(
+            binding.browser_publication("unused").unwrap_err().code,
+            "owned_browser_required"
+        );
+        binding.retire();
+        assert_eq!(
+            binding.browser_publication("unused").unwrap_err().code,
+            "retired_session"
+        );
+    }
+
+    #[test]
+    fn program_watch_destroy_consumed_by_human_drain() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut b = program_fixture(&display, &actor);
+        let main = b.main();
+        let root = x11::root(&actor);
+        let dialog = modal_candidate(&actor, main, 80).unwrap();
+        actor.map_window(dialog).unwrap().check().unwrap();
+        actor
+            .set_input_focus(InputFocus::PARENT, dialog, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        set_watch(&b.x, dialog, EventMask::EXPOSURE).unwrap();
+        b.refresh().unwrap();
+        assert_eq!(b.w.xid, dialog);
+        actor.destroy_window(dialog).unwrap().check().unwrap();
+        x11::grabbed(&b.x, || {
+            b.x.get_input_focus()?.reply()?;
+            drain(&b.x, main, &mut b.geometry, &mut b.control, &mut b.dead)
+        })
+        .unwrap();
+        actor
+            .create_window(
+                0,
+                dialog,
+                root,
+                80,
+                80,
+                120,
+                120,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        b.refresh().unwrap();
+        assert_eq!(b.w.xid, main);
+        let mask =
+            b.x.get_window_attributes(dialog)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask;
+        assert_eq!(mask, EventMask::NO_EVENT);
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "standpoint-engine"
+version = "0.0.1"
+edition = "2024"
+description = "Standpoint's Linux engine for isolated graphical sessions"
+license = "AGPL-3.0-only"
+repository = "https://github.com/oguirado/Standpoint"
+readme = "README.md"
+keywords = ["automation", "browser", "desktop", "mcp", "linux"]
+
+[workspace]
+members = ["bindings"]
+resolver = "3"
+
+[dependencies]
+pixels = "0.17.2"
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }
+font8x8 = "0.3"
+atspi-common = { version = "0.14", default-features = false }
+zbus = { version = "5.19", default-features = false, features = ["tokio", "p2p"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+png = "0.18"
+rustix = { version = "1.1", features = ["process", "net", "fs", "event", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+flate2 = "1"
+signal-hook = "0.3"
+x11rb = { version = "0.14", features = ["xtest", "res", "xinput"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+nix = { version = "0.32.0", features = ["socket"] }
+
+# Drop unused resident code and data from the installed client extension.
+[profile.release]
+lto = "thin"

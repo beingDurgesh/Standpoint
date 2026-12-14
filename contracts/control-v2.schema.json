@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standpoint control request",
+  "description": "The server chooses the operation branch from its registered handlers. The raw verb and op name must match after alias normalization.",
+  "anyOf": [{"$ref": "#/$defs/DynamicRequest"}, {"$ref": "#/$defs/ProvisionedRequest"}],
+  "$defs": {
+    "Id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "Digest": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+    "DisplayEndpoint": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^display:[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?![\\s\\S])"
+    },
+    "Box": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": {"type": "integer", "minimum": 0},
+        "y": {"type": "integer", "minimum": 0},
+        "w": {"type": "integer", "minimum": 1},
+        "h": {"type": "integer", "minimum": 1}
+      }
+    },
+    "Bound": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["incarnation", "display_endpoint", "control_epoch", "authority_epoch", "capsule_id"],
+      "properties": {
+        "incarnation": {"$ref": "#/$defs/Id"},
+        "display_endpoint": {"$ref": "#/$defs/DisplayEndpoint"},
+        "control_epoch": {"type": "integer", "minimum": 1},
+        "authority_epoch": {"type": "integer", "minimum": 0},
+        "capsule_id": {"$ref": "#/$defs/Id"}
+      }
+    },
+    "Session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "incarnation",
+        "display_endpoint",
+        "control_epoch",
+        "authority_epoch",
+        "capsule_id",
+        "session_id"
+      ],
+      "properties": {
+        "incarnation": {"$ref": "#/$defs/Id"},
+        "display_endpoint": {"$ref": "#/$defs/DisplayEndpoint"},
+        "control_epoch": {"type": "integer", "minimum": 1},
+        "authority_epoch": {"type": "integer", "minimum": 0},
+        "capsule_id": {"$ref": "#/$defs/Id"},
+        "session_id": {"$ref": "#/$defs/Id"}
+      }
+    },
+    "Target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "incarnation",
+        "display_endpoint",
+        "control_epoch",
+        "authority_epoch",
+        "capsule_id",
+        "session_id",
+        "observation_id"
+      ],
+      "properties": {
+        "incarnation": {"$ref": "#/$defs/Id"},
+        "display_endpoint": {"$ref": "#/$defs/DisplayEndpoint"},
+        "control_epoch": {"type": "integer", "minimum": 1},
+        "authority_epoch": {"type": "integer", "minimum": 0},
+        "capsule_id": {"$ref": "#/$defs/Id"},
+        "session_id": {"$ref": "#/$defs/Id"},
+        "observation_id": {"$ref": "#/$defs/Id"}
+      }
+    },
+    "Empty": {"type": "object", "additionalProperties": false, "required": [], "properties": {}},
+    "Pace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_interval_ms"],
+      "properties": {"min_interval_ms": {"type": "integer", "minimum": 0, "maximum": 60000}}
+    },
+    "Risk": {"enum": ["observar", "leer", "preparar", "enviar", "publicar", "destructivo", "irreversible"]},
+    "Envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "request_id", "dry_run", "op", "context", "args"],
+      "properties": {
+        "schema": {"const": "standpoint.control.req/v1"},
+        "request_id": {"type": "string", "minLength": 1},
+        "dry_run": {"type": "boolean"},
+        "op": {"type": "string", "minLength": 1},
+        "context": {"type": "object"},
+        "args": {"type": "object"}
+      }
+    },
+    "LaunchList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["program", "browser", "vm", "adapter"]},
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Filter applications by name. For browser inventory, a normalized absolute path selects the Chrome user-data root for metadata discovery."
+        },
+        "cursor": {"$ref": "#/$defs/Id"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
+    },
+    "SessionOpen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["launch", "pace", "risk_ceiling"],
+      "properties": {
+        "launch": {"$ref": "launch-v1.schema.json#/$defs/Launch"},
+        "pace": {"$ref": "#/$defs/Pace"},
+        "risk_ceiling": {"$ref": "#/$defs/Risk"}
+      }
+    },
+    "Observe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "include": {
+          "type": "array",
+          "items": {"enum": ["image", "ocr", "structure", "targets", "description"]},
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        }
+      }
+    },
+    "Propose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": {"decision": {"$ref": "decision-v1.schema.json#/$defs/Decision"}}
+    },
+    "WaitVerify": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["proposal_id"],
+      "properties": {
+        "proposal_id": {"$ref": "#/$defs/Id"},
+        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}
+      }
+    },
+    "LegacyUnbound": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "caller": {"enum": ["agent", "operator"]},
+        "agent_instance": {"type": "string", "minLength": 1}
+      }
+    },
+    "LegacyBound": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["incarnation", "display_endpoint", "control_epoch", "authority_epoch", "capsule_id"],
+      "properties": {
+        "incarnation": {"type": "string", "minLength": 1},
+        "display_endpoint": {"$ref": "#/$defs/DisplayEndpoint"},
+        "control_epoch": {"type": "integer", "minimum": 1},
+        "authority_epoch": {"type": "integer", "minimum": 0},
+        "capsule_id": {"type": "string", "minLength": 1},
+        "caller": {"enum": ["agent", "operator"]},
+        "agent_instance": {"type": "string", "minLength": 1}
+      }
+    },
+    "LegacySession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "incarnation",
+        "display_endpoint",
+        "control_epoch",
+        "authority_epoch",
+        "capsule_id",
+        "session_id"
+      ],
+      "properties": {
+        "incarnation": {"type": "string", "minLength": 1},
+        "display_endpoint": {"$ref": "#/$defs/DisplayEndpoint"},
+        "control_epoch": {"type": "integer", "minimum": 1},
+        "authority_epoch": {"type": "integer", "minimum": 0},
+        "capsule_id": {"type": "string", "minLength": 1},
+        "session_id": {"type": "string", "minLength": 1},
+        "caller": {"enum": ["agent", "operator"]},
+        "agent_instance": {"type": "string", "minLength": 1}
+      }
+    },
+    "LegacyTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "incarnation",
+        "display_endpoint",
+        "control_epoch",
+        "authority_epoch",
+        "capsule_id",
+        "session_id",
+        "observation_id"
+      ],
+      "properties": {
+        "incarnation": {"type": "string", "minLength": 1},
+        "display_endpoint": {"$ref": "#/$defs/DisplayEndpoint"},
+        "control_epoch": {"type": "integer", "minimum": 1},
+        "authority_epoch": {"type": "integer", "minimum": 0},
+        "capsule_id": {"type": "string", "minLength": 1},
+        "session_id": {"type": "string", "minLength": 1},
+        "observation_id": {"type": "string", "minLength": 1},
+        "caller": {"enum": ["agent", "operator"]},
+        "agent_instance": {"type": "string", "minLength": 1}
+      }
+    },
+    "LegacySessionArg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id"],
+      "properties": {"session_id": {"type": "string", "minLength": 1}}
+    },
+    "LegacyOpen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["site_group", "kind", "browser", "pace", "risk_ceiling"],
+      "properties": {
+        "site_group": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["browser", "app"]},
+        "browser": {"enum": ["google-chrome", "brave-browser", "opera", "firefox"]},
+        "pace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min_interval_ms"],
+          "properties": {"min_interval_ms": {"type": "integer", "minimum": 0}}
+        },
+        "risk_ceiling": {"$ref": "#/$defs/Risk"}
+      }
+    },
+    "DynamicRequest": {
+      "$ref": "#/$defs/Envelope",
+      "properties": {"request_id": {"$ref": "#/$defs/Id"}},
+      "oneOf": [
+        {
+          "description": "Report the capabilities supported by this server.",
+          "properties": {
+            "op": {"const": "standpoint.capabilities"},
+            "context": {"$ref": "#/$defs/Empty"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "List launchable entries of the selected kind.",
+          "properties": {
+            "op": {"const": "standpoint.launch.list"},
+            "context": {"$ref": "#/$defs/Empty"},
+            "args": {"$ref": "#/$defs/LaunchList"}
+          }
+        },
+        {
+          "description": "Open a session from a launch specification.",
+          "properties": {
+            "op": {"const": "standpoint.session.open"},
+            "context": {"$ref": "#/$defs/Empty"},
+            "args": {"$ref": "#/$defs/SessionOpen"}
+          }
+        },
+        {
+          "description": "List sessions owned by the caller.",
+          "properties": {
+            "op": {"const": "standpoint.session.list"},
+            "context": {"$ref": "#/$defs/Empty"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "Close the bound session.",
+          "properties": {
+            "op": {"const": "standpoint.session.close"},
+            "context": {"$ref": "#/$defs/Session"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "Observe the bound session.",
+          "properties": {
+            "op": {"const": "standpoint.observe"},
+            "context": {"$ref": "#/$defs/Session"},
+            "args": {"$ref": "#/$defs/Observe"}
+          }
+        },
+        {
+          "description": "Submit one decision for the bound observation.",
+          "properties": {
+            "op": {"const": "standpoint.propose"},
+            "context": {"$ref": "#/$defs/Target"},
+            "args": {"$ref": "#/$defs/Propose"}
+          }
+        },
+        {
+          "description": "Wait for verification of the identified proposal.",
+          "properties": {
+            "op": {"enum": ["standpoint.wait_verify", "standpoint.wait.verify"]},
+            "context": {"$ref": "#/$defs/Target"},
+            "args": {"$ref": "#/$defs/WaitVerify"}
+          }
+        }
+      ]
+    },
+    "ProvisionedRequest": {
+      "$ref": "#/$defs/Envelope",
+      "oneOf": [
+        {
+          "description": "Open the provisioned session.",
+          "properties": {
+            "op": {"const": "standpoint.session.open"},
+            "context": {"$ref": "#/$defs/LegacyUnbound"},
+            "args": {"$ref": "#/$defs/LegacyOpen"}
+          }
+        },
+        {
+          "description": "List sessions on this lane.",
+          "properties": {
+            "op": {"const": "standpoint.session.list"},
+            "context": {"$ref": "#/$defs/LegacyUnbound"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "Close the owned session.",
+          "properties": {
+            "op": {"const": "standpoint.session.close"},
+            "context": {"$ref": "#/$defs/LegacyBound"},
+            "args": {"$ref": "#/$defs/LegacySessionArg"}
+          }
+        },
+        {
+          "description": "Observe the bound session.",
+          "properties": {
+            "op": {"const": "standpoint.observe"},
+            "context": {"$ref": "#/$defs/LegacySession"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "Release one provisioned action for the observation.",
+          "properties": {
+            "op": {"const": "standpoint.propose"},
+            "context": {"$ref": "#/$defs/LegacyTarget"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "Wait for verification of the observation's action.",
+          "properties": {
+            "op": {"enum": ["standpoint.wait_verify", "standpoint.wait.verify"]},
+            "context": {"$ref": "#/$defs/LegacyTarget"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
+        },
+        {
+          "description": "Summon the owned viewer window.",
+          "properties": {
+            "op": {"const": "standpoint.window.summon"},
+            "context": {"$ref": "#/$defs/LegacyBound"},
+            "args": {"$ref": "#/$defs/LegacySessionArg"}
+          }
+        },
+        {
+          "description": "Dismiss the owned viewer window.",
+          "properties": {
+            "op": {"const": "standpoint.window.dismiss"},
+            "context": {"$ref": "#/$defs/LegacyBound"},
+            "args": {"$ref": "#/$defs/LegacySessionArg"}
+          }
+        }
+      ],
+      "description": "Only provisioned transports accept this branch. Any raw identity fields must match the transport principal."
+    },
+    "Evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/Digest"}}
+    },
+    "Reply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "request_id",
+        "op",
+        "ok",
+        "code",
+        "result",
+        "effective_request_sha256",
+        "evidence",
+        "not_verified"
+      ],
+      "properties": {
+        "schema": {"const": "standpoint.control.reply/v1"},
+        "request_id": {"type": "string", "minLength": 1},
+        "op": {"type": "string", "minLength": 1},
+        "ok": {"type": "boolean"},
+        "code": {"type": "string", "minLength": 1},
+        "result": {"type": "object"},
+        "effective_request_sha256": {"$ref": "#/$defs/Digest"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/Evidence"}},
+        "not_verified": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "error_detail": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "reason"],
+          "oneOf": [
+            {"required": ["executable", "argv_class", "exit_status"]},
+            {"properties": {"stage": {"enum": ["browser_input", "browser_observe"]}}, "maxProperties": 2}
+          ],
+          "properties": {
+            "executable": {"type": "string"},
+            "argv_class": {"type": "string"},
+            "stage": {"type": "string"},
+            "reason": {"type": "string"},
+            "exit_status": {"type": ["integer", "null"]}
+          }
+        }
+      },
+      "if": {"properties": {"ok": {"const": false}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/Empty"}}}
+    },
+    "RawError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {"error": {"enum": [-32700, -32600, -32601, -32602, -32603]}}
+    }
+  }
+}

@@ -1,0 +1,20 @@
+[build-system]
+requires = []
+build-backend = "wheel_backend"
+backend-path = ["install/linux"]
+
+[project]
+name = "standpoint"
+version = "0.0.1"
+description = "MCP control of isolated browser and desktop sessions on Linux"
+license = "AGPL-3.0-only"
+readme = "README.md"
+keywords = ["automation", "browser", "desktop", "mcp", "linux"]
+requires-python = ">=3.12"
+dependencies = ["numpy", "Pillow"]
+
+[project.urls]
+Repository = "https://github.com/oguirado/Standpoint"
+
+[project.scripts]
+standpoint = "standpoint.cli:main"

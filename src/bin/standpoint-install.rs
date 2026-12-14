@@ -1,0 +1,1786 @@
+use rustix::{
+    fs::{
+        self as fd, AtFlags, CWD, Dir, FileType, FlockOperation, MemfdFlags, Mode, OFlags,
+        ResolveFlags, SealFlags,
+    },
+    io::Errno,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use standpoint_engine::{
+    Fault, Result, hex,
+    native::{self, FileRow},
+    require, token,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env::{self, consts::ARCH},
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const RELEASE: &str = "runtime/runtime-manifest.json";
+const RECEIPT: &str = "install-receipt.json";
+const LAUNCHER: &str = "app/bin/standpoint";
+const LOCK: &str = ".install.lock";
+const UNINSTALL: &str = ".uninstall-in-progress.json";
+const PYTHON: &str = "app/bin/python";
+const HELPER: &str = "standpoint-viewer";
+const RECEIPT_SCHEMA: &str = "standpoint.install-receipt/v1";
+const UNINSTALL_SCHEMA: &str = "standpoint.uninstall/v1";
+const PRIVATE: Mode = Mode::from_bits_truncate(0o700);
+const READ: OFlags = OFlags::RDONLY;
+const DIR: OFlags = OFlags::DIRECTORY;
+const NEW: OFlags = OFlags::RDWR.union(OFlags::CREATE).union(OFlags::EXCL);
+const SEALED: SealFlags = SealFlags::WRITE
+    .union(SealFlags::GROW)
+    .union(SealFlags::SHRINK)
+    .union(SealFlags::SEAL);
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Abi {
+    tag: String,
+    soabi: String,
+    ext_suffix: String,
+    platlib: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wheel {
+    filename: String,
+    row: FileRow,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Member {
+    path: String,
+    row: FileRow,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    schema: String,
+    revision: String,
+    arch: String,
+    abi: Abi,
+    interpreter: FileRow,
+    installer: FileRow,
+    helper: FileRow,
+    wheel: Wheel,
+    dependencies: Vec<Wheel>,
+    files: Vec<Member>,
+}
+
+#[derive(Serialize)]
+struct Receipt {
+    schema: String,
+    revision: String,
+    prefix: PathBuf,
+    launcher: PathBuf,
+    runtime_manifest_sha256: String,
+    files: BTreeMap<String, FileRow>,
+}
+
+#[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    files: BTreeMap<String, FileRow>,
+    directories: BTreeMap<String, u32>,
+    lib64: bool,
+}
+
+/// Rows proved before deactivation; a rerun finishes from them.
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Removal {
+    schema: String,
+    prefix: PathBuf,
+    generations: BTreeMap<String, Inventory>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissingMember {
+    missing: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProbeOutput {
+    Inventory(Inventory),
+    Missing(MissingMember),
+}
+
+struct Interpreter {
+    path: PathBuf,
+    file: File,
+}
+
+struct Inputs {
+    python: Interpreter,
+    helper: File,
+    wheels: Vec<File>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Verb {
+    Install,
+    Verify,
+    Uninstall,
+}
+
+impl Release {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let release: Self = serde_json::from_slice(bytes)?;
+        require(
+            release.schema == "standpoint.native-release/v1"
+                && native::digest_form(&release.revision, 40),
+            "invalid_release",
+        )?;
+        require(
+            release.arch == ARCH && matches!(ARCH, "aarch64" | "x86_64"),
+            "wrong_release_architecture",
+        )?;
+        require(
+            release.abi.tag.starts_with("cp")
+                && release.abi.tag.ends_with(&format!("-linux_{ARCH}"))
+                && release.abi.ext_suffix == format!(".{}.so", release.abi.soabi)
+                && relative(&release.abi.platlib),
+            "invalid_release_abi",
+        )?;
+        let product_suffix = format!("-{}.whl", release.abi.tag);
+        require(
+            release
+                .wheel
+                .filename
+                .strip_suffix(&product_suffix)
+                .is_some_and(|s| s.starts_with("standpoint-") && s.len() > "standpoint-".len()),
+            "wrong_wheel_platform",
+        )?;
+        let mut wheels = BTreeSet::new();
+        for wheel in std::iter::once(&release.wheel).chain(&release.dependencies) {
+            require(
+                wheel.filename.ends_with(".whl")
+                    && wheel
+                        .filename
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    && wheels.insert(&wheel.filename),
+                "invalid_wheel_inventory",
+            )?;
+        }
+        let mut members = BTreeSet::new();
+        for member in &release.files {
+            require(
+                relative(&member.path)
+                    && (member.path == "bin/standpoint-host"
+                        || member
+                            .path
+                            .strip_prefix(&release.abi.platlib)
+                            .is_some_and(|p| p.starts_with('/')))
+                    && members.insert(member.path.as_str()),
+                "invalid_product_inventory",
+            )?;
+        }
+        let extension = format!("standpoint/_native{}", release.abi.ext_suffix);
+        for path in [
+            "standpoint/__init__.py",
+            "standpoint/cli.py",
+            "standpoint/mcp.py",
+            "contracts/standpoint_l1.py",
+            "profiles/public/tasks.json",
+            "LICENSE",
+            "Cargo.lock",
+            &extension,
+        ] {
+            require(
+                members.contains(format!("{}/{path}", release.abi.platlib).as_str()),
+                "missing_product_resource",
+            )?;
+        }
+        require(members.contains("bin/standpoint-host"), "missing_resident")?;
+        Ok(release)
+    }
+
+    fn wheels(&self) -> impl Iterator<Item = &Wheel> {
+        std::iter::once(&self.wheel).chain(&self.dependencies)
+    }
+}
+
+fn relative(path: &str) -> bool {
+    path.split('/')
+        .all(|c| !matches!(c, "" | "." | "..") && !c.contains(['\\', '\0', '\n', '\r']))
+}
+
+fn open_at(
+    dir: &File,
+    path: impl AsRef<Path>,
+    flags: OFlags,
+    mode: Mode,
+) -> rustix::io::Result<File> {
+    fd::openat2(
+        dir,
+        path.as_ref(),
+        flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        mode,
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .map(File::from)
+}
+
+fn open_dir(path: &Path) -> rustix::io::Result<File> {
+    fd::openat2(
+        CWD,
+        path,
+        READ | DIR | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map(File::from)
+}
+
+fn private_dir(dir: &File) -> Result<()> {
+    let m = dir.metadata()?;
+    require(
+        m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o7777 == 0o700,
+        "private_prefix_required",
+    )
+}
+
+fn same_inode(a: &File, b: &File) -> Result<()> {
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    require(
+        (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        "install_directory_changed",
+    )
+}
+
+fn input_bytes(file: File, max: u64) -> Result<Vec<u8>> {
+    native::input_bytes(file, max, "not_regular_file", "install_record_too_large")
+}
+
+fn mismatch(code: &str, path: impl std::fmt::Display) -> Fault {
+    let mut err = Fault::refuse(code);
+    err.detail = path.to_string();
+    err
+}
+
+fn check_row(file: &mut File, expected: &FileRow, path: &str) -> Result<()> {
+    if native::file_row(file)? != *expected {
+        return Err(mismatch("artifact_drift", path));
+    }
+    Ok(())
+}
+
+fn verify_installer(expected: &FileRow) -> Result<()> {
+    let mut executable = File::open("/proc/self/exe")?;
+    let row = native::file_row(&mut executable)?;
+    if expected.mode & !0o777 != 0
+        || expected.mode & 0o111 == 0
+        || row.bytes != expected.bytes
+        || row.sha256 != expected.sha256
+        || (row.mode != expected.mode
+            && !(row.mode == 0o500
+                && fd::fcntl_get_seals(&executable).is_ok_and(|flags| flags.contains(SEALED))))
+    {
+        return Err(mismatch("artifact_drift", "installer"));
+    }
+    native::check_elf(&mut executable, true)
+}
+
+fn check_lib64_link(app: &File) -> Result<()> {
+    require(
+        fd::readlinkat(app, "lib64", Vec::new())?.to_bytes() == b"lib",
+        "invalid_venv_link",
+    )
+}
+
+fn physical_platlib(app: &File, logical: &Path) -> Result<PathBuf> {
+    if let Ok(suffix) = logical.strip_prefix("lib64") {
+        let stat = fd::statat(app, "lib64", AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| mismatch("missing_product_file", format!("app/lib64: {e}")))?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+            check_lib64_link(app)?;
+            return Ok(Path::new("lib").join(suffix));
+        }
+    }
+    Ok(logical.into())
+}
+
+fn verify_artifacts(
+    generation_fd: &File,
+    release: &Release,
+    files: &BTreeMap<String, FileRow>,
+) -> Result<PathBuf> {
+    let check = |path: &str, expected: &FileRow| {
+        require(files.get(path).is_some(), "missing_product_file")?;
+        if files.get(path) == Some(expected) {
+            Ok(())
+        } else {
+            Err(mismatch("artifact_drift", path))
+        }
+    };
+    for wheel in release.wheels() {
+        let path = format!("runtime/{}", wheel.filename);
+        check(&path, &wheel.row)?;
+    }
+    for (path, expected) in [
+        (PYTHON.to_owned(), &release.interpreter),
+        (format!("app/bin/{HELPER}"), &release.helper),
+    ] {
+        check(&path, expected)?;
+        native::check_elf(
+            &mut open_at(generation_fd, &path, READ, Mode::empty())?,
+            true,
+        )?;
+    }
+    let app = open_at(generation_fd, "app", READ | DIR, Mode::empty())?;
+    let physical = physical_platlib(&app, Path::new(&release.abi.platlib))?;
+    let logical = format!("{}/", release.abi.platlib);
+    let extension = physical.join(format!("standpoint/_native{}", release.abi.ext_suffix));
+    for member in &release.files {
+        let resident = member.path == "bin/standpoint-host";
+        let relative = if resident {
+            PathBuf::from(&member.path)
+        } else {
+            physical.join(
+                member
+                    .path
+                    .strip_prefix(&logical)
+                    .ok_or_else(|| Fault::refuse("invalid_product_inventory"))?,
+            )
+        };
+        check(&format!("app/{}", relative.display()), &member.row)?;
+        if resident || relative == extension {
+            native::check_elf(
+                &mut open_at(&app, &relative, READ, Mode::empty())?,
+                resident,
+            )?;
+        }
+    }
+    Ok(physical)
+}
+
+fn inventory(dir: &File, base: &str, rows: &mut Inventory, sync: bool) -> Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    let mut entries = Dir::read_from(dir)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let name = entry.file_name().to_str().map_err(Fault::runtime)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let path = format!("{base}{name}");
+        let stat = fd::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        require(stat.st_uid == uid, "unsafe_installed_owner")?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory if path != RECEIPT => {
+                let child = open_at(dir, name, READ | DIR, Mode::empty())?;
+                let m = child.metadata()?;
+                require(
+                    m.ino() == stat.st_ino && m.dev() == stat.st_dev && m.uid() == uid,
+                    "unsafe_installed_entry",
+                )?;
+                rows.directories.insert(path.clone(), m.mode() & 0o7777);
+                inventory(&child, &format!("{path}/"), rows, sync)?;
+            }
+            FileType::RegularFile if path != RECEIPT => {
+                let mut file = open_at(dir, name, READ, Mode::empty())?;
+                let m = file.metadata()?;
+                require(
+                    m.ino() == stat.st_ino
+                        && m.dev() == stat.st_dev
+                        && m.uid() == uid
+                        && m.nlink() == 1
+                        && m.mode() & 0o7000 == 0,
+                    "unsafe_installed_file",
+                )?;
+                rows.files.insert(path, native::file_row(&mut file)?);
+                if sync {
+                    file.sync_all()?;
+                }
+            }
+            FileType::RegularFile if stat.st_nlink == 1 && stat.st_mode & 0o7000 == 0 => {}
+            FileType::Symlink if path == "app/lib64" => {
+                check_lib64_link(dir)?;
+                rows.lib64 = true;
+            }
+            _ => return Err(mismatch("unsafe_installed_entry", path)),
+        }
+    }
+    if sync {
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
+fn launcher(path: &Path) -> Result<Vec<u8>> {
+    let python = path.join(PYTHON);
+    let path = python
+        .to_str()
+        .ok_or_else(|| Fault::refuse("invalid_install_path"))?;
+    Ok(format!(
+        "#!/bin/sh\nexec '{}' -IB -m standpoint \"$@\"\n",
+        path.replace('\'', "'\\''")
+    )
+    .into_bytes())
+}
+
+fn reopen(
+    generation_fd: &File,
+    path: &Path,
+    pin: Option<&str>,
+    python: Option<&Interpreter>,
+) -> Result<Receipt> {
+    private_dir(generation_fd)?;
+    let bytes = input_bytes(
+        open_at(generation_fd, RELEASE, READ, Mode::empty())?,
+        4 << 20,
+    )?;
+    let digest = hex(&Sha256::digest(&bytes));
+    require(
+        pin.is_none_or(|pin| pin == digest),
+        "installed_release_pin_mismatch",
+    )?;
+    let release = Release::parse(&bytes)?;
+    let cfg = native::input_bytes(
+        open_at(generation_fd, "app/pyvenv.cfg", READ, Mode::empty())
+            .map_err(|e| lookup_error("invalid_venv_configuration", "app/pyvenv.cfg", e))?,
+        8192,
+        "invalid_venv_configuration",
+        "install_record_too_large",
+    )?;
+    let cfg = std::str::from_utf8(&cfg).map_err(|e| mismatch("invalid_venv_configuration", e))?;
+    let executable = cfg
+        .lines()
+        .find_map(|line| line.strip_prefix("executable = "))
+        .map(Path::new)
+        .ok_or_else(|| Fault::refuse("invalid_venv_configuration"))?;
+    let system;
+    let python = match python {
+        Some(python) if python.path.as_os_str() == executable.as_os_str() => python,
+        Some(_) if pin.is_some() => return Err(Fault::refuse("invalid_venv_configuration")),
+        _ => {
+            let leaf = exact_leaf(executable)
+                .ok_or_else(|| Fault::refuse("untrusted_venv_interpreter"))?;
+            let parent = executable
+                .parent()
+                .filter(|p| {
+                    matches!(p.as_os_str().as_bytes(), b"/usr/bin" | b"/usr/local/bin")
+                        && p.join(leaf).as_os_str() == executable.as_os_str()
+                })
+                .ok_or_else(|| Fault::refuse("untrusted_venv_interpreter"))?;
+            require(
+                leaf.as_bytes().starts_with(b"python"),
+                "untrusted_venv_interpreter",
+            )?;
+            let dir = open_dir(parent)
+                .map_err(|e| lookup_error("untrusted_venv_interpreter", parent.display(), e))?;
+            let file = open_at(&dir, leaf, READ, Mode::empty())
+                .map_err(|e| lookup_error("untrusted_venv_interpreter", executable.display(), e))?;
+            let system_uid = open_dir(Path::new("/"))?.metadata()?.uid();
+            for entry in [&dir, &file] {
+                let info = entry.metadata()?;
+                require(
+                    info.uid() == system_uid && info.mode() & 0o022 == 0,
+                    "untrusted_venv_interpreter",
+                )?;
+            }
+            system = Interpreter {
+                path: executable.into(),
+                file,
+            };
+            &system
+        }
+    };
+    check_python(python, &release, path)?;
+    let snapshot = check_inventory(generation_fd, path, &release, &bytes, python, false)?;
+    Ok(Receipt {
+        schema: RECEIPT_SCHEMA.into(),
+        revision: release.revision,
+        prefix: path.into(),
+        launcher: path.join(LAUNCHER),
+        runtime_manifest_sha256: digest,
+        files: snapshot.files,
+    })
+}
+
+fn selection(prefix: &File) -> Result<Option<String>> {
+    match fd::readlinkat(prefix, "current", Vec::new()) {
+        Ok(target) => {
+            let target = target.to_str().map_err(Fault::runtime)?;
+            require(
+                target
+                    .strip_prefix("gen-")
+                    .is_some_and(|v| native::digest_form(v, 48)),
+                "foreign_activation_pointer",
+            )?;
+            Ok(Some(target.into()))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(mismatch("foreign_activation_pointer", e)),
+    }
+}
+
+fn vacant_prefix(prefix: &File) -> Result<()> {
+    let mut entries = Dir::read_from(prefix)?;
+    while let Some(entry) = entries.read() {
+        require(
+            matches!(
+                entry?.file_name().to_bytes(),
+                b"." | b".." | b".install.lock"
+            ),
+            "foreign_install_prefix",
+        )?;
+    }
+    Ok(())
+}
+
+/// The writer lock; `None` for an uninstall whose final teardown already unlinked it,
+/// which the uninstall marker then serialises alone.
+fn prefix_lock(prefix: &File, verb: Verb) -> Result<(Option<File>, bool)> {
+    let install = verb == Verb::Install;
+    let shared = verb == Verb::Verify;
+    let flags = if shared { READ } else { OFlags::RDWR };
+    let open = || open_at(prefix, LOCK, flags, Mode::empty());
+    let marker = || fd::statat(prefix, UNINSTALL, AtFlags::SYMLINK_NOFOLLOW);
+    // An interrupted uninstall owns the prefix until a rerun finishes it.
+    let idle = || {
+        require(
+            matches!(marker(), Err(Errno::NOENT)),
+            "uninstall_in_progress",
+        )
+    };
+    let (lock, created) = match open() {
+        Err(Errno::NOENT) if verb == Verb::Uninstall && !matches!(marker(), Err(Errno::NOENT)) => {
+            return Ok((None, false));
+        }
+        Err(Errno::NOENT) if install => {
+            let vacant = (|| {
+                idle()?;
+                require(selection(prefix)?.is_none(), "invalid_writer_lock")?;
+                vacant_prefix(prefix)
+            })();
+            match vacant {
+                Ok(()) => match open_at(prefix, LOCK, NEW, Mode::RUSR | Mode::WUSR) {
+                    Err(Errno::EXIST) => (open(), false),
+                    result => (result, true),
+                },
+                Err(error) => match open() {
+                    Err(Errno::NOENT) => return Err(error),
+                    result => (result, false),
+                },
+            }
+        }
+        result => (result, false),
+    };
+    let lock = lock.map_err(|e| match e {
+        Errno::NOENT if !install => Fault::refuse("missing_activation"),
+        Errno::NOTDIR | Errno::LOOP | Errno::ISDIR => mismatch("invalid_writer_lock", e),
+        _ => Fault::runtime(e),
+    })?;
+    let m = lock.metadata()?;
+    require(
+        m.is_file()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.nlink() == 1
+            && m.mode() & 0o7777 == 0o600,
+        "invalid_writer_lock",
+    )?;
+    fd::flock(
+        &lock,
+        if shared {
+            FlockOperation::LockShared
+        } else {
+            FlockOperation::LockExclusive
+        },
+    )?;
+    same_inode(&lock, &open()?)?;
+    if install {
+        idle()?;
+    }
+    Ok((Some(lock), created))
+}
+
+fn write_new(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut file = open_at(dir, name, NEW, Mode::RUSR | Mode::WUSR)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Links a private `name` only once `write` has made its bytes durable, so a failed
+/// or interrupted write leaves no entry behind.
+fn publish_new(
+    dir: &File,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
+    let mut file = open_at(
+        dir,
+        ".",
+        OFlags::RDWR | OFlags::TMPFILE,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    write(&mut file)?;
+    file.sync_all()?;
+    fd::linkat(
+        CWD,
+        format!("/proc/self/fd/{}", file.as_raw_fd()),
+        dir,
+        name,
+        AtFlags::SYMLINK_FOLLOW,
+    )?;
+    Ok(())
+}
+
+fn lookup_error(code: &str, path: impl std::fmt::Display, e: Errno) -> Fault {
+    if matches!(e, Errno::NOENT | Errno::NOTDIR | Errno::LOOP) {
+        mismatch(code, format!("{path}: {e}"))
+    } else {
+        Fault::runtime(e)
+    }
+}
+
+fn artifact_error(path: impl std::fmt::Display, e: Errno) -> Fault {
+    lookup_error("artifact_unavailable", path, e)
+}
+
+fn exact_leaf(path: &Path) -> Option<&OsStr> {
+    path.file_name()
+        .filter(|name| path.as_os_str().as_bytes().ends_with(name.as_bytes()))
+}
+
+fn canonical_artifact(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).map_err(|e| match e.raw_os_error() {
+        Some(code) => artifact_error(path.display(), Errno::from_raw_os_error(code)),
+        None => Fault::runtime(e),
+    })
+}
+
+fn artifact_parent(path: &Path) -> Result<(File, &OsStr)> {
+    let leaf = exact_leaf(path).ok_or_else(|| mismatch("artifact_unavailable", path.display()))?;
+    let parent = canonical_artifact(path.parent().unwrap())?;
+    let dir = open_dir(&parent).map_err(|e| artifact_error(parent.display(), e))?;
+    Ok((dir, leaf))
+}
+
+fn admit_file(root: &File, name: &str, pin: &FileRow) -> Result<File> {
+    let source = open_at(root, name, READ, Mode::empty()).map_err(|e| artifact_error(name, e))?;
+    let meta = source.metadata()?;
+    require(
+        meta.is_file()
+            && meta.len() == pin.bytes
+            && meta.mode() & 0o7777 == pin.mode
+            && pin.mode & 0o7000 == 0,
+        "artifact_identity_mismatch",
+    )?;
+    let mut copy = File::from(fd::memfd_create(
+        "standpoint-release",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?);
+    io::copy(&mut source.take(pin.bytes.saturating_add(1)), &mut copy)?;
+    fd::fchmod(&copy, Mode::from_bits_truncate(pin.mode))?;
+    fd::fcntl_add_seals(&copy, SEALED)?;
+    check_row(&mut copy, pin, name)?;
+    copy.rewind()?;
+    Ok(copy)
+}
+
+fn stage_file(source: &File, generation_fd: &File, dest: &str, pin: &FileRow) -> Result<()> {
+    let mut source = source;
+    let mut copy = open_at(generation_fd, dest, NEW, Mode::RUSR | Mode::WUSR)?;
+    io::copy(&mut source, &mut copy)?;
+    fd::fchmod(&copy, Mode::from_bits_truncate(pin.mode))?;
+    Ok(())
+}
+
+fn command(program: &Path, work: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C.UTF-8")
+        .env("HOME", work)
+        .env("TMPDIR", work)
+        .env("PIP_CONFIG_FILE", "/dev/null")
+        .current_dir(work);
+    cmd
+}
+
+fn interpreter(binary: &File, path: &Path, work: &Path) -> Command {
+    let descriptor = format!("/proc/self/fd/{}", binary.as_raw_fd());
+    let mut cmd = command(Path::new(&descriptor), work);
+    cmd.arg0(path);
+    cmd
+}
+
+fn checked(cmd: &mut Command, gate: &str) -> Result<Output> {
+    let result = cmd.output()?;
+    if !result.status.success() {
+        return Err(mismatch(
+            gate,
+            format!(
+                "{}: {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            ),
+        ));
+    }
+    Ok(result)
+}
+
+const ABI_PROBE: &str = r#"
+import json, sys, sysconfig as c
+assert sys.platform == 'linux' and sys.implementation.name == 'cpython'
+i = 'cp%d%d' % sys.version_info[:2]
+p = c.get_platform().replace('-', '_').replace('.', '_')
+plat = c.get_path('platlib', scheme='venv', vars={'base':'','platbase':''}).lstrip('/')
+print(json.dumps(dict(tag=f'{i}-{i}{sys.abiflags}-{p}', soabi=c.get_config_var('SOABI'),
+    ext_suffix=c.get_config_var('EXT_SUFFIX'), platlib=plat)))
+"#;
+
+fn check_python(python: &Interpreter, release: &Release, work: &Path) -> Result<()> {
+    let mut binary = python.file.try_clone()?;
+    check_row(&mut binary, &release.interpreter, "python")?;
+    native::check_elf(&mut binary, true)?;
+    let abi: Abi = serde_json::from_slice(
+        &checked(
+            interpreter(&binary, &python.path, work).args(["-IBS", "-c", ABI_PROBE]),
+            "python_probe",
+        )?
+        .stdout,
+    )?;
+    require(abi == release.abi, "wrong_python_abi")
+}
+
+fn open_python(path: &Path) -> Result<Interpreter> {
+    let path = canonical_artifact(path)?;
+    let file = native::open(&path)?;
+    Ok(Interpreter { path, file })
+}
+
+fn data_row(data: &[u8], mode: u32) -> FileRow {
+    FileRow {
+        mode,
+        bytes: data.len() as u64,
+        sha256: hex(&Sha256::digest(data)),
+    }
+}
+
+const RECORD_PROBE: &str = r#"
+import base64, configparser, csv, ensurepip, hashlib, io, json, os, stat
+import sys, sysconfig, venv, warnings, zipfile
+from email.parser import Parser
+from importlib.util import cache_from_source
+from importlib._bootstrap_external import _code_to_timestamp_pyc
+from pathlib import Path
+from types import SimpleNamespace
+
+root = Path(sys.argv[1])
+stage = sys.argv[2] == 'stage'
+alias = sys.argv[3] == 'link'
+launcher = json.loads(sys.argv[4])
+manifest = (root / 'runtime/runtime-manifest.json').read_bytes()
+assert hashlib.sha256(manifest).hexdigest() == sys.argv[5], 'manifest changed'
+release = json.loads(manifest)
+app = root / 'app'
+base = str(app)
+scheme = {key: Path(path) for key, path in sysconfig.get_paths('venv', vars=dict(
+    base=base, platbase=base, installed_base=base, installed_platbase=base)).items()}
+source = Path(sys.executable)
+venv_python = scheme['scripts'] / source.name
+native_python = app / 'bin/python'
+version = '%d.%d' % sys.version_info[:2]
+files = {}
+
+
+def physical(path):
+    if alias and path.is_relative_to(app / 'lib64'):
+        return app / 'lib' / path.relative_to(app / 'lib64')
+    return path
+
+
+def row(data, mode=0o644):
+    return dict(mode=mode, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def add(path, value):
+    key = str(physical(path).relative_to(root))
+    assert key not in files, 'overlapping installed file: ' + key
+    files[key] = value
+
+
+def seal(value):
+    digest = base64.urlsafe_b64encode(bytes.fromhex(value['sha256'])).decode().rstrip('=')
+    return 'sha256=' + digest, str(value['bytes'])
+
+
+for name in {'python', 'python3', 'python' + version, source.name}:
+    add(scheme['scripts'] / name, release['interpreter'])
+
+add(app / 'pyvenv.cfg', row((
+    f'home = {source.parent}\ninclude-system-site-packages = false\n'
+    f'version = {"%d.%d.%d" % sys.version_info[:3]}\nexecutable = {source}\n'
+    f'command = {source} -m venv --copies {app}\n').encode()))
+builder = venv.EnvBuilder()
+templates = Path(venv.__file__).parent / 'scripts'
+for group in ('common', os.name):
+    for template in sorted((templates / group).rglob('*')):
+        if template.is_file():
+            context = SimpleNamespace(env_dir=base, env_name='app', prompt='(app) ',
+                                      bin_name='bin', env_exe=str(venv_python), script_path=str(template))
+            script = builder.replace_variables(template.read_bytes().decode(), context)
+            add(scheme['scripts'] / template.relative_to(templates / group),
+                row(script.encode(), stat.S_IMODE(template.stat().st_mode)))
+
+# The host's ensurepip wheels provide the same inputs as venv --copies.
+# The interpreter runs with site disabled and never loads installed packages.
+seeds = {name: Path(pkg.wheel_path) if pkg.wheel_path else
+         Path(ensurepip.__file__).parent / '_bundled' / pkg.wheel_name
+         for name, pkg in ensurepip._get_packages().items()}
+sys.path.insert(0, str(seeds['pip']))
+from pip._internal.operations.install.wheel import PipScriptMaker, get_console_script_specs
+from pip._internal.utils.unpacking import zip_item_is_executable
+from pip._vendor.distlib.scripts import enquote_executable
+
+
+class ScriptRows(PipScriptMaker):
+    def _write_script(self, names, shebang, script_bytes, filenames, ext):
+        for name in names:
+            path = scheme['scripts'] / name
+            assert path not in self.rows and path.parent == scheme['scripts'], 'console script path'
+            self.rows[path] = row(shebang.rstrip(b'\n') + b'\n' + script_bytes, 0o755)
+
+
+def rendered(rows, newline):
+    stream = io.StringIO(newline='')
+    csv.writer(stream, lineterminator=newline).writerows(sorted(rows))
+    return stream.getvalue().encode()
+
+
+def wheel(archive, product=False, pin=None):
+    exe = venv_python if pin is None else native_python
+    name, version = archive.name.split('-')[:2]
+    dist = f'{name}-{version}'
+    info = dist + '.dist-info/'
+    record = info + 'RECORD'
+    with archive.open('rb') as stream:
+        if pin:
+            assert hashlib.file_digest(stream, 'sha256').hexdigest() == pin, 'archive changed'
+            stream.seek(0)
+        with zipfile.ZipFile(stream) as pack:
+            names = pack.namelist()
+            assert len(names) == len(set(names)), 'duplicate archive member'
+            members = {item.filename: item for item in pack.infolist() if not item.is_dir()}
+            for path in names:
+                assert all(part not in ('', '.', '..') for part in path.rstrip('/').split('/')), 'wheel path'
+                assert all(c not in path for c in ('\\', '\x00', '\r', '\n')), 'wheel path'
+            metadata = Parser().parsestr(pack.read(info + 'WHEEL').decode())
+            lib = scheme['purelib'] if metadata['Root-Is-Purelib'] == 'true' else scheme['platlib']
+            if product:
+                identity = Parser().parsestr(pack.read(info + 'METADATA').decode())
+                assert (identity['Name'], identity['Version']) == ('standpoint', version), 'distribution identity'
+                assert (metadata.get_all('Tag') == [release['abi']['tag']]
+                        and metadata['Root-Is-Purelib'] == 'false'), 'wheel ABI tag'
+            rows = list(csv.reader(io.StringIO(pack.read(record).decode())))
+            assert len(rows) == len(members) and {r[0] for r in rows} == members.keys(), 'archive RECORD inventory'
+            layout = {}
+            installed = {}
+            for path, digest, size in rows:
+                if path == record:
+                    assert not digest and not size, 'archive RECORD self row'
+                    continue
+                dest = lib / path
+                if path.startswith(dist + '.data/'):
+                    _, key, tail = path.split('/', 2)
+                    target = (app / 'include/site' / ('python' + sysconfig.get_python_version()) / name
+                              if key == 'headers' else scheme[key])
+                    assert target.is_relative_to(app), 'wheel install path'
+                    dest = target / tail
+                data = pack.read(path)
+                raw = row(data, 0o755 if zip_item_is_executable(members[path]) else 0o644)
+                assert (digest, size) == seal(raw), 'archive RECORD seal: ' + path
+                if dest.is_relative_to(scheme['scripts']) and data.startswith(b'#!python'):
+                    data = b'#!' + os.fsencode(exe) + b'\n' + data.partition(b'\n')[2]
+                value = row(data, raw['mode']) if data.startswith(b'#!') else raw
+                layout[physical(dest)] = value
+                add(dest, value)
+                installed[dest] = seal(value)
+                if pin is None and dest.suffix == '.py':
+                    target = physical(dest)
+                    try:
+                        mtime = int(target.stat().st_mtime)
+                    except FileNotFoundError:
+                        print(json.dumps(dict(missing=str(target.relative_to(root)))))
+                        raise SystemExit(0)
+                    cache = Path(cache_from_source(str(dest)))
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore')
+                        code = compile(data, str(dest), 'exec', dont_inherit=True, optimize=0)
+                    bytecode = _code_to_timestamp_pyc(code, mtime, len(data))
+                    add(cache, row(bytecode))
+                    installed[cache] = ('', '')
+            if product:
+                expected = {physical(app / item['path']): item['row'] for item in release['files']}
+                assert layout == expected, 'product wheel inventory'
+                catalogue = json.loads(pack.read('profiles/public/tasks.json'))
+                for path, digest in catalogue['fixture_lock']['files'].items():
+                    if path != 'fixtures/replay/joined-episode.json':
+                        assert expected[physical(lib / 'profiles/public' / path)]['sha256'] == digest, 'fixture closure'
+            entries = configparser.ConfigParser(interpolation=None)
+            entries.optionxform = str
+            if info + 'entry_points.txt' in members:
+                entries.read_string(pack.read(info + 'entry_points.txt').decode())
+
+    scripts = ScriptRows(None, str(scheme['scripts']))
+    scripts.rows = {}
+    scripts.variants = {''}
+    scripts.executable = enquote_executable(str(exe))
+    scripts.make_multiple(get_console_script_specs(dict(entries['console_scripts'])) if
+                          'console_scripts' in entries else [])
+    for script, target in entries['gui_scripts'].items() if 'gui_scripts' in entries else ():
+        scripts.make(f'{script} = {target}', options={'gui': True})
+    for path, value in scripts.rows.items():
+        if not (product and path == app / 'bin/standpoint'):
+            add(path, value)
+        installed[path] = seal(value)
+    generated = {'INSTALLER': b'pip\n', 'REQUESTED': b''}
+    if pin:
+        generated['direct_url.json'] = json.dumps(dict(
+            archive_info=dict(hash='sha256=' + pin, hashes=dict(sha256=pin)),
+            url=archive.as_uri()), sort_keys=True).encode()
+    for name, data in generated.items():
+        value = row(data)
+        add(lib / info / name, value)
+        installed[lib / info / name] = seal(value)
+    installed[lib / record] = ('', '')
+    relative_rows = lambda: [(os.path.relpath(path, lib), *values) for path, values in installed.items()]
+    if product:
+        console = app / 'bin/standpoint'
+        assert console in installed, 'missing launcher RECORD row'
+        if stage:
+            assert (lib / record).read_bytes() == rendered(relative_rows(), '\r\n'), 'staged RECORD content'
+        installed[console] = seal(launcher)
+    data = rendered(relative_rows(), '\n' if product else '\r\n')
+    if product and stage:
+        (lib / record).write_bytes(data)
+    add(lib / record, row(data))
+
+
+for seed in seeds.values():
+    wheel(seed)
+for item in [release['wheel'], *release['dependencies']]:
+    wheel(root / 'runtime' / item['filename'], item is release['wheel'], item['row']['sha256'])
+
+include = physical(scheme['include']).relative_to(root)
+directories = {str(parent): 0o755 for path in (*files, include)
+               for parent in Path(path).parents if parent != Path('.')}
+# The include directory can be empty, and runtime is private.
+directories[str(include)] = 0o755
+directories['runtime'] = 0o700
+if stage:
+    directories['scratch'] = 0o700
+print(json.dumps(dict(files=files, directories=directories,
+                      lib64=alias or not scheme['platlib'].is_relative_to(app / 'lib64'))))
+"#;
+
+fn probe_records(
+    path: &Path,
+    python: &Interpreter,
+    lib64: bool,
+    launcher: &FileRow,
+    digest: &str,
+    stage: bool,
+) -> Result<Inventory> {
+    let output = checked(
+        interpreter(&python.file, &python.path, path)
+            .args(["-IBS", "-c", RECORD_PROBE])
+            .arg(path)
+            .arg(if stage { "stage" } else { "verify" })
+            .arg(if lib64 { "link" } else { "directory" })
+            .arg(serde_json::to_string(launcher)?)
+            .arg(digest),
+        "installed_record_mismatch",
+    )?;
+    match serde_json::from_slice(&output.stdout)? {
+        ProbeOutput::Inventory(inventory) => Ok(inventory),
+        ProbeOutput::Missing(member) => {
+            require(relative(&member.missing), "installed_record_mismatch")?;
+            Err(mismatch("installed_inventory_drift", member.missing))
+        }
+    }
+}
+
+fn check_inventory(
+    generation_fd: &File,
+    path: &Path,
+    release: &Release,
+    bytes: &[u8],
+    python: &Interpreter,
+    stage: bool,
+) -> Result<Inventory> {
+    let mut actual = Inventory::default();
+    inventory(generation_fd, "", &mut actual, false)?;
+    let physical = verify_artifacts(generation_fd, release, &actual.files)?;
+    let manifest = data_row(bytes, 0o600);
+    require(
+        actual.files.get(RELEASE) == Some(&manifest),
+        "installed_release_pin_mismatch",
+    )?;
+    let launcher = data_row(&launcher(path)?, 0o755);
+    require(
+        actual.files.get(LAUNCHER) == Some(&launcher),
+        "installed_launcher_drift",
+    )?;
+
+    let mut expected = probe_records(
+        path,
+        python,
+        actual.lib64,
+        &launcher,
+        &manifest.sha256,
+        stage,
+    )?;
+    if stage {
+        let suffix = format!("-{}.whl", release.abi.tag);
+        let dist = release.wheel.filename.strip_suffix(&suffix).unwrap();
+        let record = format!("app/{}/{dist}.dist-info/RECORD", physical.display());
+        let mut file = open_at(generation_fd, &record, READ, Mode::empty())?;
+        actual.files.insert(record, native::file_row(&mut file)?);
+    }
+    expected.files.insert(LAUNCHER.into(), launcher);
+    expected.files.insert(RELEASE.into(), manifest);
+    for (name, row) in std::iter::once((format!("app/bin/{HELPER}"), &release.helper)).chain(
+        release
+            .wheels()
+            .map(|wheel| (format!("runtime/{}", wheel.filename), &wheel.row)),
+    ) {
+        expected.files.insert(
+            name,
+            FileRow {
+                mode: row.mode,
+                bytes: row.bytes,
+                sha256: row.sha256.clone(),
+            },
+        );
+    }
+    if actual.lib64 != expected.lib64 || actual.directories != expected.directories {
+        return Err(Fault::refuse("installed_inventory_drift"));
+    }
+    for (name, row) in &expected.files {
+        if actual.files.get(name).is_some_and(|actual| actual != row) {
+            let code = if name.ends_with(".dist-info/RECORD") {
+                "installed_record_mismatch"
+            } else {
+                "artifact_drift"
+            };
+            return Err(mismatch(code, name));
+        }
+    }
+    if let Some(name) = actual
+        .files
+        .keys()
+        .find(|name| !expected.files.contains_key(*name))
+        .or_else(|| {
+            expected
+                .files
+                .keys()
+                .find(|name| !actual.files.contains_key(*name))
+        })
+    {
+        return Err(mismatch("installed_inventory_drift", name));
+    }
+    Ok(actual)
+}
+
+fn stage(
+    generation_fd: &File,
+    path: &Path,
+    release: &Release,
+    bytes: &[u8],
+    inputs: &Inputs,
+) -> Result<Receipt> {
+    fd::mkdirat(generation_fd, "runtime", PRIVATE)?;
+    fd::mkdirat(generation_fd, "scratch", PRIVATE)?;
+    let work = path.join("scratch");
+    write_new(generation_fd, RELEASE, bytes)?;
+    stage_file(
+        &inputs.helper,
+        generation_fd,
+        "runtime/helper",
+        &release.helper,
+    )?;
+    native::check_elf(
+        &mut open_at(generation_fd, "runtime/helper", READ, Mode::empty())?,
+        true,
+    )?;
+    for (wheel, source) in release.wheels().zip(&inputs.wheels) {
+        stage_file(
+            source,
+            generation_fd,
+            &format!("runtime/{}", wheel.filename),
+            &wheel.row,
+        )?;
+    }
+    let python = &inputs.python;
+    checked(
+        interpreter(&python.file, &python.path, &work)
+            .args(["-IBS", "-m", "venv", "--copies"])
+            .arg(path.join("app")),
+        "venv_stage",
+    )?;
+    let app_python = path.join(PYTHON);
+    let mut app_binary = open_at(generation_fd, PYTHON, READ, Mode::empty())?;
+    check_row(&mut app_binary, &release.interpreter, PYTHON)?;
+    native::check_elf(&mut app_binary, true)?;
+    let mut pip = command(&app_python, &work);
+    pip.args([
+        "-IB",
+        "-m",
+        "pip",
+        "--isolated",
+        "--disable-pip-version-check",
+        "--no-cache-dir",
+        "install",
+        "--no-index",
+        "--no-deps",
+        "--no-compile",
+        "--only-binary=:all:",
+    ]);
+    for wheel in release.wheels() {
+        pip.arg(path.join("runtime").join(&wheel.filename));
+    }
+    checked(&mut pip, "wheel_stage")?;
+    fd::renameat(
+        generation_fd,
+        "runtime/helper",
+        generation_fd,
+        format!("app/bin/{HELPER}"),
+    )?;
+
+    let mut console = open_at(
+        generation_fd,
+        "app/bin/.standpoint-launcher",
+        NEW,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    console.write_all(&launcher(path)?)?;
+    fd::fchmod(&console, Mode::from_bits_truncate(0o755))?;
+    drop(console);
+    fd::renameat(
+        generation_fd,
+        "app/bin/.standpoint-launcher",
+        generation_fd,
+        LAUNCHER,
+    )?;
+    let mut before_import = check_inventory(generation_fd, path, release, bytes, python, true)?;
+    checked(
+        command(&app_python, &work).args([
+            "-IB",
+            "-m",
+            "pip",
+            "--isolated",
+            "--disable-pip-version-check",
+            "check",
+        ]),
+        "dependency_closure",
+    )?;
+    checked(
+        command(&app_python, &work).args(["-IB", "-c",
+            "from pathlib import Path; import sys, standpoint._native, standpoint.cli, standpoint.mcp; \
+             root = Path(sys.executable).parent.parent; \
+             assert Path(sys.prefix) == root and all(Path(m.__file__).resolve().is_relative_to(root) \
+             for m in (standpoint, standpoint._native, standpoint.cli, standpoint.mcp))"]),
+        "installed_import",
+    )?;
+    checked(
+        command(&path.join("app/bin/standpoint-host"), &work)
+            .env("PATH", "")
+            .arg("--discover-viewer"),
+        "resident_loader",
+    )?;
+    let passive = command(&path.join("app/bin").join(HELPER), &work).output()?;
+    require(
+        passive.status.code() == Some(2) && passive.stderr == b"missing_option: missing_option\n",
+        "helper_loader",
+    )?;
+    fs::remove_dir_all(&work)?;
+
+    let mut after_import = Inventory::default();
+    inventory(generation_fd, "", &mut after_import, true)?;
+    before_import.directories.remove("scratch");
+    require(before_import == after_import, "installed_inventory_drift")?;
+    let receipt = Receipt {
+        schema: RECEIPT_SCHEMA.into(),
+        revision: release.revision.clone(),
+        prefix: path.into(),
+        launcher: path.join(LAUNCHER),
+        runtime_manifest_sha256: hex(&Sha256::digest(bytes)),
+        files: after_import.files,
+    };
+    write_new(generation_fd, RECEIPT, &serde_json::to_vec(&receipt)?)?;
+    generation_fd.sync_all()?;
+    Ok(receipt)
+}
+
+fn install(
+    prefix: &File,
+    path: &Path,
+    release: &Release,
+    bytes: &[u8],
+    inputs: &Inputs,
+) -> Result<Receipt> {
+    let previous = selection(prefix)?;
+    if let Some(name) = &previous {
+        reopen(
+            &open_at(prefix, name, READ | DIR, Mode::empty())?,
+            &path.join(name),
+            None,
+            Some(&inputs.python),
+        )?;
+    } else {
+        vacant_prefix(prefix)?;
+    }
+    let name = format!("gen-{}", token()?);
+    let pending = format!(".activate-{name}");
+    fd::mkdirat(prefix, &name, PRIVATE)?;
+    let generation_fd = open_at(prefix, &name, READ | DIR, Mode::empty())?;
+    let path_to_gen = path.join(&name);
+    let mut linked = false;
+    let before_rename: Result<Receipt> = (|| {
+        let receipt = stage(&generation_fd, &path_to_gen, release, bytes, inputs)?;
+        same_inode(prefix, &open_dir(path)?)?;
+        let reopened = open_at(prefix, &name, READ | DIR, Mode::empty())?;
+        same_inode(&generation_fd, &reopened)?;
+        require(selection(prefix)? == previous, "activation_changed")?;
+        prefix.sync_all()?;
+        fd::symlinkat(&name, prefix, &pending)?;
+        linked = true;
+        fd::renameat(prefix, &pending, prefix, "current")?;
+        Ok(receipt)
+    })();
+    let receipt = match before_rename {
+        Ok(receipt) => receipt,
+        Err(original) => {
+            let cleanup = (|| -> Result<()> {
+                if linked {
+                    fd::unlinkat(prefix, &pending, AtFlags::empty())?;
+                }
+                same_inode(
+                    &generation_fd,
+                    &open_at(prefix, &name, READ | DIR, Mode::empty())?,
+                )?;
+                fs::remove_dir_all(
+                    PathBuf::from(format!("/proc/self/fd/{}", prefix.as_raw_fd())).join(&name),
+                )?;
+                prefix.sync_all()?;
+                Ok(())
+            })();
+            return Err(match cleanup {
+                Ok(()) => original,
+                Err(e) => Fault::cleanup(format!("{original}; {e}")),
+            });
+        }
+    };
+    if let Err(error) = prefix.sync_all() {
+        let selected = selection(prefix)?;
+        return Err(Fault::cleanup(format!(
+            "activation sync failed for {name}; current={selected:?}: {error}"
+        )));
+    }
+    Ok(receipt)
+}
+
+fn generation_name(name: &str) -> bool {
+    name.strip_prefix("gen-")
+        .is_some_and(|v| native::digest_form(v, 48))
+}
+
+fn owned_generations(prefix: &File, path: &Path, python: Option<&Interpreter>) -> Result<Removal> {
+    let mut generations = BTreeMap::new();
+    let mut entries = Dir::read_from(prefix)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .filter(|n| generation_name(n))
+        else {
+            continue;
+        };
+        let stat = fd::statat(prefix, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            continue;
+        }
+        let generation = open_at(prefix, name, READ | DIR, Mode::empty())?;
+        reopen(&generation, &path.join(name), None, python)?;
+        let mut owned = Inventory::default();
+        inventory(&generation, "", &mut owned, false)?;
+        match open_at(&generation, RECEIPT, READ, Mode::empty()) {
+            Ok(mut receipt) => {
+                owned
+                    .files
+                    .insert(RECEIPT.into(), native::file_row(&mut receipt)?);
+            }
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(mismatch("unsafe_installed_entry", e)),
+        }
+        generations.insert(name.to_owned(), owned);
+    }
+    if let Some(name) = selection(prefix)? {
+        require(
+            generations.contains_key(&name),
+            "foreign_activation_pointer",
+        )?;
+    }
+    Ok(Removal {
+        schema: UNINSTALL_SCHEMA.into(),
+        prefix: path.into(),
+        generations,
+    })
+}
+
+/// Reads the removal recorded in the held uninstall marker, from its start.
+fn recorded(marker: &File, path: &Path) -> Result<Removal> {
+    let mut file = marker.try_clone()?;
+    file.rewind()?;
+    let bytes = native::input_bytes(
+        file,
+        16 << 20,
+        "foreign_uninstall_marker",
+        "install_record_too_large",
+    )?;
+    let removal: Removal =
+        serde_json::from_slice(&bytes).map_err(|e| mismatch("foreign_uninstall_marker", e))?;
+    require(
+        removal.schema == UNINSTALL_SCHEMA
+            && removal.prefix == path
+            && removal.generations.iter().all(|(name, owned)| {
+                generation_name(name)
+                    && owned
+                        .files
+                        .keys()
+                        .chain(owned.directories.keys())
+                        .all(|p| relative(p))
+            }),
+        "foreign_uninstall_marker",
+    )?;
+    Ok(removal)
+}
+
+/// Holds the uninstall marker exclusively; `None` once it is gone.
+fn marker_lock(prefix: &File) -> Result<Option<File>> {
+    let open = || open_at(prefix, UNINSTALL, READ, Mode::empty());
+    let marker = match open() {
+        Err(Errno::NOENT) => return Ok(None),
+        result => result.map_err(|e| mismatch("foreign_uninstall_marker", e))?,
+    };
+    let m = marker.metadata()?;
+    require(
+        m.is_file()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.nlink() == 1
+            && m.mode() & 0o7777 == 0o600,
+        "foreign_uninstall_marker",
+    )?;
+    fd::flock(&marker, FlockOperation::LockExclusive)?;
+    match open() {
+        Err(Errno::NOENT) => Ok(None),
+        result => {
+            same_inode(&marker, &result?)?;
+            Ok(Some(marker))
+        }
+    }
+}
+
+fn gone(result: rustix::io::Result<()>) -> Result<()> {
+    match result {
+        Err(Errno::NOENT) => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+/// Opens the parent of `rel` beneath `root` without following links; `None` once it is gone.
+fn parent_at<'a>(root: &File, rel: &'a str) -> Result<Option<(File, &'a str)>> {
+    let (dir, leaf) = rel.rsplit_once('/').unwrap_or((".", rel));
+    match open_at(root, dir, READ | DIR, Mode::empty()) {
+        Err(Errno::NOENT) => Ok(None),
+        result => Ok(Some((
+            result.map_err(|e| lookup_error("foreign_install_entry", rel, e))?,
+            leaf,
+        ))),
+    }
+}
+
+fn remove_owned(generation: &File, rel: &str, row: &FileRow) -> Result<()> {
+    let Some((parent, leaf)) = parent_at(generation, rel)? else {
+        return Ok(());
+    };
+    let mut file = match open_at(&parent, leaf, READ, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(()),
+        result => result.map_err(|e| lookup_error("foreign_install_entry", rel, e))?,
+    };
+    check_row(&mut file, row, rel)?;
+    let (m, stat) = (
+        file.metadata()?,
+        fd::statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?,
+    );
+    require(
+        m.dev() == stat.st_dev && m.ino() == stat.st_ino,
+        "foreign_install_entry",
+    )?;
+    gone(fd::unlinkat(&parent, leaf, AtFlags::empty()))
+}
+
+fn remove_generation(prefix: &File, name: &str, owned: &Inventory) -> Result<Vec<String>> {
+    let generation = match open_at(prefix, name, READ | DIR, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(Vec::new()),
+        result => result.map_err(|e| lookup_error("foreign_install_entry", name, e))?,
+    };
+    for (rel, row) in &owned.files {
+        remove_owned(&generation, rel, row)?;
+    }
+    if owned.lib64
+        && let Some((app, leaf)) = parent_at(&generation, "app/lib64")?
+    {
+        match fd::statat(&app, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => {}
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                check_lib64_link(&app)?;
+                gone(fd::unlinkat(&app, leaf, AtFlags::empty()))?;
+            }
+            _ => return Err(mismatch("foreign_install_entry", "app/lib64")),
+        }
+    }
+    let mut kept = Vec::new();
+    let mut rmdir = |parent: &File, leaf: &str, label: String| -> Result<()> {
+        match fd::unlinkat(parent, leaf, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(Errno::NOTEMPTY | Errno::EXIST) => {
+                kept.push(label);
+                Ok(())
+            }
+            Err(e) => Err(lookup_error("foreign_install_entry", label, e)),
+        }
+    };
+    let mut directories: Vec<&str> = owned.directories.keys().map(String::as_str).collect();
+    directories.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
+    for rel in directories {
+        if let Some((parent, leaf)) = parent_at(&generation, rel)? {
+            rmdir(&parent, leaf, format!("{name}/{rel}"))?;
+        }
+    }
+    rmdir(prefix, name, name.into())?;
+    Ok(kept)
+}
+
+fn uninstall(
+    directory: &File,
+    leaf: &OsStr,
+    prefix: &File,
+    lock: Option<File>,
+    path: &Path,
+    python: Option<&Interpreter>,
+) -> Result<serde_json::Value> {
+    // The marker is held from the moment it exists and the removal is read from that held
+    // inode alone; without the lock it alone serialises.
+    let (marker, removal) = match marker_lock(prefix)? {
+        Some(marker) => {
+            let removal = recorded(&marker, path)?;
+            (marker, removal)
+        }
+        None => {
+            require(lock.is_some(), "missing_activation")?;
+            let removal = owned_generations(prefix, path, python)?;
+            let bytes = serde_json::to_vec(&removal)?;
+            publish_new(prefix, UNINSTALL, |file| file.write_all(&bytes))?;
+            prefix.sync_all()?;
+            let marker =
+                marker_lock(prefix)?.ok_or_else(|| Fault::refuse("foreign_uninstall_marker"))?;
+            (marker, removal)
+        }
+    };
+    if let Some(name) = selection(prefix)? {
+        require(
+            removal.generations.contains_key(&name),
+            "foreign_activation_pointer",
+        )?;
+        gone(fd::unlinkat(prefix, "current", AtFlags::empty()))?;
+    }
+    // An interrupted activation leaves `.activate-<generation>`. Only our own link to a
+    // proved generation goes; every other pending name is foreign and kept.
+    let uid = rustix::process::geteuid().as_raw();
+    for name in removal.generations.keys() {
+        let pending = format!(".activate-{name}");
+        let stat = match fd::statat(prefix, &pending, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => continue,
+            result => result?,
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+            && stat.st_uid == uid
+            && fd::readlinkat(prefix, &pending, Vec::new())?.to_bytes() == name.as_bytes()
+        {
+            gone(fd::unlinkat(prefix, &pending, AtFlags::empty()))?;
+        }
+    }
+    prefix.sync_all()?;
+    let mut kept = BTreeSet::new();
+    for (name, owned) in &removal.generations {
+        kept.extend(remove_generation(prefix, name, owned)?);
+    }
+    prefix.sync_all()?;
+    // Teardown proceeds only while the held marker is still linked and still records this removal.
+    same_inode(
+        &marker,
+        &open_at(prefix, UNINSTALL, READ, Mode::empty())
+            .map_err(|e| mismatch("foreign_uninstall_marker", e))?,
+    )?;
+    require(
+        recorded(&marker, path)? == removal,
+        "foreign_uninstall_marker",
+    )?;
+    // The lock goes first: until the marker goes too, a rerun finishes from the marker alone.
+    if let Some(lock) = &lock {
+        same_inode(lock, &open_at(prefix, LOCK, READ, Mode::empty())?)?;
+        fd::unlinkat(prefix, LOCK, AtFlags::empty())?;
+        prefix.sync_all()?;
+    }
+    same_inode(&marker, &open_at(prefix, UNINSTALL, READ, Mode::empty())?)?;
+    fd::unlinkat(prefix, UNINSTALL, AtFlags::empty())?;
+    prefix.sync_all()?;
+    same_inode(
+        prefix,
+        &open_at(directory, leaf, READ | DIR, Mode::empty())?,
+    )?;
+    match fd::unlinkat(directory, leaf, AtFlags::REMOVEDIR) {
+        Ok(()) => {}
+        Err(Errno::NOTEMPTY | Errno::EXIST) => {
+            let mut entries = Dir::read_from(prefix)?;
+            while let Some(entry) = entries.read() {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if !matches!(name.as_str(), "." | "..") {
+                    kept.insert(name);
+                }
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    directory.sync_all()?;
+    Ok(serde_json::json!({
+        "uninstalled": path,
+        "generations": removal.generations.keys().collect::<Vec<_>>(),
+        "kept": kept,
+    }))
+}
+
+fn run() -> Result<()> {
+    rustix::process::umask(Mode::from_bits_truncate(0o022));
+    // Turn the installer file-size limit into an ordinary staging I/O error.
+    // SAFETY: the handler performs no operations in signal context.
+    unsafe { signal_hook::low_level::register(signal_hook::consts::SIGXFSZ, || {})? };
+    let mut args = env::args_os().skip(1);
+    let verb = match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("install") => Verb::Install,
+        Some("verify") => Verb::Verify,
+        Some("uninstall") => Verb::Uninstall,
+        _ => return Err(Fault::refuse("expected_install_or_verify")),
+    };
+    let install_mode = verb == Verb::Install;
+    let released = verb != Verb::Uninstall;
+    let options = native::option_pairs(
+        args,
+        |key| match key.to_str() {
+            Some("--prefix") => Some("prefix"),
+            Some("--manifest") if released => Some("manifest"),
+            Some("--manifest-sha256") if released => Some("pin"),
+            Some("--python") => Some("python"),
+            Some("--wheelhouse") if install_mode => Some("wheelhouse"),
+            _ => None,
+        },
+        [
+            "invalid_install_option",
+            "missing_install_value",
+            "duplicate_install_option",
+        ],
+    )?;
+    let arg = |key| {
+        options
+            .get(key)
+            .ok_or_else(|| mismatch("missing_install_option", key))
+    };
+    let path_arg = |key| -> Result<&Path> {
+        let path = Path::new(arg(key)?);
+        require(
+            path.is_absolute()
+                && !path
+                    .as_os_str()
+                    .as_bytes()
+                    .iter()
+                    .any(|b| b.is_ascii_control()),
+            "invalid_install_path",
+        )?;
+        Ok(path)
+    };
+    let path = path_arg("prefix")?;
+    // A newer installer removes older generations; install.sh pins its executed bytes.
+    let release = if released {
+        let manifest = path_arg("manifest")?;
+        let pin = arg("pin")?
+            .to_str()
+            .filter(|s| native::digest_form(s, 64))
+            .ok_or_else(|| Fault::refuse("invalid_release_pin"))?;
+        let (source, manifest_leaf) = artifact_parent(manifest)?;
+        let bytes = native::input_bytes(
+            open_at(&source, manifest_leaf, READ, Mode::empty())
+                .map_err(|e| artifact_error(manifest.display(), e))?,
+            4 << 20,
+            "artifact_unavailable",
+            "install_record_too_large",
+        )?;
+        native::check_pin(&bytes, pin, "release_pin_mismatch")?;
+        let release = Release::parse(&bytes)?;
+        verify_installer(&release.installer)?;
+        Some((source, pin, bytes, release))
+    } else {
+        None
+    };
+
+    let inputs = if let (true, Some((source, _, _, release))) = (install_mode, &release) {
+        let root = path_arg("wheelhouse")?;
+        let (wheel_parent, wheel_leaf) = artifact_parent(root)?;
+        let wheelhouse = open_at(&wheel_parent, wheel_leaf, READ | DIR, Mode::empty())
+            .map_err(|e| artifact_error(root.display(), e))?;
+        let python = open_python(path_arg("python")?)?;
+        check_python(&python, release, Path::new("/"))?;
+        let helper = admit_file(source, HELPER, &release.helper)?;
+        native::check_elf(&mut helper.try_clone()?, true)?;
+        (&helper).rewind()?;
+        let wheels = release
+            .wheels()
+            .map(|wheel| {
+                let dir = if wheel.filename == release.wheel.filename {
+                    source
+                } else {
+                    &wheelhouse
+                };
+                admit_file(dir, &wheel.filename, &wheel.row)
+            })
+            .collect::<Result<_>>()?;
+        Some(Inputs {
+            python,
+            helper,
+            wheels,
+        })
+    } else {
+        None
+    };
+    let python = if !install_mode && options.contains_key("python") {
+        Some(open_python(path_arg("python")?)?)
+    } else {
+        None
+    };
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Fault::refuse("invalid_prefix"))?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| Fault::refuse("invalid_prefix"))?;
+    require(
+        path.to_str()
+            .and_then(|path| path.strip_prefix('/'))
+            .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | ".."))),
+        "invalid_prefix",
+    )?;
+    let activation_error = |error| {
+        if !install_mode && error == Errno::NOENT {
+            Fault::refuse("missing_activation")
+        } else {
+            Fault::runtime(error)
+        }
+    };
+    let directory = open_dir(parent).map_err(|error| {
+        if matches!(error, Errno::LOOP | Errno::NOTDIR) {
+            Fault::refuse("invalid_prefix")
+        } else {
+            activation_error(error)
+        }
+    })?;
+    let created_prefix = if install_mode {
+        match fd::mkdirat(&directory, leaf, PRIVATE) {
+            Ok(()) => {
+                directory.sync_all()?;
+                true
+            }
+            Err(Errno::EXIST) => false,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        false
+    };
+    let reopen_prefix = || open_at(&directory, leaf, READ | DIR, Mode::empty());
+    let prefix = reopen_prefix().map_err(|e| match e {
+        Errno::LOOP => Fault::refuse("invalid_prefix"),
+        Errno::NOTDIR => Fault::refuse("private_prefix_required"),
+        _ => activation_error(e),
+    })?;
+    private_dir(&prefix)?;
+    let (lock, created_lock) = prefix_lock(&prefix, verb)?;
+    same_inode(&prefix, &reopen_prefix()?)?;
+    let Some((_, pin, bytes, release)) = &release else {
+        let report = uninstall(&directory, leaf, &prefix, lock, path, python.as_ref())?;
+        return writeln!(io::stdout().lock(), "{report}")
+            .map_err(|e| Fault::cleanup(format!("uninstalled {}: {e}", path.display())));
+    };
+    // Install and verify always hold the writer lock.
+    let lock = lock.ok_or_else(|| Fault::refuse("missing_activation"))?;
+    let receipt = if let Some(inputs) = inputs {
+        match install(&prefix, path, release, bytes, &inputs) {
+            Err(error) if created_prefix && created_lock && selection(&prefix)?.is_none() => {
+                let cleanup = (|| -> Result<()> {
+                    same_inode(&prefix, &reopen_prefix()?)?;
+                    vacant_prefix(&prefix)?;
+                    same_inode(&lock, &open_at(&prefix, LOCK, READ, Mode::empty())?)?;
+                    fd::unlinkat(&prefix, LOCK, AtFlags::empty())?;
+                    fd::unlinkat(&directory, leaf, AtFlags::REMOVEDIR)?;
+                    directory.sync_all()?;
+                    Ok(())
+                })();
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(e) => Fault::cleanup(format!("{error}; {e}")),
+                });
+            }
+            result => result?,
+        }
+    } else {
+        let name = selection(&prefix)?.ok_or_else(|| Fault::refuse("missing_activation"))?;
+        let generation_fd = open_at(&prefix, &name, READ | DIR, Mode::empty())?;
+        let generation = path.join(name);
+        reopen(&generation_fd, &generation, Some(*pin), python.as_ref())?
+    };
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", serde_json::json!({"revision": receipt.revision, "generation": receipt.prefix,
+        "launcher": receipt.launcher, "runtime_manifest_sha256": receipt.runtime_manifest_sha256, "files": receipt.files.len()}))
+        .map_err(|e| Fault::cleanup(format!("selected {}: {e}", receipt.prefix.display())))?;
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(error.rc.into());
+    }
+}

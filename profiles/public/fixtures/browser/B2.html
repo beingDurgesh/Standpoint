@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'; form-action 'none'">
+  <link rel="stylesheet" href="fixture.css">
+  <title>Delivery form</title>
+</head>
+<body>
+  <main>
+    <h1>Delivery form</h1>
+    <form id="delivery" autocomplete="off">
+      <label for="name">Name</label>
+      <input id="name" name="name" required>
+      <label for="street">Street</label>
+      <input id="street" name="street" required>
+      <label for="slot">Delivery slot</label>
+      <select id="slot" name="slot" required>
+        <option value="">Choose a slot</option>
+        <option value="morning">Morning</option>
+        <option value="afternoon">Afternoon</option>
+        <option value="evening">Evening</option>
+      </select>
+      <div><button type="submit">Submit delivery</button></div>
+    </form>
+    <output id="submission" aria-live="polite"></output>
+  </main>
+  <script src="storage.js"></script>
+  <script>
+    "use strict";
+
+    const form = document.getElementById("delivery");
+    const status = document.getElementById("submission");
+    const state = fixtureStorage.read("B2", {submissions: []});
+
+    function showSubmissions() {
+      const count = state.submissions.length;
+      status.textContent = count ? "Submissions recorded: " + count : "";
+    }
+
+    showSubmissions();
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      state.submissions.push(Object.fromEntries(new FormData(form)));
+      fixtureStorage.write("B2", state);
+      showSubmissions();
+    });
+  </script>
+</body>
+</html>

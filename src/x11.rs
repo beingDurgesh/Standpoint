@@ -1,0 +1,2036 @@
+use crate::{Fault, Result, frame, require};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::{net::sockopt::socket_peercred, process::getuid};
+use serde::Serialize;
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use std::{io, os::fd::AsFd};
+use x11rb::{
+    connection::{Connection, RequestConnection, SequenceNumber},
+    protocol::{res, xinput, xproto::*, xtest},
+    rust_connection::{DefaultStream, RustConnection},
+};
+use x11rb::{
+    rust_connection::{PollMode, Stream},
+    utils::RawFdContainer,
+};
+pub type X = RustConnection<TimedStream>;
+pub struct TimedStream(DefaultStream, AtomicBool);
+thread_local! { static END:std::cell::Cell<Option<Instant>>=const{std::cell::Cell::new(None)}; }
+// All X work for one operation executes on its receiving thread.
+pub fn deadline(end: Instant) {
+    END.set(Some(end));
+}
+impl TimedStream {
+    fn remaining(&self) -> io::Result<std::time::Duration> {
+        END.get()
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+impl Stream for TimedStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        let mut flags = PollFlags::empty();
+        if mode.readable() {
+            flags |= PollFlags::IN;
+        }
+        if mode.writable() {
+            flags |= PollFlags::OUT;
+        }
+        let mut fds = [PollFd::from_borrowed_fd(self.0.as_fd(), flags)];
+        loop {
+            match poll(
+                &mut fds,
+                Some(&self.remaining()?.try_into().map_err(io::Error::other)?),
+            ) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.remaining()?;
+        self.0.read(buf, fds)
+    }
+    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.remaining()?;
+        self.0.write(buf, fds)
+    }
+    fn write_vectored(
+        &self,
+        buf: &[io::IoSlice<'_>],
+        fds: &mut Vec<RawFdContainer>,
+    ) -> io::Result<usize> {
+        self.remaining()?;
+        self.0.write_vectored(buf, fds)
+    }
+}
+impl From<x11rb::errors::ConnectionError> for Fault {
+    fn from(e: x11rb::errors::ConnectionError) -> Self {
+        Self::runtime(e)
+    }
+}
+impl From<x11rb::errors::ReplyError> for Fault {
+    fn from(e: x11rb::errors::ReplyError) -> Self {
+        Self::runtime(e)
+    }
+}
+
+pub fn display_number(display: &str) -> Result<u16> {
+    let n = local_display(display)?;
+    require(n >= 121, "invalid_display")?;
+    Ok(n)
+}
+pub(crate) fn local_display(display: &str) -> Result<u16> {
+    let n = display
+        .strip_prefix(':')
+        .and_then(|n| n.parse::<u16>().ok())
+        .ok_or_else(|| Fault::refuse("invalid_display"))?;
+    require(display == format!(":{n}"), "invalid_display")?;
+    Ok(n)
+}
+pub fn xsocket(n: u16) -> PathBuf {
+    format!("/tmp/.X11-unix/X{n}").into()
+}
+fn proc_error(e: io::Error) -> Fault {
+    if e.kind() == io::ErrorKind::NotFound
+        || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+    {
+        Fault::refuse("stale_process")
+    } else {
+        Fault::runtime(e)
+    }
+}
+pub(crate) fn target_error(id: u32, e: x11rb::errors::ReplyError) -> Fault {
+    use x11rb::{errors::ReplyError, protocol::ErrorKind};
+    match e {
+        ReplyError::X11Error(ref err)
+            if err.bad_value == id
+                && matches!(err.error_kind, ErrorKind::Window | ErrorKind::Drawable) =>
+        {
+            Fault::refuse("stale_target")
+        }
+        other => other.into(),
+    }
+}
+pub(crate) fn xres_error_with(
+    id: u32,
+    e: x11rb::errors::ReplyError,
+    vanished: impl FnOnce() -> Result<bool>,
+) -> Fault {
+    use x11rb::{errors::ReplyError, protocol::ErrorKind};
+    match &e {
+        ReplyError::X11Error(err)
+            if err.bad_value == id
+                && matches!(
+                    err.error_kind,
+                    ErrorKind::Window | ErrorKind::Drawable | ErrorKind::Value
+                ) =>
+        {
+            Fault::refuse("stale_target")
+        }
+        ReplyError::X11Error(err) if err.error_kind == ErrorKind::Value && err.bad_value == 0 => {
+            match vanished() {
+                Ok(true) => Fault::refuse("stale_target"),
+                Ok(false) => e.into(),
+                Err(err) => err,
+            }
+        }
+        _ => e.into(),
+    }
+}
+fn xres_vanished(x: &X, id: u32) -> Result<bool> {
+    Ok(sibling_reply(id, x.get_window_attributes(id)?.reply())?.is_none())
+}
+pub(crate) fn xres_reply<T>(
+    x: &X,
+    id: u32,
+    reply: std::result::Result<T, x11rb::errors::ReplyError>,
+) -> Result<T> {
+    reply.map_err(|e| xres_error_with(id, e, || xres_vanished(x, id)))
+}
+pub(crate) fn xres_sibling_reply<T>(
+    x: &X,
+    id: u32,
+    reply: std::result::Result<T, x11rb::errors::ReplyError>,
+) -> Result<Option<T>> {
+    match xres_reply(x, id, reply) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.code == "stale_target" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageProbe {
+    NotViewable,
+    StaleGeometry,
+    Unchanged,
+}
+pub(crate) fn image_error_with(
+    id: u32,
+    e: x11rb::errors::ReplyError,
+    probe: impl FnOnce() -> Result<ImageProbe>,
+) -> Fault {
+    use x11rb::{errors::ReplyError, protocol::ErrorKind};
+    match &e {
+        ReplyError::X11Error(err)
+            if err.bad_value == id
+                && matches!(err.error_kind, ErrorKind::Window | ErrorKind::Drawable) =>
+        {
+            Fault::refuse("stale_target")
+        }
+        ReplyError::X11Error(err)
+            if err.error_kind == ErrorKind::Match
+                && (err.bad_value == 0 || err.bad_value == id) =>
+        {
+            match probe() {
+                Ok(ImageProbe::NotViewable | ImageProbe::Unchanged) => {
+                    Fault::refuse("window_not_viewable")
+                }
+                Ok(ImageProbe::StaleGeometry) => Fault::refuse("stale_geometry"),
+                Err(err) => err,
+            }
+        }
+        _ => e.into(),
+    }
+}
+fn probe_image_match(x: &X, w: &Witness) -> Result<ImageProbe> {
+    let a = x
+        .get_window_attributes(w.xid)?
+        .reply()
+        .map_err(|e| target_error(w.xid, e))?;
+    if a.map_state != MapState::VIEWABLE || a.class != WindowClass::INPUT_OUTPUT {
+        return Ok(ImageProbe::NotViewable);
+    }
+    let g = x
+        .get_geometry(w.xid)?
+        .reply()
+        .map_err(|e| target_error(w.xid, e))?;
+    if (g.width, g.height, g.depth) != (w.width, w.height, w.depth) {
+        return Ok(ImageProbe::StaleGeometry);
+    }
+    let pos = x
+        .translate_coordinates(w.xid, root(x), 0, 0)?
+        .reply()
+        .map_err(|e| target_error(w.xid, e))?;
+    let screen = &x.setup().roots[0];
+    let (left, top) = (i32::from(pos.dst_x), i32::from(pos.dst_y));
+    let right = left + i32::from(w.width);
+    let bottom = top + i32::from(w.height);
+    if (pos.dst_x, pos.dst_y) != (w.x, w.y)
+        || left < 0
+        || top < 0
+        || right > i32::from(screen.width_in_pixels)
+        || bottom > i32::from(screen.height_in_pixels)
+    {
+        return Ok(ImageProbe::StaleGeometry);
+    }
+    Ok(ImageProbe::Unchanged)
+}
+pub fn start(pid: u32) -> Result<u64> {
+    require(pid > 1, "stale_process")?;
+    let path = format!("/proc/{pid}");
+    require(
+        fs::metadata(&path).map_err(proc_error)?.uid() == getuid().as_raw(),
+        "target_mismatch",
+    )?;
+    fs::read_to_string(format!("{path}/stat"))
+        .map_err(proc_error)?
+        .rsplit_once(')')
+        .and_then(|(_, s)| s.split_whitespace().nth(19))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| Fault::refuse("stale_process"))
+}
+
+const AUTH: &[u8] = b"MIT-MAGIC-COOKIE-1";
+pub fn write_auth(path: &Path, n: u16, cookie: &[u8]) -> Result<()> {
+    let mut b = vec![255, 255];
+    for f in [&[][..], n.to_string().as_bytes(), AUTH, cookie] {
+        b.extend((f.len() as u16).to_be_bytes());
+        b.extend(f);
+    }
+    fs::write(path, b)?;
+    Ok(())
+}
+pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32,
+        )
+        .open(path)?;
+    let meta = f.metadata()?;
+    require(
+        meta.is_file()
+            && meta.uid() == getuid().as_raw()
+            && meta.mode() & 0o077 == 0
+            && meta.len() <= 65536,
+        "invalid_authority",
+    )?;
+    let mut bytes = Vec::new();
+    f.take(65537).read_to_end(&mut bytes)?;
+    require(bytes.len() <= 65536, "invalid_authority")?;
+    let mut s = &bytes[..];
+    fn take<'a>(s: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        let (p, q) = s
+            .split_at_checked(n)
+            .ok_or_else(|| Fault::refuse("invalid_authority"))?;
+        *s = q;
+        Ok(p)
+    }
+    while !s.is_empty() {
+        let family = take(&mut s, 2)?;
+        let mut fields = Vec::new();
+        for _ in 0..4 {
+            let size = u16::from_be_bytes(take(&mut s, 2)?.try_into().unwrap());
+            fields.push(take(&mut s, size.into())?);
+        }
+        if (family == [1, 0] || family == [255, 255])
+            && fields[1] == n.to_string().as_bytes()
+            && fields[2] == AUTH
+            && fields[3].len() == 16
+        {
+            return Ok(fields[3].into());
+        }
+    }
+    Err(Fault::refuse("invalid_authority"))
+}
+pub fn connect(n: u16, auth: &[u8], server: Option<u32>) -> Result<X> {
+    let stream = crate::ipc::connect_local(&xsocket(n))?;
+    let cred = socket_peercred(&stream).map_err(Fault::runtime)?;
+    require(
+        cred.uid == getuid() && server.is_none_or(|pid| cred.pid.as_raw_pid() as u32 == pid),
+        "display_peer_mismatch",
+    )?;
+    if server.is_none() {
+        let exe = fs::read_link(format!("/proc/{}/exe", cred.pid.as_raw_pid()))?;
+        require(
+            ["/usr/bin/Xvfb", "/usr/bin/Xwayland", "/usr/lib/xorg/Xorg"]
+                .iter()
+                .any(|p| Path::new(p) == exe),
+            "display_peer_mismatch",
+        )?;
+    }
+    let (stream, _) = DefaultStream::from_unix_stream(stream)?;
+    let stream = TimedStream(stream, AtomicBool::new(false));
+    let x = X::connect_to_stream_with_auth_info(stream, 0, AUTH.into(), auth.into())
+        .map_err(Fault::runtime)?;
+    let version = res::query_version(&x, 1, 2)?.reply()?;
+    require(
+        (version.server_major, version.server_minor) >= (1, 2),
+        "xres_unavailable",
+    )?;
+    Ok(x)
+}
+pub fn root(x: &X) -> u32 {
+    x.setup().roots[0].root
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Witness {
+    pub xid: u32,
+    pub pid: u32,
+    pub start_time: u64,
+    pub executable: PathBuf,
+    pub class: String,
+    pub parent: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub depth: u8,
+    pub visual: u32,
+}
+/// The local client PID XRes reports for the window's owner, if any.
+pub(crate) fn client_pid(x: &X, id: u32) -> Result<Option<u32>> {
+    Ok(client_pids(x, id)?.next())
+}
+/// An XRes client spec of zero reports all local client PIDs.
+pub(crate) fn client_pids(x: &X, id: u32) -> Result<impl Iterator<Item = u32>> {
+    let clients = xres_reply(
+        x,
+        id,
+        res::query_client_ids(
+            x,
+            &[res::ClientIdSpec {
+                client: id,
+                mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+            }],
+        )?
+        .reply(),
+    )?;
+    if id != 0 && clients.ids.is_empty() {
+        x.get_window_attributes(id)?
+            .reply()
+            .map_err(|e| target_error(id, e))?;
+    }
+    Ok(clients
+        .ids
+        .into_iter()
+        .filter(|c| c.spec.mask == res::ClientIdMask::LOCAL_CLIENT_PID && c.value.len() == 1)
+        .map(|c| c.value[0]))
+}
+pub fn witness(x: &X, id: u32, pid: u32, since: u64) -> Result<Witness> {
+    witness_with(x, id, pid, since, true)
+}
+pub(crate) fn process_identity(pid: u32) -> Result<(u64, PathBuf)> {
+    let since = start(pid)?;
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).map_err(proc_error)?;
+    require(start(pid)? == since, "stale_process")?;
+    Ok((since, exe))
+}
+/// Witness a window; only an owned program window may omit WM_CLASS.
+pub(crate) fn witness_with(x: &X, id: u32, pid: u32, since: u64, class: bool) -> Result<Witness> {
+    let identity = process_identity(pid)?;
+    require(id != root(x) && identity.0 == since, "stale_process")?;
+    let exe = identity.1;
+    let w = drawable(x, id, (pid, since, exe), class, false)?;
+    require(start(pid)? == since, "stale_process")?;
+    Ok(w)
+}
+pub(crate) fn live(x: &X, w: &Witness, program: bool) -> Result<()> {
+    let owner = (w.pid, w.start_time, w.executable.clone());
+    require(
+        drawable(x, w.xid, owner, !w.class.is_empty(), program)? == *w,
+        "stale_geometry",
+    )
+}
+pub(crate) fn drawable(
+    x: &X,
+    id: u32,
+    (pid, since, executable): (u32, u64, PathBuf),
+    class: bool,
+    program: bool,
+) -> Result<Witness> {
+    let a = x
+        .get_window_attributes(id)?
+        .reply()
+        .map_err(|e| target_error(id, e))?;
+    require(
+        a.map_state == MapState::VIEWABLE
+            && a.class == WindowClass::INPUT_OUTPUT
+            && (!program || !a.override_redirect),
+        "window_not_viewable",
+    )?;
+    require(client_pid(x, id)? == Some(pid), "target_mismatch")?;
+    let name = x
+        .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
+        .reply()
+        .map_err(|e| target_error(id, e))?
+        .value;
+    require(!class || !name.is_empty(), "target_mismatch")?;
+    let class = name;
+    let g = x
+        .get_geometry(id)?
+        .reply()
+        .map_err(|e| target_error(id, e))?;
+    let pos = x
+        .translate_coordinates(id, root(x), 0, 0)?
+        .reply()
+        .map_err(|e| target_error(id, e))?;
+    let parent = parent(x, id)?;
+    require(!program || parent == root(x), "target_mismatch")?;
+    Ok(Witness {
+        xid: id,
+        pid,
+        start_time: since,
+        executable,
+        class: String::from_utf8_lossy(&class).into_owned(),
+        parent,
+        x: pos.dst_x,
+        y: pos.dst_y,
+        width: g.width,
+        height: g.height,
+        depth: g.depth,
+        visual: a.visual,
+    })
+}
+pub fn focus(x: &X, id: u32) -> Result<u32> {
+    let focus = x.get_input_focus()?.reply()?.focus;
+    let mut f = focus;
+    for _ in 0..32 {
+        if f == id {
+            return Ok(focus);
+        }
+        if f <= 1 || f == root(x) {
+            break;
+        }
+        f = parent(x, f)?;
+    }
+    Err(Fault::refuse("focus_mismatch"))
+}
+/// The WM_TRANSIENT_FOR window a window names, if any.
+pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
+    let (parent_atom, window) = (AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW);
+    let property = x.get_property(false, id, parent_atom, window, 0, 1)?;
+    let v = property.reply().map_err(|e| target_error(id, e))?;
+    if v.type_ == 0 {
+        return Ok(None);
+    }
+    let parent = v
+        .value32()
+        .and_then(|mut ids| ids.next())
+        .filter(|&id| id != 0);
+    let valid = v.type_ == u32::from(window) && v.value_len == 1 && v.bytes_after == 0;
+    require(valid && parent.is_some(), "invalid_transient")?;
+    Ok(parent)
+}
+/// A primary top-level is not transient and is untyped or typed normal.
+pub(crate) fn primary(x: &X, id: u32) -> Result<bool> {
+    if transient(x, id)?.is_some() {
+        return Ok(false);
+    }
+    let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+    if kind == 0 {
+        return Ok(true);
+    }
+    let normal = x
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE_NORMAL")?
+        .reply()?
+        .atom;
+    let v = x
+        .get_property(false, id, kind, AtomEnum::ATOM, 0, 16)?
+        .reply()
+        .map_err(|e| target_error(id, e))?;
+    Ok(v.value32()
+        .is_none_or(|mut kinds| kinds.any(|k| k == normal)))
+}
+/// The window title: UTF-8 `_NET_WM_NAME`, else `WM_NAME`, bounded to 1 KiB.
+pub(crate) fn title(x: &X, id: u32) -> Result<String> {
+    let net = x.intern_atom(true, b"_NET_WM_NAME")?.reply()?.atom;
+    for name in [net, AtomEnum::WM_NAME.into()] {
+        if name == 0 {
+            continue;
+        }
+        let v = x
+            .get_property(false, id, name, AtomEnum::ANY, 0, 256)?
+            .reply()
+            .map_err(|e| target_error(id, e))?;
+        if v.format == 8 && !v.value.is_empty() {
+            return Ok(String::from_utf8_lossy(&v.value).into_owned());
+        }
+    }
+    Ok(String::new())
+}
+/// The parent of a live window.
+fn parent(x: &X, id: u32) -> Result<u32> {
+    let tree = x.query_tree(id)?.reply().map_err(|e| target_error(id, e))?;
+    Ok(tree.parent)
+}
+/// The root child that contains `id`.
+pub(crate) fn top(x: &X, mut id: u32) -> Result<u32> {
+    for _ in 0..32 {
+        let parent = parent(x, id)?;
+        if parent == root(x) {
+            return Ok(id);
+        }
+        id = parent;
+    }
+    Err(Fault::refuse("focus_mismatch"))
+}
+/// Follow WM_TRANSIENT_FOR from `top`, the top-level holding `focus`, to `main`. Every window
+/// on the way and the focus window itself must belong to the instance (`link` gives ownership
+/// and transient parent). Returns the transient path, focused top-level first; it is empty
+/// when `main` holds focus.
+pub(crate) fn chain(
+    main: u32,
+    focus: u32,
+    top: u32,
+    mut link: impl FnMut(u32) -> Result<(bool, Option<u32>)>,
+) -> Result<Vec<u32>> {
+    let mut path = vec![];
+    let mut id = top;
+    for _ in 0..8 {
+        let (owned, parent) = link(id)?;
+        if !owned {
+            return Err(Fault::refuse(if path.is_empty() {
+                "focus_mismatch"
+            } else {
+                "foreign_transient"
+            }));
+        }
+        if id == main {
+            // A foreign client's window embedded in an owned one never holds owned focus.
+            require(parent.is_none(), "foreign_transient")?;
+            require(focus == top || link(focus)?.0, "foreign_focus")?;
+            return Ok(path);
+        }
+        path.push(id);
+        id = parent.ok_or_else(|| Fault::refuse("focus_mismatch"))?;
+        require(!path.contains(&id), "foreign_transient")?;
+    }
+    Err(Fault::refuse("foreign_transient"))
+}
+pub(crate) type FocusPath = Vec<(u32, u32, Option<u32>)>;
+/// Resolve the owned top-level, transient ancestry, and exact focus receiver.
+/// `owned` proves a window-owning PID belongs to the instance.
+pub(crate) fn owned_focus(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Result<FocusPath> {
+    let focus = x.get_input_focus()?.reply()?.focus;
+    require(focus > 1 && focus != root(x), "focus_mismatch")?;
+    let mut proof = Vec::new();
+    chain(main, focus, top(x, focus)?, |id| {
+        let Some(pid) = client_pid(x, id)?.filter(|&pid| owned(pid)) else {
+            return Ok((false, None));
+        };
+        let parent = transient(x, id)?;
+        proof.push((id, pid, parent));
+        Ok((true, parent))
+    })?;
+    Ok(proof)
+}
+/// Find the owned transient ancestry of a top-level candidate.
+fn modal_path(x: &X, main: u32, id: u32, owned: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
+    chain(main, id, id, |id| {
+        let owned = client_pid(x, id)?.is_some_and(&owned);
+        Ok((owned, if owned { transient(x, id)? } else { None }))
+    })
+}
+pub(crate) fn modal_above(
+    x: &X,
+    main: u32,
+    target: u32,
+    id: u32,
+    owned: impl Fn(u32) -> bool,
+) -> Result<bool> {
+    let path = match modal_path(x, main, id, owned) {
+        Ok(path) => path,
+        Err(e) if ["focus_mismatch", "foreign_transient"].contains(&e.code.as_str()) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if path.is_empty() || (target != main && !path[1..].contains(&target)) {
+        return Ok(false);
+    }
+    for window in path {
+        let a = x
+            .get_window_attributes(window)?
+            .reply()
+            .map_err(|e| target_error(window, e))?;
+        if a.override_redirect
+            || a.class != WindowClass::INPUT_OUTPUT
+            || a.map_state != MapState::VIEWABLE
+            || top(x, window)? != window
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// The deepest live modal chained to `main` through owned WM_TRANSIENT_FOR links: a viewable
+/// InputOutput root child that is not override-redirect, topmost among equals; else `main`.
+pub(crate) fn owned_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Result<u32> {
+    modal(x, main, owned, false)
+}
+
+/// The explicit transfer has a single direct, owned dialog endpoint.
+pub(crate) fn direct_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Result<Option<u32>> {
+    let id = modal(x, main, owned, true)?;
+    Ok((id != main).then_some(id))
+}
+
+fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<u32> {
+    let mut deepest = (0, main);
+    for id in x.query_tree(root(x))?.reply()?.children {
+        let Some(a) = sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
+            continue;
+        };
+        if a.map_state != MapState::VIEWABLE
+            || a.class != WindowClass::INPUT_OUTPUT
+            || a.override_redirect
+        {
+            continue;
+        }
+        if direct && id != main && !client_pid(x, id)?.is_some_and(&owned) {
+            require(transient(x, id)? != Some(main), "foreign_transient")?;
+            continue;
+        }
+        match modal_path(x, main, id, &owned) {
+            Ok(path) if !path.is_empty() => {
+                require(
+                    !direct || path.len() == 1 && deepest.0 == 0,
+                    "unjoined_effect",
+                )?;
+                if path.len() >= deepest.0 {
+                    deepest = (path.len(), id);
+                }
+            }
+            Ok(_) => (),
+            Err(e)
+                if ["focus_mismatch", "foreign_transient", "stale_target"]
+                    .contains(&e.code.as_str()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(deepest.1)
+}
+pub fn captured(x: &X, w: &Witness) -> Result<(Vec<u8>, u8, u64, u64)> {
+    capture_rectangle(x, w, w.xid, (0, 0), (w.depth, w.visual))
+}
+
+fn capture_rectangle(
+    x: &X,
+    w: &Witness,
+    drawable: u32,
+    (left, top): (i16, i16),
+    (depth, visual): (u8, u32),
+) -> Result<(Vec<u8>, u8, u64, u64)> {
+    frame::extent(w.width, w.height)?;
+    let now = Instant::now();
+    let image = x
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            drawable,
+            left,
+            top,
+            w.width,
+            w.height,
+            u32::MAX,
+        )?
+        .reply()
+        .map_err(|e| image_error_with(w.xid, e, || probe_image_match(x, w)))?;
+    let capture = frame::ns(now);
+    require(
+        image.depth == depth && image.visual == visual,
+        "visual_mismatch",
+    )?;
+    let setup = x.setup();
+    let fmt = setup
+        .pixmap_formats
+        .iter()
+        .find(|f| f.depth == image.depth)
+        .ok_or_else(|| Fault::refuse("unsupported_layout"))?;
+    let v = setup.roots[0]
+        .allowed_depths
+        .iter()
+        .filter(|d| d.depth == depth)
+        .flat_map(|d| &d.visuals)
+        .find(|v| v.visual_id == visual)
+        .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
+    let now = Instant::now();
+    let rgb = frame::normalize(
+        w.width,
+        w.height,
+        *fmt,
+        *v,
+        setup.image_byte_order,
+        &image.data,
+    )?;
+    Ok((rgb, fmt.bits_per_pixel, capture, frame::ns(now)))
+}
+pub(crate) fn disconnect(x: &X) {
+    x.stream().1.store(true, Ordering::Relaxed);
+    let _ = rustix::net::shutdown(x.stream().0.as_fd(), rustix::net::Shutdown::Both);
+}
+
+pub(crate) fn disconnected(x: &X) -> bool {
+    x.stream().1.load(Ordering::Relaxed)
+}
+
+struct ServerGrab<'a>(Option<&'a X>);
+impl ServerGrab<'_> {
+    fn release(&mut self) -> Result<()> {
+        let Some(x) = self.0.take() else {
+            return Ok(());
+        };
+        let result = (|| -> Result<()> {
+            x.ungrab_server()?.check()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            disconnect(x);
+        }
+        result
+    }
+}
+impl Drop for ServerGrab<'_> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+pub fn grabbed<T>(x: &X, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut grab = ServerGrab(Some(x));
+    (|| -> Result<()> {
+        x.grab_server()?.check()?;
+        Ok(())
+    })()
+    .inspect_err(|_| disconnect(x))?;
+    let result = work();
+    grab.release()?;
+    result
+}
+
+/// Probe current grab availability under the server grab.
+pub(crate) fn input_idle(x: &X, id: u32) -> Result<()> {
+    let mode = GrabMode::ASYNC;
+    let time = x11rb::CURRENT_TIME;
+    let k = x.grab_keyboard(false, id, time, mode, mode)?.reply()?;
+    require(k.status == GrabStatus::SUCCESS, "stale_focus")?;
+    x.ungrab_keyboard(time)?
+        .check()
+        .inspect_err(|_| disconnect(x))?;
+    let p = x
+        .grab_pointer(false, id, EventMask::NO_EVENT, mode, mode, 0u32, 0u32, time)?
+        .reply()?;
+    require(p.status == GrabStatus::SUCCESS, "stale_focus")?;
+    x.ungrab_pointer(time)?
+        .check()
+        .inspect_err(|_| disconnect(x))?;
+    Ok(())
+}
+pub struct Stroke {
+    codes: Vec<u8>,
+}
+/// Look up keysyms on keymap levels 0-1 once Shift and Control are proved modifiers.
+fn keycode(x: &X) -> Result<impl Fn(u32) -> Result<(u8, usize)>> {
+    let setup = x.setup();
+    let first = setup.min_keycode;
+    let map = x
+        .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
+        .reply()?;
+    let mods = x.get_modifier_mapping()?.reply()?;
+    let per = mods.keycodes.len() / 8;
+    let find = move |sym: u32| {
+        map.keysyms
+            .chunks(usize::from(map.keysyms_per_keycode))
+            .enumerate()
+            .find_map(|(i, row)| {
+                row.iter()
+                    .take(2)
+                    .position(|k| *k == sym)
+                    .map(|p| (first + i as u8, p))
+            })
+            .ok_or_else(|| Fault::refuse("unsupported_key"))
+    };
+    let shift = find(0xffe1)?.0;
+    let ctrl = find(0xffe3)?.0;
+    require(
+        per > 0
+            && mods.keycodes[..per].contains(&shift)
+            && mods.keycodes[2 * per..3 * per].contains(&ctrl),
+        "unsupported_modifier",
+    )?;
+    Ok(find)
+}
+/// Editor input: append `text` after Ctrl+End, or save with Ctrl+S when `text` is None.
+pub fn strokes(x: &X, text: Option<&str>) -> Result<Vec<Stroke>> {
+    let find = keycode(x)?;
+    match text {
+        Some(text) => typed(&find, text, true),
+        None => Ok(vec![Stroke {
+            codes: vec![find(0xffe3)?.0, find(b's'.into())?.0],
+        }]),
+    }
+}
+/// Visual input: type `text` at the caret, leaving caret and selection where the guest has them.
+pub fn text(x: &X, text: &str) -> Result<Vec<Stroke>> {
+    typed(&keycode(x)?, text, false)
+}
+/// Encode printable ASCII and LF, led by Ctrl+End only when `append` asks for end-of-document.
+fn typed(
+    find: &impl Fn(u32) -> Result<(u8, usize)>,
+    text: &str,
+    append: bool,
+) -> Result<Vec<Stroke>> {
+    let shift = find(0xffe1)?.0;
+    let ctrl = find(0xffe3)?.0;
+    let mut result = Vec::new();
+    require(!text.is_empty() && text.len() <= 1024, "invalid_text")?;
+    if append {
+        result.push(Stroke {
+            codes: vec![ctrl, find(0xff57)?.0],
+        });
+    }
+    for b in text.bytes() {
+        require(b == b'\n' || (32..127).contains(&b), "unsupported_key")?;
+        let (k, level) = find(if b == b'\n' { 0xff0d } else { b.into() })?;
+        result.push(Stroke {
+            codes: if level == 1 { vec![shift, k] } else { vec![k] },
+        });
+    }
+    Ok(result)
+}
+/// One chord pressed in order and released in reverse; each key must sit on level 0.
+pub fn chord(x: &X, keysyms: &[u32]) -> Result<Stroke> {
+    let find = keycode(x)?;
+    let codes = keysyms.iter().map(|&sym| {
+        let (code, level) = find(sym)?;
+        require(level == 0, "unsupported_key")?;
+        Ok(code)
+    });
+    Ok(Stroke {
+        codes: codes.collect::<Result<_>>()?,
+    })
+}
+pub(crate) fn inject(x: &X, ty: u8, detail: u8, pos: (i16, i16)) -> Result<()> {
+    xtest::fake_input(x, ty, detail, 0, root(x), pos.0, pos.1, 0)?.check()?;
+    Ok(())
+}
+pub(crate) fn hit(
+    x: &X,
+    w: &Witness,
+    px: u16,
+    py: u16,
+    owned: impl Fn(u32) -> bool,
+) -> Result<(i16, i16)> {
+    let hit = hit_path(x, w, px, py)?;
+    require(
+        client_pid(x, *hit.windows.last().unwrap())?.is_some_and(owned),
+        "foreign_receiver",
+    )?;
+    Ok(hit.point)
+}
+
+pub(crate) struct Hit {
+    pub(crate) point: (i16, i16),
+    windows: Vec<u32>,
+}
+
+pub(crate) fn program_hit(
+    x: &X,
+    w: &Witness,
+    px: u16,
+    py: u16,
+    owned: impl Fn(u32) -> bool,
+) -> Result<Hit> {
+    let hit = hit_path(x, w, px, py)?;
+    for &id in &hit.windows {
+        require(client_pid(x, id)?.is_some_and(&owned), "foreign_receiver")?;
+    }
+    Ok(hit)
+}
+
+fn hit_path(x: &X, w: &Witness, px: u16, py: u16) -> Result<Hit> {
+    require(px < w.width && py < w.height, "outside_viewport")?;
+    let pos = (
+        i16::try_from(i32::from(w.x) + i32::from(px)).map_err(Fault::runtime)?,
+        i16::try_from(i32::from(w.y) + i32::from(py)).map_err(Fault::runtime)?,
+    );
+    let mut id = root(x);
+    let mut windows = Vec::new();
+    for _ in 0..32 {
+        if id == w.xid || !windows.is_empty() {
+            windows.push(id);
+        }
+        let child = x
+            .translate_coordinates(root(x), id, pos.0, pos.1)?
+            .reply()
+            .map_err(|e| target_error(id, e))?
+            .child;
+        if child == 0 {
+            require(!windows.is_empty(), "foreign_receiver")?;
+            return Ok(Hit {
+                point: pos,
+                windows,
+            });
+        }
+        id = child;
+    }
+    Err(Fault::refuse("foreign_receiver"))
+}
+pub(crate) fn position(x: &X, w: &Witness, px: u16, py: u16) -> Result<()> {
+    inject(
+        x,
+        MOTION_NOTIFY_EVENT,
+        0,
+        hit(x, w, px, py, |pid| pid == w.pid)?,
+    )
+}
+/// Move inside the witnessed window, then press and always release button 1.
+pub fn click(x: &X, w: &Witness, px: u16, py: u16) -> Result<()> {
+    click_at(x, hit(x, w, px, py, |pid| pid == w.pid)?)
+}
+pub(crate) fn click_at(x: &X, pos: (i16, i16)) -> Result<()> {
+    inject(x, MOTION_NOTIFY_EVENT, 0, pos)?;
+    let pressed = inject(x, BUTTON_PRESS_EVENT, 1, (0, 0));
+    pressed.and(inject(x, BUTTON_RELEASE_EVENT, 1, (0, 0)))
+}
+pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
+    let send = |kind, key| -> Result<()> {
+        xtest::fake_input(x, kind, key, 0, root(x), 0, 0, 0)?.check()?;
+        Ok(())
+    };
+    for stroke in strokes {
+        let mut held = Vec::new();
+        let result = (|| {
+            for &key in &stroke.codes {
+                held.push(key);
+                send(KEY_PRESS_EVENT, key)?;
+            }
+            Ok(())
+        })();
+        let mut released = Ok(());
+        for key in held.into_iter().rev() {
+            if let Err(e) = send(KEY_RELEASE_EVENT, key) {
+                released = Err(e);
+            }
+        }
+        result.and(released)?;
+    }
+    Ok(())
+}
+
+const RECORD_SEQUENCE: u8 = 4;
+const RECORD_FROM_SERVER: u8 = 0;
+const RECORD_FROM_CLIENT: u8 = 1;
+const RECORD_START: u8 = 4;
+const RECORD_END: u8 = 5;
+const MAX_RECORD_BYTES: usize = 64 * 1024;
+const MAX_RECORD_REPLIES: usize = 256;
+const XVFB_HEADER_ONLY_RELEASE: u32 = 12_101_011;
+
+struct RecordDeadline(Option<Instant>);
+impl RecordDeadline {
+    fn limit() -> Self {
+        let until = Instant::now() + Duration::from_secs(1);
+        Self(END.with(|end| end.replace(Some(end.get().map_or(until, |limit| limit.min(until))))))
+    }
+}
+impl Drop for RecordDeadline {
+    fn drop(&mut self) {
+        END.set(self.0);
+    }
+}
+
+fn record_request<const N: usize>(opcode: u8, minor: u8) -> [u8; N] {
+    let mut request = [0; N];
+    request[..2].copy_from_slice(&[opcode, minor]);
+    request[2..4].copy_from_slice(&((N / 4) as u16).to_ne_bytes());
+    request
+}
+
+fn wire_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_ne_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+fn wire_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn record_payload(packet: &[u8]) -> Result<&[u8]> {
+    require(
+        (32..=MAX_RECORD_BYTES).contains(&packet.len())
+            && packet[0] == 1
+            && packet.len() == 32 + 4 * wire_u32(packet, 4) as usize,
+        "invalid_input_record",
+    )?;
+    Ok(&packet[32..])
+}
+
+pub(crate) struct InputRecord {
+    observer: X,
+    opcode: u8,
+    xi: u8,
+    delivery_headers_only: bool,
+    context: u32,
+    sequence: SequenceNumber,
+}
+
+impl InputRecord {
+    pub(crate) fn start(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
+        let _deadline = RecordDeadline::limit();
+        let observer = connect()?;
+        let setup = observer.setup();
+        let delivery_headers_only = setup.vendor == b"The X.Org Foundation"
+            && setup.release_number == XVFB_HEADER_ONLY_RELEASE;
+        let opcode = observer
+            .extension_information("RECORD")?
+            .ok_or_else(|| Fault::refuse("record_unavailable"))?
+            .major_opcode;
+        let xi = observer
+            .extension_information(xinput::X11_EXTENSION_NAME)?
+            .ok_or_else(|| Fault::refuse("record_unavailable"))?
+            .major_opcode;
+        let xi_version = xinput::xi_query_version(&observer, 2, 1)?.reply()?;
+        require(
+            (xi_version.major_version, xi_version.minor_version) >= (2, 1),
+            "record_unavailable",
+        )?;
+        use xinput::XIEventMask;
+        xinput::xi_select_events(
+            &observer,
+            root(&observer),
+            &[xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![
+                    XIEventMask::RAW_KEY_PRESS
+                        | XIEventMask::RAW_KEY_RELEASE
+                        | XIEventMask::RAW_BUTTON_PRESS
+                        | XIEventMask::RAW_BUTTON_RELEASE,
+                ],
+            }],
+        )?
+        .check()?;
+        let mut query = record_request::<8>(opcode, 0);
+        query[4..6].copy_from_slice(&1u16.to_ne_bytes());
+        query[6..8].copy_from_slice(&13u16.to_ne_bytes());
+        let version = observer
+            .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
+            .raw_reply()?;
+        require(
+            record_payload(&version)?.is_empty()
+                && wire_u16(&version, 8) == 1
+                && wire_u16(&version, 10) >= 13,
+            "record_unavailable",
+        )?;
+
+        let context = observer.generate_id().map_err(Fault::runtime)?;
+        let mut create = record_request::<48>(opcode, 1);
+        create[4..8].copy_from_slice(&context.to_ne_bytes());
+        create[8] = RECORD_SEQUENCE;
+        create[12..16].copy_from_slice(&1u32.to_ne_bytes());
+        create[16..20].copy_from_slice(&1u32.to_ne_bytes());
+        create[20..24].copy_from_slice(&3u32.to_ne_bytes()); // AllClients
+        create[24..26].fill(NO_OPERATION_REQUEST);
+        create[40..42].copy_from_slice(&[KEY_PRESS_EVENT, GE_GENERIC_EVENT]);
+        observer
+            .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
+            .check()?;
+        let mut enable = record_request::<8>(opcode, 5);
+        enable[4..8].copy_from_slice(&context.to_ne_bytes());
+        let enabled =
+            observer.send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
+        let sequence = enabled.sequence_number();
+        let start = enabled.raw_reply()?;
+        require(
+            record_payload(&start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
+            "record_unavailable",
+        )?;
+        Ok(Self {
+            observer,
+            opcode,
+            xi,
+            delivery_headers_only,
+            context,
+            sequence,
+        })
+    }
+
+    pub(crate) fn begin(
+        self,
+        x: &X,
+        target: &Witness,
+        hit: Option<&Hit>,
+        strokes: &[Stroke],
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<RecordedInput> {
+        let root = root(x);
+        let pointer = x.query_pointer(root)?.reply()?;
+        require(
+            pointer.same_screen
+                && u16::from(pointer.mask) & 0x1f00 == 0
+                && x.query_keymap()?.reply()?.keys == [0; 32],
+            "input_state_changed",
+        )?;
+        let windows = if let Some(hit) = hit {
+            hit.windows.clone()
+        } else {
+            let px = i32::from(pointer.root_x) - i32::from(target.x);
+            let py = i32::from(pointer.root_y) - i32::from(target.y);
+            if (0..i32::from(target.width)).contains(&px)
+                && (0..i32::from(target.height)).contains(&py)
+            {
+                program_hit(x, target, px as u16, py as u16, owned)?.windows
+            } else {
+                vec![target.xid]
+            }
+        };
+        let clients = res::query_clients(x)?.reply()?.clients;
+        let mut receivers = Vec::new();
+        for id in windows {
+            let mut matching = clients
+                .iter()
+                .filter(|client| id & !client.resource_mask == client.resource_base);
+            let client = matching
+                .next()
+                .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
+            require(matching.next().is_none(), "invalid_input_record")?;
+            receivers.push((id, client.resource_base));
+        }
+
+        let device = xtest_device(x, hit.is_some())?;
+        let expected = if hit.is_some() {
+            vec![(BUTTON_PRESS_EVENT, 1), (BUTTON_RELEASE_EVENT, 1)]
+        } else {
+            strokes
+                .iter()
+                .flat_map(|s| {
+                    s.codes
+                        .iter()
+                        .map(|&code| (KEY_PRESS_EVENT, code))
+                        .chain(s.codes.iter().rev().map(|&code| (KEY_RELEASE_EVENT, code)))
+                })
+                .collect()
+        };
+        require(!expected.is_empty(), "invalid_input_record")?;
+        let begin = record_marker(x)?;
+        Ok(RecordedInput {
+            record: self,
+            host: x.setup().resource_id_base,
+            begin,
+            end: None,
+            root,
+            point: hit.map(|hit| hit.point),
+            receivers,
+            device,
+            expected,
+        })
+    }
+}
+
+impl Drop for InputRecord {
+    fn drop(&mut self) {
+        // The data connection owns the context, including on partial or failed capture.
+        disconnect(&self.observer);
+    }
+}
+
+fn xtest_device(x: &X, mouse: bool) -> Result<(u16, u16)> {
+    use xinput::DeviceType;
+    let devices = xinput::xi_query_device(x, xinput::Device::ALL)?
+        .reply()?
+        .infos;
+    let (master_type, slave_type, master_name, slave_name, xvfb_name) = if mouse {
+        (
+            DeviceType::MASTER_POINTER,
+            DeviceType::SLAVE_POINTER,
+            &b"Virtual core pointer"[..],
+            &b"Virtual core XTEST pointer"[..],
+            &b"Xvfb mouse"[..],
+        )
+    } else {
+        (
+            DeviceType::MASTER_KEYBOARD,
+            DeviceType::SLAVE_KEYBOARD,
+            &b"Virtual core keyboard"[..],
+            &b"Virtual core XTEST keyboard"[..],
+            &b"Xvfb keyboard"[..],
+        )
+    };
+    let mut masters = devices
+        .iter()
+        .filter(|d| d.enabled && d.type_ == master_type);
+    let master = masters
+        .next()
+        .ok_or_else(|| Fault::refuse("invalid_input_device"))?;
+    require(
+        masters.next().is_none() && master.name == master_name,
+        "invalid_input_device",
+    )?;
+    let mut slaves = devices
+        .iter()
+        .filter(|d| d.enabled && d.type_ == slave_type && d.name != xvfb_name);
+    let slave = slaves
+        .next()
+        .ok_or_else(|| Fault::refuse("invalid_input_device"))?;
+    require(
+        slaves.next().is_none() && slave.name == slave_name && slave.attachment == master.deviceid,
+        "invalid_input_device",
+    )?;
+    Ok((master.deviceid, slave.deviceid))
+}
+
+fn record_marker(x: &X) -> Result<u32> {
+    let request = x.no_operation()?;
+    let sequence = request.sequence_number() as u32;
+    request.check()?;
+    Ok(sequence)
+}
+
+pub(crate) struct RecordedInput {
+    record: InputRecord,
+    host: u32,
+    begin: u32,
+    end: Option<u32>,
+    root: u32,
+    point: Option<(i16, i16)>,
+    receivers: Vec<(u32, u32)>,
+    device: (u16, u16),
+    expected: Vec<(u8, u8)>,
+}
+
+impl RecordedInput {
+    pub(crate) fn end(mut self, x: &X) -> Result<Self> {
+        if let Some(point) = self.point {
+            let pointer = x.query_pointer(self.root)?.reply()?;
+            require(
+                pointer.same_screen && (pointer.root_x, pointer.root_y) == point,
+                "invalid_input_record",
+            )?;
+        }
+        self.end = Some(record_marker(x)?);
+        let mut disable = record_request::<8>(self.record.opcode, 6);
+        disable[4..8].copy_from_slice(&self.record.context.to_ne_bytes());
+        x.send_request_without_reply(&[io::IoSlice::new(&disable)], vec![])?
+            .check()?;
+        Ok(self)
+    }
+
+    pub(crate) fn prove(self) -> Result<()> {
+        let _deadline = RecordDeadline::limit();
+        let end = self
+            .end
+            .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
+        let mut started = false;
+        let mut ended = false;
+        let mut bytes = 0;
+        let mut delivered = Vec::new();
+        for _ in 0..MAX_RECORD_REPLIES {
+            let packet = self
+                .record
+                .observer
+                .wait_for_reply_or_error(self.record.sequence)?;
+            bytes += packet.len();
+            require(bytes <= MAX_RECORD_BYTES, "invalid_input_record")?;
+            let data = record_payload(&packet)?;
+            let client = wire_u32(&packet, 12);
+            match packet[1] {
+                RECORD_FROM_CLIENT if client == self.host => {
+                    let (markers, remainder) = data.as_chunks::<8>();
+                    require(
+                        packet[8] == RECORD_SEQUENCE && packet[9] == 0 && remainder.is_empty(),
+                        "invalid_input_record",
+                    )?;
+                    for marker in markers {
+                        require(
+                            marker[4] == NO_OPERATION_REQUEST && wire_u16(marker, 6) == 1,
+                            "invalid_input_record",
+                        )?;
+                        let sequence = wire_u32(marker, 0);
+                        if sequence == self.begin {
+                            require(!started, "invalid_input_record")?;
+                            started = true;
+                        } else if sequence == end {
+                            require(
+                                started && !ended && delivered.len() == self.expected.len(),
+                                "invalid_input_record",
+                            )?;
+                            ended = true;
+                        } else {
+                            require(!started || ended, "invalid_input_record")?;
+                        }
+                    }
+                }
+                RECORD_FROM_SERVER if started && !ended => {
+                    require(
+                        packet[8] == RECORD_SEQUENCE && packet[9] == 0 && client != 0,
+                        "invalid_input_record",
+                    )?;
+                    self.prove_events(data, client, &mut delivered)?;
+                }
+                RECORD_FROM_SERVER | RECORD_FROM_CLIENT if !started || ended => (),
+                RECORD_END => {
+                    require(
+                        started && ended && data.is_empty() && packet[9] == 0,
+                        "invalid_input_record",
+                    )?;
+                    return self.prove_raw(&delivered);
+                }
+                _ => return Err(Fault::refuse("invalid_input_record")),
+            }
+        }
+        Err(Fault::refuse("invalid_input_record"))
+    }
+
+    fn prove_events(&self, mut data: &[u8], client: u32, delivered: &mut Vec<u32>) -> Result<()> {
+        while !data.is_empty() {
+            require(
+                data.len() >= 32 && data[0] & 0x80 == 0,
+                "invalid_input_record",
+            )?;
+            let (kind, code, root, window, time) = if data[0] == GE_GENERIC_EVENT {
+                let wire_len = 32 + 4 * wire_u32(data, 4) as usize;
+                // Xorg RECORD projects each delivered event to its fixed header.
+                // The independent, complete XI2 Raw event proves the device source.
+                let len = if self.record.delivery_headers_only {
+                    32
+                } else {
+                    wire_len
+                };
+                let packet = data
+                    .get(..len)
+                    .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
+                data = &data[len..];
+                require(packet[1] == self.record.xi, "invalid_input_record")?;
+                let kind = wire_u16(packet, 8);
+                if matches!(kind, 1 | 6..=8 | 13..=17) {
+                    // DeviceChanged, motion/crossing and raw reports do not route a press or release.
+                    continue;
+                }
+                require(
+                    matches!(kind, 2..=5)
+                        && (80..=MAX_RECORD_BYTES).contains(&wire_len)
+                        && self.virtual_device(wire_u16(packet, 10)),
+                    "invalid_input_record",
+                )?;
+                if len != 32 {
+                    let buttons = 4 * usize::from(wire_u16(packet, 48));
+                    let valuators = 4 * usize::from(wire_u16(packet, 50));
+                    let masks = packet
+                        .get(80 + buttons..80 + buttons + valuators)
+                        .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
+                    let values: usize = masks.iter().map(|byte| byte.count_ones() as usize).sum();
+                    require(
+                        len == 80 + buttons + valuators + 8 * values
+                            && wire_u16(packet, 52) == self.device.1
+                            && wire_u32(packet, 56) == 0
+                            && self.point.is_none_or(|(x, y)| {
+                                (wire_u32(packet, 32) as i32, wire_u32(packet, 36) as i32)
+                                    == (i32::from(x) << 16, i32::from(y) << 16)
+                            }),
+                        "invalid_input_record",
+                    )?;
+                }
+                (
+                    kind as u8,
+                    wire_u32(packet, 16),
+                    wire_u32(packet, 20),
+                    wire_u32(packet, 24),
+                    wire_u32(packet, 12),
+                )
+            } else {
+                let (packet, remaining) = data.split_at(32);
+                data = remaining;
+                if !matches!(packet[0], KEY_PRESS_EVENT..=BUTTON_RELEASE_EVENT) {
+                    require(
+                        (MOTION_NOTIFY_EVENT..GE_GENERIC_EVENT).contains(&packet[0]),
+                        "invalid_input_record",
+                    )?;
+                    continue;
+                }
+                require(
+                    packet[30] == 1
+                        && self.point.is_none_or(|point| {
+                            (wire_u16(packet, 20) as i16, wire_u16(packet, 22) as i16) == point
+                        }),
+                    "invalid_input_record",
+                )?;
+                (
+                    packet[0],
+                    u32::from(packet[1]),
+                    wire_u32(packet, 8),
+                    wire_u32(packet, 12),
+                    wire_u32(packet, 4),
+                )
+            };
+            require(
+                self.receivers.contains(&(window, client)) && root == self.root,
+                "foreign_receiver",
+            )?;
+            require(
+                self.expected
+                    .get(delivered.len())
+                    .is_some_and(|&(ty, detail)| kind == ty && code == u32::from(detail)),
+                "invalid_input_record",
+            )?;
+            delivered.push(time);
+        }
+        Ok(())
+    }
+
+    fn virtual_device(&self, id: u16) -> bool {
+        id == self.device.0 || id == self.device.1
+    }
+
+    fn prove_raw(&self, delivered: &[u32]) -> Result<()> {
+        let mut events = self.expected.iter().zip(delivered);
+        for _ in 0..MAX_RECORD_REPLIES {
+            let Some(packet) = self.record.observer.poll_for_raw_event()? else {
+                return require(events.next().is_none(), "missing_raw_input");
+            };
+            if packet.len() == 32 && packet[0] == MAPPING_NOTIFY_EVENT {
+                continue;
+            }
+            let (&(kind, code), &time) = events
+                .next()
+                .ok_or_else(|| Fault::refuse("invalid_raw_input"))?;
+            require(
+                (32..=MAX_RECORD_BYTES).contains(&packet.len())
+                    && packet[0] == GE_GENERIC_EVENT
+                    && packet[1] == self.record.xi
+                    && packet.len() == 32 + 4 * wire_u32(&packet, 4) as usize
+                    && wire_u16(&packet, 8)
+                        == xinput::RAW_KEY_PRESS_EVENT + u16::from(kind - KEY_PRESS_EVENT)
+                    && self.virtual_device(wire_u16(&packet, 10))
+                    && wire_u32(&packet, 12) == time
+                    && wire_u32(&packet, 16) == u32::from(code)
+                    && wire_u16(&packet, 20) == self.device.1
+                    && wire_u32(&packet, 24) == 0,
+                "invalid_raw_input",
+            )?;
+            let masks_end = 32 + 4 * usize::from(wire_u16(&packet, 22));
+            let masks = packet
+                .get(32..masks_end)
+                .ok_or_else(|| Fault::refuse("invalid_raw_input"))?;
+            let values: usize = masks.iter().map(|byte| byte.count_ones() as usize).sum();
+            require(packet.len() == masks_end + 16 * values, "invalid_raw_input")?;
+        }
+        Err(Fault::refuse("invalid_raw_input"))
+    }
+}
+
+pub(crate) fn sibling_reply<T>(
+    id: u32,
+    reply: std::result::Result<T, x11rb::errors::ReplyError>,
+) -> Result<Option<T>> {
+    match reply.map_err(|e| target_error(id, e)) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.code == "stale_target" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+pub fn unobscured(x: &X, w: &Witness) -> Result<()> {
+    overlapped(x, w, |_| Ok(false))
+}
+pub(crate) fn owned_pixels(x: &X, id: u32, owned: impl Fn(u32) -> bool) -> Result<()> {
+    checked_pixels(x, id, |child| Ok(client_pid(x, child)?.is_some_and(&owned)))
+}
+
+fn checked_pixels(x: &X, id: u32, owned: impl Fn(u32) -> Result<bool>) -> Result<()> {
+    let mut todo = vec![id];
+    let mut visited = 0;
+    while let Some(id) = todo.pop() {
+        let tree = x.query_tree(id)?.reply().map_err(|e| target_error(id, e))?;
+        for child in tree.children {
+            let Some(a) = sibling_reply(child, x.get_window_attributes(child)?.reply())? else {
+                continue;
+            };
+            if a.map_state == MapState::VIEWABLE && a.class == WindowClass::INPUT_OUTPUT {
+                match owned(child) {
+                    Ok(owned) => require(owned, "foreign_drawable")?,
+                    Err(e) if e.code == "stale_target" => continue,
+                    Err(e) => return Err(e),
+                }
+                todo.push(child);
+            }
+            visited += 1;
+            require(visited <= 4096, "window_limit")?;
+        }
+    }
+    Ok(())
+}
+/// Refuse clipping and every viewable sibling above `w` or an ancestor that overlaps it,
+/// unless `allowed` admits that sibling.
+pub(crate) fn overlapped(
+    x: &X,
+    w: &Witness,
+    mut allowed: impl FnMut(u32) -> Result<bool>,
+) -> Result<()> {
+    intersections(x, w, |id, _| allowed(id))
+}
+
+pub(crate) type SurfaceRect = [i64; 4];
+
+pub(crate) fn covers([left, top, right, bottom]: SurfaceRect, [x, y]: [i64; 2]) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
+}
+
+/// Validate the browser rectangle under a server grab. Resource ownership comes from
+/// XRes, including for popups and their viewable children.
+pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
+    require(w.parent == root(x), "stale_geometry")?;
+    require(start(w.pid)? == w.start_time, "stale_process")?;
+    live(x, w, false)?;
+    let clients = res::query_clients(x)?.reply()?.clients;
+    let client = |id| {
+        let mut matches = clients
+            .iter()
+            .filter(|row| id & !row.resource_mask == row.resource_base);
+        matches.next().filter(|_| matches.next().is_none())
+    };
+    let owner = client(w.xid).ok_or_else(|| Fault::refuse("target_mismatch"))?;
+    let same_client = |id| {
+        Ok(client(id).is_some_and(|row| {
+            row.resource_base == owner.resource_base && row.resource_mask == owner.resource_mask
+        }) && client_pid(x, id)? == Some(w.pid))
+    };
+    let mut popups = Vec::new();
+    intersections(x, w, |id, rect| {
+        let attrs = x
+            .get_window_attributes(id)?
+            .reply()
+            .map_err(|e| target_error(id, e))?;
+        if !attrs.override_redirect || !same_client(id)? {
+            return Ok(false);
+        }
+        checked_pixels(x, id, same_client).map_err(|e| {
+            if e.code == "foreign_drawable" {
+                Fault::refuse("drawable_obscured")
+            } else {
+                e
+            }
+        })?;
+        popups.push(rect);
+        Ok(true)
+    })?;
+    checked_pixels(x, w.xid, same_client).map_err(|e| {
+        if e.code == "foreign_drawable" {
+            Fault::refuse("drawable_obscured")
+        } else {
+            e
+        }
+    })?;
+    require(start(w.pid)? == w.start_time, "stale_process")?;
+    focus(x, w.xid)?;
+    Ok(popups)
+}
+
+pub(crate) fn capture_browser(
+    x: &X,
+    w: &Witness,
+    popups: &mut Vec<SurfaceRect>,
+) -> Result<(Vec<u8>, u8, u64, u64)> {
+    grabbed(x, || {
+        *popups = browser_surface(x, w)?;
+        let screen = &x.setup().roots[0];
+        capture_rectangle(
+            x,
+            w,
+            screen.root,
+            (w.x, w.y),
+            (screen.root_depth, screen.root_visual),
+        )
+    })
+}
+
+fn intersections(
+    x: &X,
+    w: &Witness,
+    mut allowed: impl FnMut(u32, SurfaceRect) -> Result<bool>,
+) -> Result<()> {
+    let screen = &x.setup().roots[0];
+    let (left, top) = (i32::from(w.x), i32::from(w.y));
+    let right = left + i32::from(w.width);
+    let bottom = top + i32::from(w.height);
+    require(
+        left >= 0
+            && top >= 0
+            && right <= i32::from(screen.width_in_pixels)
+            && bottom <= i32::from(screen.height_in_pixels),
+        "drawable_clipped",
+    )?;
+    let mut id = w.xid;
+    while id != screen.root {
+        let parent = parent(x, id)?;
+        let siblings = x
+            .query_tree(parent)?
+            .reply()
+            .map_err(|e| target_error(parent, e))?
+            .children;
+        let pos = siblings
+            .iter()
+            .position(|&s| s == id)
+            .ok_or_else(|| Fault::refuse("stale_target"))?;
+        for &above in &siblings[pos + 1..] {
+            let Some(a) = sibling_reply(above, x.get_window_attributes(above)?.reply())? else {
+                continue;
+            };
+            if a.map_state != MapState::VIEWABLE || a.class == WindowClass::INPUT_ONLY {
+                continue;
+            }
+            let Some(g) = sibling_reply(above, x.get_geometry(above)?.reply())? else {
+                continue;
+            };
+            let Some(p) = sibling_reply(
+                above,
+                x.translate_coordinates(above, screen.root, 0, 0)?.reply(),
+            )?
+            else {
+                continue;
+            };
+            let (px, py, b) = (
+                i32::from(p.dst_x),
+                i32::from(p.dst_y),
+                i32::from(g.border_width),
+            );
+            let l = (px - b).max(left);
+            let t = (py - b).max(top);
+            let r = (px + i32::from(g.width) + b).min(right);
+            let b = (py + i32::from(g.height) + b).min(bottom);
+            if l < r && t < b {
+                let rect = [l - left, t - top, r - left, b - top].map(i64::from);
+                require(allowed(above, rect)?, "drawable_obscured")?;
+            }
+        }
+        id = parent;
+    }
+    Ok(())
+}
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        sync::{Mutex, MutexGuard},
+        time::Duration,
+    };
+
+    static XVFB: Mutex<()> = Mutex::new(());
+    pub(crate) struct TestDisplay {
+        pub(crate) work: PathBuf,
+        n: u16,
+        auth: [u8; 16],
+        server: Child,
+        _serial: MutexGuard<'static, ()>,
+    }
+    impl TestDisplay {
+        pub(crate) fn new() -> Self {
+            Self::with_args(&[])
+        }
+        pub(crate) fn without_record() -> Self {
+            Self::with_args(&["-extension", "RECORD"])
+        }
+        fn with_args(args: &[&str]) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let _serial = XVFB.lock().unwrap_or_else(|e| e.into_inner());
+            let work = std::env::temp_dir().join(format!("sp-modal-{}", crate::token().unwrap()));
+            fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+            let n = (121..=u16::MAX)
+                .find(|&n| !xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
+                .unwrap();
+            let auth: [u8; 16] = crate::token().unwrap().as_bytes()[..16].try_into().unwrap();
+            write_auth(&work.join("auth"), n, &auth).unwrap();
+            let server = Command::new("/usr/bin/Xvfb")
+                .env_clear()
+                .args([
+                    &format!(":{n}"),
+                    "-displayfd",
+                    "1",
+                    "-nolisten",
+                    "tcp",
+                    "-auth",
+                ])
+                .arg(work.join("auth"))
+                .args(["-screen", "0", "640x480x24"])
+                .args(args)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut display = Self {
+                work,
+                n,
+                auth,
+                server,
+                _serial,
+            };
+            let mut ready = String::new();
+            BufReader::new(display.server.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready.trim(), n.to_string());
+            display
+        }
+        pub(crate) fn connect(&self) -> X {
+            deadline(Instant::now() + Duration::from_secs(8));
+            connect(self.n, &self.auth, Some(self.server.id())).unwrap()
+        }
+        pub(crate) fn identity(&self) -> (u16, [u8; 16], (u32, u64)) {
+            let pid = self.server.id();
+            (self.n, self.auth, (pid, start(pid).unwrap()))
+        }
+    }
+    impl Drop for TestDisplay {
+        fn drop(&mut self) {
+            if self.server.try_wait().unwrap().is_none() {
+                let pid = rustix::process::Pid::from_raw(self.server.id() as i32).unwrap();
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+            let _ = self.server.wait();
+            fs::remove_dir_all(&self.work).unwrap();
+        }
+    }
+
+    pub(crate) fn key_for(x: &X, symbol: u8) -> u8 {
+        keycode(x).unwrap()(u32::from(symbol)).unwrap().0
+    }
+
+    #[test]
+    fn record_deadline_caps_and_restores_end() {
+        let _restore = RecordDeadline(super::END.get());
+        let cap = Duration::from_secs(1);
+        for prior in [
+            None,
+            Some(Instant::now() + cap / 2),
+            Some(Instant::now() + cap * 2),
+        ] {
+            super::END.set(prior);
+            let earliest = Instant::now() + cap;
+            {
+                let _limit = RecordDeadline::limit();
+                let latest = Instant::now() + cap;
+                let observed = super::END.get().expect("record wait must have a deadline");
+                let bound = |until| prior.map_or(until, |prior| prior.min(until));
+                assert!((bound(earliest)..=bound(latest)).contains(&observed));
+                let unwind = std::panic::catch_unwind(|| {
+                    let _nested = RecordDeadline::limit();
+                    super::END.set(None);
+                    std::panic::resume_unwind(Box::new(()));
+                });
+                assert!(unwind.is_err());
+                assert_eq!(super::END.get(), Some(observed));
+            }
+            assert_eq!(super::END.get(), prior);
+        }
+    }
+
+    pub(crate) fn window(x: &X, parent: u32, at: i16, class: WindowClass) -> u32 {
+        let w = x.generate_id().unwrap();
+        let options = CreateWindowAux::new();
+        let options = if class == WindowClass::INPUT_OUTPUT {
+            options.background_pixel(0x224466)
+        } else {
+            options
+        };
+        x.create_window(0, w, parent, at, at, 120, 120, 0, class, 0, &options)
+            .unwrap()
+            .check()
+            .unwrap();
+        x.map_window(w).unwrap().check().unwrap();
+        w
+    }
+
+    const SHIFT: u8 = 50;
+    const CTRL: u8 = 37;
+    const END: u8 = 115;
+    const RETURN: u8 = 36;
+
+    /// A fixed keymap: modifiers, End and Return, lowercase on level 0, uppercase on level 1.
+    fn find(sym: u32) -> Result<(u8, usize)> {
+        match sym {
+            0xffe1 => Ok((SHIFT, 0)),
+            0xffe3 => Ok((CTRL, 0)),
+            0xff57 => Ok((END, 0)),
+            0xff0d => Ok((RETURN, 0)),
+            0x41..=0x5a => Ok((sym as u8 + 32, 1)),
+            0x20..=0x7e => Ok((sym as u8, 0)),
+            _ => Err(Fault::refuse("unsupported_key")),
+        }
+    }
+    fn codes(text: &str, append: bool) -> Result<Vec<Vec<u8>>> {
+        Ok(typed(&find, text, append)?
+            .into_iter()
+            .map(|s| s.codes)
+            .collect())
+    }
+
+    #[test]
+    fn caret_text_never_jumps_to_end() {
+        let body = vec![vec![SHIFT, b'h'], vec![b'i'], vec![RETURN]];
+        assert_eq!(codes("Hi\n", false).unwrap(), body);
+        let mut append = vec![vec![CTRL, END]];
+        append.extend(body);
+        assert_eq!(codes("Hi\n", true).unwrap(), append);
+        for append in [false, true] {
+            assert_eq!(codes("", append).unwrap_err().code, "invalid_text");
+            let long = "x".repeat(1025);
+            assert_eq!(codes(&long, append).unwrap_err().code, "invalid_text");
+            assert_eq!(codes("a\tb", append).unwrap_err().code, "unsupported_key");
+        }
+    }
+
+    #[test]
+    fn program_foreign_transient_refused() {
+        // 10 main; 11 owned dialog on 10; 16 owned dialog on 11; 12 a foreign top-level;
+        // 13 owned but transient for 12; 14 and 15 an owned transient cycle; 17 owned, untethered;
+        // 18 an owned child window and 19 a foreign one embedded in an owned top-level.
+        let link = |id| {
+            Ok(match id {
+                10 => (true, None),
+                11 => (true, Some(10)),
+                16 => (true, Some(11)),
+                12 => (false, None),
+                13 => (true, Some(12)),
+                14 => (true, Some(15)),
+                15 => (true, Some(14)),
+                17 => (true, None),
+                18 => (true, None),
+                19 => (false, None),
+                _ => unreachable!(),
+            })
+        };
+        assert!(chain(10, 10, 10, link).unwrap().is_empty());
+        assert_eq!(chain(10, 11, 11, link).unwrap(), vec![11]);
+        assert_eq!(chain(10, 16, 16, link).unwrap(), vec![16, 11]);
+        assert_eq!(chain(10, 18, 11, link).unwrap(), vec![11]);
+        let refused = |focus, top| chain(10, focus, top, link).unwrap_err().code;
+        assert_eq!(refused(12, 12), "focus_mismatch");
+        assert_eq!(refused(13, 13), "foreign_transient");
+        assert_eq!(refused(14, 14), "foreign_transient");
+        assert_eq!(refused(17, 17), "focus_mismatch");
+        // Focus on a foreign window inside main or an owned dialog is never owned focus.
+        assert_eq!(refused(19, 10), "foreign_focus");
+        assert_eq!(refused(19, 16), "foreign_focus");
+        // Inside a foreign top-level it is only focus elsewhere.
+        assert_eq!(refused(19, 12), "focus_mismatch");
+    }
+
+    #[test]
+    fn program_owned_modal_occlusion() {
+        use x11rb::wrapper::ConnectionExt as _;
+        let display = TestDisplay::new();
+        let x = display.connect();
+        let main = window(&x, root(&x), 10, WindowClass::INPUT_OUTPUT);
+        let dialog = window(&x, root(&x), 80, WindowClass::INPUT_OUTPUT);
+        let owner = std::process::id();
+        let witness = |id| witness_with(&x, id, owner, start(owner).unwrap(), false).unwrap();
+        let w = witness(dialog);
+        assert_eq!(
+            unobscured(&x, &witness(main)).unwrap_err().code,
+            "drawable_obscured"
+        );
+        unobscured(&x, &w).unwrap();
+        assert_eq!(&captured(&x, &w).unwrap().0[..3], &[0x22, 0x44, 0x66]);
+        let embedded = window(&x, dialog, 2, WindowClass::INPUT_OUTPUT);
+        assert_eq!(
+            owned_pixels(&x, dialog, |_| false).unwrap_err().code,
+            "foreign_drawable"
+        );
+        owned_pixels(&x, dialog, |pid| pid == owner).unwrap();
+        x.destroy_window(embedded).unwrap().check().unwrap();
+        let sibling = window(&x, root(&x), 80, WindowClass::INPUT_OUTPUT);
+        assert_eq!(unobscured(&x, &w).unwrap_err().code, "drawable_obscured");
+        x.destroy_window(sibling).unwrap().check().unwrap();
+        click(&x, &w, 100, 100).unwrap();
+        let pointer = || x.query_pointer(root(&x)).unwrap().reply().unwrap().root_x;
+        assert_eq!(pointer(), 180);
+        let cover = window(&x, root(&x), 80, WindowClass::INPUT_ONLY);
+        unobscured(&x, &w).unwrap();
+        assert!(click(&x, &w, 12, 12).is_err());
+        assert_eq!(pointer(), 180);
+        x.destroy_window(cover).unwrap().check().unwrap();
+        let parent = |kind, data: &[u32]| {
+            x.change_property32(
+                PropMode::REPLACE,
+                dialog,
+                AtomEnum::WM_TRANSIENT_FOR,
+                kind,
+                data,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            transient(&x, dialog)
+        };
+        assert_eq!(transient(&x, dialog).unwrap(), None);
+        assert_eq!(parent(AtomEnum::WINDOW, &[main]).unwrap(), Some(main));
+        assert_eq!(owned_modal(&x, main, |pid| pid == owner).unwrap(), dialog);
+        let nested = window(&x, root(&x), 85, WindowClass::INPUT_OUTPUT);
+        let owned = |pid| pid == owner;
+        assert_eq!(direct_modal(&x, main, owned).unwrap(), Some(dialog));
+        assert!(!modal_above(&x, main, dialog, nested, owned).unwrap());
+        x.change_property32(
+            PropMode::REPLACE,
+            nested,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[dialog],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        assert!(modal_above(&x, main, dialog, nested, owned).unwrap());
+        assert!(modal_above(&x, main, main, nested, owned).unwrap());
+        assert_eq!(
+            direct_modal(&x, main, owned).unwrap_err().code,
+            "unjoined_effect"
+        );
+        x.destroy_window(nested).unwrap().check().unwrap();
+        for (kind, data) in [
+            (AtomEnum::CARDINAL, vec![main]),
+            (AtomEnum::WINDOW, vec![0]),
+            (AtomEnum::WINDOW, vec![main, main]),
+        ] {
+            assert!(parent(kind, &data).is_err());
+            assert_eq!(
+                owned_modal(&x, main, |pid| pid == owner).unwrap_err().code,
+                "invalid_transient"
+            );
+        }
+        x.destroy_window(dialog).unwrap().check().unwrap();
+        assert_eq!(live(&x, &w, true).unwrap_err().code, "stale_target");
+    }
+
+    #[test]
+    fn program_foreign_client_pixels_and_receiver() {
+        use std::os::unix::process::CommandExt as _;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let display = TestDisplay::new();
+        let x = display.connect();
+        let root = root(&x);
+        let target = window(&x, root, 40, WindowClass::INPUT_OUTPUT);
+        let owner = std::process::id();
+        let w = witness_with(&x, target, owner, start(owner).unwrap(), false).unwrap();
+        let mut child = Command::new("/usr/bin/xmessage")
+            .env_clear()
+            .env("DISPLAY", format!(":{}", display.n))
+            .env("XAUTHORITY", display.work.join("auth"))
+            .process_group(0)
+            .args(["-geometry", "100x100+40+40", "Foreign client"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let contrast = (|| -> Result<_> {
+            let until = Instant::now() + Duration::from_secs(2);
+            let foreign = loop {
+                let mut mapped = None;
+                for id in x.query_tree(root)?.reply()?.children {
+                    if client_pid(&x, id)? == Some(pid)
+                        && x.get_window_attributes(id)?.reply()?.map_state == MapState::VIEWABLE
+                    {
+                        mapped = Some(id);
+                        break;
+                    }
+                }
+                if let Some(id) = mapped {
+                    break id;
+                }
+                require(Instant::now() < until, "foreign_fixture_timeout")?;
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let cover = unobscured(&x, &w).unwrap_err().code;
+            x.change_property32(
+                PropMode::REPLACE,
+                foreign,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[target],
+            )?
+            .check()?;
+            let only_owner = |pid| pid == owner;
+            assert_eq!(
+                direct_modal(&x, target, only_owner).unwrap_err().code,
+                "foreign_transient"
+            );
+            x.reparent_window(foreign, target, 0, 0)?.check()?;
+            x.map_window(foreign)?.check()?;
+            let pixels = owned_pixels(&x, target, only_owner).unwrap_err().code;
+            let hit_error = program_hit(&x, &w, 8, 8, only_owner).err().unwrap().code;
+            window(&x, foreign, 0, WindowClass::INPUT_ONLY);
+            assert_eq!(hit(&x, &w, 8, 8, only_owner)?, (48, 48));
+            assert_eq!(
+                program_hit(&x, &w, 8, 8, only_owner).err().unwrap().code,
+                "foreign_receiver"
+            );
+            let both = |id| id == owner || id == pid;
+            owned_pixels(&x, target, both)?;
+            let point = program_hit(&x, &w, 8, 8, both)?.point;
+            Ok((cover, pixels, hit_error, point))
+        })();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (cover, pixels, hit_error, point) = contrast.unwrap();
+        assert_eq!(cover, "drawable_obscured");
+        assert_eq!(pixels, "foreign_drawable");
+        assert_eq!(hit_error, "foreign_receiver");
+        assert_eq!(point, (48, 48));
+    }
+}

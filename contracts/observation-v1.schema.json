@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standpoint public observation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "session_id",
+    "observation_id",
+    "context",
+    "frame",
+    "surface",
+    "capabilities",
+    "image",
+    "ocr",
+    "structure",
+    "targets",
+    "inventory_sha256",
+    "limitations"
+  ],
+  "properties": {
+    "schema": {"const": "standpoint.observation/v1"},
+    "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "observation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "context": {"$ref": "control-v2.schema.json#/$defs/Session"},
+    "frame": {"$ref": "#/$defs/Frame"},
+    "surface": {"$ref": "#/$defs/Surface"},
+    "capabilities": {"$ref": "#/$defs/Capabilities"},
+    "image": {"$ref": "#/$defs/Image"},
+    "ocr": {"$ref": "#/$defs/Ocr"},
+    "structure": {"$ref": "#/$defs/Structure"},
+    "targets": {"type": "array", "items": {"$ref": "#/$defs/Target"}},
+    "inventory_sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+    "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  },
+  "$defs": {
+    "Frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "sequence",
+        "generation",
+        "geometry_epoch",
+        "width",
+        "height",
+        "sha256",
+        "coordinate_space"
+      ],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "sequence": {"type": "integer", "minimum": 1},
+        "generation": {"type": "integer", "minimum": 1},
+        "geometry_epoch": {"type": "integer", "minimum": 0},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+        "coordinate_space": {"enum": ["surface", "document_viewport", "guest"]}
+      }
+    },
+    "Surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "mode", "window_id", "modal"],
+      "properties": {
+        "kind": {"enum": ["program", "browser", "vm"]},
+        "mode": {"enum": ["owned", "private_profile", "borrowed_read_only", "guest_viewer"]},
+        "window_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "modal": {"type": "boolean"}
+      }
+    },
+    "Capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "ocr", "cdp", "atspi", "input", "actions", "effects"],
+      "properties": {
+        "image": {"type": "boolean"},
+        "ocr": {"type": "boolean"},
+        "cdp": {"type": "boolean"},
+        "atspi": {"type": "boolean"},
+        "input": {"type": "boolean"},
+        "actions": {
+          "type": "array",
+          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key"]},
+          "uniqueItems": true
+        },
+        "effects": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+      }
+    },
+    "Image": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mime_type", "sha256", "content_index"],
+          "properties": {
+            "mime_type": {"const": "image/png"},
+            "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+            "content_index": {"type": "integer", "minimum": 1}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mime_type", "sha256", "evidence"],
+          "properties": {
+            "mime_type": {"const": "image/png"},
+            "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+            "evidence": {"$ref": "control-v2.schema.json#/$defs/Evidence"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {"status": {"enum": ["unavailable", "failed", "restricted", "omitted"]}}
+        }
+      ]
+    },
+    "Ocr": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "text", "blocks"],
+          "properties": {
+            "status": {"const": "available"},
+            "text": {"type": "string"},
+            "blocks": {"type": "array", "maxItems": 0}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {"status": {"enum": ["unavailable", "failed", "restricted", "omitted"]}}
+        }
+      ]
+    },
+    "Structure": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "nodes"],
+          "properties": {
+            "source": {"enum": ["cdp", "atspi", "visual"]},
+            "nodes": {"type": "array", "items": {"$ref": "#/$defs/Target"}}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source"],
+          "properties": {"source": {"const": "none"}}
+        }
+      ]
+    },
+    "Target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "name", "box", "enabled", "focused", "editable", "source", "actions"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "role": {"type": "string"},
+        "name": {"type": "string"},
+        "box": {"$ref": "control-v2.schema.json#/$defs/Box"},
+        "enabled": {"type": "boolean"},
+        "focused": {"type": "boolean"},
+        "editable": {"type": "boolean"},
+        "source": {"enum": ["cdp", "atspi", "visual", "editor", "guest"]},
+        "actions": {
+          "type": "array",
+          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key"]},
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}
