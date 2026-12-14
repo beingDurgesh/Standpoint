@@ -1,7 +1,7 @@
 //! Operations on the immutable packed RGB body authenticated by the HOST receiver.
 use crate::{
     Fault, Result,
-    environment::{Executable, FileIdentity, dependency_result},
+    environment::{Executable, FileIdentity},
     frame::Frame,
     require,
 };
@@ -10,9 +10,9 @@ use rustix::fs::{MemfdFlags, OFlags, fcntl_setfl, memfd_create};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{ErrorKind, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
@@ -48,6 +48,8 @@ pub struct VisualMarks {
     scan_complete: bool,
     truncated: bool,
     omitted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ocr: Option<Value>,
     marks: Vec<VisualMark>,
 }
 
@@ -407,37 +409,213 @@ fn spans_adjacent_boxes((x, y, w, h): BoxPx, boxes: &[BoxPx]) -> bool {
     })
 }
 
-const TESSDATA: &str = "/usr/share/tesseract-ocr/5/tessdata";
+const TESSDATA_DIRS: &[&str] = &[
+    "/usr/share/tesseract-ocr/5/tessdata",
+    "/usr/share/tesseract-ocr/4.00/tessdata",
+    "/usr/share/tessdata",
+];
+const OCR_UNAVAILABLE: &str = "ocr_unavailable";
 const OCR_DATA_UNAVAILABLE: &str = "ocr_data_unavailable";
 const OCR_BINARY_UNAVAILABLE: &str = "ocr_binary_unavailable";
+const OCR_INVALID_LANG: &str = "ocr_invalid_lang";
+const OCR_LANG_LIMIT: usize = 4;
 
 struct Ocr {
     binary: Executable,
-    english: FileIdentity,
+    directory: PathBuf,
+    languages: Vec<String>,
+    traineddata: Vec<FileIdentity>,
+}
+
+fn ocr_unavailable(fault: Fault, reason: &str) -> Fault {
+    if fault.code == reason {
+        Fault {
+            code: OCR_UNAVAILABLE.into(),
+            ..fault
+        }
+    } else {
+        fault
+    }
+}
+
+fn invalid_ocr_languages() -> Fault {
+    Fault {
+        code: OCR_INVALID_LANG.into(),
+        detail: format!("expected one to {OCR_LANG_LIMIT} distinct Tesseract language IDs"),
+        rc: 2,
+    }
+}
+
+fn valid_ocr_language(id: &str) -> bool {
+    let mut parts = id.split('_');
+    let lowercase = |part: &str| part.bytes().all(|byte| byte.is_ascii_lowercase());
+    !matches!(id, "osd" | "equ")
+        && parts
+            .next()
+            .is_some_and(|part| part.len() == 3 && lowercase(part))
+        && parts
+            .by_ref()
+            .take(2)
+            .all(|part| (2..=5).contains(&part.len()) && lowercase(part))
+        && parts.next().is_none()
 }
 
 impl Ocr {
-    fn english_data(directory: &Path) -> Result<FileIdentity> {
-        let expected = directory.join("eng.traineddata");
-        let (english, file) = FileIdentity::open(&expected, directory, OCR_DATA_UNAVAILABLE)?;
-        require(
-            english.path == expected && file.metadata()?.len() > 0,
-            OCR_DATA_UNAVAILABLE,
-        )?;
-        Ok(english)
+    fn open_traineddata(directory: &Path, language: &str) -> Result<FileIdentity> {
+        let open = || {
+            let expected = directory.join(format!("{language}.traineddata"));
+            let (identity, file) = FileIdentity::open(&expected, directory, OCR_DATA_UNAVAILABLE)?;
+            require(
+                identity.path == expected && file.metadata()?.len() > 0,
+                OCR_DATA_UNAVAILABLE,
+            )?;
+            Ok(identity)
+        };
+        open().map_err(|fault| ocr_unavailable(fault, OCR_DATA_UNAVAILABLE))
     }
 
-    fn resolve() -> Result<Self> {
-        let english = Self::english_data(Path::new(TESSDATA))?;
-        let binary = Executable::system("tesseract", OCR_BINARY_UNAVAILABLE)?;
-        Ok(Self { binary, english })
+    fn select<'a, T>(
+        directories: impl IntoIterator<Item = &'a Path>,
+        explicit: Option<&[&str]>,
+        open_traineddata: impl Fn(&Path, &str) -> Result<T>,
+    ) -> Result<(&'a Path, Vec<String>, Vec<T>)> {
+        let mut english = None;
+        for directory in directories {
+            if let Some(languages) = explicit {
+                let files = languages
+                    .iter()
+                    .map(|language| open_traineddata(directory, language));
+                match files.collect::<Result<Vec<_>>>() {
+                    Ok(files) => {
+                        return Ok((
+                            directory,
+                            languages.iter().map(|id| (*id).into()).collect(),
+                            files,
+                        ));
+                    }
+                    Err(fault) if fault.code == OCR_UNAVAILABLE => continue,
+                    Err(fault) => return Err(fault),
+                }
+            }
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::NotADirectory
+                            | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut candidates = Vec::new();
+            for entry in entries {
+                let name = entry?.file_name();
+                if let Some(id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".traineddata"))
+                    && valid_ocr_language(id)
+                {
+                    candidates.push(id.to_owned());
+                }
+            }
+            // Pin English first to reserve its trailing slot in the selected list.
+            candidates.sort_unstable_by(|a, b| (a != "eng", a).cmp(&(b != "eng", b)));
+            let mut fallback = None;
+            let mut languages = Vec::new();
+            let mut traineddata = Vec::new();
+            for id in candidates {
+                let file = match open_traineddata(directory, &id) {
+                    Ok(file) => file,
+                    Err(fault) if fault.code == OCR_UNAVAILABLE => continue,
+                    Err(fault) => return Err(fault),
+                };
+                if id == "eng" {
+                    fallback = Some(file);
+                    continue;
+                }
+                languages.push(id);
+                traineddata.push(file);
+                if languages.len() + usize::from(fallback.is_some()) == OCR_LANG_LIMIT {
+                    break;
+                }
+            }
+            if !languages.is_empty() {
+                if let Some(file) = fallback {
+                    languages.push("eng".into());
+                    traineddata.push(file);
+                }
+                return Ok((directory, languages, traineddata));
+            }
+            if let Some(file) = fallback {
+                english.get_or_insert((directory, vec!["eng".into()], vec![file]));
+            }
+        }
+        english.ok_or_else(|| {
+            ocr_unavailable(Fault::refuse(OCR_DATA_UNAVAILABLE), OCR_DATA_UNAVAILABLE)
+        })
+    }
+
+    fn validate_languages(languages: &[&str]) -> Result<()> {
+        if languages.is_empty()
+            || languages.len() > OCR_LANG_LIMIT
+            || languages
+                .iter()
+                .enumerate()
+                .any(|(i, id)| !valid_ocr_language(id) || languages[..i].contains(id))
+        {
+            return Err(invalid_ocr_languages());
+        }
+        Ok(())
+    }
+
+    fn resolve(explicit: Option<&[&str]>) -> Result<Self> {
+        if let Some(languages) = explicit {
+            Self::validate_languages(languages)?;
+        }
+        Self::resolve_in(
+            Executable::system("tesseract", OCR_BINARY_UNAVAILABLE),
+            TESSDATA_DIRS.iter().map(Path::new),
+            explicit,
+        )
+    }
+
+    fn resolve_in<'a>(
+        binary: Result<Executable>,
+        directories: impl IntoIterator<Item = &'a Path>,
+        explicit: Option<&[&str]>,
+    ) -> Result<Self> {
+        let binary = binary.map_err(|fault| ocr_unavailable(fault, OCR_BINARY_UNAVAILABLE))?;
+        let (directory, languages, traineddata) =
+            Self::select(directories, explicit, Self::open_traineddata)?;
+        Ok(Self {
+            binary,
+            directory: directory.into(),
+            languages,
+            traineddata,
+        })
+    }
+
+    fn status(ocr: std::result::Result<&Self, &Fault>) -> Value {
+        match ocr {
+            Ok(ocr) => {
+                let mut row = json!({"status":"resolved","image":ocr.binary.image,
+                    "languages":ocr.languages,"traineddata":ocr.traineddata});
+                if let Some(index) = ocr.languages.iter().position(|id| id == "eng") {
+                    row["english_data"] = json!(ocr.traineddata[index]);
+                }
+                row
+            }
+            Err(fault) => json!({"status":"unavailable","code":fault.code,"reason":fault.detail}),
+        }
     }
 }
 
 pub(crate) fn ocr_dependency() -> Value {
-    dependency_result(Ocr::resolve().map(
-        |ocr| json!({"status":"resolved","image":ocr.binary.image,"english_data":ocr.english}),
-    ))
+    Ocr::status(Ocr::resolve(None).as_ref())
 }
 
 #[derive(Debug, Serialize)]
@@ -516,18 +694,47 @@ impl<'a> Raster<'a> {
             scan_complete,
             truncated: !scan_complete || omitted != 0,
             omitted,
+            ocr: None,
             marks,
         }
     }
 
     /// Enrich an existing inventory with best-effort OCR. Labels cannot change a mark or its ID.
     pub fn label_marks(&self, marks: &VisualMarks) -> Result<VisualMarks> {
+        self.label_marks_in(marks, None)
+    }
+
+    /// Enrich an existing inventory using the caller's ordered language IDs.
+    pub fn label_marks_with_languages(
+        &self,
+        marks: &VisualMarks,
+        languages: &[&str],
+    ) -> Result<VisualMarks> {
+        self.label_marks_in(marks, Some(languages))
+    }
+
+    fn label_marks_in(
+        &self,
+        marks: &VisualMarks,
+        languages: Option<&[&str]>,
+    ) -> Result<VisualMarks> {
         require(
             marks.frame_id == self.frame.frame_id && marks.rgb_sha256 == self.frame.sha256,
             "foreign_visual_marks",
         )?;
+        let ocr = Ocr::resolve(languages);
+        if languages.is_some()
+            && let Err(fault) = &ocr
+            && fault.code == OCR_INVALID_LANG
+        {
+            return Err(fault.clone());
+        }
+        Ok(self.label_marks_resolved(marks, ocr))
+    }
+
+    fn label_marks_resolved(&self, marks: &VisualMarks, ocr: Result<Ocr>) -> VisualMarks {
         let mut result = marks.clone();
-        let ocr = Ocr::resolve();
+        result.ocr = Some(Ocr::status(ocr.as_ref()));
         let attempted = result.marks.len().min(LABEL_LIMIT);
         for mark in &mut result.marks[attempted..] {
             mark.label = None;
@@ -546,14 +753,18 @@ impl<'a> Raster<'a> {
                             }
                             Err(fault) => {
                                 mark.label = None;
-                                mark.label_reason = Some(fault.code);
+                                mark.label_reason = Some(if fault.code == OCR_UNAVAILABLE {
+                                    fault.detail
+                                } else {
+                                    fault.code
+                                });
                             }
                         }
                     }
                 });
             }
         });
-        Ok(result)
+        result
     }
 
     pub fn describe(&self, previous: Option<Self>) -> Result<Description<'a>> {
@@ -641,7 +852,8 @@ impl<'a> Raster<'a> {
             h - 2 * dy,
         );
         let page = self.crop(Some(area))?.label_page()?;
-        ocr.map_err(Clone::clone)?.label(deadline, &page)
+        let ocr = ocr.map_err(Clone::clone)?;
+        ocr.label(deadline, &page)
     }
 
     pub fn crop(&self, area: Option<BoxPx>) -> Result<Crop<'a>> {
@@ -704,8 +916,17 @@ impl Crop<'_> {
     }
 
     pub fn ocr(&self) -> Result<String> {
+        self.ocr_in(None)
+    }
+
+    /// Read the crop using the caller's ordered language IDs.
+    pub fn ocr_with_languages(&self, languages: &[&str]) -> Result<String> {
+        self.ocr_in(Some(languages))
+    }
+
+    fn ocr_in(&self, languages: Option<&[&str]>) -> Result<String> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        Ocr::resolve()?.read(deadline, "6", None, None, |out| self.encode(out))
+        Ocr::resolve(languages)?.read(deadline, "6", None, None, |out| self.encode(out))
     }
 
     fn label_page(&self) -> Result<LabelPage> {
@@ -1116,6 +1337,14 @@ fn read_label_pages(tsv: &str, count: usize) -> Result<Vec<RecognizedLabel>> {
 }
 
 impl Ocr {
+    fn check_traineddata(&self) -> Result<()> {
+        for file in &self.traineddata {
+            file.unchanged(OCR_DATA_UNAVAILABLE)
+                .map_err(|fault| ocr_unavailable(fault, OCR_DATA_UNAVAILABLE))?;
+        }
+        Ok(())
+    }
+
     fn label(&self, deadline: Instant, page: &LabelPage) -> Result<Option<MarkLabel>> {
         remaining(deadline)?;
         if let Some(glyph) = page.glyph {
@@ -1167,16 +1396,17 @@ impl Ocr {
         encode(&mut input)?;
         input.rewind()?;
         remaining(deadline)?;
-        self.english.unchanged(OCR_DATA_UNAVAILABLE)?;
+        self.check_traineddata()?;
+        remaining(deadline)?;
         let mut command = self.binary.command();
         command
             .env_clear()
             .env("OMP_THREAD_LIMIT", "1")
             .args(["stdin", "stdout", "--tessdata-dir"])
-            .arg(Path::new(TESSDATA))
+            .arg(&self.directory)
             .args([
                 "-l",
-                "eng",
+                &self.languages.join("+"),
                 "--psm",
                 segmentation,
                 "-c",
@@ -1192,13 +1422,14 @@ impl Ocr {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| match e.kind() {
-                ErrorKind::NotFound | ErrorKind::PermissionDenied => {
-                    Fault::refuse(OCR_BINARY_UNAVAILABLE)
-                }
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => ocr_unavailable(
+                    Fault::refuse(OCR_BINARY_UNAVAILABLE),
+                    OCR_BINARY_UNAVAILABLE,
+                ),
                 _ => Fault::runtime(e),
             })?;
         let text = OcrChild(child).text(deadline);
-        self.english.unchanged(OCR_DATA_UNAVAILABLE)?;
+        self.check_traineddata()?;
         text
     }
 }
@@ -1533,10 +1764,146 @@ mod tests {
     #[test]
     fn missing_english_data_is_unavailable() {
         let absent = std::env::temp_dir().join(crate::token().unwrap());
-        assert_eq!(
-            Ocr::english_data(&absent).unwrap_err().code,
-            OCR_DATA_UNAVAILABLE
+        let fault =
+            Ocr::select([absent.as_path()], Some(&["eng"]), Ocr::open_traineddata).unwrap_err();
+        assert_eq!(fault.code, "ocr_unavailable");
+        assert_eq!(fault.detail, OCR_DATA_UNAVAILABLE);
+    }
+
+    #[test]
+    fn missing_ocr_engine_preserves_mark_reasons_and_precedes_missing_data() {
+        let absent = std::env::temp_dir().join(crate::token().unwrap());
+        let ocr = Ocr::resolve_in(
+            Executable::open(&absent.join("tesseract"), &absent, OCR_BINARY_UNAVAILABLE),
+            [absent.as_path()],
+            None,
         );
+        let fault = ocr.as_ref().err().unwrap();
+        assert_eq!(fault.code, OCR_UNAVAILABLE);
+        assert_eq!(fault.detail, OCR_BINARY_UNAVAILABLE);
+
+        let (width, height) = (64, 32);
+        let mut rgb = vec![255; width * height * 3];
+        for row in rgb.chunks_exact_mut(width * 3).skip(10).take(7) {
+            row[12 * 3..24 * 3].fill(0);
+        }
+        let frame = mark_frame(width as u16, height as u16, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let mut marks = raster.marks();
+        marks.marks = [
+            ("ink", (0, 0, 36, height)),
+            ("blank", (36, 0, 28, height)),
+            ("invalid", (width, 0, 8, 8)),
+        ]
+        .into_iter()
+        .map(|(id, area)| VisualMark {
+            id: id.into(),
+            area,
+            label: None,
+            label_reason: None,
+        })
+        .collect();
+        let labeled = raster.label_marks_resolved(&marks, ocr);
+        assert_eq!(
+            labeled.ocr.unwrap(),
+            json!({"status":"unavailable","code":"ocr_unavailable","reason":"ocr_binary_unavailable"})
+        );
+        assert_eq!(labeled.marks.len(), marks.marks.len());
+        for ((before, after), reason) in marks.marks.iter().zip(&labeled.marks).zip([
+            OCR_BINARY_UNAVAILABLE,
+            "ocr_no_text",
+            "invalid_crop",
+        ]) {
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.area, before.area);
+            assert!(after.label.is_none());
+            assert_eq!(after.label_reason.as_deref(), Some(reason), "{}", after.id);
+        }
+    }
+
+    #[test]
+    fn ocr_defaults_keep_english_last_within_the_language_limit() {
+        let root = std::env::temp_dir().join(crate::token().unwrap());
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            ("mixed", &["spa", "eng", "equ", "osd"], &["spa", "eng"]),
+            (
+                "over-limit",
+                &["ara", "deu", "fra", "ita", "jpn", "eng"],
+                &["ara", "deu", "fra", "eng"],
+            ),
+            ("english", &["equ", "eng", "osd"], &["eng"]),
+            ("other", &["spa", "jpn", "osd"], &["jpn", "spa"]),
+            ("no-text-models", &["equ", "osd"], &[]),
+        ];
+        let results = cases.map(|(name, installed, expected)| {
+            let directory = root.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            for id in installed {
+                fs::write(directory.join(format!("{id}.traineddata")), id).unwrap();
+            }
+            let open = |directory: &Path, id: &str| {
+                let model = directory.join(format!("{id}.traineddata"));
+                require(model.is_file(), OCR_DATA_UNAVAILABLE)?;
+                Ok(model)
+            };
+            let selected = Ocr::select([directory.as_path()], None, open)
+                .map(|(_, languages, files)| (languages, files));
+            let explicit = (name == "mixed").then(|| {
+                Ocr::select([directory.as_path()], Some(&["eng", "spa"]), open)
+                    .map(|(_, languages, _)| languages)
+            });
+            (directory, expected, selected, explicit)
+        });
+        fs::remove_dir_all(&root).unwrap();
+        for (directory, expected, selected, explicit) in results {
+            if expected.is_empty() {
+                let fault = selected.unwrap_err();
+                assert_eq!(fault.code, OCR_UNAVAILABLE);
+                assert_eq!(fault.detail, OCR_DATA_UNAVAILABLE);
+                continue;
+            }
+            let (languages, files) = selected.unwrap();
+            assert_eq!(languages, expected, "{}", directory.display());
+            assert_eq!(
+                files,
+                expected
+                    .iter()
+                    .map(|id| directory.join(format!("{id}.traineddata")))
+                    .collect::<Vec<_>>(),
+            );
+            if let Some(explicit) = explicit {
+                assert_eq!(explicit.unwrap(), ["eng", "spa"]);
+            }
+        }
+    }
+
+    #[test]
+    fn crop_and_mark_ocr_refuse_invalid_language_lists_without_reading_pixels() {
+        let rgb = [255; 3];
+        let frame = mark_frame(1, 1, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let crop = raster.crop(None).unwrap();
+        let marks = raster.marks();
+        for languages in [
+            &[][..],
+            &["../eng"],
+            &["-c"],
+            &["eng", "spa+fra"],
+            &["eng;id"],
+            &["ENG"],
+            &["eng", "eng"],
+            &["eng", "spa", "fra", "deu", "jpn"],
+        ] {
+            for fault in [
+                crop.ocr_with_languages(languages).unwrap_err(),
+                raster
+                    .label_marks_with_languages(&marks, languages)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(fault.code, "ocr_invalid_lang", "{languages:?}");
+                assert!(fault.detail.contains("distinct Tesseract language IDs"));
+            }
+        }
     }
 
     #[test]

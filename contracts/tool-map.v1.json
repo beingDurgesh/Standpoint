@@ -4,7 +4,7 @@
     "visual": "Owned raster, fresh geometry and an owned point or focused receiver.",
     "atspi": "Program semantic target or uniquely bound editable.",
     "cdp": "Owned Browser document, target and focus.",
-    "guest": "Prepared VM or endpoint viewer with a checked layout and viewport bridge."
+    "guest": "Prepared VM with an owned serial channel or an endpoint viewer with a checked layout and viewport bridge."
   },
   "operations": {
     "standpoint.capabilities": {
@@ -52,7 +52,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/1", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._launch_list",
           "guards": ["transport principal", "scope and cursor match"],
-          "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher/viewer assets."],
+          "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
           "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch.",
           "live_offers": ["Discover launchable Program, Browser or prepared VM candidates.", "Request Chrome profile metadata with an explicit root or include_profiles."],
           "grant_spent": "none",
@@ -86,14 +86,14 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm"],
           "handler": "standpoint.coordinator:SessionActor.open",
           "guards": ["transport principal", "approved launch or task", "owned binding and lease publication"],
-          "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher/viewer assets."],
+          "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
           "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch.",
-          "live_offers": ["Open an owned session and request a ready view with ready_include."],
+          "live_offers": ["Open an owned session and request a ready view with ready_include.", "A prepared aarch64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
           "grant_spent": "none",
           "proof": [
             {
               "level": "custody_verified",
-              "predicate": "Join the owned process, display, window and lease. Prepared VM also verifies its registration, revision and viewer.",
+              "predicate": "Join the owned process, endpoint and lease. Verify the prepared VM registration and revision, then prove viewer identity or serial child ownership and guest readiness.",
               "evidence": "absent"
             }
           ],
@@ -349,12 +349,12 @@
           "guards": ["transport principal", "owned session", "current frame and inventory"],
           "prerequisites": [],
           "consent": "The action stays within the authenticated caller's owned binding.",
-          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery."],
+          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
           "grant_spent": "retire the superseded frame",
           "proof": [
             {
               "level": "read_only",
-              "predicate": "Join the frame, session, window identity and retained inventory.",
+              "predicate": "Join the frame, session, window identity and retained inventory or the bounded text projection and its owned serial generation.",
               "evidence": "absent"
             }
           ],
@@ -435,24 +435,24 @@
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver"],
           "prerequisites": [],
           "consent": "The action stays within the authenticated caller's owned binding.",
-          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view."],
+          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter, Ctrl+C and Ctrl+D."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
               "level": "state_changed",
-              "predicate": "Join delivery to native authority and apply the chosen action's effect predicates.",
+              "predicate": "Join delivery to surface authority and apply the effect predicate. A serial VM requires a fresh correlated guest echo, completion marker with exit status or witnessed line clear.",
               "evidence": "absent"
             }
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
           "cleanup_owner": "TransportCoordinator and owned SessionActor",
-          "limits": ["Generic Browser launch may lack owned input.", "The D guest branch offers guest_click."],
+          "limits": ["Generic Browser launch may lack owned input.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "lifecycle": "active",
           "description": "Act on a fresh observation using its context.",
-          "input_sha256": "702d87bd9d068652500cefd4c6fc2807497a39ca92260d6333140b526f926589",
+          "input_sha256": "bf697ff3fcdc71ef4d71dfc672adc0dedf0f29785d6288972586422e93a0736d",
           "branches": {
             "decision.action": ["click", "key", "type", "type_visible", "key_visible", "click_at", "guest_click"],
             "action": ["click", "key", "type", "click_at", "type_visible", "key_visible", "guest_click"]
@@ -482,7 +482,7 @@
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "lifecycle": "compatibility",
           "description": "Submit one decision for the bound observation.",
-          "input_sha256": "fd3df62a152c5802f44723df128e0aec0a3020eca86be0c6a55814a8bfc2c8e7",
+          "input_sha256": "2f6279977489851f8aefe0373a64f2417547c26bd275ad50989529b3e14fa86f",
           "branches": {
             "decision.action": ["click", "key", "type"],
             "action": ["click", "key", "type"]

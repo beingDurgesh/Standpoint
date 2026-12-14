@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.4 — 2026-12-14
+
+- **OBS1** [Fixture/test] Compact observations prioritize actionable targets, deduplicate overlapping visual marks, report omissions, and attach a PNG on request or when there is no actionable target. Mark OCR supplies labels and typed unavailability reasons. The calculator regression verifies keypad recall across the initial and successor observations with a budget of 1,500 o200k tokens per observation (#8, #9, #14).
+- **OCR1** [Fixture/test] OCR resolves installed Tesseract languages and keeps English as a fallback in default mixed-language selection. Invalid requests and unavailable OCR report `ocr_invalid_lang` and `ocr_unavailable` respectively. Bootstrap reports the dependency result (#9).
+- **AX1** [Fixture/test] The first Program observation waits for owned AT-SPI registration, a matching window and editable focus. Timeout preserves independently verified targets. The private cold-open gedit run found a focused editable in 30/30 first observations (`0db15da`, #14, #11).
+- **PTR1** [Fixture/test] Raster click proof samples the pointer after motion and before button delivery so compact canvas paint under it can settle. The private canvas fixture went from 0/4 to 4/4 settled dots (`89e7b9b`). No-paint and software-cursor changes remain unproved. Browser document replacement during hover refuses before button dispatch (#10).
+- **FENCE1** [Fixture/test] A delivered `UNPROVED` action can return fresh context when native authority is retained. Unknown delivery and custody loss keep input fenced. Program observations omit semantic clicks the native lane would refuse, and gedit reports a visual-only limitation when the editable is unavailable (#10, #11).
+- **TEST1 + FLK1** [Fixture/test] Bound clone-fixture waits and synchronize profile-store replacement and truncation at the read boundary (`42dbbf8`). The lab records 50/50 passing repetitions under 12-worker CPU load. The private D-Bus test reports missing prerequisites explicitly (#12).
+- **HYG2** [Fixture/test / Static] Report a retained smoke log after checking it exists, and explain an early failure with no log. Consolidated MCP proposal schemas preserve field-specific mixed-form refusals and reduced the framed `tools/list` reply from 3,711 to 3,690 o200k tokens (`c8cc995`). The install docs specify prebuilt Linux `aarch64` assets and the `x86_64` source bootstrap (#2, #3, #6).
+- **CI2** [Fixture/test / Static] Browser discovery reports typed candidate rejection reasons. CI preserves redacted smoke diagnostics as an artifact when the smoke run fails. Packaged Chrome discovery on `x86_64` remains under investigation.
+- **LP1** [Fixture/test] Admit the audited GNOME Terminal and LibreOffice launcher chains by binding the wrapper, interpreter, companion and window-owner images. Private application tests cover terminal output, Writer readback and MCP cleanup.
+- **TAB1** [Fixture/test] Owned Chrome sessions expose tab inventory and support opening, switching and closing owned tabs with fresh observation context. The regression suite checks tab ownership and detach races.
+- **MVC1 + MVC2** [Fixture/test] A prepared VM can expose a headless `standpoint-line/v1` serial text channel through MCP. The operator supplies a compatible QEMU or Firecracker executable and guest assets. Tests cover typed input, completion, replay, refusals and teardown. Full installed guest qualification remains open.
+
 ## 0.0.3 — 2026-12-14
 
 - Fixed the session resource leak and unexplained `HOLD` replies reported against 0.0.2. Closing a session releases observation claims and private displays and preserves verification of prior proposals. The lab exercised 30 Browser and gedit open-and-close cycles in one MCP server with stable file descriptor and claim counts and no displays left after each close. Every `HOLD` reply carries a reason and a next action.

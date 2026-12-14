@@ -2313,7 +2313,6 @@ pub(crate) mod tests {
 
     #[test]
     fn program_foreign_client_pixels_and_receiver() {
-        use std::os::unix::process::CommandExt as _;
         use x11rb::wrapper::ConnectionExt as _;
 
         let display = TestDisplay::new();
@@ -2322,11 +2321,12 @@ pub(crate) mod tests {
         let target = window(&x, root, 40, WindowClass::INPUT_OUTPUT);
         let owner = std::process::id();
         let w = witness_with(&x, target, owner, start(owner).unwrap(), false).unwrap();
+        // A foreign X11 client needs its own PID. Its inherited group keeps it
+        // outside the Program escape census used by concurrent tests.
         let mut child = Command::new("/usr/bin/xmessage")
             .env_clear()
             .env("DISPLAY", format!(":{}", display.n))
             .env("XAUTHORITY", display.work.join("auth"))
-            .process_group(0)
             .args(["-geometry", "100x100+40+40", "Foreign client"])
             .spawn()
             .unwrap();

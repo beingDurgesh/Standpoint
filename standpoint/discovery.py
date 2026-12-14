@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pwd
 from secrets import token_bytes
+import stat
 
 from standpoint.program import LaunchUnavailable, resolve_program
 from standpoint.session import digest, json_bytes
@@ -43,11 +44,16 @@ class ProgramInventory:
             except HostError as error:
                 executable = None
                 resolution = {"status": "unsupported", "reason": error.code}
+                detail = getattr(error, "detail", error.code)
+                if error.code == "unsupported_launch_policy" and detail != error.code:
+                    resolution["error_detail"] = detail
                 status = "unsupported"
                 limitations.append(error.code)
             else:
                 executable = image["path"]
                 resolution = {"status": "resolved", "image": image}
+                if "launcher" in image:
+                    resolution["launch_policy"] = "audited_launcher"
                 if self._witnesses.get(executable) == image:
                     status = "previously_witnessed"
                     capabilities.append("observe")
@@ -65,6 +71,49 @@ class ProgramInventory:
 
 _CHROME_NAMES = {"google-chrome", "google-chrome-stable"}
 _BROWSER_NAMES = _CHROME_NAMES | {"brave-browser", "chromium", "chromium-browser", "firefox", "opera"}
+_BROWSER_REFUSALS = {
+    "not_found", "outside_roots", "launcher_identity_mismatch",
+    "sandbox_or_userns_unavailable", "wrong_owner_or_mode",
+}
+_PROGRAM_REFUSALS = {
+    "program_not_found": "not_found",
+    "unaudited_target_outside_program_roots": "outside_roots",
+}
+
+
+def _browser_refusal(error):
+    detail = getattr(error, "detail", error.code)
+    if detail in _BROWSER_REFUSALS:
+        return detail
+    return _PROGRAM_REFUSALS.get(detail, "launcher_identity_mismatch")
+
+
+def _sysctl_zero(path):
+    try:
+        return Path("/proc/sys", path).read_bytes().strip() == b"0"
+    except OSError:
+        return False
+
+
+def _chrome_sandbox_disabled(image):
+    # AppArmor's global switch alone cannot prove denial: Ubuntu allows user namespaces
+    # per executable. Report a refusal only when a kernel-wide limit rules them out and
+    # the packaged setuid helper cannot serve as a fallback.
+    if not (_sysctl_zero("user/max_user_namespaces")
+            or _sysctl_zero("kernel/unprivileged_userns_clone")):
+        return False
+    sandbox = Path(image["path"]).with_name("chrome-sandbox")
+    try:
+        metadata = sandbox.lstat()
+        if (metadata.st_uid != 0 or not stat.S_ISREG(metadata.st_mode)
+                or stat.S_IMODE(metadata.st_mode) != 0o4755
+                or os.statvfs(sandbox).f_flag & os.ST_NOSUID):
+            return True
+        return b"NoNewPrivs:\t1" in Path("/proc/self/status").read_bytes().splitlines()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def _browser_root(query):
@@ -106,13 +155,19 @@ class BrowserInventory:
         from standpoint._native import HostError, browser_identity, installed_program_names
 
         candidates = {}
-        for name in sorted(_BROWSER_NAMES.intersection(installed_program_names())):
-            if root is None and query.casefold() not in name.casefold():
+        rejected = []
+        names = _BROWSER_NAMES.intersection(installed_program_names()) | _CHROME_NAMES
+        for name in sorted(names):
+            if root is None and query.casefold() not in name:
                 continue
             chrome = name in _CHROME_NAMES
             try:
                 image = json.loads(browser_identity(name)) if chrome else resolve_program([name])
-            except HostError:
+            except HostError as error:
+                rejected.append({"name": name, "reason": _browser_refusal(error)})
+                continue
+            if chrome and _chrome_sandbox_disabled(image):
+                rejected.append({"name": name, "reason": "sandbox_or_userns_unavailable"})
                 continue
             key = image["dev"], image["ino"]
             if key not in candidates or (chrome and not candidates[key]["capabilities"]):
@@ -124,7 +179,7 @@ class BrowserInventory:
                     "capabilities": ["observe", "click", "type", "key"] if chrome else [],
                     "limitations": ["window_unverified"] if chrome else ["browser_adapter_unverified"],
                 }
-        return list(candidates.values())
+        return list(candidates.values()), rejected
 
     def _profiles(self, root):
         from standpoint._native import HostError, browser_profile_metadata
@@ -148,7 +203,7 @@ class BrowserInventory:
             ):
                 raise ValueError("invalid cursor")
         try:
-            candidates = self._candidates(query, root)
+            candidates, rejected = self._candidates(query, root)
             if scope != "executables":
                 chrome = [row for row in candidates if row["capabilities"]]
                 if chrome:
@@ -180,7 +235,7 @@ class BrowserInventory:
                 raise ValueError("invalid cursor")
         next_cursor = (self._cursor(query, scope, inventory, candidates[limit - 1]["candidate_id"])
                        if len(candidates) > limit else None)
-        return {"candidates": candidates[:limit], "next_cursor": next_cursor}
+        return {"candidates": candidates[:limit], "next_cursor": next_cursor, "rejected": rejected}
 
 
 class PreparedVmInventory:

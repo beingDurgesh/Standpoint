@@ -36,11 +36,11 @@ from standpoint.computer_use import (
     read_browser_store, read_program_exchange,
 )
 from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
-from standpoint.coordinator import Observation, SessionActor, Settlement, _context
+from standpoint.coordinator import Observation, SerialVmActor, SessionActor, Settlement, _context
 from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable, SnapshotPending, network_enforcement
 from standpoint.observation import public_target
-from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry
+from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_action_allowed
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
 from standpoint.runtime_identity import admit_native_runtime, check_native_runtime, checkout_revision
 from standpoint.session import (
@@ -3188,7 +3188,8 @@ class _DynamicAllocation:
 class _PreparedVmOpenError(LaunchUnavailable):
     def __init__(self, code, stage, reason):
         super().__init__(code)
-        self.error_detail = {"stage": stage, "reason": reason, "executable": "remote-viewer",
+        self.error_detail = {"stage": stage, "reason": reason,
+                             "executable": None if stage == "vm_registration" else "remote-viewer",
                              "argv_class": "prepared_vm", "exit_status": None}
 
 
@@ -3200,12 +3201,13 @@ def _guest_region_sha(frame, width, region):
 
 
 class _PreparedVmAllocation(_DynamicAllocation):
-    """Own the registration, private display and the resident's endpoint selector."""
+    """Own a registration and its serial channel or private viewer endpoint."""
 
     def __init__(self, runs, launch, *, selected_release=None):
         super().__init__(runs, launch, selected_release=selected_release)
         self.registry = None
         self.handle = self.client = self.selector = self.seat = self.bus = None
+        self.serial = None
         self.id = self.vm_binding = None
         self.vm_cleanup = {}
         self.rollback_unproved = False
@@ -3222,6 +3224,22 @@ class _PreparedVmAllocation(_DynamicAllocation):
         except PreparedVmError as error:
             self.rollback_unproved = error.code == "CLEANUP_UNPROVED"
             raise _PreparedVmOpenError(error.code, "vm_registration", error.code) from error
+        if handle.serial is not None:
+            self.serial = handle.serial
+            self._claim()
+            self.id = self.incarnation = self.serial.generation
+            # The existing context field identifies the endpoint for lease
+            # matching. This selector has no X11 display behind it.
+            self.display_endpoint = f"display:serial-{self.id}"
+            self.vm_binding = {
+                "preparation_id": handle.preparation_id, "preparation_revision": handle.revision,
+                "registration_digest": handle.record_digest, "session": self.id,
+                "guest": {"pid": handle.launcher.pid, "birth": handle.launcher.birth},
+                "console": {"kind": "serial", "generation": self.id},
+            }
+            self.receipt["vm_binding"] = self.vm_binding
+            self._record("allocation.json", status="open")
+            return self
         try:
             runtime = admit_native_runtime(ROOT, _host_binary(), selected_release=self.selected_release)
             self._claim()
@@ -3311,6 +3329,9 @@ class _PreparedVmAllocation(_DynamicAllocation):
                 and self._endpoint("status", selector=self.selector)["live"] is None)
 
     def status(self):
+        if self.serial is not None:
+            require(self.serial.owns_channel(), "VM serial identity is unproved")
+            return json_bytes(dict(session=self.id, host=self.incarnation, control_epoch=1, holder="ai"))
         reply = self._endpoint("status", selector=self.selector)
         record, live = reply["record"], reply["live"]
         require(reply["host"] == self.incarnation and not record["retired"]
@@ -3333,6 +3354,20 @@ class _PreparedVmAllocation(_DynamicAllocation):
         return self._submit(body, True)
 
     def execute_decision(self, observed, decision, identity, cancellation):
+        if getattr(self, "serial", None) is not None:
+            action, original = decision["action"], observed.metadata
+            if not serial_action_allowed(action):
+                raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
+            nonce = uuid4().hex
+            body = {key: original[key] for key in ("generation", "sequence", "control_epoch")}
+            body.update(proposal_id=identity, nonce=nonce, action_sha256=digest(json_bytes(action)))
+            observed.persist_native(body, digest(json_bytes(body)))
+            status, proof = self.serial.perform(action, body["generation"], body["sequence"], nonce, cancellation)
+            code = {"stale": "STALE_FRAME", "unavailable": "UNSUPPORTED_CAPABILITY",
+                    "cancelled": "CANCELLED", "fenced": "INPUT_UNCERTAIN"}.get(status)
+            if code is not None:
+                raise ProgramActionRefused(code)
+            return Settlement(body["control_epoch"], serial_delivery=status, serial_proof=proof)
         if decision["action"]["kind"] != "guest_click":
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
         original = observed.metadata
@@ -3390,7 +3425,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
                 require(_process_start(host["pid"], include_zombie=True) != host["start_time"],
                         "resident process removal unproved")
                 require(not any((self.run / "host").glob("e-*")), "viewer bridge removal unproved")
-            if self.vm_binding is not None:
+            if self.vm_binding is not None and "viewer" in self.vm_binding:
                 viewer = self.vm_binding["viewer"]
                 require(_process_start(viewer["pid"], include_zombie=True) != viewer["start_time"],
                         "viewer process removal unproved")
@@ -3418,8 +3453,10 @@ class _PreparedVmAllocation(_DynamicAllocation):
             return False
 
 
-class _PreparedVmActor(SessionActor):
+class _PreparedVmActor(SerialVmActor):
     def _observe(self, request):
+        if self._serial() is not None:
+            return super()._observe(request)
         try:
             result = super()._observe(request)
         except OPERATION_ERRORS as error:
@@ -3452,6 +3489,8 @@ class _PreparedVmActor(SessionActor):
         return result
 
     def _settlement(self, proposal, settled):
+        if self._serial() is not None:
+            return self._settle_serial(proposal, settled)
         original = proposal.metadata
         decision = proposal.supplied.decision
         frame = original["frame_id"]
@@ -3528,7 +3567,13 @@ def _vm_control_contract(coordinator):
     guest["properties"].update(kind={"const": "guest_click"}, x={"type": "integer", "minimum": 0, "maximum": 65535},
                                y={"type": "integer", "minimum": 0, "maximum": 65535}, element_id={"type": "null"})
     actions.append(guest)
-    operations[PROPOSE] = replace(proposal, args=args)
+    minimal = deepcopy(proposal.minimal)
+    for alternatives in (actions, minimal["properties"]["action"]["oneOf"]):
+        key = next(branch for branch in alternatives if branch["properties"]["kind"] == {"const": "key"})
+        keysym = key["properties"]["keysym"]
+        keysym["pattern"] = keysym["pattern"].replace(
+            ")(?!", "|[cC][tT][rR][lL]\\+[cCdD])(?!")
+    operations[PROPOSE] = replace(proposal, args=args, minimal=minimal)
 
 
 def _serve_control(args, profiles, home, runs, *, decision_source=None, selected_release=None):

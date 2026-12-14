@@ -259,6 +259,23 @@ def _smoke(launcher, work, runs, env, expected_revision):
                         "sha256": sha256(proof_bytes).hexdigest()}
 
 
+def _doctor_ocr(host, work, env):
+    try:
+        dependencies = json.loads(subprocess.check_output(
+            [host, "--discover-dependencies"], cwd=work, env=env, timeout=5, stderr=subprocess.PIPE))
+        ocr = dependencies["ocr"]
+        if ocr["status"] == "resolved":
+            return ocr
+        reason = ocr["reason"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        reason = "ocr_probe_failed"
+        ocr = {"status": "unavailable", "code": "ocr_unavailable", "reason": reason}
+    print(f"standpoint bootstrap: warning: optional OCR unavailable ({reason}). "
+          "Install tesseract-ocr and the tesseract-ocr-<language> data package for your language.",
+          file=sys.stderr)
+    return ocr
+
+
 def _bootstrap(args):
     _require(re.fullmatch(r"[a-f0-9]{40}", args.revision), "expected a full Git revision")
     _require(args.wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
@@ -317,6 +334,7 @@ def _bootstrap(args):
         doctor = json.loads(subprocess.check_output([launcher, "doctor"], cwd=work, env=env, timeout=30))
         _require(doctor["runtime"] == "available" and doctor["extension"]["revision"] == args.revision,
                  "doctor did not verify the installed build revision")
+        doctor["ocr"] = _doctor_ocr(generation / "app" / "bin" / "standpoint-host", work, env)
         host_sha256, = (file["row"]["sha256"] for file in payload["files"]
                         if file["path"] == "bin/standpoint-host")
         client_root = Path(mkdtemp(prefix=".sp-mcp-", dir=prefix.parent))

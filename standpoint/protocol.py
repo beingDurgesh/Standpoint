@@ -373,8 +373,23 @@ class _Operation:
         if self.minimal is None:
             return legacy
         modern = self.minimal_schema
-        return legacy | {"properties": legacy["properties"] | modern["properties"],
-                         "required": ["request_id", "dry_run"], "oneOf": [legacy, modern]}
+        properties = legacy["properties"] | modern["properties"]
+        action = properties["action"]
+        # Normalize required-field order so the MCP compactor can merge equivalent action shapes.
+        properties["action"] = action | {"oneOf": [
+            branch | {"required": sorted(branch["required"])}
+            for branch in _flatten_alternatives(action["oneOf"])
+        ]}
+        common = set(legacy["required"]) & set(modern["required"])
+        # Use the shorter name constraint for each closed form.
+        legacy_names = {"not": {"enum": sorted(modern["properties"].keys() - legacy["properties"].keys())}}
+        modern_names = {"enum": sorted(modern["properties"])}
+        forms = [
+            {"required": [key for key in form["required"] if key not in common], "propertyNames": names}
+            for form, names in ((legacy, legacy_names), (modern, modern_names))
+        ]
+        required = [key for key in legacy["required"] if key in common]
+        return legacy | {"properties": properties, "required": required, "oneOf": forms}
 
 
 def _operations(profile):

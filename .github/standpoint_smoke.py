@@ -403,6 +403,24 @@ def run_isolated(args, work, env, report, row, rust):
     missing = [key for key, path in supplied.items() if path is None or not path.is_file()
                or (key in {"qemu", "vm_viewer"} and not os.access(path, os.X_OK))]
     inputs["vm_missing"] = missing
+    serial_assets = {"serial_qemu": args.qemu, "serial_kernel": args.vm_kernel,
+                     "serial_initrd": args.vm_serial_initrd}
+    serial_missing = [name for name, path in serial_assets.items() if path is None or not path.is_file()
+                      or (name == "serial_qemu" and not os.access(path, os.X_OK))]
+    inputs["serial_missing"] = serial_missing
+    if not args.skip_vm and not serial_missing:
+        for name, path in serial_assets.items():
+            filename = "qemu-system-aarch64" if name == "serial_qemu" else name
+            inputs[name] = mount_input(mounts, path, filename, executable=name == "serial_qemu")
+    firecracker = {name: getattr(args, name) for name in
+                   ("firecracker", "firecracker_kernel", "firecracker_initrd")}
+    if any(path is not None for path in firecracker.values()):
+        firecracker_missing = [name for name, path in firecracker.items() if path is None or not path.is_file()
+                               or (name == "firecracker" and not os.access(path, os.X_OK))]
+        inputs["firecracker_missing"] = firecracker_missing
+        if not args.skip_vm and not firecracker_missing:
+            for name, path in firecracker.items():
+                inputs[name] = mount_input(mounts, path, name, executable=name == "firecracker")
     # Preserve the admitted viewer path because its origin record binds that path.
     if not args.skip_vm and not missing:
         for name, path in supplied.items():
@@ -437,7 +455,7 @@ def run_isolated(args, work, env, report, row, rust):
             sandbox.extend(("--symlink", os.readlink(path), path))
         elif path.is_dir():
             sandbox.extend(("--ro-bind", path, path))
-    if not args.skip_vm and not missing:
+    if not args.skip_vm and (not missing or not serial_missing or inputs.get("firecracker_missing") == []):
         if os.access("/dev/kvm", os.R_OK | os.W_OK):
             sandbox += ["--dev-bind", "/dev/kvm", "/dev/kvm"]
     runtime_env = {
@@ -454,13 +472,16 @@ def run_isolated(args, work, env, report, row, rust):
     runtime_env.pop("RUSTUP_TOOLCHAIN", None)
     runner = "import runpy; runpy.run_path('/tmp/s/.github/standpoint_smoke.py')['isolated']()"
     with (work / "smoke.log").open("wb") as log:
+        row["stage"] = "runner"
+        if args.workdir:
+            row["log_path"] = log.name
         proc = subprocess.Popen([*sandbox, *mounts, sys._base_executable, "-IB", "-c", runner],
                                 env=runtime_env, cwd=work, stdout=log, stderr=log)
         try:
             status = proc.wait(timeout=1200)
         finally:
             stop(proc)
-    require(status == 0, "private runner failed (see smoke.log)")
+    require(status == 0, f"private runner exited with status {status}")
     child = json.loads((work / "report.json").read_bytes())
     report["cases"].extend(child["cases"])
     for key in ("artifact_digests", "dependency_versions", "vm_capability"):
@@ -523,6 +544,51 @@ def scan_run(work, report):
         row["findings"] = findings
         require(not findings, "SEC1 detected artifact findings")
         row["actual_readback_digest"] = canonical_sha256(findings)
+
+
+def retain_diagnostics(raw, destination):
+    """Publish only the redacted summary and logs that pass the artifact scanner."""
+    homes = {"/tmp/h", "/github/home", "/root"}
+    home = os.environ.get("HOME")
+    if home and Path(home).is_absolute() and home.rstrip("/"):
+        homes.add(home.rstrip("/"))
+    known_homes = "|".join(re.escape(path) for path in sorted(homes, key=len, reverse=True))
+    home_path = re.compile(r"(?:/home/[^/\s:'\"\\,;)\]}>]+|" + known_homes
+                           + r")(?=$|[/\s:'\"\\,;)\]}>])")
+
+    def redact(value):
+        if isinstance(value, str):
+            return home_path.sub("<home>", value)
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, dict):
+            return {redact(key): redact(item) for key, item in value.items()}
+        return value
+
+    def evidence(path):
+        require(not path.is_symlink() and (not path.exists() or path.is_file()),
+                "invalid smoke evidence file")
+        return path.read_text(errors="replace") if path.is_file() else ""
+
+    runs = sorted(raw.glob("sp-*"))
+    require(all(run.is_dir() and not run.is_symlink() for run in runs), "invalid smoke evidence directory")
+    report = dict(cases=[dict(case="workflow-smoke", status="fail", reason="smoke summary unavailable")])
+    for candidate in [raw / "summary.json", *(run / "report.json" for run in runs)]:
+        try:
+            summary = json.loads(evidence(candidate))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(summary, dict):
+            report = summary
+            break
+    log = "\n".join(filter(None, (evidence(directory / "smoke.log") for directory in (raw, *runs))))
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "diagnostics"
+        staged.mkdir(mode=0o700)
+        (staged / "summary.json").write_text(json.dumps(redact(report), sort_keys=True) + "\n")
+        (staged / "smoke.log").write_text(redact(log))
+        require(not scan_artifacts(ROOT / "tools/secret_scan.py", staged), "SEC1 detected artifact findings")
+        staged.rename(destination)
 
 
 def stop(proc):
@@ -710,6 +776,12 @@ class Session:
         self.context = opened["context"]
         self.first, self.last = map(int, inputs["display_range"].split("-"))
         endpoint = self.context["display_endpoint"]
+        serial = opened.get("vm_binding", {}).get("console", {})
+        if serial.get("kind") == "serial":
+            require(opened["state"] == "AGENT" and endpoint == "display:serial-" + serial["generation"],
+                    "session did not acquire an owned serial channel")
+            self.guest_pid = opened["vm_binding"]["guest"]["pid"]
+            return
         require(opened["state"] == "AGENT" and re.fullmatch(r"display:[1-9][0-9]*", endpoint)
                 and self.first <= int(endpoint.split(":")[1]) <= self.last,
                 "session did not acquire an owned display in the requested range")
@@ -1067,12 +1139,39 @@ def check_compact_capabilities(reply, installed_tool_map):
     return installed_digest
 
 
+def browser_discovery_failure(reply):
+    names = {"brave-browser", "chromium", "chromium-browser", "firefox",
+             "google-chrome", "google-chrome-stable", "opera"}
+    reasons = {"not_found", "outside_roots", "launcher_identity_mismatch",
+               "sandbox_or_userns_unavailable", "wrong_owner_or_mode"}
+    entries = [f"{row['name']}: {row['reason']}" for row in (reply.get("result") or {}).get("rejected", [])
+               if row.get("name") in names and row.get("reason") in reasons]
+    return "MCP did not discover a browser with owned input" + (" (" + ", ".join(entries) + ")" if entries else "")
+
+
 def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
     tools = rpc.initialize(inputs)
     with case(report, "installed-D-parity", "ordered tools, descriptions and schemas match tool-map.v1.json") as row:
         errors = tool_errors(expected_tools(data, "D"), tools)
         require(not errors, "; ".join(errors))
         row["actual_readback_digest"] = canonical_sha256(tools)
+    with case(report, "propose-forms", "compact discovery and dispatch reject mixed propose fields") as row:
+        from jsonschema import Draft202012Validator
+
+        schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "standpoint_propose")
+        require(all("properties" not in form for form in schema["oneOf"]),
+                "propose variants repeat property definitions")
+        validator = Draft202012Validator(schema)
+        modern = dict(request_id=token_hex(12), dry_run=False, context="a" * 43,
+                      action=dict(kind="click", target="target"), timeout_ms=100, successor_include=[])
+        mixed = modern | {"session_id": "session"}
+        require(validator.is_valid(modern) and not validator.is_valid(mixed),
+                "propose discovery did not distinguish modern and mixed fields")
+        refusal = rpc.rpc("tools/call", dict(name="standpoint_propose", arguments=mixed), error=-32602)
+        require(refusal["data"]["path"] == "/context" and refusal["data"]["reason"] == "mixed_forms",
+                "MCP did not identify the mixed proposal fields")
+        row["refusal"] = refusal["data"]["reason"]
+        row["dispatch_count"] = 0
     with case(report, "raw-mcp-parity", "raw and MCP agree on discovery, valid aliases and refused arguments") as row:
         with mcp(*entry, "control", "--runs", RUNS) as raw:
             def raw_call(op, args, request_id):
@@ -1101,7 +1200,7 @@ def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
                             "MCP did not discover gedit")
                 elif args.get("kind") == "browser":
                     require(reply["ok"] and any("type" in item["capabilities"] for item in reply["result"]["candidates"]),
-                            "MCP did not discover a browser with owned input")
+                            browser_discovery_failure(reply))
                 elif args.get("kind") == "vm":
                     require(reply["ok"] and isinstance(reply["result"]["candidates"], list),
                             "MCP could not reach the VM discovery handler")
@@ -1273,6 +1372,83 @@ def prepared_guest(entry, inputs, report, acceleration):
                 row["cleanup"] = "verified"
 
 
+def serial_guest(entry, inputs, report, *, firecracker=False):
+    suffix = "-firecracker" if firecracker else ""
+    with case(report, "installed-D-guest-serial" + suffix,
+              "headless MCP settles a guest line and proves teardown") as row:
+        missing = inputs["firecracker_missing" if firecracker else "serial_missing"]
+        if inputs["skip_vm"] or missing:
+            row.update(status="skip", reason=("requested by --skip-vm" if inputs["skip_vm"] else
+                                              "missing approved inputs: " + ", ".join(missing)))
+            return
+        require(entry is not None, "installed MCP is unavailable")
+        artifact_names = (("firecracker", "firecracker_kernel", "firecracker_initrd") if firecracker else
+                          ("serial_qemu", "serial_kernel", "serial_initrd"))
+        binary, kernel, initrd = (inputs[name] for name in artifact_names)
+        if firecracker:
+            acceleration = "kvm"
+            launch_record = dict(backend="firecracker", argv=[binary], kernel=kernel, initrd=initrd)
+        else:
+            acceleration = ("kvm" if platform.machine() == "aarch64" and os.access("/dev/kvm", os.R_OK | os.W_OK)
+                            else "tcg")
+            launch_record = dict(argv=[binary, "-accel", acceleration, "-kernel", kernel, "-initrd", initrd])
+        launch_record.update(mode="supervised", sha256=digest(Path(binary)))
+        row["acceleration"] = acceleration
+        registry = Path(os.environ["XDG_CONFIG_HOME"]) / "standpoint/vms"
+        registry.mkdir(mode=0o700, parents=True, exist_ok=True)
+        preparation = "smoke-serial" + suffix
+        record = dict(schema="standpoint.prepared-vm/v1", id=preparation, label="Smoke serial guest" + suffix,
+                      revision=1, launch=launch_record,
+                      assets=[dict(path=path, sha256=digest(Path(path))) for path in (kernel, initrd)],
+                      console=dict(kind="serial", protocol="standpoint-line/v1"),
+                      readiness=dict(kind="serial_prompt", timeout_ms=20000))
+        record["digest"] = canonical_sha256(record)
+        registration = registry / (preparation + ".json")
+        fd = os.open(registration, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(record, stream)
+        hashes = (launch_record["sha256"], *(asset["sha256"] for asset in record["assets"]))
+        report["artifact_digests"].update(zip(artifact_names, hashes))
+        launch = dict(kind="vm", preparation_id=record["id"], revision=str(record["revision"]))
+        with mcp(*entry, "mcp", "--runs", RUNS) as rpc:
+            rpc.initialize(inputs)
+            row["stage"] = "discovery"
+            candidates, _ = rpc.expect("launch_list", kind="vm", query=record["label"])
+            candidate, = candidates["candidates"]
+            require(candidate["digest"] == record["digest"] and candidate["console_kind"] == "serial",
+                    "serial preparation discovery differs")
+            session = Session(rpc, launch, inputs)
+            row["stage"] = "serial-line"
+            seen = session.observe(lambda value: value.get("text_screen", {}).get("text") == "guest>")
+            nonce = token_hex(16)
+            session.propose(seen, "type", text="echo " + nonce)
+            seen = session.observe(lambda value: "echo " + nonce in value["text_screen"]["text"])
+            verified = session.propose(seen, "key", keysym="Enter")
+            effect = verified["effect"]
+            require(effect["kind"] == "guest-serial-exit" and effect["exit_status"] == 0,
+                    "serial Enter did not prove fresh completion")
+            row["dispatch_count"] = verified["delivery"]["dispatch_count"]
+            seen = session.observe(lambda value: nonce in value["text_screen"]["text"].splitlines())
+            session.propose(seen, "type", text="count")
+            seen = session.observe(lambda value: value["text_screen"]["text"].splitlines()[-1] == "count")
+            session.propose(seen, "key", keysym="Enter")
+            readback = session.observe(lambda value: "executions 1" in value["text_screen"]["text"].splitlines())
+            row["actual_readback_digest"] = canonical_sha256(readback["text_screen"])
+            row["stage"] = "close"
+            closed = session.close()
+            require(all(closed["vm_cleanup"][key] is True for key in ("guest_absent", "pty_absent",
+                                                                      "owned_objects_absent")),
+                    "serial VM close did not prove removal")
+            if firecracker:
+                require(closed["vm_cleanup"]["exit_code"] == 0, "Firecracker guest poweroff did not exit cleanly")
+            require(not Path(f"/proc/{session.guest_pid}").exists(), "serial VM launcher survives close")
+            row["stage"] = "eof"
+            second = Session(rpc, launch, inputs)
+        require(not Path(f"/proc/{second.guest_pid}").exists()
+                and (registry / ("." + preparation + ".lock")).read_bytes() == b"", "serial VM custody survived EOF")
+        row["cleanup"] = "verified"
+
+
 def vm_case(entry, inputs, report):
     with case(report, "vm", "approved loopback QEMU guest settles a pixel click with serial and raster readback") as row:
         row["stage"] = "assets"
@@ -1412,6 +1588,9 @@ def isolated():
                     transport["stage"] = "stdio"
                     gui_cases(entry, inputs, report, installed_tool_map)
             vm_case(entry, inputs, report)
+            serial_guest(entry, inputs, report)
+            if "firecracker_missing" in inputs:
+                serial_guest(entry, inputs, report, firecracker=True)
     except Exception as error:
         traceback.print_exc(file=sys.stderr)
         with case(report, "teardown", "private install and runtime close") as row:
@@ -1477,9 +1656,26 @@ def gate_self_test():
                         log = Path(preflight["log_path"])
                         self.assertEqual(log.name, "smoke.log")
                         self.assertEqual(log.parent.parent, Path(workdir[1]) if workdir else scratch)
+                        self.assertIn(f"Standpoint smoke diagnostics: {log}", result.stderr.decode())
                         self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
                         self.assertTrue({"--unshare-user", "--unshare-net", "forced namespace denial"}
                                         <= set(log.read_text().splitlines()))
+
+        def test_checkout_failure_reports_no_log(self):
+            with tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                probe = scratch / "bwrap"
+                probe.write_text("#!/bin/sh\nexit 0\n")
+                probe.chmod(0o700)
+                env = os.environ | {"PATH": f"{scratch}:{os.environ['PATH']}"}
+                result = subprocess.run([sys.executable, "-IB", __file__, "--skip-vm",
+                                         "--workdir", directory, "--expect-rev", "0" * 40],
+                                        env=env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 1, result.stderr.decode())
+                checkout, = [row for row in json.loads(result.stdout)["cases"] if row["case"] == "checkout"]
+                self.assertEqual((checkout["stage"], checkout["reason"]), ("revision", "checkout revision mismatch"))
+                self.assertIn("Standpoint smoke diagnostics: no log", result.stderr.decode())
+                self.assertNotIn("smoke.log", result.stderr.decode())
 
         def test_tools(self):
             tool_map = runpy.run_path(str(ROOT / "tools/tool_map.py"))
@@ -1757,6 +1953,10 @@ def main():
     parser.add_argument("--skip-vm", action="store_true")
     for option in ("qemu", "vm-kernel", "vm-initrd", "vm-viewer", "vm-viewer-origin"):
         parser.add_argument("--" + option, type=Path)
+    parser.add_argument("--vm-serial-initrd", type=Path, help="approved MVC1 line console initramfs from the lab")
+    parser.add_argument("--firecracker", type=Path, help="approved local Firecracker executable")
+    parser.add_argument("--firecracker-kernel", type=Path, help="approved Firecracker guest kernel")
+    parser.add_argument("--firecracker-initrd", type=Path, help="approved standpoint-line/v1 initramfs for Firecracker")
     parser.add_argument("--vm-viewer-libraries", type=Path, help="directory of approved viewer libraries")
     parser.add_argument("--vm-viewer-data", type=Path, help="directory of approved viewer data")
     parser.add_argument("--inject-failure", action="store_true", help="fail after the browser opens to exercise EOF cleanup")
@@ -1779,8 +1979,6 @@ def main():
                              if args.workdir else tempfile.TemporaryDirectory(prefix="sp-", dir="/tmp"))
                 with directory as raw:
                     work = Path(raw).resolve()
-                    if args.workdir:
-                        print(f"Standpoint smoke diagnostics: {work / 'smoke.log'}", file=sys.stderr)
                     try:
                         env = make_environment(work)
                         rust = stage_checkout(args, work, env, report, row)
@@ -1789,6 +1987,16 @@ def main():
                         scan_run(work, report)
     except KeyboardInterrupt:
         (row or report["cases"][-1]).update(status="fail", reason="interrupted")
+    diagnostics = row or report["cases"][0]
+    log_path = diagnostics.pop("log_path", None)
+    if log_path and Path(log_path).is_file():
+        diagnostics["log_path"] = log_path
+        print(f"Standpoint smoke diagnostics: {log_path}", file=sys.stderr)
+    elif diagnostics["status"] == "fail":
+        reason = diagnostics["reason"]
+        if diagnostics["stage"] == "runner" and not args.workdir:
+            reason = f"{reason}. Runner output is temporary without --workdir"
+        print(f"Standpoint smoke diagnostics: no log was retained ({reason})", file=sys.stderr)
     report["duration_ms"] = elapsed(began)
     if report["vm_capability"] is None:
         report["vm_capability"] = dict(status="skip", acceleration=None, reason="VM case unavailable")

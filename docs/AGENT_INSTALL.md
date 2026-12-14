@@ -49,6 +49,8 @@ Report the specific missing executable, Python headers, AT-SPI service, architec
 
 ## Bootstrap once
 
+Prebuilt release assets are available for Linux `aarch64` only. On Linux `x86_64`, use the source bootstrap below.
+
 Run bootstrap from a clean Git checkout to build from its committed files using the local Cargo cache and approved offline wheelhouse. Bootstrap verifies the installer and installed generation, checks the requested revision against doctor and the installed MCP handshake, and verifies a gedit save and cleanup.
 
 ```bash
@@ -61,7 +63,7 @@ jq -e '.schema == "standpoint.bootstrap-receipt/v1" and .cleanup.owned_objects_a
 
 The receipt contains the exact revision and generation, the installer, manifest and host hashes, the doctor result with the extension hash, and the saved-file and cleanup hashes. Register its `client` entry in your own MCP client. Keep the receipt and its private client directories for reuse until the installation drifts. Use a short absolute prefix so the private run directory leaves room for Unix socket paths.
 
-For a Git archive, run its installer with a supplied native release for the same commit. Set `EXPORT` to the extracted source tree, and obtain `REV`, `INSTALLER_SHA256` and `MANIFEST_SHA256` from the release owner. Keep the release file modes and use the matching offline wheelhouse and Python interpreter. A source build requires a checkout with Git metadata.
+For a Git archive, run its installer with a supplied native release for the same commit and host architecture. Set `EXPORT` to the extracted source tree, and obtain `REV`, `INSTALLER_SHA256` and `MANIFEST_SHA256` from the release owner. Keep the release file modes and use the matching offline wheelhouse and Python interpreter. A source build requires a checkout with Git metadata.
 
 ```bash
 PIP_FIND_LINKS="$WHEELHOUSE" "$EXPORT/install/linux/install.sh" bootstrap \
@@ -279,6 +281,21 @@ BROWSER_QUERY=$(realpath -e "$WORK/browser-inventory")
 Call `standpoint_launch_list` with `kind: "browser"` and pass the expanded value of `$BROWSER_QUERY` as `query`. Expect `OK` and `profiles: []` on the packaged Chrome candidate with owned input. Omitted and name-only browser queries inspect the user's real Chrome profile directory. Use either form only with the user's explicit consent.
 
 Open the selected executable with `standpoint_session_open` using the same `pace` and `risk_ceiling` as the editor. Set `launch.kind` to `"browser"`, `executable` to that candidate, `url` to `"about:blank"` and `profile` to `{"mode":"fresh"}`. Expect `AGENT` and `profile_mode: "fresh"`. Observe the frame with `include: ["image"]`. For a page you control, use its URL at launch, choose a current click target, verify focus, then type into the focused field and read the page value independently. Use a fresh observation per action and close with the latest context.
+
+## Open an audited Program launcher
+
+Use `standpoint_launch_list` with `kind: "program"` and the installed name `gnome-terminal`, `libreoffice` or `soffice`. Look for `resolution.launch_policy: "audited_launcher"` and open with `standpoint_session_open`, using the corresponding Program argv such as `["gnome-terminal"]` or `["soffice", "--writer"]`. The admitted GNOME Terminal chain binds `gnome-terminal.real` and `gnome-terminal-server` on a private session bus. The LibreOffice chain binds `oosplash` and `soffice.bin` and uses a private Writer profile. These chains have private application fixture evidence and depend on the packaged launcher and interpreter matching the audit. Observe the owned window and use its advertised actions. Close with the latest context and require `CLOSED`.
+
+## Open a prepared VM over headless serial
+
+Supply a compatible hypervisor, kernel and initramfs. The guest must implement `standpoint-line/v1`, including the `SP-READY` handshake and nonce-bound input acknowledgements. This channel has fixture/test evidence. Installed qualification requires independently provisioned guest assets.
+
+Place an owner-private `standpoint.prepared-vm/v1` record under `$XDG_CONFIG_HOME/standpoint/vms`. Set `console` to `{"kind":"serial","protocol":"standpoint-line/v1"}` and use `readiness.kind: "serial_prompt"` with a positive `timeout_ms`. Use a supervised launch and pin the executable and each asset with its SHA-256 digest. Compute the record's `digest` with `standpoint.prepared_vm.record_digest`. Omit the viewer.
+
+- For QEMU, supply an absolute `qemu-system-aarch64` executable followed by `-accel` with `kvm` or `tcg`, then the `-kernel` and `-initrd` pairs with absolute asset paths.
+- For Firecracker, set `launch.backend: "firecracker"`, pass only the absolute executable in `launch.argv`, and set the absolute `launch.kernel` and `launch.initrd` paths. The host needs accessible KVM. Optional read-only drive images need matching asset pins. Optional TAP interfaces must already be configured on the host.
+
+Call `standpoint_launch_list` with `kind: "vm"` and choose a candidate with `console_kind: "serial"`. Open with `launch.kind: "vm"`, its `preparation_id` and its revision as a string. Read the bounded `text_screen` in the observation and use current context for the advertised `type` and `key` actions. Verify the input or exit effect and read the guest output from a fresh observation. Close the session with the latest context and check for `CLOSED` and proved removal.
 
 ## Run the broader installed smoke
 

@@ -39,6 +39,7 @@ _PROGRAM_REFUSALS = {
     "unsupported_launch_policy": "UNSUPPORTED_CAPABILITY",
     "executable_replaced": "EXECUTABLE_REPLACED",
     "unsupported_handoff": "UNSUPPORTED_HANDOFF",
+    "launcher_bus_owner_unproved": "WINDOW_UNPROVED",
     "launcher_exited": "LAUNCHER_EXITED",
     "window_unproved": "WINDOW_UNPROVED",
     "ambiguous_window": "AMBIGUOUS_WINDOW",
@@ -116,6 +117,14 @@ class ProgramControls:
         matched = [(node, state) for node, name, box, state in self.controls
                    if (name, box) == (target["name"], bounds)]
         return matched[0] if len(matched) == 1 else None
+
+    def click_refusal(self, target, *, calculator):
+        if calculator:
+            if target["role"] != "button" or target["name"] not in _CALCULATOR_BUTTONS or len(self.values) != 1:
+                return "calculator_value_unavailable"
+        elif target["role"] == "button" or self.control(target) is None:
+            return "control_effect_unavailable"
+        return None
 
 
 def _process_stat(pid, birth):
@@ -316,11 +325,8 @@ def _interaction_witness(observed, action, readback):
                        and "click" in row["actions"] and row["source"] == "atspi"), None)
         if target is None:
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "click_target_not_issued")
-        if readback.calculator:
-            if target["role"] != "button" or target["name"] not in _CALCULATOR_BUTTONS or len(controls.values) != 1:
-                raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "calculator_value_unavailable")
-        elif controls.control(target) is None:
-            raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "control_effect_unavailable")
+        if reason := controls.click_refusal(target, calculator=readback.calculator):
+            raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", reason)
     elif action["element_id"] is not None or controls.focus is None or key != "tab" and not controls.dialog:
         raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "key_effect_unavailable")
     return controls, target
@@ -418,6 +424,31 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
                       program_target=target)
 
 
+def _editor_startup_limitation(session, binding):
+    from standpoint.computer_use import cancel_native_frame
+    from standpoint.observation import program_editable
+
+    if binding.get("accessibility", {}).get("status") != "witnessed":
+        return "ax_bridge_unavailable"
+    frame = meta = None
+    try:
+        # The resident gives its first ordinary Program capture the AX registration budget.
+        frame = session.capture()
+        meta = json.loads(frame.metadata)
+        if (meta["host"] == binding["host"] and meta["session"] == session.id
+                and all(meta[key] == binding["binding"][key] for key in ("xid", "pid", "start_time"))):
+            edit, reason = program_editable(frame, meta)
+            if edit is not None and edit["focused"] and edit["selection"] is None:
+                return None
+            return reason or "editable_unavailable"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        if frame is not None:
+            cancel_native_frame(session, frame, meta)
+    return "ax_witness_unavailable"
+
+
 def open_program(allocation, argv):
     from standpoint import cli
 
@@ -477,7 +508,8 @@ def open_program(allocation, argv):
     allocation._check_paths()
     allocation._record("allocation.json", status="open")
     document = None
-    if Path(image["path"]).name == "gedit" and len(argv) == 2:
+    editor = Path(image["path"]).name == "gedit"
+    if editor and len(argv) == 2:
         path = Path(argv[1])
         if path.is_absolute():
             try:
@@ -494,4 +526,6 @@ def open_program(allocation, argv):
     allocation.program_readback = readback
     allocation.execute_decision = partial(_execute_edit, client, allocation.run_id, document=document,
                                           readback=readback)
+    if editor:
+        allocation.program_startup_limitation = _editor_startup_limitation(session, binding)
     return session, image

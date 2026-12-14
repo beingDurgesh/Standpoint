@@ -264,6 +264,134 @@ impl Transport {
         }
     }
 }
+const MAX_OWNED_TABS: usize = 16;
+
+struct OwnedTab {
+    id: String,
+    selected: bool,
+}
+
+struct OwnedTabs {
+    context: String,
+    window: i64,
+    targets: Vec<OwnedTab>,
+    births: Vec<(String, Option<String>)>,
+    creating: bool,
+    created: Option<String>,
+}
+
+impl OwnedTabs {
+    fn new(context: &str, window: i64, root: &str) -> Self {
+        Self {
+            context: context.into(),
+            window,
+            targets: vec![OwnedTab {
+                id: root.into(),
+                selected: true,
+            }],
+            births: Vec::new(),
+            creating: false,
+            created: None,
+        }
+    }
+
+    fn event(&mut self, method: &str, params: &Value) {
+        match method {
+            "Target.targetCreated" => {
+                let info = &params["targetInfo"];
+                let opener = info["openerId"].as_str();
+                if self.in_context(info)
+                    && self.births.len() < 4 * MAX_OWNED_TABS
+                    && opener.map_or(
+                        self.creating || self.created.as_deref() == info["targetId"].as_str(),
+                        |opener| {
+                            self.contains(opener) || self.births.iter().any(|(id, _)| id == opener)
+                        },
+                    )
+                    && let Some(id) = info["targetId"].as_str().filter(|id| !id.is_empty())
+                    && !self.contains(id)
+                    && !self.births.iter().any(|(old, _)| old == id)
+                {
+                    self.births.push((id.into(), opener.map(str::to_owned)));
+                }
+            }
+            "Target.targetDestroyed" => {
+                if let Some(id) = params["targetId"].as_str() {
+                    self.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn in_context(&self, info: &Value) -> bool {
+        info["type"] == "page"
+            && info["browserContextId"] == self.context
+            && info.get("subtype").is_none()
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.targets.iter().any(|tab| tab.id == id)
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.targets.retain(|tab| tab.id != id);
+        self.births.retain(|(target, _)| target != id);
+        if self.created.as_deref() == Some(id) {
+            self.created = None;
+        }
+    }
+
+    fn candidates(&self) -> Vec<String> {
+        self.targets
+            .iter()
+            .map(|tab| tab.id.clone())
+            .chain(self.births.iter().map(|(id, _)| id.clone()))
+            .collect()
+    }
+
+    fn eligible(&self, id: &str) -> bool {
+        self.contains(id)
+            || self.births.iter().any(|(target, opener)| {
+                target == id
+                    && opener.as_deref().map_or_else(
+                        || self.created.as_deref() == Some(id),
+                        |opener| self.contains(opener),
+                    )
+            })
+    }
+
+    fn admit(&mut self, id: &str, window: i64) -> bool {
+        if window != self.window {
+            self.remove(id);
+            return false;
+        }
+        if self.contains(id) {
+            return true;
+        }
+        let Some(index) = self.births.iter().position(|(target, _)| target == id) else {
+            return false;
+        };
+        let opener = self.births[index].1.as_deref();
+        let created = opener.is_none() && self.created.as_deref() == Some(id);
+        if self.targets.len() == MAX_OWNED_TABS
+            || !(created || opener.is_some_and(|opener| self.contains(opener)))
+        {
+            return false;
+        }
+        self.births.remove(index);
+        if created {
+            self.created = None;
+        }
+        // A popup can cross origins during startup. Explicit selection grants it input.
+        self.targets.push(OwnedTab {
+            id: id.into(),
+            selected: created,
+        });
+        true
+    }
+}
+
 struct Port {
     transport: Transport,
     valid: bool,
@@ -272,6 +400,7 @@ struct Port {
     root_frame: Option<String>,
     generation: u64,
     owned: bool,
+    tabs: Option<OwnedTabs>,
 }
 impl Port {
     fn attach(r: &Registration, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -332,6 +461,7 @@ impl Port {
             root_frame: None,
             generation: 0,
             owned: false,
+            tabs: None,
         }
     }
     fn socket(port: u16, browser_id: &str, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -421,7 +551,14 @@ impl Port {
         if let Some(s) = session {
             req["sessionId"] = json!(s);
         }
+        let detaching = if self.owned && method == "Target.detachFromTarget" {
+            req["params"]["sessionId"].as_str()
+        } else {
+            None
+        };
         self.transport.send(req.to_string())?;
+        let mut detached = false;
+        let mut detach_confirmed = false;
         for _ in 0..256 {
             let s = match self.transport.receive(self.owned)? {
                 Message::Text(s) => s,
@@ -430,21 +567,27 @@ impl Port {
             };
             let mut res: Value = serde_json::from_str(&s)?;
             if res.get("id").is_none() {
-                require(res["method"].is_string(), "attachment_lost")?;
-                if res["method"] == "Target.detachedFromTarget"
-                    && res["params"]["sessionId"]
-                        .as_str()
-                        .is_none_or(|id| Some(id) == self.session.as_deref() || Some(id) == session)
+                let event = field(&res, "/method")?;
+                if res.get("sessionId").is_none()
+                    && let Some(tabs) = &mut self.tabs
                 {
-                    // Closing a selected tab detaches its page session. A browser-wide
-                    // reply can establish a fresh selection on the same owned pipe.
-                    require(
-                        self.owned && session.is_none() && res["params"]["sessionId"].is_string(),
-                        "attachment_lost",
-                    )?;
-                    self.session = None;
-                    self.root_frame = None;
-                    self.generation += 1;
+                    tabs.event(event, &res["params"]);
+                }
+                if event == "Target.detachedFromTarget" {
+                    let id = res["params"]["sessionId"].as_str();
+                    detach_confirmed |= id.is_some() && id == detaching;
+                    if id
+                        .is_none_or(|id| Some(id) == self.session.as_deref() || Some(id) == session)
+                    {
+                        // The owned pipe can bind a different page after a tab closes.
+                        require(self.owned && id.is_some(), "attachment_lost")?;
+                        detached |= session.is_some() && id == session;
+                        if id == self.session.as_deref() {
+                            self.session = None;
+                            self.root_frame = None;
+                            self.generation += 1;
+                        }
+                    }
                     continue;
                 }
                 if res["sessionId"].as_str() == self.session.as_deref()
@@ -487,9 +630,14 @@ impl Port {
                         && error["message"].is_string(),
                     "foreign_or_failed_reply",
                 )?;
-                // This reply belongs to the request. An unacknowledged detach,
-                // however, leaves the state of a session we created uncertain.
-                self.valid = method != "Target.detachFromTarget";
+                // A matching event proves that the requested session is already detached.
+                self.valid = detach_confirmed || method != "Target.detachFromTarget";
+                if detached {
+                    return Err(Fault::refuse("stale_target"));
+                }
+                if detach_confirmed {
+                    return Ok(json!({}));
+                }
                 let unexposed = method == "Browser.getBrowserCommandLine"
                     && error["code"] == -32000
                     && error["message"]
@@ -502,6 +650,7 @@ impl Port {
             }
             require(res["result"].is_object(), "foreign_or_failed_reply")?;
             self.valid = true;
+            require(!detached, "stale_target")?;
             return Ok(res["result"].take());
         }
         Err(Fault::refuse("cdp_event_limit"))
@@ -697,6 +846,20 @@ pub(crate) fn browser_url(url: &str) -> Result<()> {
     )
 }
 
+fn browser_origin(url: &str) -> String {
+    if browser_url(url).is_ok()
+        && let Ok(uri) = url
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .parse::<tungstenite::http::Uri>()
+        && let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority())
+    {
+        return format!("{scheme}://{authority}");
+    }
+    String::new()
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct OwnedDocument {
     target: String,
@@ -706,6 +869,7 @@ pub(crate) struct OwnedDocument {
     frames: Value,
     world: i64,
     visibility: u64,
+    pub(crate) tab_selected: bool,
 }
 
 impl OwnedDocument {
@@ -725,6 +889,8 @@ pub enum BrowserInput {
     Key { target: String, keysym: String },
     Copy { target: String },
     Paste { target: String },
+    TabKey { target: String, keysym: String },
+    TabUrl { target: String, url: String },
 }
 
 impl BrowserInput {
@@ -734,7 +900,9 @@ impl BrowserInput {
             | Self::Type { target, .. }
             | Self::Key { target, .. }
             | Self::Copy { target }
-            | Self::Paste { target } => target,
+            | Self::Paste { target }
+            | Self::TabKey { target, .. }
+            | Self::TabUrl { target, .. } => target,
         }
     }
     pub(crate) fn kind(&self) -> &'static str {
@@ -744,6 +912,8 @@ impl BrowserInput {
             Self::Key { .. } => "key",
             Self::Copy { .. } => "copy",
             Self::Paste { .. } => "paste",
+            Self::TabKey { .. } => "key_visible",
+            Self::TabUrl { .. } => "type_visible",
         }
     }
 }
@@ -1047,7 +1217,7 @@ impl FieldValue {
     }
 }
 
-// One flattened session on one page. Only the fixed document projection escapes this module.
+// One flattened attachment follows the visible page of an owned browser.
 pub(crate) struct ProfilePort {
     port: Port,
     logical: Option<i64>,
@@ -1057,6 +1227,7 @@ pub(crate) struct ProfilePort {
     owned_target: Option<String>,
     clipboard: Option<(OwnedDocument, u64, String)>,
     edit: Option<BrowserEdit>,
+    tab_view: Vec<Value>,
 }
 impl ProfilePort {
     #[cfg(test)]
@@ -1118,6 +1289,7 @@ impl ProfilePort {
             owned_target: None,
             clipboard: None,
             edit: None,
+            tab_view: Vec::new(),
         }
     }
     pub(crate) fn invalidate(&mut self) {
@@ -1217,7 +1389,7 @@ impl ProfilePort {
                 _ => Err(Fault::refuse("window_profile_unproved")),
             }
         })();
-        if self.port.valid {
+        if self.port.valid && !matches!(&result, Err(error) if error.code == "stale_target") {
             self.port.rpc(
                 "Target.detachFromTarget",
                 json!({"sessionId":session}),
@@ -1252,6 +1424,80 @@ impl ProfilePort {
             }
         }
         selected.ok_or_else(|| Fault::refuse("window_profile_unproved"))
+    }
+
+    fn sample_owned_tabs(&mut self) -> Result<(i64, Value)> {
+        let list = self.port.rpc("Target.getTargets", json!({}), false)?;
+        let rows = list["targetInfos"]
+            .as_array()
+            .ok_or_else(|| Fault::refuse("invalid_target_list"))?;
+        let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
+        let window = tabs.window;
+        tabs.targets
+            .retain(|tab| rows.iter().any(|row| row["targetId"] == tab.id));
+        let mut pages = Vec::new();
+        for id in tabs.candidates() {
+            let tabs = self.port.tabs.as_ref().unwrap();
+            if !tabs.eligible(&id) {
+                continue;
+            }
+            let Some(row) = rows
+                .iter()
+                .find(|row| row["targetId"] == id && tabs.in_context(row))
+            else {
+                self.port.tabs.as_mut().unwrap().remove(&id);
+                continue;
+            };
+            let result = self
+                .port
+                .rpc("Browser.getWindowForTarget", json!({"targetId":id}), false);
+            let tabs = self.port.tabs.as_mut().unwrap();
+            if result.is_err() && !tabs.eligible(&id) {
+                continue;
+            }
+            let actual = result?["windowId"]
+                .as_i64()
+                .ok_or_else(|| Fault::refuse("missing_window"))?;
+            if tabs.admit(&id, actual) {
+                pages.push((id, row));
+            }
+        }
+        let mut visibility = Vec::new();
+        for (id, row) in pages {
+            if !self.port.tabs.as_ref().unwrap().contains(&id) {
+                continue;
+            }
+            let result = self.visible(&id);
+            if self.port.valid && !self.port.tabs.as_ref().unwrap().contains(&id) {
+                continue;
+            }
+            visibility.push((id, row, result?));
+        }
+        let tabs = self.port.tabs.as_ref().unwrap();
+        let mut selected = None;
+        let mut view = Vec::new();
+        for (_, row, active) in visibility
+            .into_iter()
+            .filter(|(id, _, _)| tabs.contains(id))
+        {
+            if active {
+                require(selected.is_none(), "rotated_document")?;
+                selected = Some(row.clone());
+            }
+            let origin = browser_origin(row["url"].as_str().unwrap_or_default());
+            let title = row["title"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect::<String>();
+            view.push(json!({"index":view.len()+1,"title":title,"origin":origin,"active":active}));
+        }
+        self.tab_view = view;
+        Ok((
+            window,
+            selected.ok_or_else(|| Fault::refuse("rotated_document"))?,
+        ))
     }
     pub(crate) fn read(
         &mut self,
@@ -1326,6 +1572,11 @@ impl ProfilePort {
         loop {
             match self.owned_document(p, x, w) {
                 Ok(doc) if (doc.root.url == "about:blank") == (url == "about:blank") => {
+                    self.port
+                        .rpc("Target.setDiscoverTargets", json!({"discover":true}), false)?;
+                    // Discovery reports both existing and new targets. Begin recording
+                    // births after the discovery acknowledgement and pin the launch page.
+                    self.port.tabs = Some(OwnedTabs::new(&doc.context, doc.window, &doc.target));
                     return Ok(());
                 }
                 Ok(_) => {}
@@ -1353,10 +1604,15 @@ impl ProfilePort {
         w: &x11::Witness,
         document: &OwnedDocument,
     ) -> Result<()> {
+        let current = self.owned_document(p, x, w);
         require(
-            &self.owned_document(p, x, w)? == document,
-            "rotated_document",
-        )
+            self.port
+                .tabs
+                .as_ref()
+                .is_none_or(|tabs| tabs.contains(&document.target)),
+            "stale_target",
+        )?;
+        require(&current? == document, "rotated_document")
     }
 
     /// Keep a page attachment so navigation events contribute to the document identity.
@@ -1371,7 +1627,21 @@ impl ProfilePort {
         p.confirm(x, w, true)?;
         let contexts = self.default_contexts()?;
         let context = field(&contexts, "/defaultBrowserContextId")?;
-        let (window, page) = self.sample(x, w, context)?;
+        // Measure the real active tab with focus emulation suspended.
+        if self.port.session.is_some() {
+            let result = self.port.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled":false}),
+            );
+            if self.port.session.is_some() {
+                result?;
+            }
+        }
+        let (window, page) = if self.port.tabs.is_some() {
+            self.sample_owned_tabs()?
+        } else {
+            self.sample(x, w, context)?
+        };
         let target = field(&page, "/targetId")?;
         if self.owned_target.as_deref() != Some(target) || self.port.session.is_none() {
             self.owned_target = None;
@@ -1384,11 +1654,6 @@ impl ProfilePort {
                 )?;
             }
             self.port.bind_target(target, false)?;
-            // The owned page can receive CDP input while Chrome's window has native UI focus.
-            self.port.call(
-                "Emulation.setFocusEmulationEnabled",
-                json!({"enabled":true}),
-            )?;
             self.owned_target = Some(target.to_owned());
             self.port.call("DOM.enable", json!({}))?;
             self.port.call("Accessibility.enable", json!({}))?;
@@ -1437,9 +1702,19 @@ impl ProfilePort {
         let visibility = status["epoch"]
             .as_u64()
             .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        // Structured input also needs page focus when Chrome's omnibox holds it.
+        self.port.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled":true}),
+        )?;
         require(self.port.generation == root.generation, "rotated_document")?;
         self.context = Some(context.to_owned());
         self.logical = Some(window);
+        let tab_selected = self.port.tabs.as_ref().is_none_or(|tabs| {
+            tabs.targets
+                .iter()
+                .any(|tab| tab.id == target && tab.selected)
+        });
         Ok(OwnedDocument {
             target: target.to_owned(),
             window,
@@ -1448,7 +1723,183 @@ impl ProfilePort {
             frames,
             world,
             visibility,
+            tab_selected,
         })
+    }
+
+    pub(crate) fn tab_projection(&self, doc: &OwnedDocument, key: bool, typing: bool) -> Value {
+        let count = self.tab_view.len();
+        let mut shortcuts = Vec::new();
+        if key {
+            if count < MAX_OWNED_TABS {
+                shortcuts.push("ctrl+t");
+            }
+            if count > 1 {
+                shortcuts.push("ctrl+tab");
+                if doc.tab_selected {
+                    shortcuts.push("ctrl+w");
+                }
+            }
+        }
+        json!({
+            "tabs":self.tab_view,
+            "tab_shortcuts":shortcuts,
+            "tab_url":typing && doc.tab_selected && doc.root.url == "about:blank",
+            "tab_selected":doc.tab_selected,
+        })
+    }
+
+    pub(crate) fn owned_tab_input(
+        &mut self,
+        surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        doc: &OwnedDocument,
+        input: &BrowserInput,
+        attempted: &mut bool,
+    ) -> Result<(Value, OwnedDocument)> {
+        let (p, x, w) = surface;
+        self.check_owned_document(p, x, w, doc)?;
+        x11::grabbed(x, || {
+            require(
+                x11::browser_surface(x, w)?.is_empty(),
+                "unproved_browser_popup",
+            )
+        })?;
+        let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
+        let before: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
+        let mut next = None;
+        let mut navigation = None;
+        match input {
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("ctrl+t") => {
+                require(before.len() < MAX_OWNED_TABS, "unsupported_capability")?;
+                tabs.creating = true;
+                *attempted = true;
+                let reply =
+                    self.port
+                        .rpc("Target.createTarget", json!({"url":"about:blank"}), false);
+                let tabs = self.port.tabs.as_mut().unwrap();
+                tabs.creating = false;
+                let id = field(&reply?, "/targetId")?.to_owned();
+                require(!before.contains(&id), "foreign_target")?;
+                tabs.births
+                    .retain(|(target, opener)| opener.is_some() || target == &id);
+                tabs.created = Some(id.clone());
+                next = Some(id);
+            }
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("ctrl+w") => {
+                require(
+                    doc.tab_selected && before.len() > 1,
+                    "unsupported_capability",
+                )?;
+                *attempted = true;
+                let reply =
+                    self.port
+                        .rpc("Target.closeTarget", json!({"targetId":doc.target}), false)?;
+                require(reply["success"] == true, "unsettled_browser_input")?;
+            }
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("ctrl+tab") => {
+                require(before.len() > 1, "unsupported_capability")?;
+                let index = tabs
+                    .targets
+                    .iter()
+                    .position(|tab| tab.id == doc.target)
+                    .ok_or_else(|| Fault::refuse("stale_target"))?;
+                let id = tabs.targets[(index + 1) % tabs.targets.len()].id.clone();
+                *attempted = true;
+                self.port
+                    .rpc("Target.activateTarget", json!({"targetId":id}), false)?;
+                next = Some(id);
+            }
+            BrowserInput::TabUrl { url, .. } => {
+                let origin = browser_origin(url);
+                require(
+                    doc.tab_selected && doc.root.url == "about:blank" && !origin.is_empty(),
+                    "unsupported_capability",
+                )?;
+                *attempted = true;
+                let reply = self
+                    .port
+                    .call("Page.navigate", json!({"url":url,"frameId":doc.root.frame}))?;
+                require(
+                    reply["frameId"] == doc.root.frame
+                        && reply.get("errorText").is_none()
+                        && reply["isDownload"] != true,
+                    "unsettled_browser_input",
+                )?;
+                let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
+                let expected = if path == origin {
+                    if url.contains('#') {
+                        format!("{origin}/#{fragment}")
+                    } else {
+                        format!("{origin}/")
+                    }
+                } else {
+                    url.clone()
+                };
+                navigation = Some((field(&reply, "/loaderId")?.to_owned(), expected));
+            }
+            _ => return Err(Fault::refuse("unsupported_capability")),
+        }
+
+        let end = Instant::now() + Duration::from_secs(3);
+        self.port.transport.deadline(end + Duration::from_secs(1));
+        loop {
+            match self.owned_document(p, x, w) {
+                Ok(mut after) => {
+                    let tabs = self.port.tabs.as_mut().unwrap();
+                    let ids: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
+                    let added = ids.difference(&before).count();
+                    let removed = before.difference(&ids).count();
+                    let active = Some(&after.target) == next.as_ref();
+                    let effect = if let Some((loader, url)) = &navigation {
+                        let frame = &after.frames["frameTree"]["frame"];
+                        let actual = format!(
+                            "{}{}",
+                            after.root.url,
+                            frame["urlFragment"].as_str().unwrap_or("")
+                        );
+                        (ids == before
+                            && after.same_page(doc)
+                            && &after.root.loader == loader
+                            && &actual == url)
+                            .then_some("navigate")
+                    } else if next.is_none() {
+                        (added == 0
+                            && removed == 1
+                            && !ids.contains(&doc.target)
+                            && after.target != doc.target)
+                            .then_some("close")
+                    } else if next.as_ref().is_some_and(|id| before.contains(id)) {
+                        (active && ids == before).then_some("switch")
+                    } else {
+                        (active && added == 1 && removed == 0 && after.root.url == "about:blank")
+                            .then_some("open")
+                    };
+                    if let Some(operation) = effect {
+                        if operation == "switch" {
+                            tabs.targets
+                                .iter_mut()
+                                .find(|tab| tab.id == after.target)
+                                .unwrap()
+                                .selected = true;
+                            after.tab_selected = true;
+                        }
+                        let mut proof = json!({"kind":"tab_changed","operation":operation,
+                                              "before_count":before.len(),"after_count":ids.len()});
+                        if let Some((_, url)) = navigation {
+                            proof["url_sha256"] = json!(crate::frame::digest(url.as_bytes()));
+                        }
+                        return Ok((proof, after));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "rotated_document" | "stale_target" | "foreign_or_failed_reply"
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+            require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+        }
     }
 
     pub(crate) fn owned_fields(
@@ -3526,6 +3977,57 @@ impl Browser {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tab_birth_requires_context_event_and_owned_opener_or_create_reply() {
+        let mut tabs = OwnedTabs::new("context", 1, "initial");
+        tabs.creating = true;
+        let event = |id: &str, context: &str, opener: Option<&str>| {
+            let mut row = json!({"targetId":id,"type":"page","browserContextId":context});
+            if let Some(opener) = opener {
+                row["openerId"] = json!(opener);
+            }
+            row
+        };
+        for info in [
+            event("foreign-context", "other", Some("initial")),
+            event("foreign-opener", "context", Some("outside")),
+            event("same-browser", "context", None),
+            event("created", "context", None),
+            event("foreign-window", "context", Some("initial")),
+            event("popup", "context", Some("initial")),
+            event("grandchild", "context", Some("popup")),
+        ] {
+            tabs.event("Target.targetCreated", &json!({"targetInfo":info}));
+        }
+        tabs.created = Some("created".into());
+        tabs.creating = false;
+        assert!(tabs.candidates().iter().any(|id| id == "initial"));
+        assert!(tabs.admit("created", 1));
+        assert!(!tabs.admit("foreign-window", 2));
+        assert!(!tabs.admit("foreign-window", 1));
+        assert!(tabs.admit("popup", 1));
+        assert!(tabs.admit("grandchild", 1));
+        for id in [
+            "foreign-context",
+            "foreign-opener",
+            "same-browser",
+            "no-event",
+        ] {
+            assert!(!tabs.admit(id, 1), "{id}");
+        }
+        assert!(
+            !tabs
+                .targets
+                .iter()
+                .find(|tab| tab.id == "popup")
+                .unwrap()
+                .selected
+        );
+        tabs.event("Target.targetDestroyed", &json!({"targetId":"popup"}));
+        assert!(!tabs.admit("popup", 1));
+        assert!(!tabs.candidates().iter().any(|id| id == "popup"));
+    }
+
     fn test_pipe() -> (Port, UnixStream) {
         let (client, peer) = UnixStream::pair().unwrap();
         let end = Instant::now() + Duration::from_secs(2);
@@ -3541,6 +4043,82 @@ mod tests {
             },
         });
         (port, peer)
+    }
+
+    #[test]
+    fn owned_tab_close_during_visibility_probe_preserves_pipe() {
+        let run = |race_at, detached_session| {
+            let (mut port, mut peer) = test_pipe();
+            port.owned = true;
+            let mut tabs = OwnedTabs::new("context", 1, "closing");
+            tabs.targets.push(OwnedTab {
+                id: "survivor".into(),
+                selected: true,
+            });
+            port.tabs = Some(tabs);
+            let mut profile = ProfilePort::new(port, false);
+            let mut requests = BufReader::new(peer.try_clone().unwrap());
+            let server = std::thread::spawn(move || {
+                let targets = ["closing", "survivor"]
+                    .map(|id| json!({"targetId":id,"browserContextId":"context","type":"page"}));
+                let mut input = Vec::new();
+                while requests.read_until(0, &mut input).unwrap() > 0 {
+                    let request: Value = serde_json::from_slice(&input[..input.len() - 1]).unwrap();
+                    input.clear();
+                    let method = request["method"].as_str().unwrap();
+                    let params = &request["params"];
+                    let probe =
+                        request["sessionId"] == "closing" || params["sessionId"] == "closing";
+                    let mut reply = json!({"id":request["id"]});
+                    if let Some(session) = request.get("sessionId") {
+                        reply["sessionId"] = session.clone();
+                    }
+                    if probe && method == race_at {
+                        let detached = json!({"method":"Target.detachedFromTarget",
+                            "params":{"sessionId":detached_session,"targetId":"closing"}});
+                        let destroyed = json!({"method":"Target.targetDestroyed",
+                            "params":{"targetId":"closing"}});
+                        write!(peer, "{detached}\0{destroyed}\0").unwrap();
+                    }
+                    if probe && (method == race_at || race_at == "Page.getFrameTree") {
+                        reply["error"] =
+                            json!({"code":-32000,"message":"No session with given id"});
+                    } else {
+                        reply["result"] = match method {
+                            "Target.getTargets" => json!({"targetInfos":targets}),
+                            "Browser.getWindowForTarget" => json!({"windowId":1}),
+                            "Target.attachToTarget" => json!({"sessionId":params["targetId"]}),
+                            "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root"}}}),
+                            "Page.createIsolatedWorld" => json!({"executionContextId":1}),
+                            "Runtime.evaluate" => json!({"result":{"value":
+                                if probe { "hidden" } else { "visible" }}}),
+                            "Target.detachFromTarget" => json!({}),
+                            _ => panic!("unexpected CDP request {method}"),
+                        };
+                    }
+                    write!(peer, "{reply}\0").unwrap();
+                }
+            });
+            let active = profile
+                .sample_owned_tabs()
+                .map(|(_, row)| row["targetId"].as_str().unwrap().to_owned())
+                .map_err(|error| error.code);
+            let valid = profile.port.valid;
+            let view = std::mem::take(&mut profile.tab_view);
+            drop(profile);
+            server.join().unwrap();
+            (active, valid, view)
+        };
+        for race_at in ["Page.getFrameTree", "Target.detachFromTarget"] {
+            let (active, valid, view) = run(race_at, "closing");
+            assert!(valid, "{race_at}: {active:?}");
+            assert_eq!(active, Ok("survivor".into()), "{race_at}");
+            assert_eq!(view.len(), 1, "{race_at}");
+            assert_eq!(view[0]["active"], true);
+        }
+        let (active, valid, _) = run("Target.detachFromTarget", "unrelated");
+        assert_eq!(active, Err("foreign_or_failed_reply".into()));
+        assert!(!valid);
     }
 
     fn document_port(frames: Vec<Value>) -> (Port, UnixStream) {

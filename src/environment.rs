@@ -40,6 +40,8 @@ pub struct FileIdentity {
     ino: u64,
     bytes: u64,
     ctime: (i64, i64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launcher: Option<Box<LauncherIdentity>>,
 }
 
 fn system_io(error: std::io::Error, reason: &str) -> Fault {
@@ -59,6 +61,7 @@ impl FileIdentity {
             ino: m.ino(),
             bytes: m.len(),
             ctime: (m.ctime(), m.ctime_nsec()),
+            launcher: None,
         }
     }
 
@@ -160,7 +163,11 @@ impl Executable {
     }
 
     pub(crate) fn open(path: &Path, root: &Path, reason: &str) -> Result<Self> {
-        let (image, mut file) = FileIdentity::open(path, root, reason)?;
+        let (image, file) = FileIdentity::open(path, root, reason)?;
+        Self::from_file(image, file, reason)
+    }
+
+    fn from_file(image: FileIdentity, mut file: fs::File, reason: &str) -> Result<Self> {
         crate::native::check_elf(&mut file, true)
             .map_err(|e| if e.rc == 2 { Fault::refuse(reason) } else { e })?;
         image.executable(reason)?;
@@ -182,6 +189,286 @@ pub(crate) fn editor() -> Result<Executable> {
 
 fn program_roots() -> [&'static Path; 2] {
     [Path::new(SYSTEM_BIN), Path::new("/bin")]
+}
+
+const LAUNCH_POLICY: &str = "unsupported_launch_policy";
+const REPLACED: &str = "executable_replaced";
+
+#[derive(Clone, Copy)]
+struct InstalledPath(&'static str, &'static str);
+
+impl InstalledPath {
+    fn path(self) -> PathBuf {
+        Path::new(self.0).join(self.1)
+    }
+
+    fn executable(self) -> Result<Executable> {
+        let path = self.path();
+        let executable = Executable::open(&path, Path::new(self.0), LAUNCH_POLICY)?;
+        require(executable.image.path == path, LAUNCH_POLICY)?;
+        Ok(executable)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InterpreterKind {
+    Python3,
+    PosixSh,
+}
+
+impl InterpreterKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Python3 => "python3",
+            Self::PosixSh => "posix_sh",
+        }
+    }
+
+    fn accepts(self, name: &str) -> bool {
+        match self {
+            Self::Python3 => {
+                name == "python3"
+                    || name.strip_prefix("python3.").is_some_and(|version| {
+                        !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+                    })
+            }
+            Self::PosixSh => matches!(name, "sh" | "dash" | "bash"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LauncherMode {
+    PrivateBus(&'static str),
+    Direct {
+        prepare: fn(&Path) -> Result<()>,
+        args: &'static [&'static str],
+    },
+}
+
+struct AuditedLauncher {
+    names: &'static [&'static str],
+    script: InstalledPath,
+    script_sha256: &'static str,
+    shebang: &'static str,
+    interpreter_kind: InterpreterKind,
+    companion: InstalledPath,
+    owner: InstalledPath,
+    mode: LauncherMode,
+    window_class: Option<&'static str>,
+}
+
+const AUDITED_LAUNCHERS: &[AuditedLauncher] = &[
+    AuditedLauncher {
+        names: &["gnome-terminal"],
+        script: InstalledPath(SYSTEM_BIN, "gnome-terminal"),
+        script_sha256: "3a216a90f1285c1f59bb00f88728856b18d196ead203881d94e9739f588428ec",
+        shebang: "#!/usr/bin/python3",
+        interpreter_kind: InterpreterKind::Python3,
+        companion: InstalledPath(SYSTEM_BIN, "gnome-terminal.real"),
+        owner: InstalledPath("/usr/libexec", "gnome-terminal-server"),
+        mode: LauncherMode::PrivateBus("org.gnome.Terminal"),
+        window_class: None,
+    },
+    AuditedLauncher {
+        names: &["libreoffice", "soffice"],
+        script: InstalledPath("/usr/lib", "libreoffice/program/soffice"),
+        script_sha256: "eef555c71025262c67274dc6e98d00168c2a2ce0fcd16473c38609ff3ce2ace9",
+        shebang: "#!/bin/sh",
+        interpreter_kind: InterpreterKind::PosixSh,
+        companion: InstalledPath("/usr/lib", "libreoffice/program/oosplash"),
+        owner: InstalledPath("/usr/lib", "libreoffice/program/soffice.bin"),
+        mode: LauncherMode::Direct {
+            prepare: libreoffice_profile,
+            args: &["--nologo"],
+        },
+        window_class: Some("libreoffice"),
+    },
+];
+
+impl AuditedLauncher {
+    fn select(exe: &str, roots: &[&Path]) -> Option<&'static Self> {
+        let path = Path::new(exe);
+        AUDITED_LAUNCHERS.iter().find(|launcher| {
+            launcher.names.iter().any(|name| {
+                path == Path::new(name) || roots.iter().any(|root| path == root.join(name))
+            })
+        })
+    }
+
+    fn interpreter(&self) -> &Path {
+        Path::new(&self.shebang[2..])
+    }
+
+    fn bus_name(&self) -> Option<&'static str> {
+        match self.mode {
+            LauncherMode::PrivateBus(name) => Some(name),
+            LauncherMode::Direct { .. } => None,
+        }
+    }
+}
+
+fn launch_policy_detail(detail: &str) -> Fault {
+    Fault {
+        detail: detail.into(),
+        ..Fault::refuse(LAUNCH_POLICY)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LauncherFile {
+    image: FileIdentity,
+    mtime: (i64, i64),
+    sha256: Option<String>,
+}
+
+impl LauncherFile {
+    fn read(image: FileIdentity, file: &fs::File) -> Result<Self> {
+        let m = file.metadata()?;
+        let sha256 = if image.bytes <= 8 * 1024 * 1024 {
+            let mut bytes = vec![0; image.bytes as usize];
+            file.read_exact_at(&mut bytes, 0)
+                .map_err(|e| system_io(e, REPLACED))?;
+            Some(digest(&bytes))
+        } else {
+            None
+        };
+        let pin = Self {
+            image,
+            mtime: (m.mtime(), m.mtime_nsec()),
+            sha256,
+        };
+        pin.check(file)?;
+        Ok(pin)
+    }
+
+    fn executable(exe: &Executable) -> Result<Self> {
+        Self::read(exe.image.clone(), &exe.file)
+    }
+
+    fn check(&self, file: &fs::File) -> Result<()> {
+        self.image.unchanged(REPLACED)?;
+        let m = file.metadata()?;
+        require(
+            self.image.matches(&m) && self.mtime == (m.mtime(), m.mtime_nsec()),
+            REPLACED,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LauncherIdentity {
+    script: LauncherFile,
+    interpreter: LauncherFile,
+    companion: LauncherFile,
+    owner: LauncherFile,
+    interpreter_kind: String,
+    bus_name: Option<String>,
+}
+
+struct LauncherFiles {
+    spec: &'static AuditedLauncher,
+    script: fs::File,
+    interpreter: Executable,
+    companion: Executable,
+}
+
+struct ProgramExecutable {
+    owner: Executable,
+    launcher: Option<LauncherFiles>,
+}
+
+impl ProgramExecutable {
+    fn launch_image(&self) -> &Executable {
+        match &self.launcher {
+            Some(files) if matches!(files.spec.mode, LauncherMode::Direct { .. }) => {
+                &files.companion
+            }
+            _ => &self.owner,
+        }
+    }
+
+    fn audited(spec: &'static AuditedLauncher, path: &Path) -> Result<Self> {
+        let (script_image, script) =
+            FileIdentity::open(path, Path::new(spec.script.0), LAUNCH_POLICY)?;
+        script_image.executable(LAUNCH_POLICY)?;
+        let script_pin = LauncherFile::read(script_image, &script)?;
+        let mut header = vec![0; spec.shebang.len() + 1];
+        require(
+            script.read_exact_at(&mut header, 0).is_ok()
+                && header.strip_suffix(b"\n") == Some(spec.shebang.as_bytes()),
+            "unsupported_launch_policy",
+        )
+        .map_err(|_| launch_policy_detail("unexpected_launcher_interpreter"))?;
+        require(
+            script_pin.sha256.as_deref() == Some(spec.script_sha256),
+            LAUNCH_POLICY,
+        )
+        .map_err(|_| launch_policy_detail("unaudited_launcher_revision"))?;
+
+        let interpreter =
+            Executable::open(spec.interpreter(), Path::new(SYSTEM_BIN), LAUNCH_POLICY)?;
+        let name = interpreter
+            .image
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        require(spec.interpreter_kind.accepts(name), LAUNCH_POLICY)
+            .map_err(|_| launch_policy_detail("unexpected_launcher_interpreter"))?;
+        let companion = spec.companion.executable()?;
+        let mut owner = spec.owner.executable()?;
+        owner.image.launcher = Some(Box::new(LauncherIdentity {
+            script: script_pin,
+            interpreter: LauncherFile::executable(&interpreter)?,
+            companion: LauncherFile::executable(&companion)?,
+            owner: LauncherFile::executable(&owner)?,
+            interpreter_kind: spec.interpreter_kind.name().into(),
+            bus_name: spec.bus_name().map(str::to_owned),
+        }));
+        Ok(Self {
+            owner,
+            launcher: Some(LauncherFiles {
+                spec,
+                script,
+                interpreter,
+                companion,
+            }),
+        })
+    }
+
+    fn check(&self, exe: &str) -> Result<()> {
+        let spec = self.launcher.as_ref().map(|files| files.spec);
+        let (path, _) = program_path(exe, &program_roots(), spec.map(|spec| spec.script))
+            .map_err(|_| Fault::refuse(REPLACED))?;
+        if let Some((files, proof)) = self
+            .launcher
+            .as_ref()
+            .zip(self.owner.image.launcher.as_ref())
+        {
+            require(path == proof.script.image.path, REPLACED)?;
+            let interpreter = files
+                .spec
+                .interpreter()
+                .canonicalize()
+                .map_err(|e| system_io(e, REPLACED))?;
+            require(interpreter == proof.interpreter.image.path, REPLACED)?;
+            proof.script.check(&files.script)?;
+            proof.interpreter.check(&files.interpreter.file)?;
+            proof.companion.check(&files.companion.file)?;
+            proof.owner.check(&self.owner.file)?;
+        } else {
+            require(path == self.owner.image.path, REPLACED)?;
+            self.owner.image.unchanged(REPLACED)?;
+            require(
+                self.owner.image.matches(&self.owner.file.metadata()?),
+                REPLACED,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn program_name(name: &str) -> bool {
@@ -229,7 +516,11 @@ fn program_roots_on_disk(roots: &[&Path]) -> Result<BTreeSet<PathBuf>> {
     Ok(canonical)
 }
 
-fn program_path(exe: &str, roots: &[&Path]) -> Result<(PathBuf, PathBuf)> {
+fn program_path(
+    exe: &str,
+    roots: &[&Path],
+    script: Option<InstalledPath>,
+) -> Result<(PathBuf, PathBuf)> {
     let canonical = program_roots_on_disk(roots)?;
     let path = Path::new(exe);
     let entries: Vec<_> = if path.is_absolute() {
@@ -248,11 +539,18 @@ fn program_path(exe: &str, roots: &[&Path]) -> Result<(PathBuf, PathBuf)> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(system_io(e, "unsupported_launch_policy")),
         };
-        let root = canonical
-            .iter()
-            .find(|r| real.starts_with(r))
-            .ok_or_else(|| Fault::refuse("unsupported_launch_policy"))?;
-        matches.insert(real, root.clone());
+        let root = if let Some(script) = script {
+            require(real == script.path(), LAUNCH_POLICY)
+                .map_err(|_| launch_policy_detail("unexpected_launcher_path"))?;
+            PathBuf::from(script.0)
+        } else {
+            canonical
+                .iter()
+                .find(|r| real.starts_with(r))
+                .cloned()
+                .ok_or_else(|| launch_policy_detail("unaudited_target_outside_program_roots"))?
+        };
+        matches.insert(real, root);
     }
     require(matches.len() <= 1, "ambiguous_executable")?;
     matches
@@ -260,17 +558,32 @@ fn program_path(exe: &str, roots: &[&Path]) -> Result<(PathBuf, PathBuf)> {
         .ok_or_else(|| Fault::refuse("program_not_found"))
 }
 
-fn program_executable(argv: &[String]) -> Result<Executable> {
-    let (path, root) = program_path(program_argv(argv)?, &program_roots())?;
-    Executable::open(&path, &root, "unsupported_launch_policy")
+fn program_executable(argv: &[String]) -> Result<ProgramExecutable> {
+    let exe = program_argv(argv)?;
+    let roots = program_roots();
+    let spec = AuditedLauncher::select(exe, &roots);
+    let (path, root) = program_path(exe, &roots, spec.map(|spec| spec.script))?;
+    if let Some(spec) = spec {
+        return ProgramExecutable::audited(spec, &path);
+    }
+    let (image, file) = FileIdentity::open(&path, &root, LAUNCH_POLICY)?;
+    let mut header = [0; 2];
+    if file.read_at(&mut header, 0)? == header.len() && &header == b"#!" {
+        return Err(launch_policy_detail("unaudited_wrapper"));
+    }
+    let owner = Executable::from_file(image, file, LAUNCH_POLICY)?;
+    Ok(ProgramExecutable {
+        owner,
+        launcher: None,
+    })
 }
 
 /// Inspect the installed executable selected by argv without starting a process.
 pub fn resolve_program(argv: &[String]) -> Result<FileIdentity> {
-    Ok(program_executable(argv)?.image)
+    Ok(program_executable(argv)?.owner.image)
 }
 
-fn pin_program(argv: &[String], expected: &FileIdentity) -> Result<Executable> {
+fn pin_program(argv: &[String], expected: &FileIdentity) -> Result<ProgramExecutable> {
     program_argv(argv)?;
     let binary = program_executable(argv).map_err(|error| {
         if error.rc == 2 {
@@ -279,7 +592,7 @@ fn pin_program(argv: &[String], expected: &FileIdentity) -> Result<Executable> {
             error
         }
     })?;
-    require(binary.image == *expected, "executable_replaced")?;
+    require(binary.owner.image == *expected, REPLACED)?;
     Ok(binary)
 }
 
@@ -991,6 +1304,7 @@ struct Program {
     /// Host adoptees before launch; any later one escaped this instance.
     baseline: BTreeSet<(i32, u64)>,
     escaped: Vec<(i32, u64)>,
+    audited_launcher: bool,
 }
 
 impl Program {
@@ -1001,6 +1315,7 @@ impl Program {
             exchange,
             baseline,
             escaped,
+            audited_launcher: false,
         }
     }
 }
@@ -1019,6 +1334,114 @@ fn select_main(found: Vec<Witness>, focus: Option<u32>) -> Result<Option<Witness
         _ if tied => Err(Fault::refuse("ambiguous_window")),
         _ => Ok(None),
     }
+}
+
+fn launch_ancestry(pid: u32, birth: u64, root: (u32, u64), group: Pid) -> Option<Vec<(u32, u64)>> {
+    let mut ancestry = vec![(pid, birth)];
+    loop {
+        let &(pid, birth) = ancestry.last()?;
+        if birth < root.1 || !member(pid, group) || x11::start(pid).ok()? != birth {
+            return None;
+        }
+        if (pid, birth) == root {
+            return Some(ancestry);
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let parent = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        let start = x11::start(parent).ok()?;
+        if start > birth || ancestry.contains(&(parent, start)) {
+            return None;
+        }
+        ancestry.push((parent, start));
+    }
+}
+
+fn private_bus_owner(
+    socket: &Path,
+    bus: (u32, u64),
+    name: &str,
+    owner: (u32, u64),
+) -> Result<String> {
+    const UNPROVED: &str = "launcher_bus_owner_unproved";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let stream = tokio::net::UnixStream::connect(socket).await?;
+                let peer = stream.peer_cred()?;
+                require(
+                    peer.uid() == getuid().as_raw()
+                        && peer.pid() == i32::try_from(bus.0).ok()
+                        && x11::start(bus.0)? == bus.1,
+                    UNPROVED,
+                )?;
+                let connection = zbus::connection::Builder::unix_stream(stream)
+                    .auth_mechanism(zbus::AuthMechanism::External)
+                    .build()
+                    .await
+                    .map_err(Fault::runtime)?;
+                let proxy = zbus::fdo::DBusProxy::new(&connection)
+                    .await
+                    .map_err(Fault::runtime)?;
+                let name = zbus::names::BusName::try_from(name).map_err(Fault::runtime)?;
+                loop {
+                    match proxy.get_name_owner(name.clone()).await {
+                        Ok(unique) => {
+                            let pid = proxy
+                                .get_connection_unix_process_id(
+                                    unique.as_str().try_into().map_err(Fault::runtime)?,
+                                )
+                                .await
+                                .map_err(Fault::runtime)?;
+                            require(
+                                pid == owner.0
+                                    && x11::start(pid)? == owner.1
+                                    && proxy.get_name_owner(name).await.ok()
+                                        == Some(unique.clone())
+                                    && x11::start(bus.0)? == bus.1,
+                                UNPROVED,
+                            )?;
+                            return Ok(unique.to_string());
+                        }
+                        Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        Err(error) => return Err(Fault::runtime(error)),
+                    }
+                }
+            })
+            .await
+            .map_err(|_| Fault::refuse(UNPROVED))?
+        })
+        .map_err(|_| Fault::refuse(UNPROVED))
+}
+
+fn libreoffice_profile(home: &Path) -> Result<()> {
+    // The first-run tip covers Writer without an X11 transient link to its main window.
+    let profile = home.join(".config/libreoffice/4/user");
+    fs::create_dir_all(&profile)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(profile.join("registrymodifications.xcu"))?
+        .write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry">
+  <item oor:path="/org.openoffice.Office.Common/Misc">
+    <prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop>
+  </item>
+</oor:items>"#,
+        )?;
+    Ok(())
 }
 
 /// The cleared environment of a generic instance: private HOME and XDG trees, its display
@@ -1045,6 +1468,18 @@ fn private_env<'a>(
         .env("DBUS_SYSTEM_BUS_ADDRESS", "disabled:")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+}
+
+fn program_env(cmd: &mut Command, bus: &str, accessibility: bool) {
+    // Keep desktop integration helpers from escaping the owned app group.
+    cmd.env("GIO_USE_VFS", "local")
+        .env("GTK_USE_PORTAL", "0")
+        .env("GSETTINGS_BACKEND", "keyfile");
+    if accessibility {
+        cmd.env("AT_SPI_BUS_ADDRESS", bus);
+    } else {
+        cmd.env("NO_AT_BRIDGE", "1");
+    }
 }
 
 /// Host children outside every launched group and the host's own (its OCR and viewer
@@ -1956,6 +2391,8 @@ impl Owned {
         let mut c = d.lock().map_err(Fault::runtime)?;
         c.admit(&self.dir, asked)?;
         self.program = Some(Program::new(Some(d.clone()), baseline));
+        self.program.as_mut().unwrap().audited_launcher =
+            binary.as_ref().is_some_and(|b| b.launcher.is_some());
         let x = if fresh {
             let screen = c.screen.clone();
             let (x, _, pid, start, cookie) = c.server.private_display(&screen)?;
@@ -1985,6 +2422,8 @@ impl Owned {
             names = stage_seeds(seeds, program.exchange.insert(dir))?;
             info["seeds"] = json!(names);
         }
+        let seeded_cwd = seeds.map(|_| exchange.as_path());
+        let mut terminal = None;
         let (mut cmd, editor) = match launch {
             Launch::Gedit { open } => {
                 require(
@@ -2029,43 +2468,44 @@ impl Owned {
                 info["bus"]["address"] = json!(bus);
                 let mut cmd = match &binary {
                     Some(binary) => {
-                        let (path, _) = program_path(&argv[0], &program_roots())
-                            .map_err(|_| Fault::refuse("executable_replaced"))?;
-                        require(path == binary.image.path, "executable_replaced")?;
-                        binary.image.unchanged("executable_replaced")?;
-                        require(
-                            binary.image.matches(&binary.file.metadata()?),
-                            "executable_replaced",
-                        )?;
-                        binary.command()
+                        binary.check(&argv[0])?;
+                        binary.launch_image().command()
                     }
                     None => Command::new(&argv[0]),
                 };
                 private_env(&mut cmd, &self.dir, &display, &auth)
-                    .current_dir(if seeds.is_some() {
-                        &exchange
-                    } else {
-                        &self.dir
-                    })
-                    .env("DBUS_SESSION_BUS_ADDRESS", &bus)
-                    .args(&argv[1..]);
+                    .current_dir(seeded_cwd.unwrap_or(&self.dir))
+                    .env("DBUS_SESSION_BUS_ADDRESS", &bus);
+                let mode = binary
+                    .as_ref()
+                    .and_then(|b| b.launcher.as_ref())
+                    .map(|files| files.spec.mode);
+                match mode {
+                    Some(LauncherMode::PrivateBus(name)) => {
+                        // Keep the server as our direct child and the client in the owned group.
+                        cmd.arg(format!("--app-id={name}"));
+                        terminal = Some((name, identity, bus.clone()));
+                    }
+                    Some(LauncherMode::Direct { prepare, args }) => {
+                        prepare(&self.dir)?;
+                        cmd.args(args).args(&argv[1..]);
+                    }
+                    None => {
+                        cmd.args(&argv[1..]);
+                    }
+                }
                 if binary.is_some() {
-                    // Keep desktop integration helpers from escaping the owned app group.
-                    cmd.env("GIO_USE_VFS", "local")
-                        .env("GTK_USE_PORTAL", "0")
-                        .env("GSETTINGS_BACKEND", "keyfile");
                     match self.program_registry(&display, &auth, &bus, identity) {
                         Ok((access, dependency)) => {
                             info["accessibility"] = dependency;
-                            cmd.env("AT_SPI_BUS_ADDRESS", &bus);
                             self.program_access = Some(access);
                         }
                         Err(error) => {
                             info["accessibility"] =
                                 json!({"status":"unavailable","reason":error.code});
-                            cmd.env("NO_AT_BRIDGE", "1");
                         }
                     }
+                    program_env(&mut cmd, &bus, self.program_access.is_some());
                 }
                 (cmd, None)
             }
@@ -2077,27 +2517,70 @@ impl Owned {
         c.members.insert(self.dir.clone(), Some(group));
         c.advance();
         drop(c);
+        let mut terminal_client = None;
+        if let Some((name, bus_pid, address)) = &terminal {
+            let (Some(binary), Launch::Argv { argv }) = (&binary, launch) else {
+                unreachable!("audited terminal command");
+            };
+            binary.owner.image.witness(pid, start, REPLACED)?;
+            let bus = self.dir.join("bus");
+            private_bus_owner(&bus, *bus_pid, name, (pid, start))?;
+            binary.check(&argv[0])?;
+            let mut client = binary.launcher.as_ref().unwrap().companion.command();
+            private_env(&mut client, &self.dir, &display, &auth)
+                .current_dir(seeded_cwd.unwrap_or(&self.dir))
+                .env("DBUS_SESSION_BUS_ADDRESS", address)
+                .arg(format!("--app-id={name}"))
+                .args(&argv[1..])
+                .process_group(group.as_raw_pid())
+                .stderr(Stdio::null());
+            program_env(&mut client, address, self.program_access.is_some());
+            terminal_client = Some(client.spawn()?);
+        }
         let until = Instant::now() + Duration::from_secs(10);
         let main = loop {
             if binary.is_some() {
                 require(!self.children.last().unwrap().exited()?, "launcher_exited")?;
             }
+            if let Some(client) = &mut terminal_client
+                && let Some(status) = client.try_wait()?
+            {
+                require(status.success(), "launcher_exited")?;
+                terminal_client = None;
+            }
             let mut found = vec![];
             clients(&x, |id| {
                 // XRes names the owning child, which must be in the app group around its witness.
                 let owner = (|| {
-                    let Some(pid) = x11::client_pid(&x, id)?.filter(|&p| member(p, group)) else {
+                    let Some(window_pid) = x11::client_pid(&x, id)?.filter(|&p| member(p, group))
+                    else {
                         return Ok(None);
                     };
-                    let w = x11::witness_with(&x, id, pid, x11::start(pid)?, false)?;
-                    if !member(pid, group) || !x11::primary(&x, id)? {
+                    let w = x11::witness_with(&x, id, window_pid, x11::start(window_pid)?, false)?;
+                    if !member(window_pid, group) || !x11::primary(&x, id)? {
                         return Ok(Some(None));
                     }
                     if let Some(binary) = &binary {
-                        require(w.executable == binary.image.path, "unsupported_handoff")?;
-                        binary
-                            .image
-                            .witness(pid, w.start_time, "unsupported_handoff")?;
+                        if let Some(launcher) = &binary.launcher
+                            && (w.executable != binary.owner.image.path
+                                || launcher
+                                    .spec
+                                    .window_class
+                                    .is_some_and(|class| w.class.split('\0').next() != Some(class))
+                                || launch_ancestry(w.pid, w.start_time, (pid, start), group)
+                                    .is_none())
+                        {
+                            return Ok(Some(None));
+                        }
+                        require(
+                            w.executable == binary.owner.image.path,
+                            "unsupported_handoff",
+                        )?;
+                        binary.owner.image.witness(
+                            window_pid,
+                            w.start_time,
+                            "unsupported_handoff",
+                        )?;
                     }
                     Ok(Some(Some(w)))
                 })();
@@ -2158,11 +2641,37 @@ impl Owned {
         let (main, title) = if let Some(binary) = binary {
             let ready = ready_program_window(&x, &main, fresh);
             require(!self.children.last().unwrap().exited()?, "launcher_exited")?;
-            binary.image.witness(pid, start, "unsupported_handoff")?;
+            binary
+                .launch_image()
+                .image
+                .witness(pid, start, "unsupported_handoff")?;
             require(member(main.pid, group), "window_unproved")?;
             let (main, title) = ready?;
+            if let Launch::Argv { argv } = launch {
+                binary.check(&argv[0])?;
+            }
+            if binary.launcher.is_some() {
+                let chain = launch_ancestry(main.pid, main.start_time, (pid, start), group)
+                    .ok_or_else(|| Fault::refuse("window_unproved"))?;
+                let processes: Vec<_> = chain
+                    .into_iter()
+                    .map(|(pid, start)| json!({"pid":pid,"start_time":start}))
+                    .collect();
+                let mut proof = json!({"route":"audited_entrypoint","processes":processes});
+                if let Some((name, bus_pid, _)) = terminal {
+                    let owner = private_bus_owner(
+                        &self.dir.join("bus"),
+                        bus_pid,
+                        name,
+                        (main.pid, main.start_time),
+                    )?;
+                    proof["bus_owner"] = json!({"name":name,"unique_name":owner,"pid":main.pid,"start_time":main.start_time});
+                }
+                info["program_launcher"] = proof;
+            }
             info["program_image"] =
                 binary
+                    .owner
                     .image
                     .witnessed(main.pid, main.start_time, "unsupported_handoff")?;
             (main, title)
@@ -2281,7 +2790,17 @@ impl Owned {
         let p = self.program.as_mut().unwrap();
         p.exchange.take();
         // Staging stays while an escapee may still use it.
-        census(&p.baseline, &mut p.escaped)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match census(&p.baseline, &mut p.escaped) {
+                Ok(()) => break,
+                // A terminal's PTY child may exit on hangup after its server does.
+                Err(_) if p.audited_launcher && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         self.remove_staging()?;
         let p = self.program.as_mut().unwrap();
         let Some(d) = p.display.clone() else {
@@ -3132,6 +3651,340 @@ pub(crate) mod tests {
         custody
     }
 
+    mod program_startup {
+        use super::*;
+        use crate::atspi::{ProgramAccess, ProgramReader, ProgramSnapshot};
+        use atspi_common::{Role, State, StateSet};
+        use zbus::{Connection, zvariant::ObjectPath};
+
+        const ROOT: &str = "/org/a11y/atspi/accessible/root";
+        const WINDOW: &str = "/test/window";
+        const ENTRY: &str = "/test/entry";
+        const BUTTON: &str = "/test/button";
+        const BUDGET: Duration = Duration::from_millis(200);
+        type Children = Vec<(String, ObjectPath<'static>)>;
+
+        struct Registry {
+            app: String,
+            hidden_reads: Mutex<usize>,
+        }
+
+        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+        impl Registry {
+            fn get_children(&self) -> Children {
+                if delay(&self.hidden_reads) {
+                    return vec![];
+                }
+                vec![(self.app.clone(), ROOT.try_into().unwrap())]
+            }
+        }
+
+        fn delay(reads: &Mutex<usize>) -> bool {
+            let mut reads = reads.lock().unwrap();
+            let pending = *reads != 0;
+            *reads = reads.saturating_sub(1);
+            pending
+        }
+
+        struct Node {
+            role: Role,
+            name: &'static str,
+            children: &'static [&'static str],
+            hidden_reads: Mutex<usize>,
+            unfocused_reads: Mutex<usize>,
+            text: bool,
+        }
+
+        impl Node {
+            fn new(role: Role, name: &'static str, children: &'static [&'static str]) -> Self {
+                Self {
+                    role,
+                    name,
+                    children,
+                    hidden_reads: Mutex::new(0),
+                    unfocused_reads: Mutex::new(0),
+                    text: false,
+                }
+            }
+        }
+
+        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+        impl Node {
+            fn get_children(&self, #[zbus(connection)] bus: &Connection) -> Children {
+                if delay(&self.hidden_reads) {
+                    return vec![];
+                }
+                self.children
+                    .iter()
+                    .map(|&path| {
+                        (
+                            bus.unique_name().unwrap().to_string(),
+                            path.try_into().unwrap(),
+                        )
+                    })
+                    .collect()
+            }
+
+            fn get_role(&self) -> u32 {
+                self.role as u32
+            }
+
+            fn get_state(&self) -> StateSet {
+                let mut states =
+                    State::Showing | State::Visible | State::Enabled | State::Sensitive;
+                if self.role == Role::Entry {
+                    states |= State::Editable | State::Focusable;
+                    if !delay(&self.unfocused_reads) {
+                        states |= State::Focused;
+                    }
+                }
+                StateSet::new(states)
+            }
+
+            fn get_interfaces(&self) -> Vec<&str> {
+                if self.text {
+                    vec!["org.a11y.atspi.Text"]
+                } else {
+                    vec![]
+                }
+            }
+
+            #[zbus(property)]
+            fn name(&self) -> &str {
+                self.name
+            }
+        }
+
+        struct Component(i32, i32, i32, i32);
+
+        #[zbus::interface(name = "org.a11y.atspi.Component")]
+        impl Component {
+            fn get_extents(&self, _coordinates: u32) -> (i32, i32, i32, i32) {
+                (self.0, self.1, self.2, self.3)
+            }
+        }
+
+        struct Text;
+
+        #[zbus::interface(name = "org.a11y.atspi.Text")]
+        impl Text {
+            #[zbus(property)]
+            fn character_count(&self) -> i32 {
+                5
+            }
+
+            #[zbus(property)]
+            fn caret_offset(&self) -> i32 {
+                0
+            }
+
+            fn get_range_extents(
+                &self,
+                _start: i32,
+                _end: i32,
+                _coord: u32,
+            ) -> (i32, i32, i32, i32) {
+                (10, 10, 30, 20)
+            }
+
+            fn get_text(&self, _start: i32, _end: i32) -> &str {
+                "hello"
+            }
+
+            fn get_n_selections(&self) -> i32 {
+                0
+            }
+        }
+
+        fn with_tree<T>(
+            registration_reads: usize,
+            window_reads: usize,
+            unfocused_reads: usize,
+            text: bool,
+            read: impl FnOnce(ProgramAccess, Witness, Witness) -> T,
+        ) -> T {
+            let _serial = serial();
+            let work = work();
+            let mut env = Owned::new(&work, 200).unwrap();
+            let (address, _) = env.bus(":140", &work.join("unused-auth"), true).unwrap();
+            let bus = env.children.last().unwrap();
+            let bus = (bus.child.id(), bus.since.unwrap());
+            let pid = std::process::id();
+            let birth = x11::start(pid).unwrap();
+            let exe = Path::new("/proc/self/exe");
+            let access = ProgramAccess {
+                socket: env.dir.join("bus"),
+                bus,
+                registry: (pid, birth),
+                image: FileIdentity::new(exe.read_link().unwrap(), &fs::metadata(exe).unwrap()),
+            };
+            let owned = Witness {
+                xid: 1,
+                pid,
+                start_time: birth,
+                executable: exe.read_link().unwrap(),
+                class: String::new(),
+                parent: 0,
+                x: 0,
+                y: 0,
+                width: 120,
+                height: 120,
+                depth: 24,
+                visual: 0,
+            };
+            let unregistered = Witness {
+                pid: bus.0,
+                start_time: bus.1,
+                executable: PathBuf::from("dbus-daemon"),
+                ..owned.clone()
+            };
+            let result = thread::scope(|scope| {
+                let (ready, start) = mpsc::sync_channel(0);
+                let (release, hold) = tokio::sync::oneshot::channel();
+                scope.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            let mut root = Node::new(Role::Application, "", &[WINDOW]);
+                            root.hidden_reads = Mutex::new(window_reads);
+                            let mut entry = Node::new(Role::Entry, "", &[]);
+                            entry.unfocused_reads = Mutex::new(unfocused_reads);
+                            entry.text = text;
+                            let app = zbus::connection::Builder::address(address.as_str())
+                                .unwrap()
+                                .serve_at(ROOT, root)
+                                .unwrap()
+                                .serve_at(WINDOW, Node::new(Role::Frame, "owned", &[ENTRY, BUTTON]))
+                                .unwrap()
+                                .serve_at(WINDOW, Component(0, 0, 120, 120))
+                                .unwrap()
+                                .serve_at(ENTRY, entry)
+                                .unwrap()
+                                .serve_at(ENTRY, Component(10, 10, 50, 20))
+                                .unwrap()
+                                .serve_at(ENTRY, Text)
+                                .unwrap()
+                                .serve_at(BUTTON, Node::new(Role::Button, "Primary", &[]))
+                                .unwrap()
+                                .serve_at(BUTTON, Component(10, 40, 50, 20))
+                                .unwrap()
+                                .build()
+                                .await
+                                .unwrap();
+                            let registry = zbus::connection::Builder::address(address.as_str())
+                                .unwrap()
+                                .name("org.a11y.atspi.Registry")
+                                .unwrap()
+                                .serve_at(
+                                    ROOT,
+                                    Registry {
+                                        app: app.unique_name().unwrap().to_string(),
+                                        hidden_reads: Mutex::new(registration_reads),
+                                    },
+                                )
+                                .unwrap()
+                                .build()
+                                .await
+                                .unwrap();
+                            ready.send(()).unwrap();
+                            let _ = hold.await;
+                            drop((app, registry));
+                        });
+                });
+                start.recv().unwrap();
+                let result = read(access, owned, unregistered);
+                release.send(()).unwrap();
+                result
+            });
+            env.rollback().unwrap();
+            fs::remove_dir_all(&work).unwrap();
+            result
+        }
+
+        #[test]
+        fn program_registration_timeout_ignores_foreign_application() {
+            let (error, later) = with_tree(0, 0, 0, true, |access, _, unregistered| {
+                let mut reader = ProgramReader::with_startup_budget(access, BUDGET).unwrap();
+                (
+                    reader.read(&unregistered, "owned", false, None),
+                    reader.read(&unregistered, "owned", false, None),
+                )
+            });
+            let error = error.err().expect("foreign application was adopted");
+            assert_eq!((error.rc, error.code.as_str()), (2, "ax_app_unregistered"));
+            let waited_ms = error
+                .detail
+                .strip_prefix("ax_app_unregistered (waited_ms=")
+                .and_then(|ms| ms.strip_suffix(')'))
+                .and_then(|ms| ms.parse::<u128>().ok())
+                .expect("timed refusal");
+            assert!((BUDGET.as_millis()..1000).contains(&waited_ms), "{error}");
+            let later = later
+                .err()
+                .expect("foreign application was adopted on repeat");
+            assert_eq!((later.rc, later.code.as_str()), (2, "ax_app_unregistered"));
+            assert_eq!(later.detail, later.code, "startup budget was used again");
+        }
+
+        #[test]
+        fn program_startup_waits_for_registration_window_and_focus() {
+            let snapshot = with_tree(1, 1, 1, true, |access, owned, _| {
+                ProgramReader::new(access)
+                    .unwrap()
+                    .read(&owned, "owned", false, None)
+            })
+            .unwrap();
+            let edit = snapshot.editable.unwrap();
+            assert!(edit.focused);
+            assert_eq!(edit.view("frame")["text"], "hello");
+            assert_primary(&snapshot.targets);
+        }
+
+        #[test]
+        fn program_zero_startup_budget_reads_ready_tree() {
+            let snapshot = with_tree(0, 0, 0, true, |access, owned, _| {
+                ProgramReader::with_startup_budget(access, Duration::ZERO)
+                    .unwrap()
+                    .read(&owned, "owned", false, None)
+            })
+            .unwrap();
+            assert!(snapshot.editable.unwrap().focused);
+            assert_primary(&snapshot.targets);
+        }
+
+        #[test]
+        fn program_startup_timeout_preserves_verified_targets() {
+            for text in [true, false] {
+                let (elapsed, snapshot) = with_tree(0, 0, usize::MAX, text, |access, owned, _| {
+                    let mut reader = ProgramReader::with_startup_budget(access, BUDGET).unwrap();
+                    let began = Instant::now();
+                    let result = reader.read(&owned, "owned", false, None);
+                    (began.elapsed(), result)
+                });
+                assert!(
+                    (BUDGET..Duration::from_secs(1)).contains(&elapsed),
+                    "{elapsed:?}"
+                );
+                let ProgramSnapshot { editable, targets } = snapshot.unwrap();
+                if text {
+                    let edit = editable.unwrap();
+                    assert!(!edit.focused);
+                    assert_eq!(edit.view("frame")["text"], "hello");
+                } else {
+                    assert_eq!(editable.err().as_deref(), Some("ax_editable_unavailable"));
+                }
+                assert_primary(&targets);
+            }
+        }
+
+        fn assert_primary(targets: &[crate::atspi::ClickTarget]) {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].point().unwrap(), (35, 50));
+        }
+    }
+
     #[test]
     fn program_registry_waits_for_the_pinned_name_owner() {
         let _serial = serial();
@@ -3267,30 +4120,130 @@ pub(crate) mod tests {
             fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
         }
         assert_eq!(
-            program_path("editor", &[&first, &second]).unwrap_err().code,
+            program_path("editor", &[&first, &second], None)
+                .unwrap_err()
+                .code,
             "ambiguous_executable"
         );
         let alias = dir.join("alias");
         std::os::unix::fs::symlink(&first, &alias).unwrap();
-        assert_eq!(program_path("editor", &[&first, &alias]).unwrap().0, file);
         assert_eq!(
-            program_path("missing", &[&first]).unwrap_err().code,
+            program_path("editor", &[&first, &alias], None).unwrap().0,
+            file
+        );
+        assert_eq!(
+            program_path("missing", &[&first], None).unwrap_err().code,
             "program_not_found"
         );
         let outside = first.join("outside");
         std::os::unix::fs::symlink(second.join("editor"), outside).unwrap();
         assert_eq!(
-            program_path("outside", &[&first]).unwrap_err().code,
+            program_path("outside", &[&first], None).unwrap_err().code,
             "unsupported_launch_policy"
         );
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
+    fn audited_launchers_resolve_to_their_window_images() {
+        for (launcher, installed, owner) in [
+            (
+                "gnome-terminal",
+                "/usr/bin/gnome-terminal",
+                "gnome-terminal-server",
+            ),
+            ("libreoffice", "/usr/bin/libreoffice", "soffice.bin"),
+            ("soffice", "/usr/bin/soffice", "soffice.bin"),
+        ] {
+            if Path::new(installed).is_file() {
+                let identity = resolve_program(&[launcher.into()]).unwrap();
+                assert_eq!(identity.path.file_name().unwrap(), owner);
+                assert_eq!(resolve_program(&[installed.into()]).unwrap(), identity);
+            }
+        }
+    }
+
+    #[test]
+    fn audited_launcher_refuses_changed_script_bytes() {
+        let dir = work();
+        let path = dir.join("launcher");
+        fs::write(&path, "#!/bin/sh\nexec image\n").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let pin = LauncherFile::read(
+            FileIdentity::new(path.clone(), &file.metadata().unwrap()),
+            &file,
+        )
+        .unwrap();
+        fs::write(&path, "#!/bin/sh\nexec other\n").unwrap();
+        assert_eq!(pin.check(&file).unwrap_err().code, REPLACED);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audited_launcher_refuses_invalid_window_image() {
+        static INVALID_OWNER: AuditedLauncher = AuditedLauncher {
+            owner: AUDITED_LAUNCHERS[0].script,
+            ..AUDITED_LAUNCHERS[0]
+        };
+        let spec = &AUDITED_LAUNCHERS[0];
+        let script = spec.script.path();
+        if !script.is_file() {
+            return;
+        }
+        let binary = ProgramExecutable::audited(spec, &script).unwrap();
+        let error = ProgramExecutable::audited(&INVALID_OWNER, &script)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, LAUNCH_POLICY);
+
+        let pid = std::process::id();
+        let birth = x11::start(pid).unwrap();
+        let exe = Path::new("/proc/self/exe");
+        let own = FileIdentity::new(exe.read_link().unwrap(), &fs::metadata(exe).unwrap());
+        own.witness(pid, birth, "unsupported_handoff").unwrap();
+        let error = binary
+            .owner
+            .image
+            .witness(pid, birth, "unsupported_handoff")
+            .unwrap_err();
+        assert_eq!(error.code, "unsupported_handoff");
+    }
+
+    #[test]
+    fn audited_launcher_refuses_unexpected_interpreter() {
+        static WRONG_SHEBANG: AuditedLauncher = AuditedLauncher {
+            shebang: AUDITED_LAUNCHERS[1].shebang,
+            ..AUDITED_LAUNCHERS[0]
+        };
+        static WRONG_KIND: AuditedLauncher = AuditedLauncher {
+            interpreter_kind: InterpreterKind::PosixSh,
+            ..AUDITED_LAUNCHERS[0]
+        };
+        let script = AUDITED_LAUNCHERS[0].script.path();
+        if !script.is_file() {
+            return;
+        }
+        for spec in [&WRONG_SHEBANG, &WRONG_KIND] {
+            let error = ProgramExecutable::audited(spec, &script).err().unwrap();
+            assert_eq!(error.code, LAUNCH_POLICY);
+            assert_eq!(error.detail, "unexpected_launcher_interpreter");
+        }
+    }
+
+    #[test]
+    fn unaudited_program_wrapper_explains_its_refusal() {
+        if Path::new("/usr/bin/zless").is_file() {
+            let error = resolve_program(&["zless".into()]).unwrap_err();
+            assert_eq!(error.code, "unsupported_launch_policy");
+            assert!(error.detail.contains("unaudited_wrapper"), "{error}");
+        }
+    }
+
+    #[test]
     fn program_resident_refuses_substituted_image() {
         let argv = vec!["/usr/bin/true".into()];
         let mut identity = resolve_program(&argv).unwrap();
-        assert_eq!(pin_program(&argv, &identity).unwrap().image, identity);
+        assert_eq!(pin_program(&argv, &identity).unwrap().owner.image, identity);
         identity.ino ^= 1;
         assert_eq!(
             pin_program(&argv, &identity).err().unwrap().code,
@@ -3530,6 +4483,23 @@ pub(crate) mod tests {
 
     #[test]
     fn program_partial_close_retry() {
+        // The real census inspects the whole process. Run this case in a process
+        // without the unrelated children of the other graphical tests.
+        const ISOLATED: &str = "STANDPOINT_TEST_ISOLATED_PARTIAL_CLOSE";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "environment::tests::program_partial_close_retry"])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let _serial = serial();
         let work = work();
         let d = custody(&work);
@@ -3537,7 +4507,8 @@ pub(crate) mod tests {
         let instance = || {
             let mut env = Owned::new(&work, 200).unwrap();
             d.lock().unwrap().admit(&env.dir, None).unwrap();
-            env.program = Some(Program::new(Some(d.clone()), BTreeSet::new()));
+            let baseline = adoptees().unwrap().into_iter().map(|(p, t, _)| (p, t));
+            env.program = Some(Program::new(Some(d.clone()), baseline.collect()));
             env
         };
         let (mut a, mut b) = (instance(), instance());
@@ -3876,17 +4847,80 @@ pub(crate) mod tests {
         fs::remove_dir_all(&work).unwrap();
     }
 
+    fn secrets_route_prerequisites() -> std::result::Result<(), String> {
+        // The runtime uses pinned system paths. The test also respects tools hidden by PATH.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for name in ["dbus-daemon", "xdg-dbus-proxy"] {
+            if !std::env::split_paths(&path).any(|dir| {
+                let path = dir.join(name);
+                path.is_file() && fd::access(path, fd::Access::EXEC_OK).is_ok()
+            }) {
+                return Err(format!("{name} unavailable on PATH"));
+            }
+        }
+        let proxy = Executable::system("xdg-dbus-proxy", "secrets_proxy_unavailable")
+            .map_err(|error| format!("xdg-dbus-proxy unavailable: {error}"))?;
+        let mut probe = proxy
+            .command()
+            .env_clear()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("xdg-dbus-proxy could not start: {error}"))?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reason = loop {
+            match probe.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(format!("xdg-dbus-proxy --version returned {status}"));
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => break "xdg-dbus-proxy --version timed out".into(),
+                Err(error) => break format!("could not check xdg-dbus-proxy --version: {error}"),
+            }
+        };
+        let _ = probe.kill();
+        probe
+            .wait()
+            .expect("could not reap the xdg-dbus-proxy version probe");
+        Err(reason)
+    }
+
+    fn skip_secrets_route(reason: impl std::fmt::Display) {
+        // Write directly to stderr so the skip is visible with libtest's default capture.
+        writeln!(
+            std::io::stderr(),
+            "SKIP secrets_route_is_scoped_and_removed: {reason}"
+        )
+        .expect("could not report the D-Bus prerequisite skip");
+    }
+
     #[test]
     fn secrets_route_is_scoped_and_removed() {
+        if let Err(reason) = secrets_route_prerequisites() {
+            skip_secrets_route(reason);
+            return;
+        }
         let _serial = serial();
         let (work, other) = (work(), work());
         let auth = work.join("Xauthority");
-        let mut owned = Owned::new(&work, 200).unwrap();
-        owned.owned_browser = true;
         // The caller's session bus, which is another instance's own private bus here: a
         // browser's instance has the one socket of its route, and no bus of its own.
         let mut caller = Owned::new(&other, 199).unwrap();
-        let (bus, _) = caller.bus(":199", &auth, false).unwrap();
+        let (bus, _) = match caller.bus(":199", &auth, false) {
+            Ok(bus) => bus,
+            Err(error) => {
+                caller.rollback().unwrap();
+                fs::remove_dir_all(&other).unwrap();
+                fs::remove_dir_all(&work).unwrap();
+                skip_secrets_route(format_args!("private session bus could not start: {error}"));
+                return;
+            }
+        };
+        let mut owned = Owned::new(&work, 200).unwrap();
+        owned.owned_browser = true;
         let socket = owned.dir.join(SECRETS_SOCKET);
         // A session bus the caller did not name, or named in a form that is not one socket.
         // Nothing is started for any of them, so no socket is left.

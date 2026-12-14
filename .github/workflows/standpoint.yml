@@ -70,9 +70,35 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Build and verify installed Standpoint offline
+        id: smoke
         shell: bash
         env:
           EVENT_SHA: ${{ github.sha }}
         run: |
+          raw="${RUNNER_TEMP}/standpoint-smoke-private"
+          mkdir -m 700 "${raw}"
+          sysctl kernel.apparmor_restrict_unprivileged_userns \
+            kernel.unprivileged_userns_clone user.max_user_namespaces > "${raw}/smoke.log" 2>&1 || true
           /usr/bin/python3 -IB .github/standpoint_smoke.py \
-            --expect-rev "${EVENT_SHA}" --wheelhouse "${RUNNER_TEMP}/standpoint-wheelhouse" --skip-vm
+            --expect-rev "${EVENT_SHA}" --wheelhouse "${RUNNER_TEMP}/standpoint-wheelhouse" --skip-vm \
+            --workdir "${raw}" > "${raw}/summary.json" 2>> "${raw}/smoke.log"
+
+      - name: Redact and scan failed smoke diagnostics
+        id: smoke_diagnostics
+        if: ${{ failure() && steps.smoke.outcome == 'failure' }}
+        shell: bash
+        run: |
+          /usr/bin/python3 -IB -c '
+          from pathlib import Path
+          import runpy
+          import sys
+          runpy.run_path(".github/standpoint_smoke.py")["retain_diagnostics"](*map(Path, sys.argv[1:]))
+          ' "${RUNNER_TEMP}/standpoint-smoke-private" "${RUNNER_TEMP}/standpoint-smoke-diagnostics"
+
+      - name: Upload scanned smoke diagnostics
+        if: ${{ failure() && steps.smoke_diagnostics.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: standpoint-smoke-diagnostics
+          path: ${{ runner.temp }}/standpoint-smoke-diagnostics/
+          if-no-files-found: error

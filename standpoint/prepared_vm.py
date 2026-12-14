@@ -1,15 +1,34 @@
-"""Owner-private registrations for supervised Linux guests with Unix consoles.
+"""Owner-private registrations for supervised Linux guests.
 
 The console template expands {preparation_id} to the record's ID. The resulting
 absolute socket path replaces {console} in the registered launcher arguments.
 The console's directory must already be private to the owner.
+
+A serial record omits the viewer and selects protocol standpoint-line/v1.
+The original QEMU argv contains the executable and the -accel, -kernel and
+-initrd pairs in that order. A Firecracker launch sets backend to "firecracker",
+names only the executable in argv and gives absolute kernel and initrd paths.
+Optional drives are absolute paths to pinned read-only images. Optional
+network_interfaces are names of preconfigured host TAP devices. Every image
+must have an assets entry. Firecracker requires KVM.
+
+The guest prints SP-READY after initialization.
+Host requests are LF-terminated records containing T, nonce, and line text
+or K, nonce, and a Return, Ctrl+C or Ctrl+D byte, separated by spaces.
+SP-ECHO returns the nonce and the exact typed line. SP-DONE returns the nonce
+and exit status. SP-CLEAR returns the nonce after discarding a line. Exit
+and clear proofs require a subsequent SP-READY. SP-OUT and SP-COUNT carry
+nonce-bound fixture readback. The projection discards unsolicited output.
+On Firecracker close the supervisor sends a private Ctrl+D record to request
+guest poweroff, then uses the launcher identity to stop an unresponsive guest.
 
 The viewer manifest hashes compact ASCII JSON of sorted [path, sha256] pairs.
 Paths are relative to the runtime and start with the list name and zero-based
 root index, for example "library_dirs/0/libviewer.so".
 """
 
-from contextlib import ExitStack, contextmanager
+from collections import deque
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
@@ -18,13 +37,17 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import stat
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic, sleep
+import tty
+from uuid import uuid4
 from weakref import ReferenceType, ref
 
 from standpoint.session import ENV, digest, identifier, json_bytes
@@ -35,6 +58,19 @@ _ORIGIN_LIMIT = 16 << 10
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _RUNTIME_UNSAFE = "VM_VIEWER_RUNTIME_UNSAFE"
+SERIAL_PROTOCOL = "standpoint-line/v1"
+SERIAL_KEYS = {"enter": b"\r", "return": b"\r", "ctrl+c": b"\x03", "ctrl+d": b"\x04"}
+_SERIAL_TEXT = re.compile(r"(?:echo [0-9a-f]{16,64}|count|true|false)")
+_SCREEN_LINES = 12
+_SCREEN_BYTES = 448
+_TAP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}")
+
+
+def serial_action_allowed(action):
+    kind = action["kind"]
+    if kind == "type":
+        return _SERIAL_TEXT.fullmatch(action["text"]) is not None
+    return kind == "key" and action["keysym"].lower() in SERIAL_KEYS
 
 
 class PreparedVmError(Exception):
@@ -73,10 +109,11 @@ class PreparedVmHandle:
     revision: int
     record_digest: str
     console_kind: str
-    console_path: Path
-    socket_inode: int
+    console_path: Path | None
+    socket_inode: int | None
     launcher: LauncherReceipt
-    viewer: ViewerPin
+    viewer: ViewerPin | None
+    serial: "_SerialConsole | None" = None
 
 
 def record_digest(record):
@@ -181,7 +218,9 @@ def _read_record(directory, name):
 def _registration(directory, preparation_id):
     _require(identifier(preparation_id), "VM_PREPARATION_ID_INVALID")
     row = _read_record(directory, preparation_id + ".json")
-    _fields(row, "schema id label revision digest launch assets console readiness viewer")
+    console = row.get("console") if isinstance(row, dict) else None
+    serial = isinstance(console, dict) and console.get("kind") == "serial"
+    _fields(row, "schema id label revision digest launch assets console readiness" + ("" if serial else " viewer"))
     _require(row["schema"] == SCHEMA and row["id"] == preparation_id and
              isinstance(row["label"], str) and row["label"].strip() and
              type(row["revision"]) is int and row["revision"] > 0 and
@@ -192,37 +231,67 @@ def _registration(directory, preparation_id):
         raise PreparedVmError("VM_RECORD_INVALID") from error
     _require(compare_digest(row["digest"], actual_digest), "VM_RECORD_DIGEST_MISMATCH")
 
-    launch, console, readiness, viewer = (row[key] for key in ("launch", "console", "readiness", "viewer"))
-    _fields(launch, "argv mode sha256")
-    _fields(console, "kind socket_template")
-    _fields(readiness, "kind timeout_ms")
-    viewer_fields = "kind path sha256 origin_record origin_sha256"
-    has_runtime = isinstance(viewer, dict) and "runtime" in viewer
-    _fields(viewer, viewer_fields + (" runtime" if has_runtime else ""))
-    if has_runtime:
-        _runtime_pin(viewer["runtime"])
+    launch, readiness = row["launch"], row["readiness"]
+    firecracker = serial and isinstance(launch, dict) and launch.get("backend") == "firecracker"
+    launch_fields = "argv mode sha256"
+    if firecracker:
+        launch_fields += " backend kernel initrd"
+        for field in ("drives", "network_interfaces"):
+            if field in launch:
+                launch_fields += " " + field
+    _fields(launch, launch_fields)
     argv = launch["argv"]
     _require(launch["mode"] == "supervised" and isinstance(argv, list) and argv and
              all(isinstance(arg, str) and "\0" not in arg for arg in argv) and
-             sum(arg.count("{console}") for arg in argv[1:]) == 1 and
              _pin_text(launch["sha256"]), "VM_RECORD_INVALID")
     _path(argv[0])
-    _require(console["kind"] in ("vnc", "spice") and isinstance(console["socket_template"], str),
+    _fields(readiness, "kind timeout_ms")
+    _require(type(readiness["timeout_ms"]) is int and 0 < readiness["timeout_ms"] <= 60_000,
              "VM_RECORD_INVALID")
-    socket_path = _path(console["socket_template"].replace("{preparation_id}", preparation_id))
-    _require(socket_path.name and len(os.fsencode(socket_path)) < 108 and
-             "{" not in str(socket_path) and "}" not in str(socket_path), "VM_PATH_INVALID")
-    _require(readiness["kind"] == "launcher_receipt" and type(readiness["timeout_ms"]) is int and
-             0 < readiness["timeout_ms"] <= 60_000, "VM_RECORD_INVALID")
-    _require(viewer["kind"] == "remote-viewer" and _pin_text(viewer["sha256"]) and
-             _pin_text(viewer["origin_sha256"]), "VM_RECORD_INVALID")
-    _path(viewer["path"])
-    _path(viewer["origin_record"])
     _require(isinstance(row["assets"], list), "VM_RECORD_INVALID")
     for asset in row["assets"]:
         _fields(asset, "path sha256")
         _require(_pin_text(asset["sha256"]), "VM_RECORD_INVALID")
         _path(asset["path"])
+    if serial:
+        _fields(console, "kind protocol")
+        _require(console["protocol"] == SERIAL_PROTOCOL and readiness["kind"] == "serial_prompt",
+                 "VM_RECORD_INVALID")
+        if firecracker:
+            drives = launch.get("drives", [])
+            interfaces = launch.get("network_interfaces", [])
+            _require(len(argv) == 1 and isinstance(drives, list) and isinstance(interfaces, list) and
+                     all(isinstance(name, str) and _TAP_NAME.fullmatch(name) for name in interfaces) and
+                     len(set(interfaces)) == len(interfaces), "VM_RECORD_INVALID")
+            images = [launch["kernel"], launch["initrd"], *drives]
+            for image in images:
+                _path(image)
+        else:
+            _require(Path(argv[0]).name == "qemu-system-aarch64" and len(argv) == 7
+                     and argv[1] == "-accel" and argv[2] in {"kvm", "tcg"}
+                     and argv[3::2] == ["-kernel", "-initrd"], "VM_RECORD_INVALID")
+            images = argv[4::2]
+        _require(len(set(images)) == len(images) and sorted(images) == sorted(a["path"] for a in row["assets"]),
+                 "VM_RECORD_INVALID")
+        return row, None
+    _fields(console, "kind socket_template")
+    viewer = row["viewer"]
+    viewer_fields = "kind path sha256 origin_record origin_sha256"
+    has_runtime = isinstance(viewer, dict) and "runtime" in viewer
+    _fields(viewer, viewer_fields + (" runtime" if has_runtime else ""))
+    if has_runtime:
+        _runtime_pin(viewer["runtime"])
+    _require(sum(arg.count("{console}") for arg in argv[1:]) == 1, "VM_RECORD_INVALID")
+    _require(console["kind"] in ("vnc", "spice") and isinstance(console["socket_template"], str),
+             "VM_RECORD_INVALID")
+    socket_path = _path(console["socket_template"].replace("{preparation_id}", preparation_id))
+    _require(socket_path.name and len(os.fsencode(socket_path)) < 108 and
+             "{" not in str(socket_path) and "}" not in str(socket_path), "VM_PATH_INVALID")
+    _require(readiness["kind"] == "launcher_receipt", "VM_RECORD_INVALID")
+    _require(viewer["kind"] == "remote-viewer" and _pin_text(viewer["sha256"]) and
+             _pin_text(viewer["origin_sha256"]), "VM_RECORD_INVALID")
+    _path(viewer["path"])
+    _path(viewer["origin_record"])
     return row, socket_path
 
 
@@ -294,6 +363,13 @@ def _pinned(path, expected, *, executable=False, limit=None):
 
 @contextmanager
 def _verify_pins(row):
+    if row["console"]["kind"] == "serial":
+        with ExitStack() as stack:
+            assets = {asset["path"]: stack.enter_context(_pinned(asset["path"], asset["sha256"]))[0]
+                      for asset in row["assets"]}
+            fd, _ = stack.enter_context(_pinned(row["launch"]["argv"][0], row["launch"]["sha256"], executable=True))
+            yield fd, None, assets
+        return
     viewer = row["viewer"]
     origin_error = "VM_VIEWER_ORIGIN_MISMATCH"
     for asset in row["assets"]:
@@ -316,7 +392,57 @@ def _verify_pins(row):
     if runtime is not None:
         _verify_runtime(runtime)
     with _pinned(row["launch"]["argv"][0], row["launch"]["sha256"], executable=True) as (fd, _):
-        yield fd, runtime
+        yield fd, runtime, {}
+
+
+def _require_kvm():
+    try:
+        fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            # KVM_GET_API_VERSION is _IO(KVMIO, 0x00).
+            _require(stat.S_ISCHR(os.fstat(fd).st_mode) and fcntl.ioctl(fd, 0xAE00) == 12,
+                     "kvm_unavailable")
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise PreparedVmError("kvm_unavailable") from error
+
+
+def _serial_launch(launch, assets, home, resources):
+    registered = launch["argv"]
+    paths = {path: f"/proc/self/fd/{fd}" for path, fd in assets.items()}
+    if launch.get("backend") == "firecracker":
+        _require_kvm()
+        home = Path(resources.enter_context(TemporaryDirectory(prefix=".firecracker-", dir=home)))
+        config = {
+            "boot-source": {
+                "kernel_image_path": paths[launch["kernel"]],
+                "initrd_path": paths[launch["initrd"]],
+                "boot_args": "console=ttyS0 reboot=k panic=1 rdinit=/init quiet",
+            },
+            "machine-config": {"vcpu_count": 1, "mem_size_mib": 128},
+            "drives": [
+                {"drive_id": f"drive{index}", "path_on_host": paths[path],
+                 "is_root_device": False, "is_read_only": True}
+                for index, path in enumerate(launch.get("drives", []))
+            ],
+            "network-interfaces": [
+                {"iface_id": f"eth{index}", "host_dev_name": name}
+                for index, name in enumerate(launch.get("network_interfaces", []))
+            ],
+        }
+        config_path = home / "vm.json"
+        fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(json_bytes(config))
+        return (registered[0], "--no-api", "--config-file", str(config_path)), home
+    qemu, _, accel, _, kernel, _, initrd = registered
+    return (qemu, "-no-user-config", "-machine", "virt", "-accel", accel,
+            "-cpu", "host" if accel == "kvm" else "max", "-m", "512",
+            "-nodefaults", "-display", "none", "-nic", "none", "-monitor", "none",
+            "-chardev", "stdio,id=console,signal=off", "-serial", "chardev:console",
+            "-kernel", paths[kernel], "-initrd", paths[initrd],
+            "-append", "console=ttyAMA0 quiet rdinit=/init"), home
 
 
 def _birth(pid):
@@ -346,10 +472,227 @@ def _file_id(info):
     return info.st_dev, info.st_ino
 
 
+class _SerialConsole:
+    def __init__(self):
+        self.lock = Lock()
+        self.master, self.slave = os.openpty()
+        try:
+            self.path = Path(os.ttyname(self.slave))
+            self.slave_id = _file_id(os.fstat(self.slave))
+            tty.setraw(self.slave)
+            os.set_blocking(self.master, False)
+        except BaseException:
+            os.close(self.slave)
+            os.close(self.master)
+            raise
+        self.proc = self.birth = None
+        self.generation = uuid4().hex
+        self.sequence = 0
+        self.ready = self.fenced = False
+        self.line = None
+        self.fragment = b""
+        self.discard_line = False
+        self.screen = deque(maxlen=_SCREEN_LINES)
+
+    def close_slave(self):
+        if self.slave is not None:
+            os.close(self.slave)
+            self.slave = None
+
+    def close(self):
+        with self.lock:
+            self.fenced = True
+            self.close_slave()
+            # A duplicated supervisor slave must be detected before devpts
+            # removes its name when the final master is closed.
+            for entry in Path("/proc/self/fd").iterdir():
+                try:
+                    same = os.readlink(entry) == str(self.path) and _file_id(entry.stat()) == self.slave_id
+                except FileNotFoundError:
+                    continue
+                _require(not same, "CLEANUP_UNPROVED")
+            if self.master is not None:
+                _require(self._owns_master(), "CLEANUP_UNPROVED")
+                os.close(self.master)
+                self.master = None
+            _require(_socket_stat(None, self.path) is None, "CLEANUP_UNPROVED")
+
+    def _owns_master(self):
+        if self.master is None:
+            return False
+        try:
+            lines = Path(f"/proc/self/fdinfo/{self.master}").read_text().splitlines()
+        except OSError:
+            return False
+        return f"tty-index:\t{self.path.name}" in lines
+
+    def owns_channel(self):
+        if not self._owns_master():
+            return False
+        if self.proc is None or self.proc.poll() is not None or _birth(self.proc.pid) != self.birth:
+            return False
+        try:
+            fds = Path(f"/proc/{self.proc.pid}/fd")
+            return all(_file_id((fds / fd).stat()) == self.slave_id for fd in ("0", "1"))
+        except OSError:
+            return False
+
+    def _check(self):
+        if not self.fenced and not self.owns_channel():
+            self.fenced = True
+        return not self.fenced
+
+    def _project(self, line):
+        self.screen.append(line)
+        while sum(len(row) + 1 for row in self.screen) > _SCREEN_BYTES:
+            self.screen.popleft()
+
+    def _interpret(self, line, action, nonce, proof):
+        if line == b"SP-READY":
+            # After a control key the prompt alone proves no transition.
+            if action is None or proof:
+                self.ready = True
+                if not self.screen or self.screen[-1] != "guest>":
+                    self._project("guest>")
+            return
+        if action is None or proof:
+            return
+        tag, _, body = line.partition(b" ")
+        challenge, _, value = body.partition(b" ")
+        if challenge != nonce:
+            return
+        if action["kind"] == "type":
+            text = action["text"]
+            if tag == b"SP-ECHO" and value == text.encode("ascii"):
+                self.line = text
+                self._project(text)
+                proof.update(kind="guest-serial-echo", value_sha256=digest(value))
+            return
+        key = action["keysym"].lower()
+        if SERIAL_KEYS[key] == b"\r":
+            if tag == b"SP-OUT" and self.line and self.line.startswith("echo ") and value == self.line[5:].encode():
+                self._project(self.line[5:])
+            if tag == b"SP-COUNT" and self.line == "count" and re.fullmatch(rb"[0-9]{1,9}", value):
+                self._project("executions " + value.decode("ascii"))
+            if tag == b"SP-DONE" and re.fullmatch(rb"(?:0|[1-9][0-9]{0,2})", value) and int(value) <= 255:
+                self.line = None
+                self._project("exit " + value.decode("ascii"))
+                proof.update(kind="guest-serial-exit", exit_status=int(value))
+        if key == "ctrl+c" and self.line is not None and line == b"SP-CLEAR " + nonce:
+            self.line = None
+            self._project("^C")
+            proof.update(kind="guest-serial-clear")
+
+    def _feed(self, chunk, action, nonce, proof):
+        # LF delimits records. Strip only the CR immediately before LF (or
+        # the doubled CR emitted by stacked terminal drivers).
+        for line in chunk.split(b"\n")[:-1]:
+            if not self.discard_line and len(self.fragment) + len(line) <= 512:
+                line = self.fragment + line
+                line = line[:-2] if line.endswith(b"\r\r") else line.removesuffix(b"\r")
+                self._interpret(line, action, nonce, proof)
+            self.fragment = b""
+            self.discard_line = False
+        tail = chunk.rsplit(b"\n", 1)[-1]
+        if not self.discard_line:
+            if len(self.fragment) + len(tail) <= 512:
+                self.fragment += tail
+            else:
+                self.fragment = b""
+                self.discard_line = True
+
+    def _drain(self, action=None, nonce=None, proof=None):
+        if not self._check():
+            return
+        remaining = 64 << 10
+        while remaining:
+            try:
+                chunk = os.read(self.master, min(4096, remaining))
+            except BlockingIOError:
+                return
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self.fenced = True
+                return
+            remaining -= len(chunk)
+            self.sequence += 1
+            self._feed(chunk, action, nonce, proof)
+        # The next unread byte may invalidate the observed line. Never send
+        # input into a continuously flooding or unbounded backlog.
+        self.fenced = True
+
+    def snapshot(self):
+        with self.lock:
+            self._drain()
+            return self.sequence, "\n".join(self.screen), self.ready and not self.fenced
+
+    def wait_ready(self, deadline):
+        while monotonic() < deadline:
+            if self.snapshot()[2]:
+                return
+            _require(not self.fenced, "VM_LAUNCH_EXITED")
+            sleep(0.02)
+        raise PreparedVmError("VM_READINESS_TIMEOUT")
+
+    def request_poweroff(self):
+        with self.lock:
+            self._drain()
+            can_write = self.ready and self._check()
+            self.fenced = True
+            if not can_write:
+                return False
+            packet = b"K " + uuid4().hex.encode("ascii") + b" " + SERIAL_KEYS["ctrl+d"] + b"\n"
+            try:
+                return os.write(self.master, packet) == len(packet)
+            except OSError:
+                return False
+
+    def perform(self, action, generation, sequence, nonce, cancelled):
+        with self.lock:
+            self._drain()
+            if self.fenced:
+                return "fenced", None
+            if generation != self.generation or sequence != self.sequence or not self.ready:
+                return "stale", None
+            typing = action["kind"] == "type"
+            key = None if typing else action["keysym"].lower()
+            if ((typing or key == "ctrl+d") and self.line is not None
+                    or not typing and key != "ctrl+d" and self.line is None):
+                return "unavailable", None
+            if cancelled.is_set():
+                return "cancelled", None
+            if not self._check():
+                return "fenced", None
+            nonce = nonce.encode("ascii")
+            verb, payload = ((b"T", action["text"].encode("ascii")) if typing else (b"K", SERIAL_KEYS[key]))
+            packet = b" ".join((verb, nonce, payload)) + b"\n"
+            try:
+                written = os.write(self.master, packet)
+            except OSError:
+                written = None
+            if written != len(packet):
+                self.fenced = True
+                return "uncertain", None
+            if not typing:
+                self.ready = False
+            proof = {}
+            deadline = monotonic() + 3
+            poll = select.poll()
+            poll.register(self.master, select.POLLIN)
+            while not self.fenced and not cancelled.is_set() and monotonic() < deadline:
+                poll.poll(20)
+                self._drain(action, nonce, proof)
+                if proof and self.ready and self._check():
+                    return "delivered", dict(proof, nonce=nonce.decode("ascii"), sequence=self.sequence)
+            self.fenced = True
+            return "delivered", None
+
+
 @dataclass
 class _Reservation:
     resources: ExitStack
-    path: Path
+    path: Path | None
     directory: int
     lease: int
     owner: ReferenceType
@@ -359,6 +702,8 @@ class _Reservation:
     socket_file: tuple[int, int] | None = None
     handle: PreparedVmHandle | None = None
     quarantined: bool = False
+    serial: _SerialConsole | None = None
+    graceful_serial_stop: bool = False
     guard: Lock = field(default_factory=Lock)
 
     def record_custody(self, data):
@@ -402,6 +747,11 @@ class _Reservation:
         return None
 
     def stop(self):
+        if self.graceful_serial_stop and self.serial is not None and self.serial.request_poweroff():
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
         if self.proc.poll() is None:
             _require(_birth(self.proc.pid) == self.birth and self.birth is not None, "CLEANUP_UNPROVED")
             for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -421,6 +771,10 @@ class _Reservation:
         observed_birth = _birth(self.proc.pid)
         _require(self.proc.returncode is not None and (observed_birth is None or
                  self.birth is not None and observed_birth != self.birth), "CLEANUP_UNPROVED")
+        if self.serial is not None:
+            _require(_group_absent(self.proc.pid), "CLEANUP_UNPROVED")
+            self.serial.close()
+            return
         _require(not _listeners(self.path), "CLEANUP_UNPROVED")
         info = _socket_stat(self.directory, self.path.name)
         if info is not None:
@@ -428,6 +782,14 @@ class _Reservation:
             os.unlink(self.path.name, dir_fd=self.directory)
         _require(_socket_stat(self.directory, self.path.name) is None and
                  _socket_stat(None, self.path) is None and not _listeners(self.path), "CLEANUP_UNPROVED")
+
+
+def _group_absent(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 class PreparedVmRegistry:
@@ -455,7 +817,8 @@ class PreparedVmRegistry:
                     preparation_id = name[:-5]
                     try:
                         row, path = _registration(directory, preparation_id)
-                        with _private_directory(path.parent, "VM_CONSOLE_UNSAFE"), _verify_pins(row):
+                        console = _private_directory(path.parent, "VM_CONSOLE_UNSAFE") if path else nullcontext()
+                        with console, _verify_pins(row):
                             pass
                         candidates.append({
                             "preparation_id": preparation_id, "label": row["label"],
@@ -492,9 +855,15 @@ class PreparedVmRegistry:
                 pid, birth, console = row
                 _require(type(pid) is int and 0 < pid <= 2**31 - 1 and
                          type(birth) is int and birth >= 0, "VM_RESERVED")
-                path = _path(console)
-                _require(_birth(pid) != birth and _socket_stat(None, path) is None and
-                         not _listeners(path), "VM_RESERVED")
+                _require(_birth(pid) != birth, "VM_RESERVED")
+                if isinstance(console, dict):
+                    _fields(console, "pty", "VM_RESERVED")
+                    path = _path(console["pty"])
+                    _require(path.parent == Path("/dev/pts") and path.name.isascii() and path.name.isdecimal()
+                             and _socket_stat(None, path) is None and _group_absent(pid), "VM_RESERVED")
+                else:
+                    path = _path(console)
+                    _require(_socket_stat(None, path) is None and not _listeners(path), "VM_RESERVED")
         except (OSError, PreparedVmError) as error:
             raise PreparedVmError("VM_RESERVED") from error
         os.fsync(directory)
@@ -552,40 +921,59 @@ class PreparedVmRegistry:
                 key = self._root, preparation_id
                 self._recover_quarantine(key)
                 lease = self._lease(resources, directory, preparation_id)
-            console_directory = resources.enter_context(_private_directory(path.parent, "VM_CONSOLE_UNSAFE"))
+            home = path.parent if path is not None else self._root
+            console_directory = resources.enter_context(_private_directory(home, "VM_CONSOLE_UNSAFE"))
             reservation = _Reservation(resources, path, console_directory, lease, ref(self))
-            argv = (row["launch"]["argv"][0], *(
-                part.replace("{console}", str(path)) for part in row["launch"]["argv"][1:]
-            ))
-            with _verify_pins(row) as (launcher_fd, runtime):
-                _require(_file_id(os.stat(path.parent, follow_symlinks=False)) ==
+            launch = row["launch"]
+            registered = launch["argv"]
+            with _verify_pins(row) as (launcher_fd, runtime, asset_fds):
+                _require(_file_id(os.stat(home, follow_symlinks=False)) ==
                          _file_id(os.fstat(console_directory)), "VM_CONSOLE_UNSAFE")
-                _require(_socket_stat(console_directory, path.name) is None and not _listeners(path),
-                         "VM_CONSOLE_IN_USE")
+                stdio = subprocess.DEVNULL
+                if path is None:
+                    argv, home = _serial_launch(launch, asset_fds, home, resources)
+                    reservation.graceful_serial_stop = launch.get("backend") == "firecracker"
+                    serial = reservation.serial = _SerialConsole()
+                    stdio = serial.slave
+                else:
+                    _require(_socket_stat(console_directory, path.name) is None and not _listeners(path),
+                             "VM_CONSOLE_IN_USE")
+                    argv = (registered[0], *(part.replace("{console}", str(path)) for part in registered[1:]))
                 # The executed file is the same open file whose bytes were hashed.
                 reservation.record_custody(b"pending")
                 with self._lock:
                     self._reservations[key] = reservation
                 try:
                     reservation.proc = subprocess.Popen(
-                        argv, executable=f"/proc/self/fd/{launcher_fd}", pass_fds=(launcher_fd,),
-                        cwd=path.parent, env=dict(ENV, HOME=str(path.parent)), start_new_session=True,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        argv, executable=f"/proc/self/fd/{launcher_fd}", pass_fds=(launcher_fd, *asset_fds.values()),
+                        cwd=home, env=dict(ENV, HOME=str(home)), start_new_session=True,
+                        stdin=stdio, stdout=stdio, stderr=subprocess.DEVNULL,
                     )
                 except OSError:
                     reservation.clear_custody()
                     raise
+                finally:
+                    if reservation.serial is not None:
+                        reservation.serial.close_slave()
                 reservation.birth = _birth(reservation.proc.pid)
                 _require(reservation.birth is not None, "VM_IDENTITY_UNPROVED")
-                reservation.record_custody(json_bytes([reservation.proc.pid, reservation.birth, str(path)]))
+                console = str(path) if path is not None else {"pty": str(reservation.serial.path)}
+                reservation.record_custody(json_bytes([reservation.proc.pid, reservation.birth, console]))
             reservation.pidfd = os.pidfd_open(reservation.proc.pid)
             resources.callback(os.close, reservation.pidfd)
             deadline = monotonic() + row["readiness"]["timeout_ms"] / 1000
+            receipt = LauncherReceipt(argv, row["launch"]["sha256"], reservation.proc.pid, reservation.birth)
+            if reservation.serial is not None:
+                serial = reservation.serial
+                serial.proc, serial.birth = reservation.proc, reservation.birth
+                serial.wait_ready(deadline)
+                reservation.handle = PreparedVmHandle(preparation_id, revision, row["digest"], "serial",
+                                                      None, None, receipt, None, serial)
+                return reservation.handle
             while (remaining := deadline - monotonic()) > 0:
                 _require(reservation.proc.poll() is None, "VM_LAUNCH_EXITED")
                 inode = reservation.console_inode(min(0.05, remaining))
                 if inode is not None:
-                    receipt = LauncherReceipt(argv, row["launch"]["sha256"], reservation.proc.pid, reservation.birth)
                     pin = row["viewer"]
                     viewer = ViewerPin(Path(pin["path"]), pin["sha256"], Path(pin["origin_record"]),
                                        pin["origin_sha256"], runtime)
@@ -599,7 +987,11 @@ class PreparedVmRegistry:
             if reservation is None:
                 resources.close()
             elif reservation.proc is None:
-                self._discard(key, reservation)
+                try:
+                    if reservation.serial is not None:
+                        reservation.serial.close()
+                finally:
+                    self._discard(key, reservation)
             else:
                 with reservation.guard:
                     self._finish(key, reservation)
@@ -616,7 +1008,10 @@ class PreparedVmRegistry:
         with reservation.guard:
             _require(self._lookup(key) is reservation, "VM_HANDLE_UNOWNED")
             self._finish(key, reservation)
-        return {
+        receipt = {
             "status": "CLOSED", "pid": handle.launcher.pid, "birth": handle.launcher.birth,
             "exit_code": reservation.proc.returncode, "guest_absent": True, "console_absent": True,
         }
+        if handle.serial is not None:
+            receipt["pty_absent"] = True
+        return receipt

@@ -1,7 +1,7 @@
 //! Discovery and native window custody for existing Google Chrome profiles.
 use crate::{
     Fault, Result,
-    environment::{Executable, FileIdentity, dependency_result},
+    environment::{FileIdentity, dependency_result},
     frame::digest,
     require,
     x11::{self, Witness, X},
@@ -34,6 +34,7 @@ use std::{
 const CHROME_ROOT: &str = "/opt/google/chrome";
 const LAUNCHER: &str = "/opt/google/chrome/google-chrome";
 const CHROME: &[&str] = &["google-chrome", "google-chrome-stable"];
+const CHROME_ALIAS_DIRS: &[&str] = &["/usr/bin", "/bin"];
 const SINGLETONS: [&str; 3] = ["SingletonLock", "SingletonCookie", "SingletonSocket"];
 
 fn application(app: &str) -> Result<&'static [&'static str]> {
@@ -323,7 +324,13 @@ struct CopyProfile {
     unstable: Vec<String>,
     access: CopyAccess,
     #[cfg(test)]
+    before_store_metadata: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
     after_store_read: Option<Box<dyn FnMut()>>,
+    #[cfg(test)]
+    after_first_chunk: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    on_short_read: Option<Box<dyn FnOnce()>>,
 }
 
 /// One store member held open on both sides until the store rests.
@@ -351,7 +358,13 @@ impl CopyProfile {
             unstable: Vec::new(),
             access: CopyAccess::default(),
             #[cfg(test)]
+            before_store_metadata: None,
+            #[cfg(test)]
             after_store_read: None,
+            #[cfg(test)]
+            after_first_chunk: None,
+            #[cfg(test)]
+            on_short_read: None,
         }
     }
 
@@ -420,7 +433,18 @@ impl CopyProfile {
         let before = source.metadata()?;
         self.account_for(before.len());
         let mut truncated = false;
-        let reflink = match fd::ioctl_ficlone(&*dest, &*source) {
+        let clone = || fd::ioctl_ficlone(&*dest, &*source);
+        #[cfg(test)]
+        let clone = || {
+            if !opaque && self.after_first_chunk.is_some() {
+                Err(Errno::OPNOTSUPP)
+            } else {
+                clone()
+            }
+        };
+        #[cfg(test)]
+        let mut injected_short_read = false;
+        let reflink = match clone() {
             Ok(()) => true,
             Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::XDEV | Errno::INVAL | Errno::NOSYS)
                 if opaque =>
@@ -458,10 +482,21 @@ impl CopyProfile {
                     self.check_time()?;
                     let chunk = left.min(self.buffer.len() as u64) as usize;
                     match source.read_exact(&mut self.buffer[..chunk]) {
-                        Ok(()) => dest.write_all(&self.buffer[..chunk])?,
+                        Ok(()) => {
+                            dest.write_all(&self.buffer[..chunk])?;
+                            #[cfg(test)]
+                            if let Some(after_first_chunk) = self.after_first_chunk.take() {
+                                after_first_chunk();
+                            }
+                        }
                         // A file truncated under the read is read again, not refused.
                         Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                             truncated = true;
+                            #[cfg(test)]
+                            if let Some(on_short_read) = self.on_short_read.take() {
+                                on_short_read();
+                                injected_short_read = true;
+                            }
                             break;
                         }
                         Err(e) => return Err(e.into()),
@@ -472,7 +507,19 @@ impl CopyProfile {
             }
             Err(e) => return Err(e.into()),
         };
+        #[cfg(test)]
+        if let Some(before_store_metadata) = self.before_store_metadata.take() {
+            before_store_metadata();
+        }
         let after = source.metadata()?;
+        // Simulate a same-tick rewrite so only the short read can force a retry.
+        #[cfg(test)]
+        let before = if injected_short_read {
+            assert_eq!(before.len(), after.len());
+            after.clone()
+        } else {
+            before
+        };
         // A store truncated under the read is not at rest, whatever it then stands as: it may
         // have been written back to the same size within one tick of its stamps.
         let changed = truncated || stamp(&before) != stamp(&after);
@@ -1122,33 +1169,105 @@ struct ChromePackage {
     image: FileIdentity,
 }
 
+fn chrome_fault(detail: &str) -> Fault {
+    let mut fault = Fault::refuse("launcher_unqualified");
+    fault.detail = detail.into();
+    fault
+}
+
+fn chrome_path_fault(error: io::Error) -> Fault {
+    chrome_fault(match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => "not_found",
+        ErrorKind::PermissionDenied => "wrong_owner_or_mode",
+        _ => "launcher_identity_mismatch",
+    })
+}
+
+fn check_chrome_target(path: &Path, expected: &Path, roots: &[&Path]) -> Result<()> {
+    let real = path.canonicalize().map_err(chrome_path_fault)?;
+    if real == expected {
+        return Ok(());
+    }
+    Err(chrome_fault(
+        if roots.iter().any(|root| real.starts_with(root)) {
+            "launcher_identity_mismatch"
+        } else {
+            "outside_roots"
+        },
+    ))
+}
+
+fn check_chrome_alias(path: &Path, launcher: &Path, roots: &[&Path]) -> Result<()> {
+    if optional_meta(path).map_err(chrome_path_fault)?.is_some() {
+        check_chrome_target(path, launcher, roots)?;
+    }
+    Ok(())
+}
+
+fn chrome_package_file(path: &Path, root: &Path) -> Result<(FileIdentity, File)> {
+    check_chrome_target(path, path, &[root])?;
+    let mode = "wrong_owner_or_mode";
+    let (identity, file) = FileIdentity::open(path, root, mode).map_err(|error| {
+        if error.code == mode {
+            chrome_fault(mode)
+        } else {
+            error
+        }
+    })?;
+    if identity.path != path {
+        return Err(chrome_fault("launcher_identity_mismatch"));
+    }
+    let permissions = file.metadata()?.mode();
+    if permissions & 0o7000 != 0 || identity.executable(mode).is_err() {
+        return Err(chrome_fault(mode));
+    }
+    Ok((identity, file))
+}
+
 impl ChromePackage {
     fn resolve(launcher: &Path) -> Result<Self> {
-        let reason = "launcher_unqualified";
-        require(launcher == Path::new(LAUNCHER), reason)?;
+        let mismatch = "launcher_identity_mismatch";
+        if launcher != Path::new(LAUNCHER) {
+            return Err(chrome_fault(mismatch));
+        }
         let root = Path::new(CHROME_ROOT);
-        let (script_id, file) = FileIdentity::open(launcher, root, reason)?;
-        require(script_id.path == launcher, reason)?;
-        script_id.executable(reason)?;
-        let script = bounded(file, 16384).map_err(|_| Fault::refuse(reason))?;
-        require(
-            script.starts_with("#!")
-                && script.trim_end().lines().last() == Some(r#"exec -a "$0" "$HERE/chrome" "$@""#),
-            reason,
-        )?;
-        let path = root.join("chrome");
-        let binary = Executable::open(&path, root, reason)?;
-        require(binary.image.path == path, reason)?;
-        script_id.unchanged(reason)?;
+        let (script_id, file) = chrome_package_file(launcher, root)?;
+        let script = bounded(file, 16384).map_err(|_| chrome_fault(mismatch))?;
+        check_chrome_wrapper(&script)?;
+        let (image, mut binary) = chrome_package_file(&root.join("chrome"), root)?;
+        crate::native::check_elf(&mut binary, true).map_err(|error| {
+            if error.rc == 2 {
+                chrome_fault(mismatch)
+            } else {
+                error
+            }
+        })?;
+        for identity in [&script_id, &image] {
+            identity
+                .unchanged(mismatch)
+                .map_err(|_| chrome_fault(mismatch))?;
+        }
         Ok(Self {
             launcher: script_id,
-            image: binary.image,
+            image,
         })
     }
 
     fn resolved(&self) -> Value {
         json!({"status":"resolved","launcher":self.launcher,"image":self.image})
     }
+}
+
+fn check_chrome_wrapper(script: &str) -> Result<()> {
+    // The .deb wrapper uses bash's exec -a to hand off to the sibling ELF image.
+    if !matches!(
+        script.lines().next(),
+        Some("#!/bin/bash" | "#!/usr/bin/bash")
+    ) || script.trim_end().lines().last() != Some(r#"exec -a "$0" "$HERE/chrome" "$@""#)
+    {
+        return Err(chrome_fault("launcher_identity_mismatch"));
+    }
+    Ok(())
 }
 
 fn package(launcher: &Path) -> Option<ChromePackage> {
@@ -1162,12 +1281,40 @@ pub(crate) fn chrome_dependency() -> Value {
 /// Resolve the packaged Chrome image used by the interactive browser route.
 pub fn browser_identity(executable: &str) -> Result<FileIdentity> {
     let path = Path::new(executable);
-    require(
-        CHROME.contains(&executable)
-            || (path.is_absolute() && path.canonicalize().is_ok_and(|p| p == Path::new(LAUNCHER))),
-        "unsupported_browser_family",
-    )?;
-    Ok(ChromePackage::resolve(Path::new(LAUNCHER))?.image)
+    let launcher = Path::new(LAUNCHER);
+    let roots = [
+        Path::new(CHROME_ROOT),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+        Path::new("/etc/alternatives"),
+    ];
+    if CHROME.contains(&executable) {
+        // Chrome may be visible through the package mount even when its alternatives
+        // are absent. An existing alias must still name that same package launcher.
+        for dir in CHROME_ALIAS_DIRS {
+            check_chrome_alias(&Path::new(dir).join(path), launcher, &roots)?;
+        }
+    } else if path.is_absolute() {
+        if !path.parent().is_some_and(|parent| roots.contains(&parent)) {
+            let mut fault = Fault::refuse("unsupported_browser_family");
+            fault.detail = "outside_roots".into();
+            return Err(fault);
+        }
+        check_chrome_target(path, launcher, &roots).map_err(|fault| {
+            if path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| CHROME.contains(&name))
+            {
+                fault
+            } else {
+                Fault::refuse("unsupported_browser_family")
+            }
+        })?;
+    } else {
+        return Err(Fault::refuse("unsupported_browser_family"));
+    }
+    Ok(ChromePackage::resolve(launcher)?.image)
 }
 
 /// Whether `label` names a Chrome profile directory.
@@ -2310,9 +2457,14 @@ pub struct Open {
 mod unit_tests {
     use super::*;
     use std::{
+        cell::Cell,
         ops::Deref,
         os::unix::fs::DirBuilderExt,
-        sync::{Mutex, MutexGuard, PoisonError},
+        rc::Rc,
+        sync::{
+            Mutex, MutexGuard, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     /// The tests that read or change a store beside a copy run one at a time, and not beside a
@@ -2322,6 +2474,69 @@ mod unit_tests {
 
     fn changing() -> MutexGuard<'static, ()> {
         CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    const STORE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct StoreChange {
+        stop: AtomicBool,
+        deadline: Instant,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StoreChangeError {
+        Stopped,
+        TimedOut,
+    }
+
+    impl StoreChangeError {
+        fn message(self) -> &'static str {
+            match self {
+                Self::Stopped => "copy exited before the fixture observed the required state",
+                Self::TimedOut => "timed out waiting for the required clone state",
+            }
+        }
+    }
+
+    impl StoreChange {
+        fn new() -> Self {
+            Self {
+                stop: AtomicBool::new(false),
+                deadline: Instant::now() + STORE_CHANGE_TIMEOUT,
+            }
+        }
+
+        fn pending(&self) -> std::result::Result<(), StoreChangeError> {
+            if Instant::now() >= self.deadline {
+                return Err(StoreChangeError::TimedOut);
+            }
+            if self.stop.load(Ordering::Acquire) {
+                return Err(StoreChangeError::Stopped);
+            }
+            Ok(())
+        }
+
+        fn wait_for(
+            &self,
+            interval: Duration,
+            mut ready: impl FnMut() -> bool,
+        ) -> std::result::Result<(), &'static str> {
+            loop {
+                self.pending().map_err(StoreChangeError::message)?;
+                if ready() {
+                    return Ok(());
+                }
+                thread::sleep(interval);
+            }
+        }
+    }
+
+    struct StopStoreChange<'a>(&'a StoreChange);
+
+    impl Drop for StopStoreChange<'_> {
+        fn drop(&mut self) {
+            self.0.stop.store(true, Ordering::Release);
+        }
     }
 
     #[test]
@@ -2338,6 +2553,92 @@ mod unit_tests {
         copy.check_time().unwrap();
         copy.account_for(u64::MAX);
         assert_eq!(copy.deadline, began + OWNED_CLONE_LIMIT);
+    }
+
+    #[test]
+    fn browser_identity_refuses_non_chrome_absolute_path_as_unsupported() {
+        assert_eq!(
+            browser_identity("/usr/bin/true").unwrap_err().code,
+            "unsupported_browser_family"
+        );
+    }
+
+    #[test]
+    fn chrome_aliases_admit_the_packaged_alternatives_chain() {
+        let scratch = Scratch::new("chrome-alias");
+        let bin = scratch.join("bin");
+        let alternatives = scratch.join("alternatives");
+        let package = scratch.join("package");
+        for dir in [&bin, &alternatives, &package] {
+            private_dir(dir).unwrap();
+        }
+        let launcher = package.join("google-chrome");
+        let generic = bin.join("google-chrome");
+        let stable = bin.join("google-chrome-stable");
+        let alternative = alternatives.join("google-chrome");
+        let roots = [bin.as_path(), alternatives.as_path(), package.as_path()];
+        private_write(&launcher, b"wrapper").unwrap();
+        std::os::unix::fs::symlink(&alternative, &generic).unwrap();
+        std::os::unix::fs::symlink(&stable, &alternative).unwrap();
+        assert_eq!(
+            check_chrome_alias(&generic, &launcher, &roots)
+                .unwrap_err()
+                .detail,
+            "not_found"
+        );
+        std::os::unix::fs::symlink(&launcher, &stable).unwrap();
+        check_chrome_alias(&generic, &launcher, &roots).unwrap();
+        check_chrome_alias(&stable, &launcher, &roots).unwrap();
+        fs::remove_file(&stable).unwrap();
+        check_chrome_alias(&stable, &launcher, &roots).unwrap();
+        private_write(&stable, b"substitute").unwrap();
+        assert_eq!(
+            check_chrome_alias(&generic, &launcher, &roots)
+                .unwrap_err()
+                .detail,
+            "launcher_identity_mismatch"
+        );
+        fs::remove_file(&stable).unwrap();
+        let foreign = scratch.join("foreign");
+        private_write(&foreign, b"substitute").unwrap();
+        std::os::unix::fs::symlink(&foreign, &stable).unwrap();
+        assert_eq!(
+            check_chrome_alias(&generic, &launcher, &roots)
+                .unwrap_err()
+                .detail,
+            "outside_roots"
+        );
+        let external_alias = scratch.join("google-chrome");
+        std::os::unix::fs::symlink(LAUNCHER, &external_alias).unwrap();
+        assert_eq!(
+            browser_identity(external_alias.to_str().unwrap())
+                .unwrap_err()
+                .detail,
+            "outside_roots"
+        );
+    }
+
+    #[test]
+    fn chrome_wrapper_refuses_a_substitute_with_the_same_exec_line() {
+        let handoff = r#"exec -a "$0" "$HERE/chrome" "$@""#;
+        check_chrome_wrapper(&format!("#!/bin/bash\n{handoff}\n")).unwrap();
+        assert_eq!(
+            check_chrome_wrapper(&format!("#!/bin/sh\n{handoff}\n"))
+                .unwrap_err()
+                .detail,
+            "launcher_identity_mismatch"
+        );
+    }
+
+    #[test]
+    fn chrome_package_reports_unsafe_mode() {
+        let scratch = Scratch::new("chrome-mode");
+        let launcher = scratch.join("google-chrome");
+        private_write(&launcher, b"wrapper").unwrap();
+        assert_eq!(
+            chrome_package_file(&launcher, &scratch).unwrap_err().detail,
+            "wrong_owner_or_mode"
+        );
     }
 
     #[test]
@@ -2634,22 +2935,21 @@ mod unit_tests {
     fn clone_rereads_a_store_that_changed_under_its_read() {
         let _changing = changing();
         let (_scratch, from, to, wal, dest) = restless("reread");
-        // The owning browser appends until the copy has begun to write its side, then rests.
-        let writer = {
-            let (source, dest) = (wal.clone(), dest.clone());
-            thread::spawn(move || {
-                let mut file = fs::OpenOptions::new().append(true).open(&source).unwrap();
-                let mut late = 0;
-                while late < 50 {
-                    file.write_all(b"x").unwrap();
-                    late += usize::from(fs::metadata(&dest).is_ok_and(|m| m.len() > 0));
-                }
-            })
-        };
+        let mut expected = fs::read(&wal).unwrap();
+        expected.push(b'x');
+        let mut journal = fs::OpenOptions::new().append(true).open(&wal).unwrap();
         let began = Instant::now();
         let mut copy = CopyProfile::new(began);
-        // A small buffer keeps the first read open long enough for the appends to land in it.
-        copy.buffer = vec![0; 256];
+        let rounds = Rc::new(Cell::new(0));
+        let read_rounds = Rc::clone(&rounds);
+        // Append after the first read, before the store checks its members for changes.
+        copy.after_store_read = Some(Box::new(move || {
+            let round = read_rounds.get() + 1;
+            read_rounds.set(round);
+            if round == 1 {
+                journal.write_all(b"x").unwrap();
+            }
+        }));
         copy.store(
             &from,
             &to,
@@ -2657,18 +2957,15 @@ mod unit_tests {
             "",
         )
         .unwrap();
-        writer.join().unwrap();
         let (rested, copied) = (fs::read(&wal).unwrap(), fs::read(&dest).unwrap());
-        assert!(rested.starts_with(copied.as_slice()));
-        assert!(copy.bytes >= 7 + copied.len() as u64);
-        assert!(copy.unstable.is_empty());
+        assert_eq!(rested, expected);
+        assert_eq!(copied.len(), expected.len(), "copy must include the append");
+        assert_eq!(copied, expected);
+        assert_eq!(rounds.get(), 2);
         assert_eq!(copy.copied + copy.reflink, 2);
-        assert!(copy.skipped.is_empty());
-        if copy.reflink == 0 {
-            // A journal appended to under its read is read again, and is the journal as it rests.
-            assert_eq!(copied, rested);
-            assert!(began.elapsed() >= RESTING_PAUSE);
-        }
+        assert_eq!(copy.bytes, 7 + copied.len() as u64);
+        assert!(copy.skipped.is_empty() && copy.unstable.is_empty());
+        assert!(began.elapsed() >= RESTING_PAUSE);
         drain_directory(&to).unwrap();
     }
 
@@ -2768,19 +3065,26 @@ mod unit_tests {
         let dest = scratch.join("clone");
         private_dir(&dest).unwrap();
         let directory = read_directory(&dest).unwrap();
+        let change = StoreChange::new();
         thread::scope(|scope| {
             let (copied, left) = (dest.join("Default/nested/deeper"), deeper.join("gone"));
-            scope.spawn(move || {
-                loop {
-                    // The clone receives files only once the source directory is listed.
-                    if fs::read_dir(&copied).is_ok_and(|listed| listed.count() >= 100) {
-                        break;
-                    }
-                    thread::sleep(RESTING_PAUSE);
-                }
+            let change = &change;
+            let remove = scope.spawn(move || {
+                // The clone receives files only once the source directory is listed.
+                change.wait_for(RESTING_PAUSE, || {
+                    fs::read_dir(&copied).is_ok_and(|listed| listed.count() >= 100)
+                })?;
                 fs::remove_file(left).unwrap();
+                Ok::<(), &str>(())
             });
-            let (_, receipt) = candidate.copy_to(&dest, &directory).unwrap();
+            let (_, receipt) = {
+                let _stop = StopStoreChange(change);
+                candidate.copy_to(&dest, &directory).unwrap()
+            };
+            remove
+                .join()
+                .unwrap()
+                .expect("nested removal fixture did not run");
             // An entry that left a nested directory is named below that directory.
             assert_eq!(
                 receipt["skipped_files"],
@@ -2797,45 +3101,56 @@ mod unit_tests {
         drain_directory(&directory).unwrap();
     }
 
-    #[test]
-    fn clone_rereads_a_store_replaced_under_its_read() {
-        let _changing = changing();
-        let (scratch, _root, candidate) = profile_in_use("renamed");
+    fn assert_store_reread(
+        name: &str,
+        original: &'static [u8],
+        replacement: &[u8],
+        rewrite: impl FnOnce(&Path) + 'static,
+    ) {
+        let (scratch, _root, candidate) = profile_in_use(name);
         let from = read_directory(&candidate.dir).unwrap();
         let out = scratch.join("out");
         private_dir(&out).unwrap();
         let to = read_directory(&out).unwrap();
         let store = candidate.dir.join("SampleStore");
-        let replacement = vec![b'r'; 96 << 10];
-        private_write(&store, vec![b'c'; 2 << 20]).unwrap();
-        let began = Instant::now();
-        let mut copy = CopyProfile::new(began);
-        // A small buffer keeps the first read open long enough for the rename to land in it.
-        copy.buffer = vec![0; 256];
-        thread::scope(|scope| {
-            let (store, dest) = (store.clone(), out.join("SampleStore"));
-            let replacement = &replacement;
-            scope.spawn(move || {
-                // The owning browser writes a new store beside the old one and renames it over.
-                while !fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
-                    thread::sleep(Duration::from_micros(50));
-                }
-                let staged = store.with_extension("new");
-                private_write(&staged, replacement).unwrap();
-                fs::rename(&staged, &store).unwrap();
-            });
-            copy.store(&from, &to, &[c"SampleStore".to_owned()], "")
-                .unwrap();
-        });
-        // The clone ends as the replacement, read again from its start.
-        assert_eq!(fs::read(out.join("SampleStore")).unwrap(), replacement);
+        let dest = out.join("SampleStore");
+        let first_copy = dest.clone();
+        private_write(&store, original).unwrap();
+        let mut copy = CopyProfile::new(Instant::now());
+        // Change the source synchronously after the first transfer, before its metadata check.
+        copy.before_store_metadata = Some(Box::new(move || {
+            assert_eq!(fs::read(first_copy).unwrap(), original);
+            rewrite(&store);
+        }));
+        copy.store(&from, &to, &[c"SampleStore".to_owned()], "")
+            .unwrap();
+        assert_eq!(
+            fs::read(dest).unwrap(),
+            replacement,
+            "the clone must contain the complete replacement"
+        );
         assert!(copy.skipped.is_empty() && copy.unstable.is_empty());
         assert_eq!(
             (copy.copied + copy.reflink, copy.bytes),
             (1, replacement.len() as u64)
         );
-        assert!(began.elapsed() >= RESTING_PAUSE);
         drain_directory(&to).unwrap();
+    }
+
+    #[test]
+    fn clone_rereads_a_store_replaced_under_its_read() {
+        let _changing = changing();
+        let replacement = b"replacement";
+        assert_store_reread(
+            "renamed",
+            b"original store contents",
+            replacement,
+            move |store| {
+                let staged = store.with_extension("new");
+                private_write(&staged, replacement).unwrap();
+                fs::rename(staged, store).unwrap();
+            },
+        );
     }
 
     #[test]
@@ -2851,22 +3166,38 @@ mod unit_tests {
         private_write(&store, vec![b'c'; size]).unwrap();
         let began = Instant::now();
         let mut copy = CopyProfile::new(began);
-        copy.buffer = vec![0; 256];
-        thread::scope(|scope| {
-            let (store, dest) = (store.clone(), out.join("SampleStore"));
-            scope.spawn(move || {
-                // The owning browser writes the store whole again, back to the same size, under
-                // the read: within one tick of its stamps, so they alone cannot tell.
-                while !fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
-                    thread::sleep(Duration::from_micros(50));
-                }
-                private_write(&store, vec![b'w'; size]).unwrap();
-            });
-            copy.store(&from, &to, &[c"SampleStore".to_owned()], "")
-                .unwrap();
-        });
+        let chunk = 256;
+        copy.buffer = vec![0; chunk];
+        let dest = out.join("SampleStore");
+        let phase = Rc::new(Cell::new(0));
+        let truncated = Rc::clone(&phase);
+        let first_chunk_dest = dest.clone();
+        let source = fs::OpenOptions::new().write(true).open(&store).unwrap();
+        copy.after_first_chunk = Some(Box::new(move || {
+            assert_eq!(fs::metadata(first_chunk_dest).unwrap().len(), chunk as u64);
+            source.set_len(0).unwrap();
+            assert_eq!(truncated.replace(1), 0);
+        }));
+        let rewritten = Rc::clone(&phase);
+        let short_read_dest = dest.clone();
+        copy.on_short_read = Some(Box::new(move || {
+            assert_eq!(rewritten.get(), 1);
+            assert_eq!(fs::read(short_read_dest).unwrap(), vec![b'c'; chunk]);
+            private_write(&store, vec![b'w'; size]).unwrap();
+            rewritten.set(2);
+        }));
+        let rounds = Rc::new(Cell::new(0));
+        let read_rounds = Rc::clone(&rounds);
+        copy.after_store_read = Some(Box::new(move || read_rounds.set(read_rounds.get() + 1)));
+        copy.store(&from, &to, &[c"SampleStore".to_owned()], "")
+            .unwrap();
         // A read cut short is never at rest: the store is read again, whole.
-        assert_eq!(fs::read(out.join("SampleStore")).unwrap(), vec![b'w'; size]);
+        assert!(
+            fs::read(dest).unwrap() == vec![b'w'; size],
+            "copy must contain the complete rewritten store"
+        );
+        assert_eq!(phase.get(), 2);
+        assert_eq!(rounds.get(), 2);
         assert_eq!((copy.copied + copy.reflink, copy.bytes), (1, size as u64));
         assert!(copy.unstable.is_empty() && copy.skipped.is_empty());
         assert!(began.elapsed() >= RESTING_PAUSE);

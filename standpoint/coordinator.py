@@ -32,10 +32,10 @@ from standpoint.protocol import (
 )
 from standpoint.observation import (
     DESCRIPTION_LIMIT, RASTER_ACTIONS, SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
-    program_editable, public_observation, public_target,
+    compact_browser_tabs, program_editable, public_observation, public_target,
 )
 from standpoint.discovery import BrowserInventory, PreparedVmInventory, ProgramInventory, _account_root
-from standpoint.prepared_vm import PreparedVmError, _registration
+from standpoint.prepared_vm import PreparedVmError, _SerialConsole, _registration, serial_action_allowed
 from standpoint.program import (
     LaunchUnavailable, ProgramActionRefused, ProgramControls, _execute_edit, open_program, program_interaction,
     program_reply,
@@ -66,8 +66,10 @@ def _with_error_detail(reply, supplied=None):
     delivery = reply["result"].get("delivery") or {}
     detail.setdefault("stage", reply["op"])
     detail.setdefault("reason", delivery.get("reason") or code.lower())
-    detail.setdefault("next_action", _NEXT_ACTION.get(code) or (remedy(code) or {}).get(
-        "next_action", "inspect_session"))
+    action = _NEXT_ACTION.get(code) or (remedy(code) or {}).get("next_action", "inspect_session")
+    if code == "UNPROVED" and "next_context" in reply["result"]:
+        action = "observe"
+    detail.setdefault("next_action", action)
     return reply | {"error_detail": detail}
 
 
@@ -77,7 +79,7 @@ def _reply(request, sha, outcome):
         reply["result"] = {key: deepcopy(value) for key, value in outcome.result.items()
                            if key in {"proposal_id", "observation_id", "status", "delivery", "effect", "goal",
                                       "evidence_levels", "decision_sha256", "planner_calls", "original_request_id",
-                                      "next_action"}}
+                                      "next_action", "next_context"}}
     action = (reply["error_detail"]["next_action"] if outcome.code == "HOLD"
               else _NEXT_ACTION.get(outcome.code))
     if action is not None and (isinstance(request, _FacadeRequest) or "original_request_id" in request["args"]
@@ -128,6 +130,9 @@ class _FacadeRegistry(OperationRegistry):
         ]})
         for kind, field in (("type_visible", "text"), ("key_visible", "keysym")):
             underlying = by_kind[kind.split("_")[0]]["properties"][field]
+            if kind == "key_visible":
+                tab_pattern = r"^[Cc][Tt][Rr][Ll]\+(?:[Tt](?:[Aa][Bb])?|[Ww])(?![\s\S])"
+                underlying = underlying | {"pattern": underlying["pattern"] + "|" + tab_pattern}
             actions.append(self._object({"kind": {"const": kind}, field: underlying, "region": _REGION}))
             native_actions.append(self._object({key: {"type": "null"} for key in props}
                                                | {"kind": {"const": kind}, field: underlying}))
@@ -224,6 +229,7 @@ class Observation:
         self.persist_native = None
         self.targets = targets
         self.document_id = document_id
+        self.browser_tabs = None
         self.program_controls = None
         self.raster = False
         self.expires = time.monotonic() + OBSERVATION_SECONDS
@@ -318,9 +324,12 @@ class Settlement:
     view_after: tuple[wire.Frame, SurfaceView] | None = None
     browser_effect: tuple[str, str] | None = None
     browser_documents: tuple[str, str] | None = None
+    browser_tab_effect: dict | None = None
     expected_save: tuple[bytes, ...] = ()
     program_controls: ProgramControls | None = None
     program_target: dict | None = None
+    serial_delivery: str | None = None
+    serial_proof: dict | None = None
 
 
 _OPEN_REFUSALS = {
@@ -388,11 +397,13 @@ _RESIDENT_OPEN_REFUSALS = {
 
 _STALE = {"stale_frame", "rotated_document", "foreign_target", "foreign_frame", "stale_browser_target",
           "stale_focus", "focus_mismatch", "target_mismatch", "unsupported_browser_url"}
-_BROWSER_INPUT_STALE = _STALE | {"drawable_obscured", "drawable_clipped", "foreign_drawable",
+_BROWSER_INPUT_STALE = _STALE | {"stale_target", "drawable_obscured", "drawable_clipped", "foreign_drawable",
                                  "stale_geometry", "stale_process"}
 _UNSUPPORTED = {"unsupported_capability", "invalid_browser_text", "unproved_browser_field",
                 "browser_effect_already_present", "invalid_field_selection"}
 _BROWSER_RECAPTURE = {"rotated_document", "late_frame"}
+_OBSERVE_REFUSALS = {"drawable_clipped", "drawable_obscured", "window_not_viewable", "stale_geometry"}
+_TAB_KEYS = {"ctrl+t": "open", "ctrl+w": "close", "ctrl+tab": "switch"}
 
 
 class BrowserActionRefused(Exception):
@@ -407,6 +418,13 @@ def _observe_failure(error):
     if not isinstance(reason, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) is None:
         reason = type(error).__name__
     return Outcome(False, "UNCERTAIN_OUTCOME", error_detail={"stage": "browser_observe", "reason": reason})
+
+
+def _observe_refusal(error):
+    code = getattr(error, "code", None)
+    if getattr(error, "rc", None) == 2 and code in _OBSERVE_REFUSALS:
+        return Outcome(False, "REFUSED", error_detail={"stage": "observe", "reason": code})
+    return None
 
 
 _SECRETS = ("secrets_grant", "session_bus", "scope", "route", "proxy_identity", "reason", "password_store_requested",
@@ -568,6 +586,7 @@ def _browser_open_failure(allocation, launch, error):
 class OwnedBrowser:
     def __init__(self, session, binding):
         self.session = session
+        self.tabs = None
         self.profile = {"profile_id": binding["profile_id"], "profile_mode": binding["profile_mode"]}
         # The native receipt field of the keyring route's end, when the browser has a route receipt.
         self.removal = None
@@ -592,6 +611,7 @@ class OwnedBrowser:
             self.removal = ("secrets", _SECRETS_REMOVAL)
 
     def observe(self, frame):
+        self.tabs = None
         projection = json.loads(self.session.browser_observe(frame["frame_id"]))
         require(projection["publication"] == frame["frame_id"] and
                 projection["sequence"] == frame["sequence"] and
@@ -599,24 +619,43 @@ class OwnedBrowser:
         targets = tuple(public_target(row["id"], row["role"], row["name"], row["box"], enabled=row["enabled"],
                                       focused=row["focused"], editable=row["editable"], source="cdp",
                                       actions=row["actions"]) for row in projection["targets"])
+        if "tabs" in projection:
+            self.tabs = projection
         return projection["document_id"], targets
 
-    def execute(self, observation, decision, images, cancellation):
+    @staticmethod
+    def tab_command(observation, action):
+        if getattr(observation, "browser_tabs", None) is None:
+            return None
+        kind = action["kind"]
+        if kind == "key_visible":
+            keysym = action["keysym"].lower()
+            if keysym in _TAB_KEYS:
+                return _TAB_KEYS[keysym], dict(kind="tab_key", target=observation.document_id, keysym=keysym)
+        if (kind == "type_visible" and observation.browser_tabs["tab_url"]
+                and action["text"].lower().startswith(("http://", "https://"))):
+            return "navigate", dict(kind="tab_url", target=observation.document_id, url=action["text"])
+        return None
+
+    def execute(self, observation, decision, images, cancellation, tab_command=None):
         action = decision["action"]
         kind = action["kind"]
-        if decision["expectation"]["kind"] != "state_change" or kind not in {"click", "type", "key"}:
-            raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
-        if kind == "key" and action["keysym"].lower() not in {"return", "enter"}:
-            raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
-        targets = [row for row in observation.targets if kind in row["actions"] and
-                   (row["id"] == action["element_id"] if kind == "click" else row["focused"])]
-        if len(targets) != 1:
-            raise BrowserActionRefused("STALE_FRAME")
-        native_action = {"kind": kind, "target": targets[0]["id"]}
-        if kind == "type":
-            native_action["text"] = action["text"]
-        elif kind == "key":
-            native_action["keysym"] = "Enter"
+        if tab_command is not None:
+            operation, native_action = tab_command
+        else:
+            if decision["expectation"]["kind"] != "state_change" or kind not in {"click", "type", "key"}:
+                raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
+            if kind == "key" and action["keysym"].lower() not in {"return", "enter"}:
+                raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
+            targets = [row for row in observation.targets if kind in row["actions"] and
+                       (row["id"] == action["element_id"] if kind == "click" else row["focused"])]
+            if len(targets) != 1:
+                raise BrowserActionRefused("STALE_FRAME")
+            native_action = {"kind": kind, "target": targets[0]["id"]}
+            if kind == "type":
+                native_action["text"] = action["text"]
+            elif kind == "key":
+                native_action["keysym"] = "Enter"
         frame_id = observation.metadata["frame_id"]
         require(not cancellation.is_set(), "control observation was retired")
         try:
@@ -625,7 +664,8 @@ class OwnedBrowser:
             if getattr(exc, "code", None) == "custody_unavailable":
                 raise BrowserActionRefused("CANCELLED") from exc
             if getattr(exc, "code", None) in _BROWSER_INPUT_STALE:
-                raise BrowserActionRefused("STALE_FRAME") from exc
+                reason = "stale_target" if exc.code == "stale_target" else None
+                raise BrowserActionRefused("STALE_FRAME", reason=reason) from exc
             if getattr(exc, "code", None) in _UNSUPPORTED:
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason=exc.code) from exc
             raise
@@ -638,8 +678,20 @@ class OwnedBrowser:
         effect = proof.get("effect")
         browser_effect = None
         browser_documents = None
+        tab_effect = None
         if isinstance(effect, dict):
-            if kind == "type" and effect.get("kind") == "field_value" and wire.sha256(effect.get("sha256")):
+            if tab_command is not None and (effect.get("kind"), effect.get("operation")) == ("tab_changed", operation):
+                before, after = effect.get("before_document_id"), effect.get("after_document_id")
+                count, successor_count = effect.get("before_count"), effect.get("after_count")
+                delta = {"open": 1, "close": -1, "switch": 0, "navigate": 0}[operation]
+                if (wire.sha256(before) and wire.sha256(after) and before == observation.document_id and before != after
+                        and wire.positive(count) and wire.positive(successor_count) and successor_count == count + delta
+                        and (operation != "navigate" or wire.sha256(effect.get("url_sha256")))):
+                    browser_documents = (before, after)
+                    browser_effect = ("structured-document-change", after)
+                    tab_effect = {key: effect[key] for key in ("operation", "before_count", "after_count", "url_sha256")
+                                  if key in effect}
+            elif kind == "type" and effect.get("kind") == "field_value" and wire.sha256(effect.get("sha256")):
                 browser_effect = ("structured-field-value", native_action["target"])
             elif kind == "click" and effect.get("kind") == "focused_control":
                 browser_effect = ("structured-field-focus", native_action["target"])
@@ -653,7 +705,7 @@ class OwnedBrowser:
         except (OSError, ValueError):
             evidence = ()
         return Settlement(proof["control_epoch"], evidence, browser_effect=browser_effect,
-                          browser_documents=browser_documents)
+                          browser_documents=browser_documents, browser_tab_effect=tab_effect)
 
 
 class SessionActor:
@@ -1052,11 +1104,15 @@ class SessionActor:
                     cancel_native_frame(self.session, frame, after)
                 if self._follows(after, original, original, epoch) and self._current_authority(epoch):
                     kind, target = settled.browser_effect
-                    proof = _EffectProof(kind, proposal.supplied.decision["action"]["kind"], target,
+                    action = "key" if settled.browser_tab_effect else proposal.supplied.decision["action"]["kind"]
+                    proof = _EffectProof(kind, action, target,
                                          original["frame_id"], after["frame_id"])
         except (OSError, ValueError, KeyError, TypeError):
             pass
-        return self._verification(proposal, delivery, proof=proof)
+        result = self._verification(proposal, delivery, proof=proof)
+        if result["status"] == "settled" and settled.browser_tab_effect:
+            result["effect"]["tab_change"] = settled.browser_tab_effect
+        return result
 
     def _settlement(self, proposal, settled):
         require(isinstance(settled, Settlement), "invalid surface settlement")
@@ -1189,13 +1245,24 @@ class SessionActor:
         self.state = "AGENT"
         context = _context(self.lease)
         profile = self.browser.profile if self.browser else {}
+        limitation = getattr(self.allocation, "program_startup_limitation", None)
+        if limitation is not None:
+            self.ready_views = True
+            profile = {"limitations": [limitation]}
         if self.kind == "vm":
             profile = {"vm_binding": self.allocation.vm_binding}
         opened = Outcome(True, "OK", {"schema": SESSION, **context, "context": context,
-                                      "state": self.state, "kind": args["launch"]["kind"],
+                                      "state": "VISUAL_ONLY" if limitation else self.state, "kind": self.kind,
                                       "pace": args["pace"], "risk_ceiling": args["risk_ceiling"], **profile})
         self.opened = opened
-        return self._with_view(opened, args["ready_include"], request) if "ready_include" in args else opened
+        if "ready_include" not in args:
+            return opened
+        viewed = self._with_view(opened, args["ready_include"], request)
+        if limitation and "type" in viewed.result.get("observation", {}).get("capabilities", {}).get("actions", ()):
+            result = dict(viewed.result, state=self.state)
+            result.pop("limitations")
+            return replace(viewed, result=result)
+        return viewed
 
     def _with_view(self, outcome, include, request):
         if self.kind == "vm":
@@ -1283,11 +1350,13 @@ class SessionActor:
         return Outcome(True, "OK", closed)
 
     def observe(self, request):
-        if self.browser is None:
-            return self._observe(request)
         try:
             return self._observe(request)
         except ValueError as error:
+            if (refused := _observe_refusal(error)) is not None:
+                return refused
+            if self.browser is None:
+                raise
             if getattr(error, "code", None) not in _BROWSER_RECAPTURE:
                 return self._browser_observe_failure(error)
         # A document or geometry change during observation discards that publication.
@@ -1295,7 +1364,7 @@ class SessionActor:
         try:
             return self._observe(request)
         except ValueError as error:
-            return self._browser_observe_failure(error)
+            return _observe_refusal(error) or self._browser_observe_failure(error)
 
     @staticmethod
     def _browser_observe_failure(error):
@@ -1322,6 +1391,7 @@ class SessionActor:
             compact = isinstance(request, _FacadeRequest) or self.ready_views
             if compact and include is None:
                 include = ()
+            browser_input = not self.input_fenced and (compact or include is None or "targets" in include)
             identity = uuid4().hex
             can_execute = callable(getattr(self.allocation, "execute_decision", None)) and not self.input_fenced
             browser_raster = (compact and self.kind == "browser" and not self.input_fenced
@@ -1333,34 +1403,59 @@ class SessionActor:
             document_id = None
             source = "none"
             limitations = []
+            browser_tabs = None
             document = getattr(self.allocation, "program_document", None)
+            readback = getattr(self.allocation, "program_readback", None)
             can_save = can_execute and document is not None and document.matches(window)
             if self.browser is not None:
-                if compact or include is None or {"structure", "targets"}.intersection(include):
-                    try:
-                        document_id, targets = self.browser.observe(metadata)
-                        source = "cdp"
-                    except ValueError as error:
-                        code = getattr(error, "code", None)
-                        if code in {"snapshot_limit", "invalid_snapshot"}:
-                            limitations.append(code)
-                        elif not self.input_fenced or code != "delivery_uncertain":
-                            raise
-                can_execute = (not self.input_fenced and (compact or include is None or "targets" in include)
-                               and any(target["actions"] for target in targets))
+                try:
+                    document_id, targets = self.browser.observe(metadata)
+                    browser_tabs = getattr(self.browser, "tabs", None)
+                    source = "cdp"
+                except ValueError as error:
+                    code = getattr(error, "code", None)
+                    if code in {"snapshot_limit", "invalid_snapshot"}:
+                        limitations.append(code)
+                    elif not self.input_fenced or code != "delivery_uncertain":
+                        raise
+                can_execute = browser_input and any(target["actions"] for target in targets)
                 if browser_raster:
                     raster = (document_id is not None and all(
                         binding["binding"][key] == metadata[key] for key in ("xid", "pid", "start_time")))
+                    raster = raster and (browser_tabs is None or browser_tabs["tab_selected"])
+            controls = readback.read(window) if readback is not None and window is not None and can_execute else None
+
+            def click_filter(target):
+                return controls is not None and controls.click_refusal(target, calculator=readback.calculator) is None
+
             retained = []
             result = public_observation(_context(self.lease), identity, metadata, frame, self.images,
                                         kind=self.kind, modal=window is not None and window.dialog,
                                         include=include, input_available=can_execute,
                                         targets=targets, source=source, limitations=limitations,
                                         program_save=can_save, compact=compact,
+                                        calculator=readback is not None and readback.calculator,
                                         raster=raster and callable(getattr(frame, "resolve_mark", None)),
-                                        retained_targets=retained)
-            readback = getattr(self.allocation, "program_readback", None)
-            controls = readback.read(window) if readback is not None and can_execute else None
+                                         retained_targets=retained, click_filter=click_filter)
+            if browser_tabs is not None:
+                result["tabs"] = compact_browser_tabs(browser_tabs["tabs"])
+                if browser_input:
+                    caps = result["capabilities"]
+                    shortcuts = browser_tabs["tab_shortcuts"]
+                    caps["tab_shortcuts"] = shortcuts
+                    caps["tab_url"] = browser_tabs["tab_url"]
+                    actions = set(caps["actions"])
+                    if shortcuts:
+                        actions.add("key_visible")
+                    if caps["tab_url"]:
+                        actions.add("type_visible")
+                    if shortcuts or caps["tab_url"]:
+                        caps["input"] = True
+                        caps["actions"] = sorted(actions)
+                        if "structured-document-change" not in caps["effects"]:
+                            caps["effects"].append("structured-document-change")
+                        if "input_unavailable" in result["limitations"]:
+                            result["limitations"].remove("input_unavailable")
             if controls is not None:
                 caps = result["capabilities"]
                 if controls.focus is not None:
@@ -1393,6 +1488,7 @@ class SessionActor:
                                            document_id=document_id)
             self.observation.program_controls = controls
             self.observation.raster = "click_at" in result["capabilities"]["actions"]
+            self.observation.browser_tabs = browser_tabs if browser_input else None
             return Outcome(True, "OK", result, evidence)
         finally:
             try:
@@ -1425,6 +1521,30 @@ class SessionActor:
         detail = {"stage": "browser_input", "reason": reason} if reason else None
         return Outcome(code in {"CANCELLED", "INPUT_UNCERTAIN"}, code, result, evidence, detail)
 
+    def _delivered_unproved(self, proposal, result):
+        action = proposal.supplied.decision["action"]
+        return (result["delivery"]["status"] == "delivered"
+                and (proposal.native_decision is not None or self.kind == "program" and program_interaction(action)))
+
+    def _advance_unproved(self, proposal, result):
+        epoch = proposal.metadata["control_epoch"]
+        if self.lease.control_epoch != epoch or not self._current_authority(epoch + 1):
+            return False
+        self._retire_observation()
+        self.lease = replace(self.lease, control_epoch=epoch + 1)
+        self.input_fenced = False
+        self.state = "AGENT"
+        result.update(next_context=_context(self.lease), next_action="observe")
+        return True
+
+    def _unproved(self, proposal, result, evidence):
+        action = proposal.supplied.decision["action"]
+        if self.kind == "browser" and proposal.native_decision is not None:
+            return self._browser_raster_failure("UNPROVED", result, evidence)
+        detail = (self._program_detail(action, "independent_effect_unproved", stage="program_effect")
+                  if self.kind == "program" else None)
+        return Outcome(False, "UNPROVED", result, evidence, detail)
+
     @staticmethod
     def _raster_point(observed, x, y, mark, region):
         if not observed.raster:
@@ -1455,7 +1575,13 @@ class SessionActor:
             return Outcome(False, "STALE_FRAME")
         decision = request["args"]["decision"]
         action = decision["action"]
-        raster = action["kind"] in RASTER_ACTIONS
+        tab_command = OwnedBrowser.tab_command(observed, action) if self.browser is not None else None
+        if tab_command is not None:
+            region = decision["expectation"]["region"]
+            if not region or not box_in_bounds(tuple(region[key] for key in _REGION_KEYS),
+                                               observed.metadata["width"], observed.metadata["height"]):
+                return Outcome(False, "UNSUPPORTED_CAPABILITY")
+        raster = action["kind"] in RASTER_ACTIONS and tab_command is None
         browser_raster = self.kind == "browser" and raster
         if not self._current_observation(observed):
             self._retire_observation()
@@ -1499,7 +1625,9 @@ class SessionActor:
                 self.proposals[identity] = proposal
                 observed.persist_native = supplied.persist
                 require(not cancellation.is_set(), "control observation was retired")
-                if cdp:
+                if tab_command is not None:
+                    settled = self.browser.execute(observed, supplied.decision, self.images, cancellation, tab_command)
+                elif cdp:
                     settled = self.browser.execute(observed, supplied.decision, self.images, cancellation)
                 else:
                     settled = execute(observed, deepcopy(native_decision or supplied.decision),
@@ -1575,17 +1703,15 @@ class SessionActor:
                                         else Outcome(True, code, result, evidence))
                     return proposal.outcome
         if proposal is not None:
-            self.input_fenced = True
-            if not self.authority_revoked:
-                self.state = "INPUT_UNCERTAIN"
-            action = proposal.supplied.decision["action"]
-            if browser_raster:
-                code = "UNPROVED" if result["delivery"]["status"] == "delivered" else "INPUT_UNCERTAIN"
-                proposal.outcome = self._browser_raster_failure(code, result, evidence)
-            elif (self.kind == "program" and (program_interaction(action) or raster)
-                    and result["delivery"]["status"] == "delivered"):
-                detail = self._program_detail(action, "independent_effect_unproved", stage="program_effect")
-                proposal.outcome = Outcome(False, "UNPROVED", result, evidence, detail)
+            unproved = self._delivered_unproved(proposal, result)
+            if not (unproved and self._advance_unproved(proposal, result)):
+                self.input_fenced = True
+                if not self.authority_revoked:
+                    self.state = "INPUT_UNCERTAIN"
+            if unproved:
+                proposal.outcome = self._unproved(proposal, result, evidence)
+            elif browser_raster:
+                proposal.outcome = self._browser_raster_failure("INPUT_UNCERTAIN", result, evidence)
             else:
                 reason = result["delivery"].get("reason")
                 detail = {"stage": f"{self.kind}_input", "reason": reason} if reason else None
@@ -1615,17 +1741,19 @@ class SessionActor:
             return
         result.update(decision_sha256=proposal.supplied.sha256, planner_calls=[])
         code = {"refused": "REFUSED", "settled": "SETTLED"}.get(result["status"], "INPUT_UNCERTAIN")
-        if raster and result["delivery"]["status"] == "delivered" and code != "SETTLED":
-            code = "UNPROVED"
+        evidence = self._native_evidence(reply)
+        if code != "SETTLED" and self._delivered_unproved(proposal, result):
+            self._advance_unproved(proposal, result)
+            proposal.outcome = self._unproved(proposal, result, evidence)
+            return
         if code == "SETTLED" and self.lease.control_epoch == proposal.metadata["control_epoch"]:
             self.input_fenced = False
             self.state = "AGENT"
             self.lease = replace(self.lease, control_epoch=proposal.metadata["control_epoch"] + 1)
             result["next_context"] = _context(self.lease)
-        evidence = self._native_evidence(reply)
         proposal.outcome = (self._browser_raster_failure(code, result, evidence)
                             if self.kind == "browser" and raster and code != "SETTLED"
-                            else Outcome(code != "UNPROVED", code, result, evidence))
+                            else Outcome(True, code, result, evidence))
 
     def verify(self, request):
         proposal = self.proposals[request["args"]["proposal_id"]]
@@ -1713,6 +1841,90 @@ class SessionActor:
         return outcome.ok
 
 
+class SerialVmActor(SessionActor):
+    """Prepared VM text projection using the shared lease and claim lifecycle."""
+
+    def _serial(self):
+        serial = getattr(self.allocation, "serial", None)
+        return serial if isinstance(serial, _SerialConsole) else None
+
+    def _observe(self, request):
+        serial = self._serial()
+        if serial is None:
+            return super()._observe(request)
+        self._retire_observation()
+        sequence, text, ready = serial.snapshot()
+        if serial.fenced:
+            self.input_fenced = True
+            self.state = "INPUT_UNCERTAIN"
+        if not self._live(read_only=True):
+            return Outcome(False, "NO_LEASE")
+        ready = ready and not self.input_fenced
+        deadline = getattr(request, "view_deadline", None)
+        if deadline is not None and time.monotonic() >= deadline:
+            return _hold("observe", "capture_deadline_exceeded", "observe")
+        identity = uuid4().hex
+        generation = serial.generation
+        context = _context(self.lease)
+        metadata = dict(frame_id=identity, sequence=sequence, generation=generation,
+                        control_epoch=context["control_epoch"])
+        self.observation = Observation(identity, self.session, text, metadata, None)
+        return Outcome(True, "OK", {
+            "schema": OBSERVATION_SCHEMA, "session_id": self.identity, "context": context,
+            "observation_id": identity,
+            "surface": {"kind": "vm", "mode": "guest_serial"},
+            "text_screen": {"text": text, "generation": generation, "sequence": sequence},
+            "capabilities": {"image": False, "ocr": False, "cdp": False, "atspi": False, "input": ready,
+                             "actions": ["type", "key"] if ready else [],
+                             "effects": ["guest-serial-echo", "guest-serial-exit", "guest-serial-clear"] if ready else []},
+            "image": {"status": "unavailable"}, "ocr": {"status": "unavailable"},
+            "structure": {"source": "none"}, "targets": [], "inventory_sha256": digest(b"[]"),
+            "limitations": ["fixture_text_projection"],
+        })
+
+    def _current_observation(self, observation):
+        if not super()._current_observation(observation):
+            return False
+        serial = self._serial()
+        if serial is None:
+            return True
+        sequence, _, _ = serial.snapshot()
+        return (sequence == observation.metadata["sequence"]
+                and serial.generation == observation.metadata["generation"])
+
+    def propose(self, request):
+        # The store persists full observation claims. Reject input outside
+        # the fixture grammar before that store ever sees a decision body.
+        if self._serial() is not None:
+            decision = request["args"]["decision"]
+            if not serial_action_allowed(decision["action"]) or decision["expectation"]["kind"] == "changed_region":
+                return Outcome(False, "UNSUPPORTED_CAPABILITY")
+        return super().propose(request)
+
+    def _settle_serial(self, proposal, settled):
+        status = settled.serial_delivery
+        if status == "delivered":
+            delivery = delivery_evidence({"status": "unproved", "dispatch_count": 1}, joined=True)
+        elif status == "uncertain":
+            delivery = delivery_evidence({"status": "unknown", "reason": "serial_write_unproved"})
+        else:
+            delivery = delivery_evidence(None, attempted=False)
+        result = self._verification(proposal, delivery)
+        proof = settled.serial_proof
+        if proof and proof["sequence"] > proposal.metadata["sequence"]:
+            result.update(status="settled", effect={"status": "verified", **proof,
+                          "generation": proposal.metadata["generation"],
+                          "before_sequence": proposal.metadata["sequence"],
+                          "control_epoch": settled.control_epoch})
+            result["evidence_levels"].append("edit_verified" if proof["kind"] == "guest-serial-echo"
+                                             else "state_changed")
+        return result
+
+    def _rejoin(self, proposal):
+        if self._serial() is None:
+            super()._rejoin(proposal)
+
+
 class TransportCoordinator(Dispatcher):
     """One random principal, private actor table and durable journal per transport."""
 
@@ -1750,6 +1962,11 @@ class TransportCoordinator(Dispatcher):
         self.dispatcher = self
 
     def _check_action(self, context, action):
+        if context.binding["display_endpoint"].startswith("display:serial-"):
+            if not serial_action_allowed(action):
+                raise InvalidRequest(-32602, "/action/kind", "unavailable", "prepared serial line action")
+        elif action["kind"] == "key" and action["keysym"].lower() in {"ctrl+c", "ctrl+d"}:
+            raise InvalidRequest(-32602, "/action/keysym", "unavailable", "key offered by this observation")
         if action["kind"] not in RASTER_ACTIONS:
             return super()._check_action(context, action)
         with self.lock:
@@ -1757,6 +1974,12 @@ class TransportCoordinator(Dispatcher):
             observed = actor.observation if actor is not None else None
             if observed is None or observed.identity != context.binding["observation_id"]:
                 raise self._invalid_context()
+            if actor.browser is not None and OwnedBrowser.tab_command(observed, action) is not None:
+                region = action["region"]
+                width, height = observed.metadata["width"], observed.metadata["height"]
+                if not box_in_bounds(tuple(region[key] for key in _REGION_KEYS), width, height):
+                    raise InvalidRequest(-32602, "/action/region", "out_of_bounds", "region inside the frame")
+                return
             return actor._raster_point(observed, action.get("x"), action.get("y"),
                                        action.get("mark_id"), action.get("region"))
 
@@ -1815,7 +2038,9 @@ class TransportCoordinator(Dispatcher):
             if matches:
                 current.raster = False
         caps = observed["capabilities"].copy()
-        caps["actions"] = [action for action in caps["actions"] if action not in RASTER_ACTIONS]
+        tab_actions = ({"key_visible"} if caps.get("tab_shortcuts") else set()) | (
+            {"type_visible"} if caps.get("tab_url") else set())
+        caps["actions"] = [action for action in caps["actions"] if action not in RASTER_ACTIONS or action in tab_actions]
         caps["effects"] = [effect for effect in caps["effects"] if effect != "program-region-change"]
         caps["input"] = bool(caps["actions"])
         if not caps["input"]:
@@ -1904,10 +2129,13 @@ class TransportCoordinator(Dispatcher):
                         except PreparedVmError as error:
                             result["invalid"].append({"preparation_id": preparation, "code": error.code})
                             continue
-                        viewer = row["viewer"]
-                        candidates.append(dict(listed, console_kind=row["console"]["kind"], viewer={
-                            name: viewer[name] for name in ("kind", "path", "sha256", "origin_sha256")
-                        }))
+                        candidate = dict(listed, console_kind=row["console"]["kind"])
+                        if candidate["console_kind"] == "serial":
+                            candidate["protocol"] = row["console"]["protocol"]
+                        else:
+                            candidate["viewer"] = {name: row["viewer"][name]
+                                                   for name in ("kind", "path", "sha256", "origin_sha256")}
+                        candidates.append(candidate)
             except PreparedVmError as error:
                 result["invalid"].append({"preparation_id": None, "code": error.code})
         inventory = digest(json_bytes(candidates))
@@ -2102,7 +2330,7 @@ class TransportCoordinator(Dispatcher):
         return self._revalidate_original(reply, original, deadline)
 
     def _revalidate_original(self, reply, original, deadline):
-        if not reply["ok"] or reply["code"] not in {"OK", "SETTLED"}:
+        if reply["code"] not in {"OK", "SETTLED", "UNPROVED"}:
             return reply
         with self.requests._transaction() as db:
             row = self.requests._find(db, original)
@@ -2141,7 +2369,10 @@ class TransportCoordinator(Dispatcher):
                     and actor.state == "AGENT" and not actor.input_fenced and not actor.closing.is_set()
                     and not actor.authority_revoked and not self.stopping.is_set()):
                 actor.published_lease = lease
-                return dict(reply, result=reply["result"] | {key: binding, "next_action": "observe"})
+                current = dict(reply, result=reply["result"] | {key: binding, "next_action": "observe"})
+                if reply["code"] == "UNPROVED":
+                    current["error_detail"] = reply["error_detail"] | {"next_action": "observe"}
+                return current
         return reply
 
     def _original_result(self, request, sha, terminal, deadline, pending):
@@ -2251,6 +2482,11 @@ class TransportCoordinator(Dispatcher):
             actor = self.sessions.get(request["context"].get("session_id"))
             if not _unbound(request) and actor is None:
                 return denied
+            if op == PROPOSE:
+                action = request["args"]["decision"]["action"]
+                if (action["kind"] == "key" and action["keysym"].lower() in {"ctrl+c", "ctrl+d"}
+                        and not (isinstance(actor, SerialVmActor) and actor._serial() is not None)):
+                    raise InvalidRequest(-32602, "/action/keysym", "unavailable", "key offered by this observation")
             saved = self.requests.lookup(request_id, sha)
             polling = (op == WAIT_VERIFY and isinstance(saved, dict) and saved["result"].get("status") == "pending")
             if saved == "REQUEST_ID_CONFLICT":
@@ -2279,7 +2515,7 @@ class TransportCoordinator(Dispatcher):
                 future = actor.pool.submit(self._run, actor, request, sha, pending=saved)
                 self.responses[request_id] = (op, future)
             elif isinstance(saved, dict):
-                if not saved["ok"]:
+                if not saved["ok"] and not (op in {PROPOSE, WAIT_VERIFY} and saved["code"] == "UNPROVED"):
                     return saved if actor is None or actor.admits(request) else denied
                 historical = denied
                 if op in {PROPOSE, WAIT_VERIFY}:

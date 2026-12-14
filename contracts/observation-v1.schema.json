@@ -8,7 +8,6 @@
     "session_id",
     "observation_id",
     "context",
-    "frame",
     "surface",
     "capabilities",
     "image",
@@ -18,13 +17,31 @@
     "inventory_sha256",
     "limitations"
   ],
+  "oneOf": [
+    {
+      "required": ["frame"],
+      "not": {"required": ["text_screen"]},
+      "properties": {"surface": {"$ref": "#/$defs/Surface"}}
+    },
+    {
+      "required": ["text_screen"],
+      "not": {"required": ["frame"]},
+      "properties": {
+        "surface": {"$ref": "#/$defs/SerialSurface"},
+        "image": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
+        "ocr": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
+        "targets": {"maxItems": 0}
+      }
+    }
+  ],
   "properties": {
     "schema": {"const": "standpoint.observation/v1"},
     "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
     "observation_id": {"type": "string", "minLength": 1, "maxLength": 256},
     "context": {"$ref": "control-v2.schema.json#/$defs/Session"},
     "frame": {"$ref": "#/$defs/Frame"},
-    "surface": {"$ref": "#/$defs/Surface"},
+    "surface": {"oneOf": [{"$ref": "#/$defs/Surface"}, {"$ref": "#/$defs/SerialSurface"}]},
+    "text_screen": {"$ref": "#/$defs/TextScreen"},
     "capabilities": {"$ref": "#/$defs/Capabilities"},
     "image": {"$ref": "#/$defs/Image"},
     "ocr": {"$ref": "#/$defs/Ocr"},
@@ -34,6 +51,23 @@
     "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}}
   },
   "$defs": {
+    "SerialSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "mode"],
+      "properties": {"kind": {"const": "vm"}, "mode": {"const": "guest_serial"}}
+    },
+    "TextScreen": {
+      "type": "object",
+      "description": "Bounded, passive ASCII projection of the prepared guest's line protocol.",
+      "additionalProperties": false,
+      "required": ["text", "generation", "sequence"],
+      "properties": {
+        "text": {"type": "string", "maxLength": 448, "pattern": "^[ -~\\n\\r]*(?![\\s\\S])"},
+        "generation": {"type": "string", "pattern": "^[a-f0-9]{32}(?![\\s\\S])"},
+        "sequence": {"type": "integer", "minimum": 1}
+      }
+    },
     "Frame": {
       "type": "object",
       "additionalProperties": false,

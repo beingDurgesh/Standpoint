@@ -1569,9 +1569,12 @@ impl Binding {
         b.port.owned_deadline();
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
-        let fields = b
-            .port
-            .owned_fields(&at.document, &self.w, id, self.sequence)?;
+        let fields = if at.document.tab_selected {
+            b.port
+                .owned_fields(&at.document, &self.w, id, self.sequence)?
+        } else {
+            Vec::new()
+        };
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
         require(
@@ -1597,11 +1600,14 @@ impl Binding {
             .collect::<Vec<_>>();
         at.fields = Some(fields);
         let document_id = at.document_id.clone();
+        let mut projection = b.port.tab_projection(&at.document, b.key, b.type_text);
         self.browser_publication(id)?;
         // Join the existing credit without offering another credit on this reply.
-        Ok(
-            json!({"publication":id,"sequence":self.sequence,"document_id":document_id,"targets":targets}),
-        )
+        projection["publication"] = json!(id);
+        projection["sequence"] = json!(self.sequence);
+        projection["document_id"] = json!(document_id);
+        projection["targets"] = json!(targets);
+        Ok(projection)
     }
 
     fn browser_input(&mut self, id: &str, input: BrowserInput) -> Result<Output> {
@@ -1621,38 +1627,57 @@ impl Binding {
                 .take()
                 .filter(|at| at.frame == id)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            let field = at
-                .fields
-                .as_ref()
-                .and_then(|fields| fields.iter().find(|f| f.row["id"] == input.target()))
-                .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
-            require(
-                input.kind() != "click"
-                    || !at
-                        .popups
-                        .iter()
-                        .any(|&rect| x11::covers(rect, field.center())),
-                "stale_browser_target",
-            )?;
-            require(
-                browser_actions(b.click, b.type_text, b.key, field).contains(&input.kind())
-                    || b.key
-                        && field.editable()
-                        && field.row["focused"] == true
-                        && matches!(input.kind(), "key" | "copy" | "paste"),
-                "unsupported_capability",
-            )?;
             b.port.owned_deadline();
             let surface = (&b.profile, &self.x, &self.w);
-            b.port
-                .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
-            let current = b
-                .port
-                .owned_fields(&at.document, &self.w, id, self.sequence)?;
-            require(current.iter().any(|f| f == field), "stale_browser_target")?;
-            let (mut effect, successor) =
+            let (mut effect, successor) = if matches!(
+                input,
+                BrowserInput::TabKey { .. } | BrowserInput::TabUrl { .. }
+            ) {
+                require(input.target() == at.document_id, "stale_target")?;
+                require(
+                    match input {
+                        BrowserInput::TabKey { .. } => b.key,
+                        BrowserInput::TabUrl { .. } => b.type_text,
+                        _ => unreachable!(),
+                    },
+                    "unsupported_capability",
+                )?;
+                let (effect, successor) =
+                    b.port
+                        .owned_tab_input(surface, &at.document, &input, &mut attempted)?;
+                (effect, Some(successor))
+            } else {
                 b.port
-                    .owned_input(surface, &at.document, field, &input, next, &mut attempted)?;
+                    .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
+                require(at.document.tab_selected, "unsupported_capability")?;
+                let field = at
+                    .fields
+                    .as_ref()
+                    .and_then(|fields| fields.iter().find(|f| f.row["id"] == input.target()))
+                    .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+                require(
+                    input.kind() != "click"
+                        || !at
+                            .popups
+                            .iter()
+                            .any(|&rect| x11::covers(rect, field.center())),
+                    "stale_browser_target",
+                )?;
+                require(
+                    browser_actions(b.click, b.type_text, b.key, field).contains(&input.kind())
+                        || b.key
+                            && field.editable()
+                            && field.row["focused"] == true
+                            && matches!(input.kind(), "key" | "copy" | "paste"),
+                    "unsupported_capability",
+                )?;
+                let current = b
+                    .port
+                    .owned_fields(&at.document, &self.w, id, self.sequence)?;
+                require(current.iter().any(|f| f == field), "stale_browser_target")?;
+                b.port
+                    .owned_input(surface, &at.document, field, &input, next, &mut attempted)?
+            };
             if let Some(successor) = successor {
                 let after_id = b.document_id(&successor)?;
                 require(after_id != at.document_id, "rotated_document")?;
@@ -2192,6 +2217,7 @@ impl Binding {
             browser
                 .port
                 .check_owned_document(&browser.profile, &self.x, &self.w, &at.document)?;
+            require(at.document.tab_selected, "unsupported_capability")?;
             let readback = browser
                 .port
                 .owned_fields(&at.document, &self.w, frame, self.sequence)
@@ -2278,7 +2304,7 @@ impl Binding {
             }
         }
         // The observer must round-trip on its own X connection before the server grab.
-        let recording = focus
+        let mut recording = focus
             .zip(d.as_ref())
             .map(|(_, d)| x11::InputRecord::start(|| d.observe_display()));
         let copied = if matches!(g, Gesture::Copy) {
@@ -2305,7 +2331,12 @@ impl Binding {
         let mut attempted = false;
         let mut pointer_events = None;
         let (main, target) = (self.main(), self.w.xid);
-        let outcome = x11::grabbed(&self.x, || {
+        let stage_click = focus.is_none()
+            && matches!(g, Gesture::Click(..))
+            && raster.is_some_and(|proof| {
+                proof.receiver.borrow().is_none() && proof.browser_readback.borrow().is_none()
+            });
+        let mut dispatch_grabbed = |browser: Option<&OwnedBrowser>, positioned| {
             let owned = |pid| {
                 owners
                     .as_ref()
@@ -2314,7 +2345,7 @@ impl Binding {
             if let Some(p) = &self.program {
                 p.pixels(&self.x, &self.w, owned)?;
                 x11::unobscured(&self.x, &self.w)?;
-            } else if let (Some(_), Some(proof)) = (&self.owned_browser, raster) {
+            } else if let (Some(_), Some(proof)) = (browser, raster) {
                 let popups = x11::browser_surface(&self.x, &self.w)?;
                 check_browser_raster_surface(&popups, g, proof.region)?;
             } else {
@@ -2323,9 +2354,7 @@ impl Binding {
                 x11::focus(&self.x, target)?;
             }
             let owned_hit = match *g {
-                Gesture::Click(px, py)
-                    if self.program.is_some() || self.owned_browser.is_some() =>
-                {
+                Gesture::Click(px, py) if self.program.is_some() || browser.is_some() => {
                     Some(x11::program_hit(&self.x, &self.w, px, py, owned)?)
                 }
                 _ => None,
@@ -2352,7 +2381,7 @@ impl Binding {
                     &mut self.dead,
                 )?;
                 let focused = x11::focus(&self.x, target)?;
-                if self.owned_browser.is_some() {
+                if browser.is_some() {
                     require(
                         x11::client_pid(&self.x, focused)? == Some(self.w.pid),
                         "foreign_receiver",
@@ -2372,22 +2401,16 @@ impl Binding {
                 )?;
                 require(x11::focus(&self.x, target)? == focused, "stale_focus")?;
                 let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
-                let point = match *g {
-                    Gesture::Click(x, y) => Some((x, y)),
-                    Gesture::Pointer(action) => Some(action.destination()),
-                    _ => None,
-                };
-                if let Some((x, y)) = point
+                if let Gesture::Pointer(action) = *g
                     && proof.receiver.borrow().is_none()
-                    && (proof.browser_readback.borrow().is_none()
-                        || matches!(g, Gesture::Pointer(_)))
                 {
+                    let (x, y) = action.destination();
                     let local = (
                         i32::from(pointer.root_x) - i32::from(self.w.x),
                         i32::from(pointer.root_y) - i32::from(self.w.y),
                     );
                     proof
-                        .pointer
+                        .gesture_endpoints
                         .set(Some([local, (i32::from(x), i32::from(y))]));
                 }
                 require(
@@ -2401,9 +2424,14 @@ impl Binding {
                         == (self.w.start_time, self.w.executable.clone()),
                     "stale_process",
                 )?;
-                if frame::digest(&x11::captured_region(&self.x, &self.w, proof.region)?)
-                    != proof.before_sha256
-                {
+                let pixels = x11::captured_region(&self.x, &self.w, proof.region)?;
+                if let Some(pos) = positioned {
+                    require(
+                        hit == Some(pos) && (pointer.root_x, pointer.root_y) == pos,
+                        "input_state_changed",
+                    )?;
+                    proof.click_hover.replace(Some(pixels));
+                } else if frame::digest(&pixels) != proof.before_sha256 {
                     self.grant.take();
                     return Err(Fault::refuse("stale_region"));
                 }
@@ -2465,16 +2493,25 @@ impl Binding {
                 )?;
                 x11::clipboard_vacant(&self.x)?;
             }
+            if stage_click && positioned.is_none() {
+                let pos = hit.expect("witnessed raster click");
+                x11::inject(&self.x, MOTION_NOTIFY_EVENT, 0, pos)?;
+                return Ok((None, Some(pos)));
+            }
             let delivery = recording
+                .take()
                 .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
             self.grant.take();
             attempted = browser_insert.is_none();
             if browser_insert.is_some() {
-                return Ok(None);
+                return Ok((None, None));
             } else if let Some(pointer) = pointer_input {
                 pointer_events = Some(pointer.event_count());
                 pointer.deliver(&self.x)?;
+            } else if positioned.is_some() {
+                let press = x11::inject(&self.x, BUTTON_PRESS_EVENT, 1, (0, 0));
+                press.and(x11::inject(&self.x, BUTTON_RELEASE_EVENT, 1, (0, 0)))?;
             } else if let Some(pos) = hit {
                 x11::click_at(&self.x, pos)?;
             } else {
@@ -2486,7 +2523,40 @@ impl Binding {
             if d.is_none() {
                 x11::focus(&self.x, target)?;
             }
-            Ok(delivery)
+            Ok((delivery, None))
+        };
+        let mut dispatch = |positioned: Option<(i16, i16)>| {
+            if positioned.is_some()
+                && let Some(browser) = &mut self.owned_browser
+            {
+                let at = browser
+                    .publication
+                    .as_ref()
+                    .filter(|at| at.frame == frame)
+                    .ok_or_else(|| Fault::refuse("stale_frame"))?;
+                browser.port.owned_deadline();
+                browser.port.check_owned_document(
+                    &browser.profile,
+                    &self.x,
+                    &self.w,
+                    &at.document,
+                )?;
+            }
+            x11::grabbed(&self.x, || {
+                dispatch_grabbed(self.owned_browser.as_ref(), positioned)
+            })
+        };
+        let outcome = dispatch(None).and_then(|(delivery, position)| {
+            if let Some(position) = position {
+                // GetImage omits the server cursor. Let the client repaint
+                // after motion so its own cursor is in the pre-button sample.
+                std::thread::sleep(RASTER_STABILITY);
+                #[cfg(test)]
+                tests::interpose(&tests::AFTER_RASTER_HOVER);
+                dispatch(Some(position)).map(|(delivery, _)| delivery)
+            } else {
+                Ok(delivery)
+            }
         });
         let outcome = outcome.and_then(|outcome| {
             if let Some(text) = browser_insert {
@@ -5235,12 +5305,15 @@ mod raster_ax {
     }
 }
 
+const RASTER_STABILITY: Duration = Duration::from_millis(450);
+
 struct RasterProof {
     region: (u16, u16, u16, u16),
     before_rgb: Vec<u8>,
     before_sha256: String,
     dispatched: std::cell::Cell<bool>,
-    pointer: std::cell::Cell<Option<[(i32, i32); 2]>>,
+    gesture_endpoints: std::cell::Cell<Option<[(i32, i32); 2]>>,
+    click_hover: std::cell::RefCell<Option<Vec<u8>>>,
     receiver: std::cell::RefCell<Option<raster_ax::Receiver>>,
     browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
 }
@@ -5258,39 +5331,42 @@ impl RasterProof {
             before_rgb,
             before_sha256,
             dispatched: std::cell::Cell::new(false),
-            pointer: std::cell::Cell::new(None),
+            gesture_endpoints: std::cell::Cell::new(None),
+            click_hover: std::cell::RefCell::new(None),
             receiver: std::cell::RefCell::new(None),
             browser_readback: std::cell::RefCell::new(None),
         })
     }
 
-    fn changed(&self, after: &[u8]) -> bool {
+    fn changed(&self, after: &[u8], gesture: &Gesture) -> bool {
         if !self.dispatched.get() {
             return false;
         }
         let (x, y, w, h) = self.region;
         let width = usize::from(w);
-        let pointers = self.pointer.get();
+        let endpoints = self.gesture_endpoints.get();
+        let hover = self.click_hover.borrow();
+        let pre_button = hover.as_deref().unwrap_or(&self.before_rgb);
         let (mut left, mut top, mut right, mut bottom) = (width, usize::from(h), 0, 0);
         let mut count = 0;
-        for (index, (before, after)) in self
+        for (index, ((before, pre_button), after)) in self
             .before_rgb
             .as_chunks::<3>()
             .0
             .iter()
+            .zip(pre_button.as_chunks::<3>().0)
             .zip(after.as_chunks::<3>().0)
             .enumerate()
         {
-            if before == after {
+            if before == after || pre_button == after {
                 continue;
             }
             let (col, row) = (index % width, index / width);
-            // GetImage omits the X cursor. A canvas can also paint its own at
-            // either end of the move, so that damage cannot prove content.
-            if pointers.is_some_and(|pointers| {
+            // Multi-event pointer gestures still exclude their endpoints.
+            if endpoints.is_some_and(|endpoints| {
                 let px = i32::from(x) + col as i32;
                 let py = i32::from(y) + row as i32;
-                pointers
+                endpoints
                     .iter()
                     .any(|&(x, y)| px.abs_diff(x) < 24 && py.abs_diff(y) < 24)
             }) {
@@ -5304,11 +5380,17 @@ impl RasterProof {
         }
         let (width, height) = (right.saturating_sub(left), bottom.saturating_sub(top));
         // A thin mark or a single solid caret-sized block is ambiguous, even
-        // if it persists throughout the observation window.
+        // if it persists. A square painted under a raster-only click with
+        // a pre-button sample can prove a dot.
+        let click_dot = hover.is_some()
+            && width == height
+            && matches!(*gesture, Gesture::Click(px, py)
+                if (usize::from(x) + left..usize::from(x) + right).contains(&usize::from(px))
+                    && (usize::from(y) + top..usize::from(y) + bottom).contains(&usize::from(py)));
         count >= 9
             && width >= 3
             && height >= 3
-            && !(width <= 16 && height <= 40 && count == width * height)
+            && (click_dot || !(width <= 16 && height <= 40 && count == width * height))
     }
 }
 
@@ -5957,11 +6039,11 @@ impl Visual {
                     let (x, y, w, h) = proof.region;
                     record["effect"] = json!({"after":f,"region":{"x":x,"y":y,"w":w,"h":h},
                         "before_region_sha256":proof.before_sha256,"region_changed":false});
-                    if proof.changed(&rgb) {
+                    if proof.changed(&rgb, &gesture) {
                         let stable_for = if program_target.is_some() {
                             Duration::from_millis(100)
                         } else {
-                            Duration::from_millis(450)
+                            RASTER_STABILITY
                         };
                         match &candidate {
                             Some((hash, id, first_seen)) if hash == &sha256 => {
@@ -6143,6 +6225,7 @@ mod tests {
         pub(super) static AFTER_PROGRAM_FOCUS: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DISPATCH_CUSTODY: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DELIVERY_PROOF: Interposition = const { RefCell::new(None) };
+        pub(super) static AFTER_RASTER_HOVER: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_SETTLE: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_ACTIVATION_RESTORE: Interposition = const { RefCell::new(None) };
         pub(super) static LOSE_WATCH_CONNECTION: Cell<bool> = const { Cell::new(false) };
@@ -6774,6 +6857,43 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
         while fixture.script("window.clicks") != 0 {
             assert!(retry_poll(until), "reopened canvas did not initialize");
         }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_canvas_settles_after_cdp_deadline_expires_during_hover() {
+        let fixture = BrowserRasterFixture::new();
+        let before = frame::digest(&fixture.pixels());
+        // Force the initial two-second CDP budget to expire before button dispatch.
+        AFTER_RASTER_HOVER.set(Some(Box::new(|| {
+            std::thread::sleep(Duration::from_secs(2))
+        })));
+        let terminal = fixture.run(&fixture.proposal(), false);
+        assert_eq!(terminal["status"], "settled", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+        assert_eq!(terminal["ack"]["native"], "checked_xtest");
+        let after = frame::digest(&fixture.pixels());
+        assert_ne!(before, after);
+        assert_eq!(terminal["effect"]["after_region_sha256"], after);
+        assert_eq!(fixture.script("window.clicks"), 1);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_refuses_document_rotated_during_hover() {
+        let fixture = BrowserRasterFixture::new();
+        let before = fixture.pixels();
+        fixture.script("canvas.addEventListener('pointermove', () => location.replace('/rotated'), {once:true})");
+        AFTER_RASTER_HOVER.set(Some(Box::new(|| {
+            std::thread::sleep(Duration::from_secs(2))
+        })));
+        let terminal = fixture.run(&fixture.proposal(), false);
+        assert_eq!(terminal["status"], "refused", "{terminal}");
+        assert_eq!(terminal["reason"], "rotated_document", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+        assert_eq!(fixture.script("location.pathname"), "/rotated");
+        assert_eq!(fixture.script("window.clicks"), 0);
+        assert_eq!(fixture.pixels(), before);
     }
 
     #[test]
@@ -7615,6 +7735,145 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
     }
 
     #[test]
+    fn program_raster_click_proves_paint_under_pointer() {
+        let mut outcomes = Vec::new();
+        for case in [
+            "dot-1",
+            "dot-2",
+            "dot-3",
+            "dot-4",
+            "no-paint",
+            "software-cursor",
+            "cursor-shape",
+        ] {
+            let f = RasterFixture::new();
+            let region = (8, 8, 32, 32);
+            let x = 16 + outcomes.len() as i16;
+            let y = 20;
+            let color = u32::from_str_radix(&token().unwrap()[..6], 16).unwrap() | 0x800000;
+            let dot = case.starts_with("dot-");
+            let cursor = matches!(case, "software-cursor" | "cursor-shape");
+            let mut paint = vec![Rectangle {
+                x: x - 1,
+                y: y - 1,
+                width: 4,
+                height: 4,
+            }];
+            if case == "cursor-shape" {
+                paint = vec![
+                    Rectangle {
+                        x,
+                        y,
+                        width: 15,
+                        height: 6,
+                    },
+                    Rectangle {
+                        x,
+                        y,
+                        width: 6,
+                        height: 20,
+                    },
+                ];
+            }
+            let capture =
+                || x11::captured_region(&f.actor, &f.binding.lock().unwrap().w, region).unwrap();
+            let before = capture();
+            f.actor
+                .change_window_attributes(
+                    f.drawable,
+                    &ChangeWindowAttributesAux::new().event_mask(
+                        EventMask::POINTER_MOTION
+                            | EventMask::BUTTON_PRESS
+                            | EventMask::BUTTON_RELEASE,
+                    ),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            let frame = f.frame();
+            let proposal = f.proposal(&frame, case, "click_at", json!({"x":x,"y":y}));
+            let actor = f.actor.clone();
+            let drawable = f.drawable;
+            let app_paint = paint.clone();
+            let app = std::thread::spawn(move || {
+                x11::deadline(Instant::now() + Duration::from_secs(5));
+                let mut pressed = false;
+                loop {
+                    let event = actor.wait_for_event().unwrap();
+                    let paint = match event {
+                        Event::MotionNotify(m) if cursor => {
+                            assert_eq!((m.event_x, m.event_y), (x, y));
+                            true
+                        }
+                        Event::ButtonPress(p) => {
+                            assert_eq!((p.event_x, p.event_y), (x, y));
+                            assert!(!pressed);
+                            pressed = true;
+                            false
+                        }
+                        Event::ButtonRelease(r) => {
+                            assert_eq!((r.event_x, r.event_y), (x, y));
+                            assert!(pressed);
+                            if !dot {
+                                break;
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if paint {
+                        for rect in &app_paint {
+                            raster_paint(&actor, drawable, *rect, color);
+                        }
+                    }
+                    if matches!(event, Event::ButtonRelease(_)) {
+                        break;
+                    }
+                }
+            });
+            let reply = f.run(&proposal, false).unwrap();
+            app.join().unwrap();
+            let after = capture();
+            let mut expected = before.clone();
+            if case != "no-paint" {
+                for rect in paint {
+                    for row in rect.y..(rect.y + rect.height as i16) {
+                        for col in rect.x..(rect.x + rect.width as i16) {
+                            let offset = ((row - 8) * 32 + col - 8) as usize * 3;
+                            expected[offset..offset + 3].copy_from_slice(&color.to_be_bytes()[1..]);
+                        }
+                    }
+                }
+            }
+            assert_eq!(after, expected, "{case} independent drawable readback");
+            let terminal = &reply["terminal"];
+            assert_eq!(terminal["dispatch_count"], 1, "{case} {terminal}");
+            assert_eq!(terminal["ack"]["native"], "checked_xtest");
+            assert_eq!(f.run(&proposal, true).unwrap(), reply);
+            assert!(raster_events(&f.actor).is_empty());
+            if terminal["status"] == "settled" {
+                assert_eq!(
+                    terminal["effect"]["after_region_sha256"],
+                    frame::digest(&after)
+                );
+            }
+            eprintln!(
+                "{case} {} before={} after={}",
+                terminal["status"],
+                frame::digest(&before),
+                frame::digest(&after)
+            );
+            outcomes.push(terminal["status"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            outcomes,
+            [
+                "settled", "settled", "settled", "settled", "unproved", "unproved", "unproved"
+            ]
+        );
+    }
+
+    #[test]
     fn program_raster_native_click_type_key_and_replay() {
         let f = RasterFixture::new();
         let initial = f.frame();
@@ -8297,7 +8556,6 @@ Gtk.main()
             "caret",
             "block-caret",
             "static-block",
-            "pointer",
             "lost-ack",
         ] {
             let f = RasterFixture::new();
@@ -8338,41 +8596,18 @@ Gtk.main()
                     });
                     None
                 }
-                "block-caret" | "static-block" | "pointer" => {
+                "block-caret" | "static-block" => {
                     let (painted, ready) = mpsc::sync_channel(0);
                     let (start, go) = mpsc::sync_channel(0);
                     let (stop, running) = mpsc::channel::<()>();
                     let worker = thread::spawn(move || {
                         x11::deadline(Instant::now() + Duration::from_secs(8));
                         go.recv().unwrap();
-                        let rect = if case == "pointer" {
-                            // Like a canvas that draws its own pointer after native motion.
-                            let point = actor.query_pointer(drawable).unwrap().reply().unwrap();
-                            assert_eq!((point.win_x, point.win_y), (12, 12));
-                            raster_paint(
-                                &actor,
-                                drawable,
-                                Rectangle {
-                                    x: point.win_x,
-                                    y: point.win_y,
-                                    width: 15,
-                                    height: 6,
-                                },
-                                0xffffff,
-                            );
-                            Rectangle {
-                                x: point.win_x,
-                                y: point.win_y,
-                                width: 6,
-                                height: 20,
-                            }
-                        } else {
-                            Rectangle {
-                                x: 40,
-                                y: 16,
-                                width: 8,
-                                height: 16,
-                            }
+                        let rect = Rectangle {
+                            x: 40,
+                            y: 16,
+                            width: 8,
+                            height: 16,
                         };
                         raster_paint(&actor, drawable, rect, 0xffffff);
                         painted.send(()).unwrap();
@@ -8679,13 +8914,11 @@ Gtk.main()
     }
 
     fn with_foreign_window<T>(display: &TestDisplay, x: &X, test: impl FnOnce(u32) -> T) -> T {
-        use std::os::unix::process::CommandExt as _;
-
+        // Keep this test-owned child in the host group for the escape census.
         let mut child = std::process::Command::new("/usr/bin/xmessage")
             .env_clear()
             .env("DISPLAY", format!(":{}", display.identity().0))
             .env("XAUTHORITY", display.work.join("auth"))
-            .process_group(0)
             .args([
                 "-geometry",
                 "100x100+350+350",
