@@ -10,6 +10,7 @@ import json
 import os
 import re
 import select
+from secrets import token_urlsafe
 import sqlite3
 import stat
 import threading
@@ -24,8 +25,8 @@ from standpoint.computer_use import (
 )
 from standpoint.decision_source import ExternalDecisionSource, RecordedDecisionSource, SuppliedDecision
 from standpoint.effects import _EffectProof, delivery_evidence, verification_result
-from standpoint.observation import ObservationEvidence, public_observation, public_target
-from standpoint.protocol import InvalidRequest, OperationRegistry, REPLY, REQUEST, WAIT_VERIFY, _DYNAMIC
+from standpoint.observation import ObservationEvidence, SCHEMA as OBSERVATION_SCHEMA, public_observation, public_target
+from standpoint.protocol import InvalidRequest, OperationRegistry, REPLY, REQUEST, WAIT_VERIFY
 from standpoint.session import (
     FIXTURE_FILE_LIMIT, FIXTURE_MEMBER_LIMIT, FIXTURE_TOTAL_LIMIT, _input_file, _unique_fields, digest,
     json_bytes, private_directory, program_screen, program_seed_name, require,
@@ -238,41 +239,179 @@ class RequestStore:
         return (json.loads(row[0]), row[1]) if row else None
 
 
+@dataclass
+class ActionContext:
+    token: str = field(repr=False)
+    identity: LaneIdentity
+    binding: dict
+    targets: frozenset
+    guest_extent: tuple[int, int] | None
+    expires: float
+    spent: bool = False
+
+
 class Dispatcher:
     def __init__(self, requests, *, authority, handlers, serialize=None, replay_unbound=None,
                  replay_observation=None, replay_verification=None, closed=None, observation_image=None,
-                 provisioned=False, external_decisions=False):
+                 provisioned=False, external_decisions=False, facade_live=None):
         self.requests, self.authority, self.handlers, self.serialize = requests, authority, handlers, serialize
         self.replay_unbound = replay_unbound
         self.replay_observation = replay_observation
         self.replay_verification = replay_verification
         self.closed = closed
         self.observation_image = observation_image
-        self.registry = OperationRegistry(handlers, provisioned=provisioned)
-        if not provisioned and SESSION_RESUME in handlers:
-            resume = replace(_DYNAMIC[SESSION_CLOSE], description="Resume after the native viewer returns control.")
-            self.registry._operations[SESSION_RESUME] = resume
-            self.registry._tools[SESSION_RESUME.replace(".", "_")] = SESSION_RESUME
-        if provisioned and external_decisions:
-            # Use the same closed decision contract with the provisioned lane's existing context.
-            proposal = self.registry._operations[PROPOSE]
-            self.registry._operations[PROPOSE] = replace(proposal, description=_DYNAMIC[PROPOSE].description,
-                                                         args=_DYNAMIC[PROPOSE].args)
-        if provisioned and WAIT_VERIFY in handlers:
-            verify = self.registry._operations[WAIT_VERIFY]
-            args = deepcopy(_DYNAMIC[WAIT_VERIFY].args)
-            args["required"] = []  # Legacy provisioned waits uniquely identify the claim by observation.
-            self.registry._operations[WAIT_VERIFY] = replace(verify, args=args)
+        self.registry = OperationRegistry(handlers, provisioned=provisioned, external_decisions=external_decisions,
+                                          facade=facade_live is not None)
+        self._facade_live = self._dynamic_context_live if authority is None else facade_live
+        self._contexts_lock = threading.Lock()
+        self._contexts, self._session_tokens = {}, {}
 
     @property
     def manifest(self):
         return self.registry.manifest()
 
     def dispatch_cli(self, verb, envelope, identity):
-        return self._dispatch(self.registry.from_raw(verb, envelope, identity), identity)
+        request = self.registry.from_raw(verb, envelope, identity)
+        return self._finish_context(request, self._dispatch(request, identity), identity, publish=False)
 
     def dispatch_mcp(self, tool, params, identity):
-        return self._dispatch(self.registry.from_mcp(tool, params, identity), identity)
+        resolved = None
+
+        def resolve(token, action, principal):
+            nonlocal resolved
+            with self._contexts_lock:
+                resolved = self._contexts.get(token)
+                if (resolved is None or resolved.spent or resolved.identity != principal
+                        or resolved.expires <= time.monotonic()):
+                    raise self._invalid_context()
+            if self._facade_live is None or not self._facade_live(resolved, True):
+                raise self._invalid_context()
+            self._check_action(resolved, action)
+            return resolved.binding
+
+        request = self.registry.from_mcp(tool, params, identity, resolve_context=resolve)
+        if resolved is not None:
+            with self._contexts_lock:
+                if (self._contexts.get(resolved.token) is not resolved or resolved.spent
+                        or resolved.expires <= time.monotonic() or not self._facade_live(resolved, False)):
+                    raise self._invalid_context()
+                if not request["dry_run"]:
+                    resolved.spent = True
+        return self._finish_context(request, self._dispatch(request, identity), identity, publish=True)
+
+    @staticmethod
+    def _invalid_context():
+        return InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
+
+    @staticmethod
+    def _check_action(context, action):
+        if action["kind"] == "click" and action["target"] not in context.targets:
+            raise InvalidRequest(-32602, "/action/target", "unknown_target", "click target from this observation",
+                                 "observe_again")
+        if action["kind"] == "guest_click":
+            if context.guest_extent is None:
+                raise InvalidRequest(-32602, "/action/kind", "unavailable", "action offered by this observation")
+            region = action["region"]
+            for axis, side, limit in zip(("x", "y"), ("w", "h"), context.guest_extent, strict=True):
+                if action[axis] >= limit:
+                    raise InvalidRequest(-32602, f"/action/{axis}", "out_of_bounds", "coordinate inside the frame")
+                if region[axis] + region[side] > limit:
+                    raise InvalidRequest(-32602, "/action/region", "out_of_bounds", "region inside the frame")
+
+    def clear_action_contexts(self):
+        with self._contexts_lock:
+            self._contexts.clear()
+            self._session_tokens.clear()
+
+    def _forget_context(self, session_id):
+        token = self._session_tokens.pop(session_id, None)
+        if token is not None:
+            self._contexts.pop(token, None)
+
+    def _finish_context(self, request, reply, identity, *, publish):
+        if self._facade_live is None or not reply["ok"]:
+            return reply
+        op, result = request["op"], reply["result"]
+        session_id = request["context"].get("session_id") or request["args"].get("session_id")
+        with self._contexts_lock:
+            if op in {SESSION_CLOSE, SESSION_RESUME, PROPOSE}:
+                prior = self._contexts.get(self._session_tokens.get(session_id))
+                successor = result.get("context")
+                if prior is not None and (
+                        op == SESSION_CLOSE
+                        or (op == SESSION_RESUME and successor is not None
+                            and any(prior.binding[key] != successor[key] for key in BOUND))
+                        or (op == PROPOSE and prior.identity == identity
+                            and all(request["context"].get(key) == value for key, value in prior.binding.items()))):
+                    self._forget_context(session_id)
+            if op != OBSERVE or result.get("schema") != OBSERVATION_SCHEMA:
+                return reply
+            binding = dict(result["context"], observation_id=result["observation_id"])
+            now = time.monotonic()
+            for existing in tuple(self._contexts.values()):
+                if existing.expires <= now:
+                    self._forget_context(existing.binding["session_id"])
+            prior = self._contexts.get(self._session_tokens.get(session_id))
+            if prior is not None and prior.binding == binding and prior.identity == identity:
+                if publish and not prior.spent and self._facade_live(prior, False):
+                    return reply | {"context": prior.token}
+                return reply
+            # A delayed observe reply can finish after a newer publication.
+            if prior is not None and prior.binding != binding and self._facade_live(prior, False):
+                return reply
+            self._forget_context(session_id)
+            targets = frozenset(target["id"] for target in result["targets"] if "click" in target["actions"])
+            capabilities = result["capabilities"]
+            extent = (result["frame"]["width"], result["frame"]["height"]) if "guest_click" in capabilities["actions"] else None
+            context = ActionContext(token_urlsafe(32), identity, binding, targets, extent, now + OBSERVATION_SECONDS)
+            if not self._facade_live(context, False):
+                return reply
+            if publish and (capabilities["input"] or extent is not None):
+                self._contexts[context.token] = context
+                self._session_tokens[session_id] = context.token
+                return reply | {"context": context.token}
+            return reply
+
+    def _dynamic_context_live(self, context, check_native):
+        binding = context.binding
+
+        def snapshot():
+            with self.lock:
+                actor = self.sessions.get(binding["session_id"])
+                if (context.identity != self.identity or actor is None or actor.busy or actor.input_fenced
+                        or actor.authority_revoked or actor.closing.is_set() or self.stopping.is_set()
+                        or (actor.replay_check is not None and not actor.replay_check.done())):
+                    return None
+                observed, lease = actor.observation, actor.lease
+                if (observed is None or lease is None or observed.identity != binding["observation_id"]
+                        or observed.timer is None or observed.frame is None or observed.expires <= time.monotonic()
+                        or not lease.admits({"context": binding}, context.identity)):
+                    return None
+                return actor, observed, lease
+
+        current = snapshot()
+        if current is None:
+            return False
+        if not check_native:
+            return True
+        actor, observed, lease = current
+        try:
+            status = actor._status()
+            returned = status.get("human_return")
+            if (status.get("holder") != "ai" or status["control_epoch"] != lease.control_epoch
+                    or (isinstance(returned, dict) and wire.positive(returned.get("take_epoch"))
+                        and returned["take_epoch"] > lease.control_epoch)
+                    or not actor._current_observation(observed)):
+                return False
+        except (ValueError, OSError):
+            return False
+        except AttributeError:
+            # Close can release the session or allocation during unlocked native I/O.
+            if not actor.closing.is_set():
+                raise
+            return False
+        after = snapshot()
+        return after is not None and all(before is now for before, now in zip(current, after, strict=True))
 
     def _has_lease(self, request, identity, *, saved=None):
         if not isinstance(identity, LaneIdentity) or (request["op"] == SESSION_LIST and not _unbound(request)):
@@ -334,7 +473,7 @@ def open_args(request):
 
 def _open_args(kind):
     return {"site_group": "standpoint", "kind": kind,
-            "browser": "google-chrome", "pace": {"min_interval_ms": 0}, "risk_ceiling": "preparar"}
+            "browser": "google-chrome", "pace": {"min_interval_ms": 0}, "risk_ceiling": "prepare"}
 
 
 def binding_context(result):
@@ -412,7 +551,8 @@ class _ControlRegistry:
                                      replay_verification=getattr(self, "_replay_verification", None),
                                      closed=self._closed,
                                      observation_image=self.images.read_image, provisioned=provisioned,
-                                     external_decisions=external_decisions)
+                                     external_decisions=external_decisions,
+                                     facade_live=getattr(self, "_action_context_live", None))
 
     @property
     def manifest(self):
@@ -499,6 +639,19 @@ class BoundControl(_ControlRegistry):
         self.opened = self.stopping = self.closing = False
         self.input_unsettled = False
         self._register(state, provisioned=request is not None, viewer=view is not None, external_decisions=True)
+
+    def _action_context_live(self, context, check_native):
+        with self.lock:
+            cycle = self.cycle
+            request = {"op": PROPOSE, "context": context.binding}
+            lease = self.lease
+            return (not self.stopping and not self.closing and not self.input_unsettled
+                    and not self.evidence_invalid and not self.authority_revoked and self.closed_lease is None
+                    and cycle is not None and not cycle.retired and not cycle.proposed
+                    and cycle.observation is not None and cycle.published_request is not None
+                    and cycle.observation.identity == context.binding["observation_id"]
+                    and lease is not None and lease.admits(request, context.identity)
+                    and (not check_native or self._current(cycle)))
 
     @property
     def reusable(self):

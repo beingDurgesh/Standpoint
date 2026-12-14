@@ -97,13 +97,13 @@ class BrowserInventory:
         self._cursor_key = token_bytes(32)
         self._work = Path(work).resolve(strict=True)
 
-    def _cursor(self, query, inventory, candidate):
+    def _cursor(self, query, scope, inventory, candidate):
         return inventory + candidate + mac(
-            self._cursor_key, json_bytes(["browser", query, inventory, candidate]), "sha256"
+            self._cursor_key, json_bytes(["browser", query, scope, inventory, candidate]), "sha256"
         ).hex()
 
     def _candidates(self, query, root):
-        from standpoint._native import HostError, browser_identity, browser_profile_metadata, installed_program_names
+        from standpoint._native import HostError, browser_identity, installed_program_names
 
         candidates = {}
         for name in sorted(_BROWSER_NAMES.intersection(installed_program_names())):
@@ -124,28 +124,37 @@ class BrowserInventory:
                     "capabilities": ["observe", "click", "type", "key"] if chrome else [],
                     "limitations": ["window_unverified"] if chrome else ["browser_adapter_unverified"],
                 }
-        for row in candidates.values():
-            if row["capabilities"]:
-                try:
-                    profiles = browser_profile_metadata(root if root is not None else _account_root(), self._work)
-                except HostError as error:
-                    if root is not None or error.code != "profile_unavailable":
-                        raise
-                    profiles = []
-                row["profiles"] = [{"profile_id": identity, "label": label} for identity, label in profiles]
         return list(candidates.values())
 
-    def list(self, *, query="", cursor=None, limit=25):
+    def _profiles(self, root):
+        from standpoint._native import HostError, browser_profile_metadata
+
+        try:
+            metadata = browser_profile_metadata(root if root is not None else _account_root(), self._work)
+        except HostError as error:
+            if root is not None or error.code != "profile_unavailable":
+                raise
+            metadata = []
+        return [{"profile_id": identity, "label": label} for identity, label in metadata]
+
+    def list(self, *, query="", include_profiles=False, cursor=None, limit=25):
         from standpoint._native import HostError
 
         root = _browser_root(query)
+        scope = "root" if root is not None else "account" if include_profiles is True else "executables"
         if cursor is not None:
             if len(cursor) != 192 or not compare_digest(
-                self._cursor(query, cursor[:64], cursor[64:128]).encode(), cursor.encode()
+                self._cursor(query, scope, cursor[:64], cursor[64:128]).encode(), cursor.encode()
             ):
                 raise ValueError("invalid cursor")
         try:
             candidates = self._candidates(query, root)
+            if scope != "executables":
+                chrome = [row for row in candidates if row["capabilities"]]
+                if chrome:
+                    profiles = self._profiles(root)
+                    for row in chrome:
+                        row["profiles"] = profiles
         except LaunchUnavailable:
             if cursor is not None:
                 raise ValueError("stale cursor") from None
@@ -169,7 +178,7 @@ class BrowserInventory:
                     break
             else:
                 raise ValueError("invalid cursor")
-        next_cursor = (self._cursor(query, inventory, candidates[limit - 1]["candidate_id"])
+        next_cursor = (self._cursor(query, scope, inventory, candidates[limit - 1]["candidate_id"])
                        if len(candidates) > limit else None)
         return {"candidates": candidates[:limit], "next_cursor": next_cursor}
 

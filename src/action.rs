@@ -61,9 +61,51 @@ pub struct Action {
     pub element_id: Option<String>,
     #[serde(deserialize_with = "nullable")]
     mark_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dx: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dy: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<Point>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Point {
+    x: u16,
+    y: u16,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PointerAction {
+    Scroll((u16, u16), i16, i16),
+    Drag((u16, u16), (u16, u16)),
+    DoubleClick((u16, u16)),
+    RightClick((u16, u16)),
+}
+
+impl PointerAction {
+    pub(crate) fn destination(self) -> (u16, u16) {
+        match self {
+            Self::Drag(_, point)
+            | Self::Scroll(point, _, _)
+            | Self::DoubleClick(point)
+            | Self::RightClick(point) => point,
+        }
+    }
+}
+
+pub(crate) fn valid_text(text: &str, allow_return: bool) -> bool {
+    !text.is_empty()
+        && text.len() <= 1024
+        && text
+            .chars()
+            .all(|c| !c.is_control() || allow_return && c == '\n')
+}
+
 /// Chord names and their X keysyms.
-const KEYSYMS: [(&str, u32); 16] = [
+const KEYSYMS: &[(&str, u32)] = &[
     ("ctrl", 0xffe3),
     ("shift", 0xffe1),
     ("home", 0xff50),
@@ -78,10 +120,63 @@ const KEYSYMS: [(&str, u32); 16] = [
     ("tab", 0xff09),
     ("escape", 0xff1b),
     ("a", 0x61),
+    ("c", 0x63),
     ("o", 0x6f),
     ("s", 0x73),
+    ("v", 0x76),
+    ("y", 0x79),
+    ("z", 0x7a),
 ];
 impl Action {
+    pub(crate) fn raster(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "click_at"
+                | "type_visible"
+                | "key_visible"
+                | "scroll"
+                | "drag"
+                | "double_click"
+                | "right_click"
+        )
+    }
+
+    pub(crate) fn pointer_action(&self) -> Result<PointerAction> {
+        let invalid = || Fault::refuse("invalid_pointer_gesture");
+        require(
+            self.element_id.is_none()
+                && self.keysym.is_none()
+                && self.text.is_none()
+                && self.ms.is_none()
+                && (self.kind == "scroll" || self.dx.is_none() && self.dy.is_none())
+                && (self.kind == "drag" || self.from.is_none() && self.to.is_none()),
+            "invalid_pointer_gesture",
+        )?;
+        Ok(match self.kind.as_str() {
+            "scroll" => {
+                let point = self.point().ok_or_else(invalid)?;
+                let (dx, dy) = self.dx.zip(self.dy).ok_or_else(invalid)?;
+                require(
+                    (1..=16)
+                        .contains(&(u32::from(dx.unsigned_abs()) + u32::from(dy.unsigned_abs()))),
+                    "invalid_scroll_delta",
+                )?;
+                PointerAction::Scroll(point, dx, dy)
+            }
+            "drag" => {
+                let (from, to) = self.from.zip(self.to).ok_or_else(invalid)?;
+                require(
+                    (1..=1024).contains(&from.x.abs_diff(to.x).max(from.y.abs_diff(to.y))),
+                    "invalid_drag_path",
+                )?;
+                PointerAction::Drag((from.x, from.y), (to.x, to.y))
+            }
+            "double_click" => PointerAction::DoubleClick(self.point().ok_or_else(invalid)?),
+            "right_click" => PointerAction::RightClick(self.point().ok_or_else(invalid)?),
+            _ => return Err(invalid()),
+        })
+    }
+
     pub(crate) fn chord(&self) -> Result<Vec<u32>> {
         self.keysym
             .as_deref()
@@ -94,7 +189,13 @@ impl Action {
                     .map(|(_, sym)| *sym)
             })
             .collect::<Option<Vec<_>>>()
-            .filter(|syms| syms.len() <= 8)
+            .filter(|syms| {
+                syms.len() <= 8
+                    && (matches!(syms.as_slice(), [0xffe3, 0x63 | 0x76 | 0x79 | 0x7a])
+                        || !syms
+                            .iter()
+                            .any(|sym| matches!(sym, 0x63 | 0x76 | 0x79 | 0x7a)))
+            })
             .ok_or_else(|| Fault::refuse("unsupported_chord"))
     }
     pub(crate) fn point(&self) -> Option<(u16, u16)> {
@@ -170,6 +271,15 @@ impl Proposal {
             .ok_or_else(|| Fault::refuse("guest_region_required"))?;
         Ok((r.x, r.y, r.w, r.h))
     }
+    pub(crate) fn raster_region(&self) -> Result<(u16, u16, u16, u16)> {
+        let expectation = &self.decision.expectation;
+        let r = expectation
+            .region
+            .as_ref()
+            .filter(|r| expectation.kind == "changed_region" && r.w > 0 && r.h > 0)
+            .ok_or_else(|| Fault::refuse("invalid_expectation_region"))?;
+        Ok((r.x, r.y, r.w, r.h))
+    }
     /// The region a visual change is awaited in (whole frame when unset); `None` expects none.
     pub(crate) fn expected_change(&self, w: u16, h: u16) -> Option<(u16, u16, u16, u16)> {
         let e = &self.decision.expectation;
@@ -199,6 +309,13 @@ impl Proposal {
     }
 
     fn normalize_for(&mut self, m: Mode) -> Result<String> {
+        if self.decision.action.raster() {
+            require(
+                m == Mode::Visual && self.decision.action.element_id.is_none(),
+                "unsupported_action",
+            )?;
+            self.raster_region()?;
+        }
         require(
             self.focus_program.is_none()
                 || m == Mode::Visual
@@ -226,14 +343,21 @@ impl Proposal {
             "invalid_decision",
         )?;
         let a = &mut d.action;
-        let pointed = if m == Mode::Visual {
-            "click"
-        } else {
-            "guest_click"
+        let pointed = match m {
+            Mode::Visual => matches!(
+                a.kind.as_str(),
+                "click" | "click_at" | "scroll" | "double_click" | "right_click"
+            ),
+            _ => a.kind == "guest_click",
         };
         require(
-            (a.kind == pointed || a.x.is_none() && a.y.is_none()) && a.mark_id.is_none(),
+            (pointed || a.x.is_none() && a.y.is_none()) && a.mark_id.is_none(),
             "unsupported_coordinates",
+        )?;
+        require(
+            matches!(a.kind.as_str(), "scroll" | "drag")
+                || (a.dx.is_none() && a.dy.is_none() && a.from.is_none() && a.to.is_none()),
+            "invalid_pointer_gesture",
         )?;
         match a.kind.as_str() {
             "guest_click" | "guest_key" if m != Mode::Visual => {
@@ -262,7 +386,7 @@ impl Proposal {
                     && d.expectation.region.is_none(),
                 "invalid_browser_click",
             )?,
-            "click" if m == Mode::Visual => {
+            "click" | "click_at" if m == Mode::Visual => {
                 let target = match a.program_click_id() {
                     Some(id) => {
                         a.x.is_none()
@@ -277,7 +401,7 @@ impl Proposal {
                     "invalid_visual_click",
                 )?;
             }
-            "type" => require(
+            "type" | "type_visible" => require(
                 a.keysym.is_none()
                     && a.ms.is_none()
                     && a.text.as_ref().is_some_and(|s| {
@@ -287,13 +411,23 @@ impl Proposal {
                         } else {
                             s.trim()
                         };
-                        !kept.is_empty()
-                            && s.len() <= 1024
-                            && s.bytes().all(|b| b == b'\n' || (32..127).contains(&b))
+                        !kept.is_empty() && valid_text(s, true)
                     }),
                 "invalid_text",
             )?,
-            "key" => {
+            "scroll" | "drag" | "double_click" | "right_click" => {
+                a.pointer_action()?;
+            }
+            "copy" | "paste" if m == Mode::Visual => require(
+                d.expectation.kind == "state_change"
+                    && d.expectation.region.is_none()
+                    && a.keysym.is_none()
+                    && a.text.is_none()
+                    && a.ms.is_none()
+                    && a.element_id.is_none(),
+                "invalid_clipboard_action",
+            )?,
+            "key" | "key_visible" => {
                 require(
                     a.text.is_none()
                         && a.ms.is_none()
@@ -303,7 +437,16 @@ impl Proposal {
                                 .is_some_and(|s| s.eq_ignore_ascii_case("ctrl+s"))),
                     "unsupported_chord",
                 )?;
-                a.chord()?;
+                match (a.kind.as_str(), a.chord()?.as_slice()) {
+                    ("key_visible", [0xffe3, 0x63]) => {
+                        return Err(Fault::refuse("invalid_clipboard_action"));
+                    }
+                    ("key", [0xffe3, 0x63 | 0x76]) => require(
+                        d.expectation.kind == "state_change" && d.expectation.region.is_none(),
+                        "invalid_clipboard_action",
+                    )?,
+                    _ => {}
+                }
                 a.keysym = a.keysym.as_deref().map(str::to_ascii_lowercase);
             }
             "wait" | "done" => require(
@@ -360,9 +503,12 @@ impl History {
     pub(crate) fn settled(&self) -> Result<()> {
         require(
             self.entries.iter().all(|e| {
-                e.terminal
-                    .as_ref()
-                    .is_some_and(|t| matches!(t["status"].as_str(), Some("settled" | "refused")))
+                e.terminal.as_ref().is_some_and(|t| {
+                    matches!(
+                        t["status"].as_str(),
+                        Some("settled" | "refused" | "unproved")
+                    )
+                })
             }),
             "run_fenced",
         )
@@ -526,6 +672,59 @@ mod tests {
     }
 
     #[test]
+    fn normalize_explicit_raster_requires_a_closed_action_and_region() {
+        let changed = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":8,"h":8}});
+        for (kind, fields) in [
+            ("click_at", json!({"x":3,"y":4})),
+            ("type_visible", json!({"text":"Hi\n"})),
+            ("key_visible", json!({"keysym":"BackSpace"})),
+        ] {
+            let mut p = proposal(kind, fields, changed.clone());
+            assert!(p.clone().normalize().is_err());
+            let digest = p.normalize_visual().unwrap();
+            assert_eq!(p.decision.action.kind, kind);
+            assert_eq!(p.normalize_visual().unwrap(), digest);
+            assert!(p.check_extent(4, 8).is_err());
+        }
+        for (kind, fields, expectation) in [
+            ("click_at", json!({"x":3}), changed.clone()),
+            (
+                "click_at",
+                json!({"x":3,"y":4,"element_id":"click-another-0"}),
+                changed.clone(),
+            ),
+            (
+                "type_visible",
+                json!({"text":"Hi","x":0,"y":1}),
+                changed.clone(),
+            ),
+            ("key_visible", json!({"keysym":"ctrl+f4"}), changed),
+            (
+                "type_visible",
+                json!({"text":"Hi"}),
+                json!({"kind":"changed_region","region":null}),
+            ),
+            (
+                "key_visible",
+                json!({"keysym":"tab"}),
+                json!({"kind":"none","region":{"x":0,"y":0,"w":1,"h":1}}),
+            ),
+            (
+                "click_at",
+                json!({"x":3,"y":4}),
+                json!({"kind":"changed_region","region":{"x":0,"y":0,"w":0,"h":8}}),
+            ),
+        ] {
+            assert!(
+                proposal(kind, fields, expectation)
+                    .normalize_visual()
+                    .is_err(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn normalize_visual_table() {
         for (kind, fields) in [
             ("click", json!({"x":0,"y":767,"element_id":"e3"})),
@@ -533,15 +732,97 @@ mod tests {
             ("key", json!({"keysym":"BackSpace"})),
             ("type", json!({"text":"Approved\n"})),
             ("type", json!({"text":" "})),
+            ("copy", json!({})),
+            ("paste", json!({})),
+            ("key", json!({"keysym":"Ctrl+C"})),
+            ("key", json!({"keysym":"Ctrl+V"})),
             ("wait", json!({"ms":1000})),
             ("done", json!({})),
         ] {
             visual(kind, fields).unwrap();
         }
         let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
-        proposal("click", json!({"x":1,"y":1}), region)
-            .normalize_visual()
-            .unwrap();
+        for (kind, fields) in [
+            ("click", json!({"x":1,"y":1})),
+            ("scroll", json!({"x":1,"y":1,"dx":-1,"dy":15})),
+            ("drag", json!({"from":{"x":1,"y":1},"to":{"x":1025,"y":2}})),
+            ("double_click", json!({"x":1,"y":1})),
+            ("right_click", json!({"x":1,"y":1})),
+            ("key_visible", json!({"keysym":"Ctrl+V"})),
+        ] {
+            proposal(kind, fields, region.clone())
+                .normalize_visual()
+                .unwrap();
+        }
+        for (kind, fields, code) in [
+            (
+                "scroll",
+                json!({"x":1,"y":1,"dx":0,"dy":0}),
+                "invalid_scroll_delta",
+            ),
+            (
+                "scroll",
+                json!({"x":1,"y":1,"dx":1,"dy":16}),
+                "invalid_scroll_delta",
+            ),
+            (
+                "drag",
+                json!({"from":{"x":1,"y":1},"to":{"x":1,"y":1}}),
+                "invalid_drag_path",
+            ),
+            (
+                "drag",
+                json!({"from":{"x":1,"y":1},"to":{"x":1026,"y":1}}),
+                "invalid_drag_path",
+            ),
+            ("double_click", json!({"x":1}), "invalid_pointer_gesture"),
+            ("right_click", json!({"y":1}), "invalid_pointer_gesture"),
+            (
+                "double_click",
+                json!({"x":1,"y":1,"dx":1}),
+                "invalid_pointer_gesture",
+            ),
+            (
+                "right_click",
+                json!({"x":1,"y":1,"from":{"x":1,"y":1}}),
+                "invalid_pointer_gesture",
+            ),
+            (
+                "key_visible",
+                json!({"keysym":"Ctrl+C"}),
+                "invalid_clipboard_action",
+            ),
+        ] {
+            assert_eq!(
+                refused(proposal(kind, fields, region.clone()).normalize_visual()),
+                code,
+                "{kind}"
+            );
+        }
+        for (kind, fields) in [
+            ("copy", json!({})),
+            ("paste", json!({})),
+            ("key", json!({"keysym":"Ctrl+C"})),
+            ("key", json!({"keysym":"Ctrl+V"})),
+        ] {
+            for expectation in [
+                region.clone(),
+                json!({"kind":"state_change","region":region["region"]}),
+                json!({"kind":"none","region":null}),
+            ] {
+                assert_eq!(
+                    refused(proposal(kind, fields.clone(), expectation).normalize_visual()),
+                    "invalid_clipboard_action",
+                    "{kind} {fields}"
+                );
+            }
+        }
+        for key in ["c", "v", "y", "z"] {
+            assert_eq!(
+                refused(visual("key", json!({"keysym":key}))),
+                "unsupported_chord"
+            );
+        }
         for (kind, fields, code) in [
             ("key", json!({"keysym":"super"}), "unsupported_chord"),
             ("key", json!({"keysym":"ctrl+f4"}), "unsupported_chord"),
@@ -553,7 +834,6 @@ mod tests {
             ),
             ("type", json!({"text":""}), "invalid_text"),
             ("type", json!({"text":"x".repeat(1025)}), "invalid_text"),
-            ("type", json!({"text":"café"}), "invalid_text"),
             ("type", json!({"text":"a\tb"}), "invalid_text"),
             ("click", json!({"element_id":"e3"}), "invalid_visual_click"),
             ("click", json!({"x":-1,"y":0}), "invalid_visual_click"),
@@ -574,7 +854,7 @@ mod tests {
                 "unsupported_coordinates",
             ),
             ("wait", json!({"ms":1001}), "invalid_control"),
-            ("scroll", json!({}), "unsupported_action"),
+            ("scroll", json!({}), "invalid_expectation_region"),
         ] {
             assert_eq!(refused(visual(kind, fields)), code, "{kind}");
         }

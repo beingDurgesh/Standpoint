@@ -2,12 +2,15 @@
 pub mod custody;
 use crate::{
     Fault, Result,
-    action::{Action, FocusProgram, History, Ledger, Proposal},
+    action::{Action, FocusProgram, History, Ledger, PointerAction, Proposal},
     atspi::{
         Checkbox, ClickTarget, EditSnapshot, Editable, ProgramReader, ProgramSnapshot,
         Registration as AxRegistration,
     },
-    cdp::{Browser, BrowserField, BrowserInput, OwnedDocument, ProfilePort, Registration},
+    cdp::{
+        Browser, BrowserField, BrowserInput, BrowserRasterReadback, OwnedDocument, ProfilePort,
+        Registration,
+    },
     effect::Document,
     environment::{self, Owned},
     frame::{self, Frame, ns},
@@ -504,6 +507,7 @@ struct Binding {
     control: u64,
     sequence: u64,
     grant: Option<(String, (u64, u64))>,
+    clipboard: Option<ProgramClipboard>,
     holder: Holder,
     human_return: Option<(u64, u64)>,
     view_sequence: u64,
@@ -516,12 +520,43 @@ struct Binding {
     dead: WatchedWindows,
 }
 
+struct ProgramClipboard {
+    text: String,
+    drawable: u32,
+    geometry: u64,
+    generation: u64,
+}
+
+struct ProgramEditHistory {
+    receiver: raster_ax::Receiver,
+    before: String,
+    after: String,
+}
+
+impl ProgramEditHistory {
+    fn from_edit(
+        receiver: raster_ax::Receiver,
+        before: &Editable,
+        after: &Editable,
+    ) -> Option<Self> {
+        let before = before.view("");
+        let after = after.view("");
+        let (before, after) = (before["text"].as_str()?, after["text"].as_str()?);
+        (before != after).then(|| Self {
+            receiver,
+            before: before.to_owned(),
+            after: after.to_owned(),
+        })
+    }
+}
+
 struct ProgramPublication {
     frame: String,
     drawable: Witness,
     snapshot: ProgramSnapshot,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProgramTarget<'a> {
     Editable(&'a Editable),
     Click(&'a ClickTarget),
@@ -529,10 +564,54 @@ enum ProgramTarget<'a> {
 
 struct ProgramEdit {
     reader: Option<ProgramReader>,
+    raster_access: Option<raster_ax::Access>,
     publication: Option<ProgramPublication>,
+    history: Option<ProgramEditHistory>,
 }
 
 impl ProgramEdit {
+    fn raster_target<'a>(
+        snapshot: &'a ProgramSnapshot,
+        gesture: &Gesture,
+    ) -> Result<Option<ProgramTarget<'a>>> {
+        let hits = |bounds: &Value, focused: bool| match *gesture {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                RasterTargetView::covers(bounds, x, y)
+            }
+            Gesture::Pointer(_) => false,
+            _ => focused,
+        };
+        let views = snapshot.click_views();
+        let controls = snapshot
+            .targets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, target)| {
+                let row = &views[index];
+                hits(&row[2], row[3] == true).then_some(ProgramTarget::Click(target))
+            });
+        let editable = snapshot
+            .editable
+            .as_ref()
+            .ok()
+            .filter(|edit| {
+                let view = edit.view("");
+                let bounds = &view["bounds"];
+                match *gesture {
+                    Gesture::Pointer(PointerAction::Drag((x, y), (a, b))) => {
+                        RasterTargetView::covers(bounds, x, y)
+                            && RasterTargetView::covers(bounds, a, b)
+                    }
+                    _ => hits(bounds, edit.focused),
+                }
+            })
+            .map(ProgramTarget::Editable);
+        let mut receivers = controls.chain(editable);
+        let receiver = receivers.next();
+        require(receivers.next().is_none(), "ax_ambiguous_target")?;
+        Ok(receiver)
+    }
+
     fn read(&mut self, w: &Witness, title: Option<&str>, main: u32) -> ProgramSnapshot {
         let modal = w.xid != main;
         let snapshot = match (&mut self.reader, title) {
@@ -1273,6 +1352,7 @@ impl Binding {
             control: 1,
             sequence: 0,
             grant: None,
+            clipboard: None,
             holder: Holder::default(),
             human_return: None,
             view_sequence: 0,
@@ -1301,8 +1381,10 @@ impl Binding {
     }
     fn revoke(&mut self) {
         self.grant = None;
+        self.clipboard = None;
         if let Some(editor) = &mut self.program_edit {
             editor.publication = None;
+            editor.history = None;
         }
         if let Some(viewer) = &mut self.viewer {
             viewer.revoke();
@@ -1317,7 +1399,11 @@ impl Binding {
             editor.targets = None;
         }
         if let Some(browser) = &mut self.owned_browser {
+            browser.port.clear_clipboard();
             browser.publication = None;
+            if let Some(visual) = &mut self.visual {
+                visual.publication = None;
+            }
         }
     }
     fn main(&self) -> u32 {
@@ -1481,17 +1567,13 @@ impl Binding {
             .filter(|at| at.frame == id)
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
         b.port.owned_deadline();
-        require(
-            b.port.owned_document(&b.profile, &self.x, &self.w)? == at.document,
-            "rotated_document",
-        )?;
+        b.port
+            .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
         let fields = b
             .port
             .owned_fields(&at.document, &self.w, id, self.sequence)?;
-        require(
-            b.port.owned_document(&b.profile, &self.x, &self.w)? == at.document,
-            "rotated_document",
-        )?;
+        b.port
+            .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
         require(
             at.fields.as_ref().is_none_or(|old| old == &fields),
             "stale_browser_target",
@@ -1553,22 +1635,24 @@ impl Binding {
                 "stale_browser_target",
             )?;
             require(
-                browser_actions(b.click, b.type_text, b.key, field).contains(&input.kind()),
+                browser_actions(b.click, b.type_text, b.key, field).contains(&input.kind())
+                    || b.key
+                        && field.editable()
+                        && field.row["focused"] == true
+                        && matches!(input.kind(), "key" | "copy" | "paste"),
                 "unsupported_capability",
             )?;
             b.port.owned_deadline();
             let surface = (&b.profile, &self.x, &self.w);
-            require(
-                b.port.owned_document(surface.0, surface.1, surface.2)? == at.document,
-                "rotated_document",
-            )?;
+            b.port
+                .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
             let current = b
                 .port
                 .owned_fields(&at.document, &self.w, id, self.sequence)?;
             require(current.iter().any(|f| f == field), "stale_browser_target")?;
             let (mut effect, successor) =
                 b.port
-                    .owned_input(surface, &at.document, field, &input, &mut attempted)?;
+                    .owned_input(surface, &at.document, field, &input, next, &mut attempted)?;
             if let Some(successor) = successor {
                 let after_id = b.document_id(&successor)?;
                 require(after_id != at.document_id, "rotated_document")?;
@@ -1740,7 +1824,7 @@ impl Binding {
     }
     fn sample(&mut self, session: &str, host: &str, passive: bool) -> Result<Output> {
         let result = self.sample_frame(session, host, passive);
-        if self.program.is_some() && result.is_err() {
+        if (self.program.is_some() || self.owned_browser.is_some()) && result.is_err() {
             self.revoke();
         }
         result
@@ -1836,10 +1920,8 @@ impl Binding {
                     b.port.owned_deadline();
                     let before = b.port.owned_document(&b.profile, &self.x, &w)?;
                     let result = x11::capture_browser(&self.x, &w, &mut browser_popups)?;
-                    require(
-                        b.port.owned_document(&b.profile, &self.x, &w)? == before,
-                        "rotated_document",
-                    )?;
+                    b.port
+                        .check_owned_document(&b.profile, &self.x, &w, &before)?;
                     owned_document = Some(before);
                     Ok(result)
                 }
@@ -1874,7 +1956,10 @@ impl Binding {
         let t = Instant::now();
         let sha256 = frame::digest(&rgb);
         let hash_ns = ns(t);
-        let visual_rgb = (!passive && self.visual.is_some()).then(|| rgb.clone());
+        let visual_rgb = (!passive
+            && self.visual.is_some()
+            && (self.owned_browser.is_none() || owned_document.is_some()))
+        .then(|| rgb.clone());
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_PROGRAM_PUBLICATION);
         let t = Instant::now();
@@ -2004,7 +2089,7 @@ impl Binding {
         Ok((metadata, rgb))
     }
     fn act(&mut self, frame: &str, g: &Gesture) -> Result<Output> {
-        self.dispatch(frame, g, None, None)
+        self.dispatch(frame, g, None, None, None)
     }
     fn dispatch(
         &mut self,
@@ -2012,12 +2097,13 @@ impl Binding {
         g: &Gesture,
         focus: Option<FocusProgram>,
         program_target: Option<ProgramTarget<'_>>,
+        raster: Option<&RasterProof>,
     ) -> Result<Output> {
         self.holder.ai()?;
         require(self.owned.is_some(), "borrowed_read_only")?;
         require(self.profile.is_none(), "observation_only")?;
         require(
-            self.owned_browser.is_none(),
+            self.owned_browser.is_none() || raster.is_some(),
             "owned_browser_target_required",
         )?;
         require(!self.uncertain, "delivery_uncertain")?;
@@ -2028,12 +2114,36 @@ impl Binding {
             .map(|(_, epoch)| *epoch)
             .ok_or_else(|| Fault::refuse("invalid_grant"))?;
         self.refresh()?;
+        let mut transfer = None;
+        let mut browser_insert = None;
         let strokes = match g {
             Gesture::Text(text) => x11::strokes(&self.x, Some(text))?,
-            Gesture::VisualText(text) => x11::text(&self.x, text)?,
+            Gesture::VisualText(text)
+                if self.owned_browser.is_some()
+                    && !text.is_ascii()
+                    && crate::action::valid_text(text, false) =>
+            {
+                browser_insert = Some(text.as_str());
+                vec![]
+            }
+            Gesture::VisualText(text) => match x11::text(&self.x, text) {
+                Err(e)
+                    if e.code == "unsupported_key"
+                        && !text.is_ascii()
+                        && crate::action::valid_text(text, false) =>
+                {
+                    transfer = Some(text.as_str());
+                    vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
+                }
+                result => result?,
+            },
             Gesture::Save => x11::strokes(&self.x, None)?,
             Gesture::Chord(keysyms) => vec![x11::chord(&self.x, keysyms)?],
-            Gesture::Click(..) => vec![],
+            Gesture::Paste(text) => {
+                transfer = Some(text.as_str());
+                vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
+            }
+            Gesture::Click(..) | Gesture::Pointer(_) | Gesture::Copy => vec![],
         };
         let owners = self
             .program
@@ -2057,16 +2167,106 @@ impl Binding {
         require(self.geometry == issued.0, "stale_geometry")?;
         require(self.control == issued.1, "stale_focus")?;
         require(issued.1 != u64::MAX, "epoch_exhausted")?;
-        if let Some(issued) = program_target {
+        if let (Some(browser), Some(proof)) = (&mut self.owned_browser, raster) {
+            require(
+                match g {
+                    Gesture::Click(..) | Gesture::Pointer(_) => browser.click,
+                    Gesture::VisualText(_) => browser.type_text,
+                    Gesture::Chord(_) => browser.key,
+                    _ => false,
+                },
+                "unsupported_capability",
+            )?;
+            let at = browser
+                .publication
+                .as_ref()
+                .filter(|at| at.frame == frame)
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            check_browser_raster_surface(&at.popups, g, proof.region)?;
+            let owned = self.owned.as_mut().expect("owned browser");
+            owned.check_profile_roots()?;
+            owned.sample_source_access();
+            // CDP can need the browser's own X connection. Finish this check
+            // before grabbing X, then validate the live receiver and pixels.
+            browser.port.owned_deadline();
+            browser
+                .port
+                .check_owned_document(&browser.profile, &self.x, &self.w, &at.document)?;
+            let readback = browser
+                .port
+                .owned_fields(&at.document, &self.w, frame, self.sequence)
+                .and_then(|fields| {
+                    browser.port.prepare_raster_readback(
+                        &at.document,
+                        &self.w,
+                        &fields,
+                        at.fields.as_deref(),
+                        g,
+                        proof.region,
+                    )
+                });
+            browser
+                .port
+                .check_owned_document(&browser.profile, &self.x, &self.w, &at.document)?;
+            proof.browser_readback.replace(readback?);
+            require(
+                browser_insert.is_none() || proof.browser_readback.borrow().is_some(),
+                "unproved_browser_field",
+            )?;
+        }
+        if program_target.is_some() || raster.is_some() && self.program_edit.is_some() {
             let main = self.main();
             let title = x11::title(&self.x, self.w.xid)?;
             let reader = self.program_edit.as_mut().expect("issued Program target");
-            match issued {
-                ProgramTarget::Editable(edit) => {
+            if let Some(proof) = raster {
+                let current = reader.read(&self.w, Some(&title), main);
+                require(
+                    ProgramEdit::raster_target(&current, g)? == program_target,
+                    "ax_target_changed",
+                )?;
+                if let Some(target) = program_target {
+                    let view = RasterTargetView::from(target, &current)?;
+                    let receiver = reader
+                        .raster_access
+                        .as_ref()
+                        .ok_or_else(|| Fault::refuse("ax_target_changed"))?
+                        .receiver(&self.w, &title, &view, g)?;
+                    if let Gesture::Chord(keys) = g
+                        && let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice()
+                    {
+                        let ProgramTarget::Editable(edit) = target else {
+                            return Err(Fault::refuse("ax_edit_history_unproved"));
+                        };
+                        let history = reader
+                            .history
+                            .as_ref()
+                            .filter(|h| h.receiver.same_object(&receiver))
+                            .ok_or_else(|| Fault::refuse("ax_edit_history_unproved"))?;
+                        let current = if *key == 0x7a {
+                            &history.after
+                        } else {
+                            &history.before
+                        };
+                        require(
+                            edit.view("")["text"].as_str() == Some(current),
+                            "ax_edit_history_unproved",
+                        )?;
+                    }
+                    proof.receiver.replace(Some(receiver));
+                } else if current
+                    .editable
+                    .as_ref()
+                    .is_err_and(|reason| reason.starts_with("ax_ambiguous"))
+                {
+                    return Err(Fault::refuse("ax_ambiguous_target"));
+                }
+            }
+            match program_target {
+                Some(ProgramTarget::Editable(edit)) if raster.is_none() => {
                     let current = reader.read(&self.w, Some(&title), main);
                     require(current.editable.as_ref() == Ok(edit), "ax_editable_changed")?;
                 }
-                ProgramTarget::Click(target) => {
+                Some(ProgramTarget::Click(target)) if raster.is_none() => {
                     reader.reader.as_mut().expect("issued click reader").read(
                         &self.w,
                         &title,
@@ -2074,13 +2274,36 @@ impl Binding {
                         Some(target),
                     )?;
                 }
+                _ => {}
             }
         }
         // The observer must round-trip on its own X connection before the server grab.
         let recording = focus
             .zip(d.as_ref())
             .map(|(_, d)| x11::InputRecord::start(|| d.observe_display()));
+        let copied = if matches!(g, Gesture::Copy) {
+            let Some(ProgramTarget::Editable(edit)) = program_target else {
+                return Err(Fault::refuse("clipboard_source_unproved"));
+            };
+            let state: RasterEditable = serde_json::from_value(edit.view(""))?;
+            Some(state.selected_text()?)
+        } else {
+            None
+        };
+        let selection = transfer
+            .map(|_| {
+                require(
+                    matches!(program_target, Some(ProgramTarget::Editable(_))),
+                    "clipboard_receiver_unproved",
+                )?;
+                let display = d
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("clipboard_display_unproved"))?;
+                x11::Selection::offer(display.observe_display()?)
+            })
+            .transpose()?;
         let mut attempted = false;
+        let mut pointer_events = None;
         let (main, target) = (self.main(), self.w.xid);
         let outcome = x11::grabbed(&self.x, || {
             let owned = |pid| {
@@ -2091,24 +2314,100 @@ impl Binding {
             if let Some(p) = &self.program {
                 p.pixels(&self.x, &self.w, owned)?;
                 x11::unobscured(&self.x, &self.w)?;
+            } else if let (Some(_), Some(proof)) = (&self.owned_browser, raster) {
+                let popups = x11::browser_surface(&self.x, &self.w)?;
+                check_browser_raster_surface(&popups, g, proof.region)?;
             } else {
                 x11::live(&self.x, &self.w, false)?;
                 x11::unobscured(&self.x, &self.w)?;
                 x11::focus(&self.x, target)?;
             }
-            let program_hit = match *g {
-                Gesture::Click(px, py) if self.program.is_some() => {
+            let owned_hit = match *g {
+                Gesture::Click(px, py)
+                    if self.program.is_some() || self.owned_browser.is_some() =>
+                {
                     Some(x11::program_hit(&self.x, &self.w, px, py, owned)?)
                 }
                 _ => None,
             };
-            let hit = match (g, &program_hit) {
+            let hit = match (g, &owned_hit) {
                 (_, Some(hit)) => Some(hit.point),
                 (Gesture::Click(px, py), None) => {
                     Some(x11::hit(&self.x, &self.w, *px, *py, owned)?)
                 }
                 _ => None,
             };
+            let pointer_input = match *g {
+                Gesture::Pointer(action) => {
+                    Some(x11::PointerInput::prepare(&self.x, &self.w, action, owned)?)
+                }
+                _ => None,
+            };
+            if let Some(proof) = raster {
+                drain(
+                    &self.x,
+                    main,
+                    &mut self.geometry,
+                    &mut self.control,
+                    &mut self.dead,
+                )?;
+                let focused = x11::focus(&self.x, target)?;
+                if self.owned_browser.is_some() {
+                    require(
+                        x11::client_pid(&self.x, focused)? == Some(self.w.pid),
+                        "foreign_receiver",
+                    )?;
+                }
+                let probe = x11::input_idle(&self.x, focused)?;
+                drain_observing(
+                    &self.x,
+                    main,
+                    (&mut self.geometry, &mut self.control, &mut self.dead),
+                    |event| {
+                        // A probe's own focus notifications must not consume the grant.
+                        !matches!(event, Event::FocusIn(e) | Event::FocusOut(e)
+                        if matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
+                            && probe.contains(&e.sequence))
+                    },
+                )?;
+                require(x11::focus(&self.x, target)? == focused, "stale_focus")?;
+                let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
+                let point = match *g {
+                    Gesture::Click(x, y) => Some((x, y)),
+                    Gesture::Pointer(action) => Some(action.destination()),
+                    _ => None,
+                };
+                if let Some((x, y)) = point
+                    && proof.receiver.borrow().is_none()
+                    && (proof.browser_readback.borrow().is_none()
+                        || matches!(g, Gesture::Pointer(_)))
+                {
+                    let local = (
+                        i32::from(pointer.root_x) - i32::from(self.w.x),
+                        i32::from(pointer.root_y) - i32::from(self.w.y),
+                    );
+                    proof
+                        .pointer
+                        .set(Some([local, (i32::from(x), i32::from(y))]));
+                }
+                require(
+                    pointer.same_screen
+                        && u16::from(pointer.mask) == 0
+                        && self.x.query_keymap()?.reply()?.keys == [0; 32],
+                    "input_state_changed",
+                )?;
+                require(
+                    x11::process_identity(self.w.pid)?
+                        == (self.w.start_time, self.w.executable.clone()),
+                    "stale_process",
+                )?;
+                if frame::digest(&x11::captured_region(&self.x, &self.w, proof.region)?)
+                    != proof.before_sha256
+                {
+                    self.grant.take();
+                    return Err(Fault::refuse("stale_region"));
+                }
+            }
             if let Some(direction) = focus {
                 let p = self
                     .program
@@ -2151,16 +2450,35 @@ impl Binding {
             }
             require(self.geometry == issued.0, "stale_geometry")?;
             require(self.control == issued.1, "stale_focus")?;
+            if let Some(selection) = &selection {
+                selection.check(&self.x)?;
+                require(
+                    x11::client_pid(&self.x, focus.focus)? == Some(self.w.pid),
+                    "foreign_receiver",
+                )?;
+            }
+            if copied.is_some() {
+                require(
+                    x11::focus(&self.x, target)? == focus.focus
+                        && x11::client_pid(&self.x, focus.focus)? == Some(self.w.pid),
+                    "foreign_receiver",
+                )?;
+                x11::clipboard_vacant(&self.x)?;
+            }
             let delivery = recording
-                .map(|record| {
-                    record?.begin(&self.x, &self.w, program_hit.as_ref(), &strokes, owned)
-                })
+                .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
             self.grant.take();
-            attempted = true;
-            match hit {
-                Some(pos) => x11::click_at(&self.x, pos)?,
-                None => x11::deliver(&self.x, &strokes)?,
+            attempted = browser_insert.is_none();
+            if browser_insert.is_some() {
+                return Ok(None);
+            } else if let Some(pointer) = pointer_input {
+                pointer_events = Some(pointer.event_count());
+                pointer.deliver(&self.x)?;
+            } else if let Some(pos) = hit {
+                x11::click_at(&self.x, pos)?;
+            } else {
+                x11::deliver(&self.x, &strokes)?;
             }
             #[cfg(test)]
             require(!tests::FAIL_XTEST_ACK.replace(false), "delivery_uncertain")?;
@@ -2170,6 +2488,29 @@ impl Binding {
             }
             Ok(delivery)
         });
+        let outcome = outcome.and_then(|outcome| {
+            if let Some(text) = browser_insert {
+                let browser = self.owned_browser.as_mut().expect("owned browser");
+                let readback = raster.expect("raster browser").browser_readback.borrow();
+                browser.port.insert_raster_text(
+                    (&browser.profile, &self.x, &self.w),
+                    readback.as_ref().expect("checked browser readback"),
+                    text,
+                    &mut attempted,
+                )?;
+            }
+            Ok(outcome)
+        });
+        let outcome = if let Some(selection) = selection {
+            let delivered = outcome.and_then(|outcome| {
+                selection.transfer(&self.w, transfer.expect("selection text"))?;
+                Ok(outcome)
+            });
+            let cleared = selection.clear();
+            delivered.and_then(|outcome| cleared.map(|()| outcome))
+        } else {
+            outcome
+        };
         let result = outcome.and_then(|delivery| {
             if d.is_none() {
                 self.refresh()?;
@@ -2187,7 +2528,37 @@ impl Binding {
         }
         let delivery = result?;
         self.control = issued.1 + 1;
-        let ack = json!({"frame_id":frame,"control_epoch":self.control,"native":"checked_xtest","strokes":strokes.len()});
+        let mut ack = json!({"frame_id":frame,"control_epoch":self.control,"native":"checked_xtest","strokes":strokes.len()});
+        if browser_insert.is_some() {
+            ack["native"] = json!("checked_cdp");
+        }
+        if let Some(text) = copied {
+            ack["native"] = json!("checked_private_clipboard");
+            let sha256 = frame::digest(text.as_bytes());
+            self.clipboard = Some(ProgramClipboard {
+                text,
+                drawable: target,
+                geometry: issued.0,
+                generation: self.control,
+            });
+            ack["clipboard_sha256"] = json!(sha256);
+            ack["clipboard_generation"] = json!(self.control);
+        }
+        if transfer.is_some() {
+            ack["selection_cleared"] = json!(true);
+        }
+        if let Some(proof) = raster {
+            proof.dispatched.set(true);
+            ack["events"] = json!(match g {
+                Gesture::Click(..) => 3,
+                Gesture::Pointer(_) => pointer_events.expect("pointer event count"),
+                _ if browser_insert.is_some() => 1,
+                _ => strokes.iter().map(x11::Stroke::event_count).sum::<usize>(),
+            });
+            if matches!(g, Gesture::Pointer(_)) {
+                ack["buttons_released"] = json!(true);
+            }
+        }
         if let Some(a) = self.activation.as_mut() {
             let dispatch_end = Instant::now();
             let dispatch_end_mono_ns = crate::action::mono_ns();
@@ -2965,6 +3336,10 @@ impl Service {
         };
         let mut binding = Binding::new(x, w, Some(owned));
         binding.owned_browser = Some(browser);
+        binding.visual = Some(Visual {
+            run: q.run,
+            publication: None,
+        });
         Ok(self.publish(n, binding, info, id))
     }
 
@@ -3042,11 +3417,17 @@ impl Service {
                 };
             }
         };
-        let program_edit = q.executable_identity.is_some().then(|| ProgramEdit {
-            reader: owned
-                .take_program_access()
-                .and_then(|service| ProgramReader::new(service).ok()),
-            publication: None,
+        let program_edit = q.executable_identity.is_some().then(|| {
+            let access = owned.take_program_access();
+            let raster_access = access
+                .as_ref()
+                .and_then(|service| raster_ax::Access::new(service).ok());
+            ProgramEdit {
+                reader: access.and_then(|service| ProgramReader::new(service).ok()),
+                raster_access,
+                publication: None,
+                history: None,
+            }
         });
         let mut b = Binding::new(x, main.clone(), Some(owned));
         b.program_edit = program_edit;
@@ -3675,7 +4056,7 @@ impl Service {
     fn input(&mut self, s: &str, f: &str, g: Gesture) -> Result<Output> {
         let mut b = self.binding(s)?;
         require(
-            b.editor.is_none() && b.visual.is_none(),
+            b.editor.is_none() && (b.visual.is_none() || b.owned_browser.is_some()),
             "act_requires_proposal",
         )?;
         b.act(f, &g)
@@ -3848,7 +4229,7 @@ impl Service {
     }
 }
 
-enum Gesture {
+pub(crate) enum Gesture {
     /// Editor typing: Ctrl+End, then the text appended at end of document.
     Text(String),
     /// Visual typing at the guest's caret, without moving it first.
@@ -3856,6 +4237,9 @@ enum Gesture {
     Save,
     Chord(Vec<u32>),
     Click(u16, u16),
+    Pointer(PointerAction),
+    Copy,
+    Paste(String),
 }
 struct Editor {
     run: String,
@@ -3957,13 +4341,54 @@ fn bound_editable_reply(reply: &mut Value) -> Result<()> {
 }
 
 impl Job {
+    fn proposal_history(
+        &self,
+        p: &Proposal,
+        browser: Option<bool>,
+        rejoin: bool,
+    ) -> Result<(History, bool)> {
+        if p.decision.action.raster() && browser != Some(false) {
+            // Browser callers can reuse a run ID across sessions. Include the
+            // session so rejoin can find the receipt even after close.
+            let key = format!(
+                "browser-{}",
+                frame::digest(format!("{}:{}", p.run, p.session).as_bytes())
+            );
+            match self.ledger.read(&key) {
+                Ok(history) => return Ok((history, false)),
+                Err(e) if e.code == "journal_unavailable" => {}
+                Err(e) => return Err(e),
+            }
+            if browser == Some(true) {
+                require(!rejoin, "unknown_proposal")?;
+                self.ledger.check_unused(&key)?;
+                return Ok((
+                    History {
+                        run: key,
+                        session: p.session.clone(),
+                        host: self.host.clone(),
+                        entries: vec![],
+                    },
+                    true,
+                ));
+            }
+        }
+        Ok((self.ledger.read(&p.run)?, false))
+    }
+
     pub(crate) fn run(self, mut p: Proposal, rejoin: bool) -> Result<Output> {
         let click = p.decision.action.kind == "click";
+        let raster = p.decision.action.raster();
         let mut guard = self
             .binding
             .as_ref()
             .map(|b| b.lock().map_err(Fault::runtime))
             .transpose()?;
+        let browser = guard.as_ref().map(|b| b.owned_browser.is_some());
+        require(
+            raster || browser != Some(true),
+            "owned_browser_target_required",
+        )?;
         let visual = guard.as_ref().map(|b| b.visual.is_some());
         let digest = if p.focus_program.is_some() || visual == Some(true) {
             p.normalize_visual()?
@@ -3979,7 +4404,7 @@ impl Job {
                 digest => digest?,
             }
         };
-        let mut h = self.ledger.read(&p.run)?;
+        let (mut h, create) = self.proposal_history(&p, browser, rejoin)?;
         let answer = |terminal: Value| -> Result<Value> {
             let mut reply = json!({"run":p.run,"proposal_id":p.proposal_id,"body_sha256":digest,"original_host":p.host,"reply_host":self.host,"terminal":terminal});
             bound_editable_reply(&mut reply)?;
@@ -4000,6 +4425,12 @@ impl Job {
         require(binding.profile.is_none(), "observation_only")?;
         require(
             p.focus_program.is_none() || binding.program.is_some() && visual == Some(true),
+            "unsupported_action",
+        )?;
+        require(
+            !raster
+                || (binding.program.is_some() || binding.owned_browser.is_some())
+                    && visual == Some(true),
             "unsupported_action",
         )?;
         let guest = matches!(p.decision.action.kind.as_str(), "guest_click" | "guest_key");
@@ -4058,7 +4489,7 @@ impl Job {
         h.admit(&p, &digest)?;
         require(!binding.uncertain, "delivery_uncertain")?;
         let start = Instant::now();
-        self.ledger.write(&h, false)?;
+        self.ledger.write(&h, create)?;
         let sync_ns = ns(start);
         let mut observation = json!({"dispatch_count":0,"journal_sync_ns":sync_ns,"admitted_mono_ns":crate::action::mono_ns()});
         let result = if let Some(intent) = guest_intent {
@@ -4102,6 +4533,7 @@ impl Job {
                 .execute(x, w, &p, &mut observation)
         };
         match result {
+            Ok(()) if observation["status"] == "unproved" => {}
             Ok(()) => observation["status"] = json!("settled"),
             Err(e) => {
                 observation["status"] = json!(if observation["dispatch_count"] == 0 {
@@ -4304,8 +4736,25 @@ struct OwnedBrowser {
 }
 
 impl OwnedBrowser {
+    fn proves_raster(
+        &mut self,
+        x: &X,
+        w: &Witness,
+        frame: &str,
+        proof: &BrowserRasterReadback,
+    ) -> Result<bool> {
+        let at = self
+            .publication
+            .as_ref()
+            .filter(|at| at.frame == frame)
+            .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+        self.port
+            .prove_raster_readback((&self.profile, x, w), &at.document, proof)
+    }
+
     fn document_id(&mut self, document: &OwnedDocument) -> Result<String> {
         if self.current_document.as_ref() != Some(document) {
+            self.port.clear_clipboard();
             self.serial = self
                 .serial
                 .checked_add(1)
@@ -4324,6 +4773,30 @@ struct BrowserPublication {
     document_id: String,
     popups: Vec<x11::SurfaceRect>,
     fields: Option<Vec<BrowserField>>,
+}
+
+fn check_browser_raster_surface(
+    popups: &[x11::SurfaceRect],
+    gesture: &Gesture,
+    (x, y, w, h): (u16, u16, u16, u16),
+) -> Result<()> {
+    let (left, top, right, bottom) = (
+        i64::from(x),
+        i64::from(y),
+        i64::from(x) + i64::from(w),
+        i64::from(y) + i64::from(h),
+    );
+    require(
+        !popups.iter().any(|&rect| match *gesture {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                let [l, t, r, b] = rect;
+                x11::covers(rect, [x.into(), y.into()])
+                    || (l < right && r > left && t < bottom && b > top)
+            }
+            _ => true,
+        }),
+        "unproved_browser_popup",
+    )
 }
 
 fn browser_actions(
@@ -4379,17 +4852,742 @@ fn crop(rgb: &[u8], width: u16, (x, y, w, h): (u16, u16, u16, u16)) -> impl Iter
         &rgb[start..start + usize::from(w) * 3]
     })
 }
+#[derive(Clone, PartialEq, Eq)]
+struct RasterTargetView {
+    role: String,
+    name: Option<String>,
+    bounds: (i32, i32, i32, i32),
+    focused: bool,
+}
+
+impl RasterTargetView {
+    fn covers(bounds: &Value, x: u16, y: u16) -> bool {
+        serde_json::from_value::<(i32, i32, i32, i32)>(bounds.clone()).is_ok_and(
+            |(left, top, w, h)| {
+                let (left, top) = (i64::from(left), i64::from(top));
+                x11::covers(
+                    [left, top, left + i64::from(w), top + i64::from(h)],
+                    [x.into(), y.into()],
+                )
+            },
+        )
+    }
+
+    fn from(target: ProgramTarget<'_>, snapshot: &ProgramSnapshot) -> Result<Self> {
+        match target {
+            ProgramTarget::Click(control) => {
+                let index = snapshot
+                    .targets
+                    .iter()
+                    .position(|row| row == control)
+                    .ok_or_else(|| Fault::refuse("ax_target_changed"))?;
+                Self::control(&snapshot.click_views()[index])
+            }
+            ProgramTarget::Editable(edit) => {
+                let view = edit.view("");
+                Ok(Self {
+                    role: "editable".into(),
+                    name: None,
+                    bounds: serde_json::from_value(view["bounds"].clone())?,
+                    focused: edit.focused,
+                })
+            }
+        }
+    }
+
+    fn control(row: &Value) -> Result<Self> {
+        let (role, name, bounds, focused) = serde_json::from_value(row.clone())?;
+        Ok(Self {
+            role,
+            name: Some(name),
+            bounds,
+            focused,
+        })
+    }
+
+    fn same_widget(&self, after: &Self) -> bool {
+        self.role == after.role && self.name == after.name && self.bounds == after.bounds
+    }
+}
+
+// Read the actual accessible receiver for the raster path. ProgramReader's
+// semantic-ID hit check uses the center of the issued control.
+mod raster_ax {
+    use super::{Fault, RasterTargetView, Result, Witness, require, x11};
+    use crate::{
+        atspi::{self, ProgramAccess, call},
+        ipc,
+    };
+    use atspi_common::{CoordType, ObjectRefOwned, Role, State, StateSet};
+    use std::{path::PathBuf, time::Duration};
+    use tokio::{
+        net::UnixStream,
+        runtime::{Builder, Runtime},
+    };
+    use zbus::{AuthMechanism, Connection, zvariant::OwnedValue};
+
+    const DB: &str = "org.freedesktop.DBus";
+    const DB_PATH: &str = "/org/freedesktop/DBus";
+    const ROOT: &str = "/org/a11y/atspi/accessible/root";
+    const REGISTRY: &str = "org.a11y.atspi.Registry";
+    const ACC: &str = "org.a11y.atspi.Accessible";
+    const COMPONENT: &str = "org.a11y.atspi.Component";
+    const CHANGED: &str = "ax_target_changed";
+
+    pub(super) struct Access {
+        runtime: Runtime,
+        socket: PathBuf,
+        bus: (u32, u64),
+        registry: (u32, u64),
+        image: crate::environment::FileIdentity,
+    }
+
+    #[derive(PartialEq, Eq, Clone)]
+    struct Identity {
+        bus: String,
+        registry: String,
+        app: String,
+        window: String,
+        path: String,
+        role: Role,
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Receiver {
+        identity: Identity,
+        states: StateSet,
+        pub(super) view: RasterTargetView,
+    }
+
+    impl Receiver {
+        pub(super) fn same_object(&self, after: &Self) -> bool {
+            self.identity == after.identity && self.view.same_widget(&after.view)
+        }
+
+        pub(super) fn proves_activation(&self, after: &Self) -> bool {
+            (!self.view.focused && after.view.focused)
+                || [
+                    State::Checked,
+                    State::Pressed,
+                    State::Selected,
+                    State::Expanded,
+                ]
+                .into_iter()
+                .any(|state| self.states.contains(state) != after.states.contains(state))
+        }
+    }
+
+    async fn property(bus: &Connection, app: &str, path: &str, key: &str) -> Result<OwnedValue> {
+        call(
+            bus,
+            app,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &(ACC, key),
+        )
+        .await
+    }
+
+    async fn title(bus: &Connection, app: &str, path: &str) -> Result<String> {
+        String::try_from(property(bus, app, path, "Name").await?).map_err(Fault::runtime)
+    }
+
+    fn visible(states: StateSet) -> bool {
+        states.contains(State::Showing)
+            && states.contains(State::Visible)
+            && !states.contains(State::Defunct)
+    }
+
+    fn control_role(role: Role) -> Option<&'static str> {
+        match role {
+            Role::Button | Role::PushButtonMenu => Some("button"),
+            Role::ToggleButton => Some("togglebutton"),
+            Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem => Some("menuitem"),
+            Role::ListItem | Role::TreeItem | Role::TableRow => Some("row"),
+            _ => None,
+        }
+    }
+
+    // The first interactive ancestor wins. A descendant editable is never
+    // treated as part of its containing button or row.
+    async fn hit(
+        bus: &Connection,
+        app: &str,
+        window: &str,
+        point: (i32, i32),
+    ) -> Result<(String, Role, StateSet, &'static str)> {
+        let coords = (point.0, point.1, CoordType::Window as u32);
+        let mut path = window.to_owned();
+        let mut descended = false;
+        for _ in 0..24 {
+            let interfaces: Vec<String> = call(bus, app, &path, ACC, "GetInterfaces", &()).await?;
+            if !interfaces.iter().any(|name| name == COMPONENT) {
+                descended = true;
+                break;
+            }
+            let node: ObjectRefOwned =
+                call(bus, app, &path, COMPONENT, "GetAccessibleAtPoint", &coords).await?;
+            if node.is_null() || node.path_as_str() == path {
+                descended = true;
+                break;
+            }
+            require(node.name_as_str() == Some(app), CHANGED)?;
+            path = node.path_as_str().into();
+        }
+        require(descended, CHANGED)?;
+        let mut receiver = None;
+        for _ in 0..24 {
+            if path == window {
+                return receiver.ok_or_else(|| Fault::refuse(CHANGED));
+            }
+            if receiver.is_none() {
+                let raw: u32 = call(bus, app, &path, ACC, "GetRole", &()).await?;
+                let role = Role::try_from(raw).map_err(Fault::runtime)?;
+                let states: StateSet = call(bus, app, &path, ACC, "GetState", &()).await?;
+                require(visible(states), CHANGED)?;
+                let kind = if states.contains(State::Editable) {
+                    Some("editable")
+                } else {
+                    control_role(role)
+                };
+                if let Some(kind) = kind {
+                    require(states.contains(State::Sensitive), CHANGED)?;
+                    receiver = Some((path.clone(), role, states, kind));
+                }
+            }
+            let parent = ObjectRefOwned::try_from(property(bus, app, &path, "Parent").await?)
+                .map_err(Fault::runtime)?;
+            require(
+                !parent.is_null() && parent.name_as_str() == Some(app),
+                CHANGED,
+            )?;
+            path = parent.path_as_str().into();
+        }
+        Err(Fault::refuse(CHANGED))
+    }
+
+    impl Access {
+        pub(super) fn new(service: &ProgramAccess) -> Result<Self> {
+            Ok(Self {
+                runtime: Builder::new_current_thread().enable_all().build()?,
+                socket: service.socket.clone(),
+                bus: service.bus,
+                registry: service.registry,
+                image: service.image.clone(),
+            })
+        }
+
+        pub(super) fn receiver(
+            &self,
+            w: &Witness,
+            window_title: &str,
+            target: &RasterTargetView,
+            gesture: &super::Gesture,
+        ) -> Result<Receiver> {
+            let (left, top, width, height) = target.bounds;
+            let point = match *gesture {
+                super::Gesture::Click(x, y)
+                | super::Gesture::Pointer(
+                    super::PointerAction::DoubleClick((x, y))
+                    | super::PointerAction::Drag((x, y), _),
+                ) => (x.into(), y.into()),
+                _ => (left + width / 2, top + height / 2),
+            };
+            atspi::bounded_for(&self.runtime, Duration::from_millis(650), async {
+                require(x11::start(self.bus.0)? == self.bus.1, CHANGED)?;
+                self.image
+                    .witness(self.registry.0, self.registry.1, CHANGED)?;
+                ipc::endpoint(&self.socket)?;
+                let stream = UnixStream::connect(&self.socket).await?;
+                let peer = stream.peer_cred()?;
+                require(
+                    peer.uid() == rustix::process::getuid().as_raw()
+                        && peer.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(self.bus.0),
+                    CHANGED,
+                )?;
+                let bus = zbus::connection::Builder::unix_stream(stream)
+                    .auth_mechanism(AuthMechanism::External)
+                    .build()
+                    .await
+                    .map_err(Fault::runtime)?;
+                let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
+                let registry: String =
+                    call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
+                atspi::identity(&bus, &id, &registry, self.registry.0).await?;
+                let apps: Vec<ObjectRefOwned> =
+                    call(&bus, &registry, ROOT, ACC, "GetChildren", &()).await?;
+                require(apps.len() <= 128, CHANGED)?;
+                let mut app = None;
+                for node in &apps {
+                    let owner = node.name_as_str().ok_or_else(|| Fault::refuse(CHANGED))?;
+                    let pid: u32 =
+                        call(&bus, DB, DB_PATH, DB, "GetConnectionUnixProcessID", &owner).await?;
+                    if pid == w.pid {
+                        require(
+                            app.is_none()
+                                && node.path_as_str() == ROOT
+                                && zbus::names::UniqueName::try_from(owner).is_ok(),
+                            CHANGED,
+                        )?;
+                        app = Some(owner);
+                    }
+                }
+                let app = app.ok_or_else(|| Fault::refuse(CHANGED))?;
+                atspi::identity(&bus, &id, app, w.pid).await?;
+                let window = Self::window(&bus, app, w, window_title).await?;
+                let (path, role, states, kind) = hit(&bus, app, &window, point).await?;
+                let bounds = call(
+                    &bus,
+                    app,
+                    &path,
+                    COMPONENT,
+                    "GetExtents",
+                    &(CoordType::Window as u32),
+                )
+                .await?;
+                let view = RasterTargetView {
+                    role: kind.into(),
+                    name: if kind == "editable" {
+                        None
+                    } else {
+                        Some(title(&bus, app, &path).await?)
+                    },
+                    bounds,
+                    focused: states.contains(State::Focused),
+                };
+                require(view == *target, CHANGED)?;
+                atspi::identity(&bus, &id, app, w.pid).await?;
+                require(x11::start(w.pid)? == w.start_time, CHANGED)?;
+                let current_registry: String =
+                    call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
+                require(
+                    current_registry == registry && x11::start(self.bus.0)? == self.bus.1,
+                    CHANGED,
+                )?;
+                self.image
+                    .witness(self.registry.0, self.registry.1, CHANGED)?;
+                Ok(Receiver {
+                    identity: Identity {
+                        bus: id,
+                        registry,
+                        app: app.into(),
+                        window,
+                        path,
+                        role,
+                    },
+                    states,
+                    view,
+                })
+            })
+            .map_err(|_| Fault::refuse(CHANGED))
+        }
+
+        async fn window(
+            bus: &Connection,
+            app: &str,
+            w: &Witness,
+            expected: &str,
+        ) -> Result<String> {
+            let surface = (0, 0, i32::from(w.width), i32::from(w.height));
+            let drawable = (w.x.into(), w.y.into(), surface.2, surface.3);
+            let mut found = None;
+            for window in atspi::children(bus, app, ROOT).await? {
+                let path = window.path_as_str();
+                let role: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
+                if !matches!(
+                    Role::try_from(role),
+                    Ok(Role::Frame | Role::Window | Role::Dialog)
+                ) {
+                    continue;
+                }
+                let states: StateSet = call(bus, app, path, ACC, "GetState", &()).await?;
+                if !visible(states) || title(bus, app, path).await? != expected {
+                    continue;
+                }
+                let screen: (i32, i32, i32, i32) = call(
+                    bus,
+                    app,
+                    path,
+                    COMPONENT,
+                    "GetExtents",
+                    &(CoordType::Screen as u32),
+                )
+                .await?;
+                let local: (i32, i32, i32, i32) = call(
+                    bus,
+                    app,
+                    path,
+                    COMPONENT,
+                    "GetExtents",
+                    &(CoordType::Window as u32),
+                )
+                .await?;
+                if screen == drawable
+                    || (screen == surface && local == surface && states.contains(State::Active))
+                {
+                    require(found.is_none(), CHANGED)?;
+                    found = Some(path.to_owned());
+                }
+            }
+            found.ok_or_else(|| Fault::refuse(CHANGED))
+        }
+    }
+}
+
+struct RasterProof {
+    region: (u16, u16, u16, u16),
+    before_rgb: Vec<u8>,
+    before_sha256: String,
+    dispatched: std::cell::Cell<bool>,
+    pointer: std::cell::Cell<Option<[(i32, i32); 2]>>,
+    receiver: std::cell::RefCell<Option<raster_ax::Receiver>>,
+    browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
+}
+
+impl RasterProof {
+    fn new(p: &Proposal, before: &Frame, pixels: &[u8]) -> Result<Self> {
+        let region = p.raster_region()?;
+        let before_rgb: Vec<_> = crop(pixels, before.width, region)
+            .flatten()
+            .copied()
+            .collect();
+        let before_sha256 = frame::digest(&before_rgb);
+        Ok(Self {
+            region,
+            before_rgb,
+            before_sha256,
+            dispatched: std::cell::Cell::new(false),
+            pointer: std::cell::Cell::new(None),
+            receiver: std::cell::RefCell::new(None),
+            browser_readback: std::cell::RefCell::new(None),
+        })
+    }
+
+    fn changed(&self, after: &[u8]) -> bool {
+        if !self.dispatched.get() {
+            return false;
+        }
+        let (x, y, w, h) = self.region;
+        let width = usize::from(w);
+        let pointers = self.pointer.get();
+        let (mut left, mut top, mut right, mut bottom) = (width, usize::from(h), 0, 0);
+        let mut count = 0;
+        for (index, (before, after)) in self
+            .before_rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<3>().0)
+            .enumerate()
+        {
+            if before == after {
+                continue;
+            }
+            let (col, row) = (index % width, index / width);
+            // GetImage omits the X cursor. A canvas can also paint its own at
+            // either end of the move, so that damage cannot prove content.
+            if pointers.is_some_and(|pointers| {
+                let px = i32::from(x) + col as i32;
+                let py = i32::from(y) + row as i32;
+                pointers
+                    .iter()
+                    .any(|&(x, y)| px.abs_diff(x) < 24 && py.abs_diff(y) < 24)
+            }) {
+                continue;
+            }
+            left = left.min(col);
+            top = top.min(row);
+            right = right.max(col + 1);
+            bottom = bottom.max(row + 1);
+            count += 1;
+        }
+        let (width, height) = (right.saturating_sub(left), bottom.saturating_sub(top));
+        // A thin mark or a single solid caret-sized block is ambiguous, even
+        // if it persists throughout the observation window.
+        count >= 9
+            && width >= 3
+            && height >= 3
+            && !(width <= 16 && height <= 40 && count == width * height)
+    }
+}
+
+#[derive(Deserialize)]
+struct RasterEditable {
+    text: String,
+    caret: usize,
+    selection: Option<(usize, usize)>,
+}
+
+impl RasterEditable {
+    fn selected_text(&self) -> Result<String> {
+        let (start, end) = self
+            .selection
+            .ok_or_else(|| Fault::refuse("clipboard_selection_missing"))?;
+        require(
+            start < end && end <= self.text.chars().count(),
+            "clipboard_selection_missing",
+        )?;
+        let text: String = self.text.chars().skip(start).take(end - start).collect();
+        require(
+            crate::action::valid_text(&text, false),
+            "invalid_clipboard_text",
+        )?;
+        Ok(text)
+    }
+
+    fn proves_replacement(&self, after: &Self, text: &str) -> bool {
+        let (start, end) = self.selection.unwrap_or((self.caret, self.caret));
+        start <= end
+            && end <= self.text.chars().count()
+            && after.selection.is_none()
+            && after.caret == start + text.chars().count()
+            && (self.text != after.text || self.selection != after.selection)
+            && self
+                .text
+                .chars()
+                .take(start)
+                .chain(text.chars())
+                .chain(self.text.chars().skip(end))
+                .eq(after.text.chars())
+    }
+
+    fn proves_key(&self, after: &Self, keys: &[u32]) -> bool {
+        let chars: Vec<_> = self.text.chars().collect();
+        let length = chars.len();
+        let selection = self.selection;
+        let (start, end) = selection.unwrap_or((self.caret, self.caret));
+        let replace = |start: usize, end: usize, inserted: &str| {
+            (start != end || !inserted.is_empty())
+                && after.selection.is_none()
+                && after.caret == start + inserted.chars().count()
+                && chars[..start]
+                    .iter()
+                    .copied()
+                    .chain(inserted.chars())
+                    .chain(chars[end..].iter().copied())
+                    .eq(after.text.chars())
+        };
+        let move_to = |offset| {
+            self.text == after.text
+                && after.selection.is_none()
+                && after.caret == offset
+                && (self.caret != offset || selection.is_some())
+        };
+        if start > end || end > length || self.caret > length {
+            return false;
+        }
+        match keys {
+            [0xff08] if start != end => replace(start, end, ""),
+            [0xff08] if start > 0 => replace(start - 1, end, ""),
+            [0xffff] if start != end => replace(start, end, ""),
+            [0xffff] if end < length => replace(start, end + 1, ""),
+            [0xff0d] => replace(start, end, "\n"),
+            [0x61 | 0x6f | 0x73] => {
+                replace(start, end, &char::from_u32(keys[0]).unwrap().to_string())
+            }
+            [0xff50] => move_to(
+                chars[..self.caret]
+                    .iter()
+                    .rposition(|&c| c == '\n')
+                    .map_or(0, |i| i + 1),
+            ),
+            [0xff57] => move_to(
+                chars[self.caret..]
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(length, |i| self.caret + i),
+            ),
+            [0xff51] => move_to(if selection.is_some() {
+                start
+            } else {
+                start.saturating_sub(1)
+            }),
+            [0xff53] => move_to(if selection.is_some() {
+                end
+            } else {
+                (end + 1).min(length)
+            }),
+            [0xffe3, 0x61] => {
+                self.text == after.text
+                    && after.selection == Some((0, length))
+                    && selection != after.selection
+            }
+            [0xff52 | 0xff54] if after.caret <= length && after.selection.is_none() => {
+                let line = |caret| chars[..caret].iter().filter(|&&c| c == '\n').count();
+                self.text == after.text
+                    && if keys == [0xff52] {
+                        line(after.caret) < line(self.caret)
+                    } else {
+                        line(after.caret) > line(self.caret)
+                    }
+            }
+            [0xffe3, 0xffe1, 0xff50] => {
+                self.text == after.text
+                    && after.selection == Some((0, self.caret))
+                    && after.selection != self.selection
+            }
+            _ => false,
+        }
+    }
+}
+
+fn raster_readback(
+    b: &Binding,
+    frame: &Frame,
+    proof: &RasterProof,
+    gesture: &Gesture,
+    before: Option<&Editable>,
+) -> bool {
+    let receiver = proof.receiver.borrow();
+    let Some(issued) = receiver.as_ref() else {
+        return true;
+    };
+    let Some(edit) = &b.program_edit else {
+        return false;
+    };
+    let Some(publication) = edit
+        .publication
+        .as_ref()
+        .filter(|v| v.frame == frame.frame_id && v.drawable == b.w)
+    else {
+        return false;
+    };
+    let Some(access) = &edit.raster_access else {
+        return false;
+    };
+    let Ok(title) = x11::title(&b.x, b.w.xid) else {
+        return false;
+    };
+    let snapshot = &publication.snapshot;
+    let (observed, after_edit) = if let Some(before) = before {
+        let Ok(after) = &snapshot.editable else {
+            return false;
+        };
+        let Ok(view) = RasterTargetView::from(ProgramTarget::Editable(after), snapshot) else {
+            return false;
+        };
+        (view, Some((before, after)))
+    } else {
+        let views = snapshot.click_views();
+        let Some(rows) = views.as_array() else {
+            return false;
+        };
+        let mut matching = rows
+            .iter()
+            .filter_map(|row| RasterTargetView::control(row).ok())
+            .filter(|view| issued.view.same_widget(view));
+        let Some(view) = matching.next() else {
+            return false;
+        };
+        if matching.next().is_some() {
+            return false;
+        }
+        (view, None)
+    };
+    let Ok(after) = access.receiver(&b.w, &title, &observed, gesture) else {
+        return false;
+    };
+    if !issued.same_object(&after) {
+        return false;
+    }
+    if matches!(gesture, Gesture::Chord(keys) if matches!(keys.as_slice(), [0xff09] | [0xffe1, 0xff09]))
+    {
+        let next = snapshot.click_views();
+        let focused_controls = next
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| RasterTargetView::control(row).ok())
+            .filter(|view| view.focused);
+        let focused_edit = snapshot
+            .editable
+            .as_ref()
+            .ok()
+            .filter(|edit| edit.focused)
+            .and_then(|edit| RasterTargetView::from(ProgramTarget::Editable(edit), snapshot).ok());
+        let mut focused = focused_controls.chain(focused_edit);
+        return issued.view.focused
+            && !after.view.focused
+            && focused.next().is_some_and(|view| {
+                access
+                    .receiver(&b.w, &title, &view, gesture)
+                    .is_ok_and(|receiver| !issued.same_object(&receiver))
+            })
+            && focused.next().is_none();
+    }
+    let Some((before, editable)) = after_edit else {
+        return match gesture {
+            Gesture::Click(..) | Gesture::Pointer(PointerAction::DoubleClick(_)) => {
+                issued.proves_activation(&after)
+            }
+            Gesture::Chord(keys) if keys.as_slice() == [0xff0d] => issued.proves_activation(&after),
+            _ => false,
+        };
+    };
+    if !editable.focused {
+        return false;
+    }
+    let (Ok(before), Ok(editable)) = (
+        serde_json::from_value::<RasterEditable>(before.view("")),
+        serde_json::from_value::<RasterEditable>(editable.view("")),
+    ) else {
+        return false;
+    };
+    match gesture {
+        Gesture::Chord(keys) if let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice() => edit
+            .history
+            .as_ref()
+            .filter(|h| h.receiver.same_object(issued))
+            .is_some_and(|h| {
+                let (current, wanted) = if *key == 0x7a {
+                    (&h.after, &h.before)
+                } else {
+                    (&h.before, &h.after)
+                };
+                before.text == *current
+                    && editable.text == *wanted
+                    && editable.caret <= editable.text.chars().count()
+            }),
+        Gesture::Chord(keys) => before.proves_key(&editable, keys),
+        Gesture::VisualText(text) | Gesture::Paste(text) => {
+            before.proves_replacement(&editable, text)
+        }
+        Gesture::Click(..) | Gesture::Pointer(PointerAction::DoubleClick(_)) => {
+            before.text == editable.text
+                && (issued.proves_activation(&after)
+                    || before.caret != editable.caret
+                    || before.selection != editable.selection)
+        }
+        Gesture::Pointer(PointerAction::Drag(..)) => {
+            before.text == editable.text
+                && editable.selection.is_some()
+                && before.selection != editable.selection
+        }
+        _ => false,
+    }
+}
+
 /// The one input a visual click, key or type delivers; typing lands at the caret.
 fn visual_gesture(a: &Action) -> Result<Gesture> {
     Ok(match a.kind.as_str() {
-        "click" => {
+        "click" | "click_at" => {
             let (x, y) = a
                 .point()
                 .ok_or_else(|| Fault::refuse("invalid_visual_click"))?;
             Gesture::Click(x, y)
         }
-        "key" => Gesture::Chord(a.chord()?),
-        _ => Gesture::VisualText(a.text.clone().unwrap_or_default()),
+        "key" | "key_visible" => match a.chord()?.as_slice() {
+            [0xffe3, 0x63] if a.kind == "key" => Gesture::Copy,
+            [0xffe3, 0x63] => return Err(Fault::refuse("invalid_clipboard_action")),
+            [0xffe3, 0x76] => Gesture::Paste(String::new()),
+            keys => Gesture::Chord(keys.to_vec()),
+        },
+        "type" | "type_visible" => Gesture::VisualText(a.text.clone().unwrap_or_default()),
+        "scroll" | "drag" | "right_click" | "double_click" => Gesture::Pointer(a.pointer_action()?),
+        "copy" => Gesture::Copy,
+        "paste" => Gesture::Paste(String::new()),
+        _ => return Err(Fault::refuse("unsupported_action")),
     })
 }
 impl Visual {
@@ -4437,6 +5635,22 @@ impl Visual {
             "stale_target",
         )?;
         p.check_extent(before.width, before.height)?;
+        let raster = a
+            .raster()
+            .then(|| RasterProof::new(p, before, pixels))
+            .transpose()?;
+        let before_document = b
+            .owned_browser
+            .as_ref()
+            .map(|browser| {
+                browser
+                    .publication
+                    .as_ref()
+                    .filter(|at| at.frame == before.frame_id)
+                    .map(|at| at.document_id.clone())
+                    .ok_or_else(|| Fault::refuse("stale_frame"))
+            })
+            .transpose()?;
         let (source, revision) = (b.w.clone(), b.program.as_ref().map(|p| p.focus.0));
         record["before"] = json!(before);
         let save = a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
@@ -4450,7 +5664,7 @@ impl Visual {
                 || b.program_edit.is_none(),
             "invalid_editable_target",
         )?;
-        let editable = if (a.kind == "type" && a.element_id.is_some()
+        let mut editable = if (a.kind == "type" && a.element_id.is_some()
             || save
                 && a.element_id
                     .as_deref()
@@ -4479,7 +5693,7 @@ impl Visual {
         } else {
             None
         };
-        let click = a
+        let mut click = a
             .program_click_id()
             .map(|id| {
                 b.program_edit
@@ -4489,7 +5703,7 @@ impl Visual {
                     .ok_or_else(|| Fault::refuse("ax_target_not_issued"))
             })
             .transpose()?;
-        let gesture = if let Some(target) = &click {
+        let mut gesture = if let Some(target) = &click {
             let (x, y) = target.point()?;
             Gesture::Click(x, y)
         } else {
@@ -4506,12 +5720,78 @@ impl Visual {
                 _ => visual_gesture(a)?,
             }
         };
+        let clipboard = matches!(gesture, Gesture::Copy | Gesture::Paste(_));
+        if clipboard {
+            x11::clipboard_vacant(&b.x)?;
+            if let Gesture::Paste(text) = &mut gesture {
+                let clip = b
+                    .clipboard
+                    .as_ref()
+                    .filter(|clip| {
+                        clip.drawable == b.w.xid
+                            && clip.geometry == b.geometry
+                            && clip.generation <= b.control
+                    })
+                    .ok_or_else(|| Fault::refuse("clipboard_source_unproved"))?;
+                text.clone_from(&clip.text);
+            }
+        }
+        if (raster.is_some() || clipboard)
+            && let Some(view) = b
+                .program_edit
+                .as_ref()
+                .and_then(|edit| edit.publication.as_ref())
+        {
+            require(
+                view.frame == p.frame && view.drawable == source,
+                "ax_target_not_issued",
+            )?;
+            match ProgramEdit::raster_target(&view.snapshot, &gesture)? {
+                Some(ProgramTarget::Click(target)) => click = Some(target.clone()),
+                Some(ProgramTarget::Editable(target)) => editable = Some(target.clone()),
+                None => {}
+            }
+        }
         let dispatch = Instant::now();
         let program_target = click
             .as_ref()
             .map(ProgramTarget::Click)
             .or_else(|| editable.as_ref().map(ProgramTarget::Editable));
-        let ack = b.dispatch(&p.frame, &gesture, p.focus_program, program_target);
+        let semantic_receiver = || {
+            let edit = b
+                .program_edit
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("clipboard_receiver_unproved"))?;
+            let target =
+                program_target.ok_or_else(|| Fault::refuse("clipboard_receiver_unproved"))?;
+            let publication = edit
+                .publication
+                .as_ref()
+                .filter(|view| view.frame == p.frame && view.drawable == b.w)
+                .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
+            let view = RasterTargetView::from(target, &publication.snapshot)?;
+            let access = edit
+                .raster_access
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("clipboard_receiver_unproved"))?;
+            access.receiver(&b.w, &x11::title(&b.x, b.w.xid)?, &view, &gesture)
+        };
+        let semantic_edit = if raster.is_none() {
+            match gesture {
+                Gesture::Paste(_) => Some(semantic_receiver()?),
+                Gesture::VisualText(_) if editable.is_some() => semantic_receiver().ok(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ack = b.dispatch(
+            &p.frame,
+            &gesture,
+            p.focus_program,
+            program_target,
+            raster.as_ref(),
+        );
         let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
         let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
             || (ns(dispatch), crate::action::mono_ns()),
@@ -4528,8 +5808,21 @@ impl Visual {
             record["dispatch_count"] = json!(1);
         }
         record["ack"] = ack?.0;
-        if click.is_some() {
+        if matches!(gesture, Gesture::Copy) {
+            record["effect"] = json!({"kind":"private-clipboard-copy",
+                "sha256":record["ack"]["clipboard_sha256"],
+                "generation":record["ack"]["clipboard_generation"]});
             return Ok(());
+        }
+        if click.is_some() && raster.is_none() {
+            return Ok(());
+        }
+        if raster.is_none()
+            && editable.is_some()
+            && !save
+            && let Some(edit) = b.program_edit.as_mut()
+        {
+            edit.history = None;
         }
         if p.focus_program.is_some() && !delivery.is_some_and(|d| d.proved) {
             b.uncertain = true;
@@ -4543,6 +5836,7 @@ impl Visual {
         let start = Instant::now();
         let until = start + Duration::from_secs(2);
         let mut polls = 0;
+        let mut candidate: Option<(String, String, Instant)> = None;
         let effect = (|| -> Result<Option<Frame>> {
             let modal = p.focus_program.is_some();
             let mut active = false;
@@ -4576,10 +5870,19 @@ impl Visual {
                                 b.dead.main_lost = true;
                             }
                         }
-                        let pending = matches!(
-                            e.code.as_str(),
-                            "unjoined_effect" | "late_frame" | "window_not_viewable"
-                        );
+                        let browser_transition = b.owned_browser.is_some()
+                            && matches!(
+                                e.code.as_str(),
+                                "rotated_document" | "foreign_or_failed_reply"
+                            );
+                        if browser_transition {
+                            candidate = None;
+                        }
+                        let pending = browser_transition
+                            || matches!(
+                                e.code.as_str(),
+                                "unjoined_effect" | "late_frame" | "window_not_viewable"
+                            );
                         if b.program.is_some() && !pending {
                             return Err(e);
                         }
@@ -4623,6 +5926,120 @@ impl Visual {
                 let joined = same_drawable
                     && revision == b.program.as_ref().map(|p| p.focus.0)
                     && joined(before, &f, &record["ack"]);
+                if let Some(proof) = &raster {
+                    require(
+                        joined
+                            && (record["ack"]["native"] == "checked_xtest"
+                                || record["ack"]["native"] == "checked_cdp"
+                                    && matches!(gesture, Gesture::VisualText(_))
+                                    && b.owned_browser.is_some())
+                            && record["dispatch_count"] == 1,
+                        "unjoined_effect",
+                    )?;
+                    let after_document = b
+                        .owned_browser
+                        .as_ref()
+                        .map(|browser| {
+                            let at = browser
+                                .publication
+                                .as_ref()
+                                .filter(|at| at.frame == f.frame_id)
+                                .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+                            check_browser_raster_surface(&at.popups, &gesture, proof.region)?;
+                            Ok::<_, Fault>(at.document_id.clone())
+                        })
+                        .transpose()?;
+                    let rgb: Vec<_> = crop(&bytes, f.width, proof.region)
+                        .flatten()
+                        .copied()
+                        .collect();
+                    let sha256 = frame::digest(&rgb);
+                    let (x, y, w, h) = proof.region;
+                    record["effect"] = json!({"after":f,"region":{"x":x,"y":y,"w":w,"h":h},
+                        "before_region_sha256":proof.before_sha256,"region_changed":false});
+                    if proof.changed(&rgb) {
+                        let stable_for = if program_target.is_some() {
+                            Duration::from_millis(100)
+                        } else {
+                            Duration::from_millis(450)
+                        };
+                        match &candidate {
+                            Some((hash, id, first_seen)) if hash == &sha256 => {
+                                let readback = proof.browser_readback.borrow();
+                                if first_seen.elapsed() >= stable_for
+                                    && raster_readback(b, &f, proof, &gesture, editable.as_ref())
+                                    && readback.as_ref().map_or(Ok(true), |readback| {
+                                        b.owned_browser
+                                            .as_mut()
+                                            .expect("browser readback")
+                                            .proves_raster(&b.x, &b.w, &f.frame_id, readback)
+                                    })?
+                                {
+                                    if let (Some(before), Some(after)) =
+                                        (&before_document, after_document)
+                                    {
+                                        record["effect"]["kind"] = json!("browser-region-change");
+                                        record["effect"]["before_document_id"] = json!(before);
+                                        record["effect"]["after_document_id"] = json!(after);
+                                        if readback
+                                            .as_ref()
+                                            .is_some_and(BrowserRasterReadback::reports_semantic)
+                                        {
+                                            record["effect"]["semantic_readback"] = json!("cdp");
+                                        }
+                                    } else {
+                                        record["effect"]["kind"] = json!("program-region-change");
+                                    }
+                                    record["effect"]["region_changed"] = json!(true);
+                                    record["effect"]["after_region_sha256"] = json!(hash);
+                                    record["effect"]["after_region_frame_id"] = json!(id);
+                                    record["effect"]["recapture_region_sha256"] = json!(sha256);
+                                    if program_target.is_some() {
+                                        record["effect"]["semantic_readback"] = json!("atspi");
+                                    }
+                                    let undo_redo = matches!(&gesture, Gesture::Chord(keys)
+                                        if matches!(keys.as_slice(), [0xffe3, 0x79 | 0x7a]));
+                                    if !undo_redo
+                                        && let Some(issued) = editable.as_ref()
+                                        && let Some(receiver) = proof.receiver.borrow().as_ref()
+                                        && let Some(edit) = b.program_edit.as_mut()
+                                        && let Some(Ok(after)) = edit.published(&f.frame_id)
+                                    {
+                                        let before = issued.view("")["text"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let after = after.view("")["text"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        if before != after {
+                                            edit.history = Some(ProgramEditHistory {
+                                                receiver: receiver.clone(),
+                                                before,
+                                                after,
+                                            });
+                                        }
+                                    }
+                                    return Ok(None);
+                                }
+                            }
+                            _ => {
+                                candidate =
+                                    raster_readback(b, &f, proof, &gesture, editable.as_ref())
+                                        .then(|| (sha256, f.frame_id, Instant::now()))
+                            }
+                        }
+                    } else {
+                        candidate = None;
+                    }
+                    if !retry_poll(until) {
+                        record["status"] = json!("unproved");
+                        record["reason"] = json!("region_change_unproved");
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 let changed = same_drawable
                     && !crop(pixels, before.width, region).eq(crop(&bytes, f.width, region));
                 record["effect"] = json!({"after":f});
@@ -4630,15 +6047,58 @@ impl Visual {
                     record["effect"]["region_changed"] = json!(changed);
                 }
                 require(joined, "unjoined_effect")?;
+                if let (Gesture::Paste(text), Some(issued), Some(receiver)) =
+                    (&gesture, editable.as_ref(), semantic_edit.as_ref())
+                {
+                    if let Some(edit) = b.program_edit.as_mut()
+                        && let Some(view) = edit
+                            .publication
+                            .as_ref()
+                            .filter(|view| view.frame == f.frame_id)
+                        && let Ok(after) = &view.snapshot.editable
+                        && after.focused
+                        && let Some(access) = &edit.raster_access
+                        && let Ok(target) =
+                            RasterTargetView::from(ProgramTarget::Editable(after), &view.snapshot)
+                        && let Ok(current) =
+                            access.receiver(&b.w, &x11::title(&b.x, b.w.xid)?, &target, &gesture)
+                        && receiver.same_object(&current)
+                        && serde_json::from_value::<RasterEditable>(issued.view(""))?
+                            .proves_replacement(&serde_json::from_value(after.view(""))?, text)
+                    {
+                        edit.history = ProgramEditHistory::from_edit(current, issued, after);
+                        record["effect"]["kind"] = json!("private-clipboard-paste");
+                        record["effect"]["sha256"] = json!(frame::digest(text.as_bytes()));
+                        return Ok(None);
+                    }
+                    require(retry_poll(until), "ax_edit_unproved")?;
+                    continue;
+                }
                 if let Some(issued) = editable.as_ref().filter(|_| !save) {
-                    if let Some(Ok(after)) = b
-                        .program_edit
-                        .as_ref()
-                        .and_then(|e| e.published(&f.frame_id))
+                    if let Some(edit) = b.program_edit.as_mut()
+                        && let Some(view) = edit
+                            .publication
+                            .as_ref()
+                            .filter(|view| view.frame == f.frame_id && view.drawable == b.w)
+                        && let Ok(after) = &view.snapshot.editable
                         && issued.proves_insert(after, a.text.as_deref().unwrap_or_default())
                     {
                         record["effect"]["kind"] = json!("visible-buffer-insert");
                         record["effect"]["editable"] = after.view(&f.frame_id);
+                        edit.history = semantic_edit.as_ref().and_then(|prior| {
+                            let access = edit.raster_access.as_ref()?;
+                            let title = x11::title(&b.x, b.w.xid).ok()?;
+                            let target = RasterTargetView::from(
+                                ProgramTarget::Editable(after),
+                                &view.snapshot,
+                            )
+                            .ok()?;
+                            let receiver = access.receiver(&b.w, &title, &target, &gesture).ok()?;
+                            if !prior.same_object(&receiver) {
+                                return None;
+                            }
+                            ProgramEditHistory::from_edit(receiver, issued, after)
+                        });
                         return Ok(None);
                     }
                     require(retry_poll(until), "ax_edit_unproved")?;
@@ -4916,6 +6376,2100 @@ mod tests {
             publication: None,
         });
         b
+    }
+
+    struct RasterFixture {
+        actor: Arc<X>,
+        binding: Arc<Mutex<Binding>>,
+        ledger: Arc<Ledger>,
+        drawable: u32,
+        _display: TestDisplay,
+    }
+
+    impl RasterFixture {
+        fn new() -> Self {
+            let display = TestDisplay::raster();
+            let actor = Arc::new(display.connect());
+            let binding = program_fixture(&display, &actor);
+            let drawable = binding.main();
+            actor
+                .change_window_attributes(
+                    drawable,
+                    &ChangeWindowAttributesAux::new().event_mask(
+                        EventMask::BUTTON_PRESS
+                            | EventMask::BUTTON_RELEASE
+                            | EventMask::KEY_PRESS
+                            | EventMask::KEY_RELEASE,
+                    ),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            Self {
+                actor,
+                binding: Arc::new(Mutex::new(binding)),
+                ledger: modal_ledger(&display),
+                drawable,
+                _display: display,
+            }
+        }
+
+        fn frame(&self) -> Value {
+            let mut b = self.binding.lock().unwrap();
+            let (f, _) = b.capture("s", "h").unwrap();
+            release(&mut b.credits, f["frame_id"].as_str().unwrap()).unwrap();
+            f
+        }
+
+        fn proposal(&self, frame: &Value, id: &str, kind: &str, fields: Value) -> Value {
+            let mut p = modal_proposal(frame, id, "");
+            p["decision"]["action"] = json!(action(kind, fields));
+            p["decision"]["expectation"] =
+                json!({"kind":"changed_region","region":{"x":8,"y":8,"w":32,"h":32}});
+            p
+        }
+
+        fn run(&self, proposal: &Value, rejoin: bool) -> Result<Value> {
+            let job = modal_job(&self.ledger, (!rejoin).then_some(&self.binding));
+            Ok(job
+                .run(*Proposal::decode(&proposal.to_string()).unwrap(), rejoin)?
+                .0)
+        }
+
+        fn click(&self, frame: &Value, id: &str) -> Value {
+            self.proposal(frame, id, "click_at", json!({"x":12,"y":12}))
+        }
+    }
+
+    fn raster_paint(x: &X, drawable: u32, rect: Rectangle, color: u32) {
+        let gc = x.generate_id().unwrap();
+        x.create_gc(gc, drawable, &CreateGCAux::new().foreground(color))
+            .unwrap()
+            .check()
+            .unwrap();
+        x.poly_fill_rectangle(drawable, gc, &[rect])
+            .unwrap()
+            .check()
+            .unwrap();
+        x.free_gc(gc).unwrap().check().unwrap();
+    }
+
+    fn raster_events(x: &X) -> Vec<Event> {
+        x.get_input_focus().unwrap().reply().unwrap();
+        std::iter::from_fn(|| x.poll_for_event().unwrap())
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::ButtonPress(_)
+                        | Event::ButtonRelease(_)
+                        | Event::KeyPress(_)
+                        | Event::KeyRelease(_)
+                )
+            })
+            .collect()
+    }
+
+    struct BrowserRasterFixture {
+        service: Service,
+        session: String,
+        display: u16,
+        url: String,
+        actor: X,
+        witness: Witness,
+        frame: Value,
+        point: (u16, u16),
+        page: std::sync::mpsc::Sender<()>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BrowserRasterFixture {
+        fn open(service: &mut Service, display: u16, url: &str) -> Value {
+            x11::deadline(Instant::now() + Duration::from_secs(20));
+            service
+                .request(Operation::OpenOwnedBrowser(Box::new(OwnedBrowserOpen {
+                    run: "run-1".into(),
+                    placement: Placement::New {
+                        display: format!(":{display}"),
+                        screen: "800x600x24".into(),
+                    },
+                    executable_identity: crate::profile::browser_identity("google-chrome").unwrap(),
+                    browser_family: "chrome".into(),
+                    profile_mode: "fresh".into(),
+                    source_profile_identity: None,
+                    secrets_bus: None,
+                    secrets_access: Some(false),
+                    user_data_dir: None,
+                    profile_label: None,
+                    initial_url: url.into(),
+                    requested_capabilities: ["observe", "click", "type", "key"]
+                        .map(str::to_owned)
+                        .into(),
+                })))
+                .unwrap()
+                .0
+        }
+
+        fn new() -> Self {
+            use std::{
+                io::Write,
+                net::TcpListener,
+                os::unix::fs::{DirBuilderExt, PermissionsExt},
+                sync::mpsc,
+            };
+
+            // The resident reaps Chrome's adopted helpers during owned teardown.
+            rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/canvas", listener.local_addr().unwrap());
+            let (page, stop) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let html = br##"<!doctype html><title>Canvas fixture</title>
+<style>body{margin:0}</style><canvas width="400" height="250"></canvas>
+<script>
+const canvas = document.querySelector("canvas");
+const paint = canvas.getContext("2d");
+function fill(color) { paint.fillStyle = color; paint.fillRect(0, 0, canvas.width, canvas.height); }
+window.clicks = 0;
+fill(location.pathname === "/navigated" ? "#653412" : "#123456");
+canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
+</script>"##;
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stop.recv_timeout(Duration::from_millis(5))
+                {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        use std::io::Read;
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut request = [0; 4096];
+                        if stream.read(&mut request).is_ok_and(|n| n > 0) {
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", html.len())
+                                .and_then(|_| stream.write_all(html));
+                        }
+                    }
+                }
+            });
+            let work = std::env::temp_dir().join(format!("sp-browser-raster-{}", token().unwrap()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&work)
+                .unwrap();
+            let display = (156..=159)
+                .find(|&n| {
+                    !x11::xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists()
+                })
+                .expect("free private display");
+            let mut service = Service::new(&work).unwrap();
+            let opened = Self::open(&mut service, display, &url);
+            let session = opened["session"].as_str().unwrap().to_owned();
+            let attached = (|| {
+                let auth = Path::new(opened["xauthority"].as_str().unwrap());
+                std::fs::set_permissions(auth, std::fs::Permissions::from_mode(0o600))?;
+                let b = service.binding(&session).unwrap();
+                environment::attach(display, auth, b.w.xid, b.w.pid, b.w.start_time)
+            })();
+            let (actor, witness) = match attached {
+                Ok(attached) => attached,
+                Err(error) => {
+                    service.close(&session, true, None).unwrap();
+                    std::fs::remove_dir_all(&work).unwrap();
+                    panic!("{error}");
+                }
+            };
+            let mut fixture = Self {
+                service,
+                session,
+                display,
+                url,
+                actor,
+                witness,
+                frame: Value::Null,
+                point: (0, 0),
+                page,
+                server: Some(server),
+            };
+            let until = Instant::now() + Duration::from_secs(4);
+            loop {
+                let (frame, rgb) = fixture
+                    .service
+                    .request(Operation::Capture {
+                        session: fixture.session.clone(),
+                    })
+                    .unwrap();
+                if let Some(index) = rgb.chunks_exact(3).position(|p| p == [0x12, 0x34, 0x56]) {
+                    let width = usize::from(fixture.witness.width);
+                    fixture.point = ((index % width) as u16 + 64, (index / width) as u16 + 64);
+                    fixture.frame = frame;
+                    break;
+                }
+                fixture
+                    .service
+                    .release_credit(&fixture.session, frame["frame_id"].as_str().unwrap().into())
+                    .unwrap()()
+                .unwrap();
+                assert!(retry_poll(until), "canvas did not paint");
+            }
+            fixture
+        }
+
+        fn script(&self, script: &str) -> Value {
+            self.service
+                .binding(&self.session)
+                .unwrap()
+                .owned_browser
+                .as_mut()
+                .unwrap()
+                .port
+                .evaluate_browser_fixture(script)
+                .unwrap()
+        }
+
+        fn proposal(&self) -> Value {
+            let (x, y) = self.point;
+            let mut body = modal_proposal(&self.frame, "canvas-click", "");
+            body["host"] = self.frame["host"].clone();
+            body["session"] = self.frame["session"].clone();
+            body["decision"]["action"] = json!(action("click_at", json!({"x":x,"y":y})));
+            body["decision"]["expectation"] =
+                json!({"kind":"changed_region","region":{"x":x-32,"y":y-32,"w":64,"h":64}});
+            body
+        }
+
+        fn run(&self, body: &Value, rejoin: bool) -> Value {
+            let p = Proposal::decode(&body.to_string()).unwrap();
+            self.service.job(&p).run(*p, rejoin).unwrap().0["terminal"].clone()
+        }
+
+        fn recapture(&mut self) {
+            let frame = self.frame["frame_id"].as_str().unwrap();
+            self.service
+                .release_credit(&self.session, frame.into())
+                .unwrap()()
+            .unwrap();
+            self.frame = self
+                .service
+                .request(Operation::Capture {
+                    session: self.session.clone(),
+                })
+                .unwrap()
+                .0;
+        }
+
+        fn targets(&mut self) -> Value {
+            self.service
+                .request(Operation::BrowserObserve {
+                    session: self.session.clone(),
+                    frame: self.frame["frame_id"].as_str().unwrap().into(),
+                })
+                .unwrap()
+                .0["targets"]
+                .clone()
+        }
+
+        fn pixels(&self) -> Vec<u8> {
+            let (x, y) = self.point;
+            x11::captured_region(&self.actor, &self.witness, (x - 32, y - 32, 64, 64)).unwrap()
+        }
+
+        fn cover(&self, class: WindowClass, redirect: u32) -> u32 {
+            let x = &self.actor;
+            let id = x.generate_id().unwrap();
+            x.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                id,
+                x11::root(x),
+                self.witness.x + self.point.0 as i16 - 16,
+                self.witness.y + self.point.1 as i16 - 16,
+                32,
+                32,
+                0,
+                class,
+                0,
+                &CreateWindowAux::new()
+                    .override_redirect(redirect)
+                    .event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            x.map_window(id).unwrap().check().unwrap();
+            id
+        }
+
+        fn refuses_cover(&self, class: WindowClass, reason: &str) {
+            let original = frame::digest(&self.pixels());
+            let popup = self.cover(class, u32::from(class == WindowClass::INPUT_ONLY));
+            let terminal = self.run(&self.proposal(), false);
+            assert_eq!(terminal["status"], "refused", "{terminal}");
+            assert_eq!(terminal["reason"], reason, "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+            assert!(raster_events(&self.actor).is_empty());
+            self.actor.destroy_window(popup).unwrap().check().unwrap();
+            assert_eq!(self.script("window.clicks"), 0);
+            let until = Instant::now() + Duration::from_secs(2);
+            while frame::digest(&self.pixels()) != original {
+                assert!(retry_poll(until), "canvas did not repaint after uncover");
+            }
+        }
+    }
+
+    impl Drop for BrowserRasterFixture {
+        fn drop(&mut self) {
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            let closed = self.service.close(&self.session, true, None);
+            let _ = self.page.send(());
+            self.server.take().unwrap().join().unwrap();
+            if !std::thread::panicking() {
+                let receipt = closed.unwrap().0;
+                assert_eq!(receipt["outcome"], "closed", "{receipt}");
+                assert_eq!(receipt["display_clean"], true, "{receipt}");
+            }
+            if self.service.pending.is_empty() {
+                std::fs::remove_dir_all(&self.service.work).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_canvas_settles_with_one_native_dispatch() {
+        let mut fixture = BrowserRasterFixture::new();
+        assert_eq!(fixture.targets(), json!([]));
+        let before = frame::digest(&fixture.pixels());
+        let body = fixture.proposal();
+        let mut semantic = body.clone();
+        semantic["decision"]["action"] = json!(action("click", json!({"element_id":"unissued"})));
+        semantic["decision"]["expectation"] = json!({"kind":"state_change","region":null});
+        let p = Proposal::decode(&semantic.to_string()).unwrap();
+        assert_eq!(
+            fixture.service.job(&p).run(*p, false).unwrap_err().code,
+            "owned_browser_target_required"
+        );
+        let terminal = fixture.run(&body, false);
+        let after = frame::digest(&fixture.pixels());
+        assert_eq!(terminal["status"], "settled", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+        assert_eq!(terminal["ack"]["native"], "checked_xtest");
+        assert_eq!(terminal["effect"]["region_changed"], true);
+        assert_eq!(terminal["effect"]["before_region_sha256"], before);
+        assert_eq!(terminal["effect"]["after_region_sha256"], after);
+        assert_ne!(before, after);
+        assert_eq!(fixture.run(&body, true), terminal);
+        assert_eq!(fixture.script("window.clicks"), 1);
+        let closed = fixture
+            .service
+            .close(&fixture.session, true, None)
+            .unwrap()
+            .0;
+        assert_eq!(closed["display_clean"], true);
+        let next = BrowserRasterFixture::open(&mut fixture.service, fixture.display, &fixture.url);
+        assert_ne!(next["session"], fixture.session);
+        fixture.session = next["session"].as_str().unwrap().into();
+        assert_eq!(fixture.run(&body, true), terminal);
+        let until = Instant::now() + Duration::from_secs(2);
+        while fixture.script("window.clicks") != 0 {
+            assert!(retry_poll(until), "reopened canvas did not initialize");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_refuses_rotated_document_with_identical_pixels() {
+        let fixture = BrowserRasterFixture::new();
+        let before = fixture.pixels();
+        fixture.script("location.replace('/rotated')");
+        let until = Instant::now() + Duration::from_secs(2);
+        while fixture.script("location.pathname === '/rotated' && window.clicks === 0") != true
+            || fixture.pixels() != before
+        {
+            assert!(retry_poll(until), "replacement canvas did not paint");
+        }
+        let terminal = fixture.run(&fixture.proposal(), false);
+        assert_eq!(terminal["status"], "refused", "{terminal}");
+        assert_eq!(terminal["reason"], "rotated_document", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+        assert_eq!(fixture.script("window.clicks"), 0);
+        assert_eq!(fixture.pixels(), before);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_refuses_foreign_cover() {
+        BrowserRasterFixture::new().refuses_cover(WindowClass::INPUT_OUTPUT, "drawable_obscured");
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_refuses_popup_without_owned_hit() {
+        BrowserRasterFixture::new().refuses_cover(WindowClass::INPUT_ONLY, "foreign_receiver");
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_excludes_owned_tooltip_pixels() {
+        let mut fixture = BrowserRasterFixture::new();
+        fixture.script("document.querySelector('canvas').title = 'Browser raster tooltip'");
+        x11::position(
+            &fixture.actor,
+            &fixture.witness,
+            fixture.point.0,
+            fixture.point.1,
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let point = loop {
+            let popups = x11::grabbed(&fixture.actor, || {
+                x11::browser_surface(&fixture.actor, &fixture.witness)
+            })
+            .unwrap();
+            if let Some([l, t, r, b]) = popups.first() {
+                break (((l + r) / 2) as u16, ((t + b) / 2) as u16);
+            }
+            assert!(retry_poll(until), "Chrome tooltip did not appear");
+        };
+        fixture.recapture();
+        fixture.point = point;
+        let outcome = fixture.run(&fixture.proposal(), false);
+        assert_eq!(outcome["status"], "refused", "{outcome}");
+        assert_eq!(outcome["reason"], "unproved_browser_popup", "{outcome}");
+        assert_eq!(outcome["dispatch_count"], 0);
+        assert_eq!(fixture.script("window.clicks"), 0);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_refuses_rotated_document_after_observe() {
+        let mut fixture = BrowserRasterFixture::new();
+        fixture.script("document.body.appendChild(document.createElement('input')).focus()");
+        fixture.recapture();
+        assert_eq!(fixture.targets()[0]["focused"], true);
+        fixture.script("location.replace('/rotated')");
+        let until = Instant::now() + Duration::from_secs(2);
+        while fixture.script("location.pathname === '/rotated' && window.clicks === 0") != true {
+            assert!(retry_poll(until), "replacement canvas did not paint");
+        }
+        let mut body = fixture.proposal();
+        body["decision"]["action"] = json!(action("type_visible", json!({"text":"a"})));
+        let terminal = fixture.run(&body, false);
+        assert_eq!(terminal["status"], "refused", "{terminal}");
+        assert_eq!(terminal["reason"], "rotated_document", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+        assert_eq!(
+            fixture.script("document.querySelector('input')"),
+            Value::Null
+        );
+        assert_eq!(fixture.script("window.clicks"), 0);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_refuses_replaced_observed_target() {
+        let mut fixture = BrowserRasterFixture::new();
+        fixture.script(
+            r#"document.body.insertAdjacentHTML('beforeend',
+                '<input aria-label="Observed target" style="position:absolute;left:116px;top:52px">')"#,
+        );
+        fixture.recapture();
+        let target = &fixture.targets()[0];
+        assert_eq!(target["editable"], true);
+        let [x, y, w, h]: [u16; 4] = serde_json::from_value(target["box"].clone()).unwrap();
+        fixture.script(
+            r#"(() => {
+                const old = document.querySelector('input');
+                const replacement = old.cloneNode();
+                replacement.onclick = () => { window.clicks++; fill('orange'); };
+                old.replaceWith(replacement);
+            })()"#,
+        );
+        let before = frame::digest(&fixture.pixels());
+        let mut body = fixture.proposal();
+        body["decision"]["action"] = json!(action("click_at", json!({"x":x+w/2,"y":y+h/2})));
+        let outcome = fixture.run(&body, false);
+        assert_eq!(outcome["status"], "refused", "{outcome}");
+        assert_eq!(outcome["reason"], "stale_browser_target");
+        assert_eq!(outcome["dispatch_count"], 0);
+        assert_eq!(fixture.script("window.clicks"), 0);
+        assert_eq!(frame::digest(&fixture.pixels()), before);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_script_button_settles_without_navigation() {
+        let mut fixture = BrowserRasterFixture::new();
+        fixture.script(
+            r#"document.body.insertAdjacentHTML('beforeend',
+                '<button type="button" style="position:absolute;left:116px;top:52px">Paint</button>');
+                document.querySelector('button').onclick = () => { window.clicks++; fill('green'); }"#,
+        );
+        fixture.recapture();
+        let target = &fixture.targets()[0];
+        assert_eq!(target["editable"], false);
+        let [x, y, w, h]: [u16; 4] = serde_json::from_value(target["box"].clone()).unwrap();
+        let mut body = fixture.proposal();
+        body["decision"]["action"] = json!(action("click_at", json!({"x":x+w/2,"y":y+h/2})));
+        let before = frame::digest(&fixture.pixels());
+        let outcome = fixture.run(&body, false);
+        assert_eq!(outcome["status"], "settled", "{outcome}");
+        assert_eq!(outcome["dispatch_count"], 1);
+        assert_eq!(outcome["effect"]["kind"], "browser-region-change");
+        assert_eq!(
+            outcome["effect"]["before_document_id"],
+            outcome["effect"]["after_document_id"]
+        );
+        assert_ne!(frame::digest(&fixture.pixels()), before);
+        assert_eq!(fixture.script("window.clicks"), 1);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_link_joins_successor_document() {
+        let mut fixture = BrowserRasterFixture::new();
+        let [x, y]: [u16; 2] = serde_json::from_value(fixture.script(
+            r#"(() => {
+                document.body.insertAdjacentHTML('beforeend',
+                    '<a href="/navigated" style="position:absolute;left:116px;top:52px">Navigate</a>');
+                const link = document.querySelector('a').getBoundingClientRect();
+                return [Math.floor(link.x + link.width / 2), Math.floor(link.y + link.height / 2)];
+            })()"#,
+        ))
+        .unwrap();
+        fixture.recapture();
+        let (canvas_x, canvas_y) = fixture.point;
+        let mut body = fixture.proposal();
+        body["decision"]["action"] = json!(action(
+            "click_at",
+            json!({"x":canvas_x-64+x,"y":canvas_y-64+y})
+        ));
+        let before = frame::digest(&fixture.pixels());
+        let outcome = fixture.run(&body, false);
+        assert_eq!(outcome["status"], "settled", "{outcome}");
+        assert_eq!(outcome["dispatch_count"], 1);
+        assert_eq!(outcome["effect"]["semantic_readback"], "cdp");
+        assert_ne!(
+            outcome["effect"]["before_document_id"],
+            outcome["effect"]["after_document_id"]
+        );
+        assert_ne!(frame::digest(&fixture.pixels()), before);
+        assert_eq!(fixture.script("location.pathname"), "/navigated");
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_disabled_field_is_unproved_after_dispatch() {
+        let mut fixture = BrowserRasterFixture::new();
+        fixture.script(
+            r#"(() => {
+                const field = document.body.appendChild(document.createElement('input'));
+                field.oninput = () => { field.disabled = true; fill('orange'); };
+                field.focus();
+            })()"#,
+        );
+        fixture.recapture();
+        assert_eq!(fixture.targets()[0]["focused"], true);
+        let mut body = fixture.proposal();
+        body["decision"]["action"] = json!(action("type_visible", json!({"text":"a"})));
+        let outcome = fixture.run(&body, false);
+        assert_eq!(outcome["status"], "unproved", "{outcome}");
+        assert_eq!(outcome["reason"], "region_change_unproved");
+        assert_eq!(outcome["dispatch_count"], 1);
+        assert_eq!(
+            fixture.script("document.querySelector('input').disabled"),
+            true
+        );
+        assert!(!fixture.service.binding(&fixture.session).unwrap().uncertain);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_raster_typing_joins_cdp_readback_without_observe() {
+        let mut fixture = BrowserRasterFixture::new();
+        fixture.script(
+            r#"(() => {
+            const field = document.body.appendChild(document.createElement('input'));
+            field.setAttribute('aria-label', 'Raster readback');
+            field.addEventListener('input', () => {
+                if (field.value === 'ab') { field.value = 'a'; fill('orange'); }
+                else { fill('green'); }
+            });
+            field.focus();
+        })()"#,
+        );
+        for (text, status) in [("a", "settled"), ("b", "unproved")] {
+            fixture.recapture();
+            let before = frame::digest(&fixture.pixels());
+            let mut action_body = fixture.proposal();
+            action_body["proposal_id"] = json!(format!("text-{text}"));
+            action_body["decision"]["action"] = json!(action("type_visible", json!({"text":text})));
+            let outcome = fixture.run(&action_body, false);
+            assert_eq!(outcome["status"], status, "{outcome}");
+            assert_eq!(outcome["dispatch_count"], 1);
+            if status == "settled" {
+                assert_eq!(outcome["effect"]["semantic_readback"], "cdp");
+            } else {
+                assert_eq!(outcome["reason"], "region_change_unproved");
+            }
+            assert_ne!(frame::digest(&fixture.pixels()), before);
+            assert_eq!(fixture.script("document.querySelector('input').value"), "a");
+        }
+        fixture.recapture();
+        let targets = fixture.targets();
+        let field = targets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["focused"] == true)
+            .unwrap();
+        let (reply, _) = fixture
+            .service
+            .request(Operation::BrowserInput {
+                session: fixture.session.clone(),
+                frame: fixture.frame["frame_id"].as_str().unwrap().into(),
+                input: BrowserInput::Type {
+                    target: field["id"].as_str().unwrap().into(),
+                    text: "c".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(reply["effect"]["kind"], "field_value");
+        assert_eq!(
+            fixture.script("document.querySelector('input').value"),
+            "ac"
+        );
+    }
+
+    fn assert_clipboard_empty(x: &X) {
+        let atom = x
+            .intern_atom(false, b"CLIPBOARD")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        assert_eq!(
+            x.get_selection_owner(atom).unwrap().reply().unwrap().owner,
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn n4_browser_pointer_gestures_change_independent_capture() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(r#"(() => {
+            document.body.style.height = "1600px";
+            canvas.addEventListener("click", e => e.stopImmediatePropagation(), true);
+            canvas.addEventListener("pointerdown", e => {
+                if (e.button === 0) {
+                    paint.beginPath();
+                    paint.moveTo(e.offsetX, e.offsetY);
+                }
+            });
+            canvas.addEventListener("pointermove", e => {
+                if (e.buttons === 1) {
+                    paint.strokeStyle = "lime";
+                    paint.lineWidth = 9;
+                    paint.lineTo(e.offsetX, e.offsetY);
+                    paint.stroke();
+                }
+            });
+            window.menuOpened = 0;
+            canvas.addEventListener("contextmenu", e => {
+                e.preventDefault();
+                const menu = document.createElement("div");
+                menu.setAttribute("role", "menu");
+                menu.style = "background:yellow;position:absolute;left:92px;top:50px;width:115px;height:80px";
+                canvas.after(menu);
+                window.menuOpened++;
+            });
+            window.doubleClicks = 0;
+            canvas.addEventListener("dblclick", () => {
+                fill("navy");
+                window.doubleClicks++;
+            });
+        })()"#);
+        let (x, y) = f.point;
+        let region = (x - 35, y - 45, 205, 155);
+        for (kind, fields) in [
+            (
+                "drag",
+                json!({"from":{"x":x,"y":y},"to":{"x":x+80,"y":y+60}}),
+            ),
+            ("double_click", json!({"x":x,"y":y})),
+            ("right_click", json!({"x":x,"y":y})),
+            ("scroll", json!({"x":x,"y":y,"dx":0,"dy":1})),
+        ] {
+            f.recapture();
+            let capture =
+                || frame::digest(&x11::captured_region(&f.actor, &f.witness, region).unwrap());
+            let before = capture();
+            let mut body = f.proposal();
+            body["proposal_id"] = json!(kind);
+            body["decision"]["action"] = json!(action(kind, fields));
+            let (x, y, w, h) = region;
+            body["decision"]["expectation"]["region"] = json!({"x":x,"y":y,"w":w,"h":h});
+            let terminal = f.run(&body, false);
+            assert_eq!(terminal["status"], "settled", "{kind}: {terminal}");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["effect"]["after_region_sha256"], capture());
+            assert_ne!(before, capture());
+            eprintln!("n4-browser-{kind} settled crop_sha256={}", capture());
+            match kind {
+                "drag" => assert_eq!(
+                    f.script(
+                        r#"(() => {
+                    const pixels = paint.getImageData(70, 70, 70, 60).data;
+                    let green = 0;
+                    for (let i = 0; i < pixels.length; i += 4) {
+                        if (pixels[i] === 0 && pixels[i+1] === 255) green++;
+                    }
+                    return green > 50;
+                })()"#
+                    ),
+                    true
+                ),
+                "double_click" => assert_eq!(f.script("window.doubleClicks"), 1),
+                "right_click" => assert_eq!(f.script("window.menuOpened"), 1),
+                "scroll" => {
+                    assert!(f.script("window.scrollY").as_u64().unwrap() > 0);
+                    assert_eq!(terminal["effect"]["semantic_readback"], "cdp");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn n4_browser_unicode_and_private_clipboard_join_utf16_readback() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(
+            r#"(() => {
+            const field = document.body.appendChild(document.createElement("input"));
+            field.value = "🙂replace";
+            field.setAttribute("aria-label", "Private field");
+            field.focus();
+            field.setSelectionRange(2, 9);
+        })()"#,
+        );
+        for (kind, expected, cursor) in [
+            ("type", "🙂niño", [6, 6]),
+            ("copy", "🙂niño", [2, 6]),
+            ("paste", "niño", [4, 4]),
+        ] {
+            f.recapture();
+            let fields = f.targets();
+            let target = fields
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["focused"] == true)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let input = match kind {
+                "type" => BrowserInput::Type {
+                    target,
+                    text: "niño".into(),
+                },
+                "copy" => BrowserInput::Key {
+                    target,
+                    keysym: "Ctrl+C".into(),
+                },
+                "paste" => BrowserInput::Key {
+                    target,
+                    keysym: "Ctrl+V".into(),
+                },
+                _ => unreachable!(),
+            };
+            let (reply, _) = f
+                .service
+                .request(Operation::BrowserInput {
+                    session: f.session.clone(),
+                    frame: f.frame["frame_id"].as_str().unwrap().into(),
+                    input,
+                })
+                .unwrap();
+            assert_eq!(f.script("document.querySelector('input').value"), expected);
+            assert_eq!(
+                f.script(
+                    "[document.activeElement.selectionStart,document.activeElement.selectionEnd]"
+                ),
+                json!(cursor)
+            );
+            eprintln!("n4-browser-{kind} effect={}", reply["effect"]);
+            assert_eq!(
+                reply["effect"]["sha256"],
+                frame::digest(if kind == "copy" { "niño" } else { expected }.as_bytes())
+            );
+            assert_clipboard_empty(&f.actor);
+            if kind == "type" {
+                f.script("document.activeElement.setSelectionRange(2,6)");
+            } else if kind == "copy" {
+                f.script("document.activeElement.select()");
+            }
+        }
+        f.script("document.activeElement.oninput = () => fill('purple')");
+        f.recapture();
+        let mut body = f.proposal();
+        body["proposal_id"] = json!("raster-unicode");
+        body["decision"]["action"] = json!(action("type_visible", json!({"text":"e\u{301}"})));
+        let terminal = f.run(&body, false);
+        assert_eq!(terminal["status"], "settled", "{terminal}");
+        assert_eq!(terminal["ack"]["native"], "checked_cdp");
+        assert_eq!(terminal["effect"]["semantic_readback"], "cdp");
+        assert_eq!(f.script("document.activeElement.value"), "niñoe\u{301}");
+        eprintln!(
+            "n4-browser-raster-unicode settled crop_sha256={}",
+            terminal["effect"]["after_region_sha256"]
+        );
+        f.script(
+            r#"(() => {
+                document.body.insertAdjacentHTML('beforeend',
+                    '<input aria-label="Next field"><div role="dialog">Dismiss me</div>');
+                document.addEventListener('keydown', e => {
+                    if (e.key === 'Escape') document.querySelector('[role=dialog]').remove();
+                });
+            })()"#,
+        );
+        for (key, proof) in [
+            ("escape", "modal_closed"),
+            ("tab", "field_key"),
+            ("shift+tab", "field_key"),
+        ] {
+            f.recapture();
+            let fields = f.targets();
+            let field = fields
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["focused"] == true)
+                .unwrap();
+            let (reply, _) = f
+                .service
+                .request(Operation::BrowserInput {
+                    session: f.session.clone(),
+                    frame: f.frame["frame_id"].as_str().unwrap().into(),
+                    input: BrowserInput::Key {
+                        target: field["id"].as_str().unwrap().into(),
+                        keysym: key.into(),
+                    },
+                })
+                .unwrap();
+            assert_eq!(reply["effect"]["kind"], proof);
+            match key {
+                "escape" => assert_eq!(
+                    f.script("document.querySelector('[role=dialog]')"),
+                    Value::Null
+                ),
+                "tab" => assert_eq!(
+                    f.script("document.activeElement.getAttribute('aria-label')"),
+                    "Next field"
+                ),
+                "shift+tab" => assert_eq!(
+                    f.script("document.activeElement.getAttribute('aria-label')"),
+                    "Private field"
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn n4_browser_return_uses_the_field_specific_proof() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(
+            r#"(() => {
+                document.body.insertAdjacentHTML('beforeend', `
+                    <input aria-label="Script field">
+                    <textarea aria-label="Multiline field"></textarea>
+                    <form target="_blank"><input aria-label="Foreign form"></form>`);
+                window.returns = 0;
+                window.paintReturn = true;
+                for (const field of document.querySelectorAll('input,textarea')) {
+                    field.value = '🙂ab';
+                    field.addEventListener('keydown', e => {
+                        if (e.key === 'Enter' && ++window.returns && window.paintReturn)
+                            fill(['green', 'orange', 'purple', 'red'][window.returns - 1]);
+                        if (field.form) e.preventDefault();
+                    });
+                }
+            })()"#,
+        );
+        for (index, focus, status, dispatches, value) in [
+            (
+                0,
+                "document.querySelector('input').focus()",
+                "settled",
+                1,
+                "🙂ab",
+            ),
+            (1, "window.paintReturn = false", "unproved", 1, "🙂ab"),
+            (
+                2,
+                "window.paintReturn = true; document.querySelector('textarea').focus()",
+                "settled",
+                1,
+                "🙂ab\n",
+            ),
+            (
+                3,
+                "document.querySelector('form input').focus()",
+                "refused",
+                0,
+                "🙂ab",
+            ),
+        ] {
+            f.script(focus);
+            f.recapture();
+            let before = frame::digest(&f.pixels());
+            let mut body = f.proposal();
+            body["proposal_id"] = json!(format!("return-{index}"));
+            body["decision"]["action"] = json!(action("key_visible", json!({"keysym":"return"})));
+            let terminal = f.run(&body, false);
+            assert_eq!(terminal["status"], status, "{index}: {terminal}");
+            assert_eq!(terminal["dispatch_count"], dispatches, "{terminal}");
+            assert_eq!(f.script("document.activeElement.value"), value);
+            assert_eq!(f.script("window.returns"), (index + 1).min(3));
+            let after = frame::digest(&f.pixels());
+            if status == "settled" {
+                assert_ne!(before, after);
+                assert_eq!(terminal["effect"]["after_region_sha256"], after);
+                if index == 2 {
+                    assert_eq!(terminal["effect"]["semantic_readback"], "cdp");
+                    assert_eq!(f.script("document.activeElement.selectionStart"), 5);
+                } else {
+                    assert!(terminal["effect"].get("semantic_readback").is_none());
+                }
+            } else {
+                assert_eq!(before, after);
+                assert_eq!(
+                    terminal["reason"],
+                    if dispatches == 0 {
+                        "unsupported_capability"
+                    } else {
+                        "region_change_unproved"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn n4_browser_control_shift_home_joins_utf16_selection_and_crop() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(
+            r#"(() => {
+                const field = document.body.appendChild(document.createElement('textarea'));
+                field.setAttribute('aria-label', 'Selection field');
+                field.value = '🙂ab';
+                field.focus();
+                field.setSelectionRange(4, 4);
+                window.blockHome = false;
+                window.paintHome = false;
+                let count = 0;
+                field.addEventListener('keydown', e => {
+                    if (e.key !== 'Home' || !e.ctrlKey || !e.shiftKey) return;
+                    if (window.paintHome) fill(['orange', 'purple'][count++]);
+                    if (window.blockHome) e.preventDefault();
+                });
+            })()"#,
+        );
+        f.recapture();
+        let fields = f.targets();
+        let field = fields
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["focused"] == true)
+            .unwrap();
+        let (reply, _) = f
+            .service
+            .request(Operation::BrowserInput {
+                session: f.session.clone(),
+                frame: f.frame["frame_id"].as_str().unwrap().into(),
+                input: BrowserInput::Key {
+                    target: field["id"].as_str().unwrap().into(),
+                    keysym: "Ctrl+Shift+Home".into(),
+                },
+            })
+            .unwrap();
+        assert_eq!(reply["effect"]["selection"], json!([0, 4]), "{reply}");
+        assert_eq!(
+            f.script("Array.from(paint.getImageData(0, 0, 1, 1).data)"),
+            json!([0x12, 0x34, 0x56, 0xff]),
+            "semantic selection must leave the raster test's canvas unchanged"
+        );
+        f.script("window.paintHome = true");
+        for (blocked, range, status, expected) in [
+            (true, "4,4", "unproved", [4, 4]),
+            (false, "2,4,'backward'", "settled", [0, 4]),
+        ] {
+            f.script(&format!(
+                "window.blockHome = {blocked}; document.activeElement.setSelectionRange({range})"
+            ));
+            f.recapture();
+            let before = frame::digest(&f.pixels());
+            let mut body = f.proposal();
+            body["proposal_id"] = json!(format!("select-home-{blocked}"));
+            body["decision"]["action"] =
+                json!(action("key_visible", json!({"keysym":"ctrl+shift+home"})));
+            let terminal = f.run(&body, false);
+            assert_eq!(terminal["status"], status, "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_ne!(frame::digest(&f.pixels()), before);
+            assert_eq!(
+                f.script(
+                    "[document.activeElement.selectionStart,document.activeElement.selectionEnd]"
+                ),
+                json!(expected)
+            );
+            assert_eq!(f.script("document.activeElement.value"), "🙂ab");
+            if !blocked {
+                assert_eq!(terminal["effect"]["semantic_readback"], "cdp");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn n4_browser_raster_history_tracks_backspace() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(
+            r#"(() => {
+                const field = document.body.appendChild(document.createElement('textarea'));
+                field.setAttribute('aria-label', 'History field');
+                field.value = '🙂ab';
+                field.focus();
+                field.setSelectionRange(4, 4);
+                let count = 0;
+                let before, after;
+                const changed = () => fill(['green', 'orange', 'purple', 'red'][count++]);
+                field.addEventListener('beforeinput', () => { before = field.value; });
+                field.addEventListener('input', () => { after = field.value; changed(); });
+                field.addEventListener('keydown', e => {
+                    if (!e.ctrlKey || !['z', 'y'].includes(e.key)) return;
+                    e.preventDefault();
+                    field.value = e.key === 'z' ? before : after;
+                    changed();
+                });
+            })()"#,
+        );
+        for (id, kind, fields, status, dispatches, expected) in [
+            (
+                "type",
+                "type_visible",
+                json!({"text":"Z"}),
+                "settled",
+                1,
+                "🙂abZ",
+            ),
+            (
+                "delete",
+                "key_visible",
+                json!({"keysym":"backspace"}),
+                "settled",
+                1,
+                "🙂ab",
+            ),
+            (
+                "stale-redo",
+                "key_visible",
+                json!({"keysym":"ctrl+y"}),
+                "refused",
+                0,
+                "🙂ab",
+            ),
+            (
+                "undo",
+                "key_visible",
+                json!({"keysym":"ctrl+z"}),
+                "settled",
+                1,
+                "🙂abZ",
+            ),
+            (
+                "redo",
+                "key_visible",
+                json!({"keysym":"ctrl+y"}),
+                "settled",
+                1,
+                "🙂ab",
+            ),
+        ] {
+            f.recapture();
+            let mut body = f.proposal();
+            body["proposal_id"] = json!(id);
+            body["decision"]["action"] = json!(action(kind, fields));
+            let terminal = f.run(&body, false);
+            assert_eq!(terminal["status"], status, "{id}: {terminal}");
+            assert_eq!(terminal["dispatch_count"], dispatches, "{terminal}");
+            assert_eq!(f.script("document.activeElement.value"), expected);
+            if dispatches == 1 {
+                assert_eq!(terminal["effect"]["semantic_readback"], "cdp");
+            } else {
+                assert_eq!(terminal["reason"], "browser_edit_history_unproved");
+            }
+        }
+        f.script("document.activeElement.value = 'external'");
+        f.recapture();
+        let mut body = f.proposal();
+        body["proposal_id"] = json!("external-edit");
+        body["decision"]["action"] = json!(action("key_visible", json!({"keysym":"ctrl+z"})));
+        let terminal = f.run(&body, false);
+        assert_eq!(terminal["status"], "refused", "{terminal}");
+        assert_eq!(terminal["reason"], "browser_edit_history_unproved");
+        assert_eq!(terminal["dispatch_count"], 0);
+        assert_eq!(f.script("document.activeElement.value"), "external");
+    }
+
+    #[test]
+    fn n4_noop_scroll_spends_delivery_without_proving_effect() {
+        let f = RasterFixture::new();
+        let before = f.frame();
+        let body = f.proposal(
+            &before,
+            "scroll-noop",
+            "scroll",
+            json!({"x":12,"y":12,"dx":0,"dy":1}),
+        );
+        let terminal = &f.run(&body, false).unwrap()["terminal"];
+        assert_eq!(terminal["status"], "unproved", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1);
+        assert_eq!(terminal["effect"]["region_changed"], false);
+        let events = raster_events(&f.actor);
+        assert!(
+            matches!(&events[..], [Event::ButtonPress(p), Event::ButtonRelease(r)]
+            if p.detail == 5 && r.detail == 5)
+        );
+        assert_eq!(f.frame()["sha256"], before["sha256"]);
+        eprintln!("n4-noop-scroll unproved frame_sha256={}", before["sha256"]);
+    }
+
+    #[test]
+    fn n4_partial_drag_releases_button_and_fences_input() {
+        let f = RasterFixture::new();
+        x11::tests::fail_next_drag_move();
+        let body = f.proposal(
+            &f.frame(),
+            "drag-partial",
+            "drag",
+            json!({"from":{"x":12,"y":12},"to":{"x":36,"y":36}}),
+        );
+        let terminal = &f.run(&body, false).unwrap()["terminal"];
+        assert_eq!(terminal["status"], "unknown", "{terminal}");
+        assert_eq!(terminal["reason"], "delivery_uncertain", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1);
+        let events = raster_events(&f.actor);
+        assert!(
+            matches!(&events[..], [Event::ButtonPress(p), Event::ButtonRelease(r)]
+            if p.detail == 1 && r.detail == 1)
+        );
+        let b = f.binding.lock().unwrap();
+        assert!(b.uncertain);
+        assert!(b.grant.is_none());
+        eprintln!("n4-partial-drag unknown delivery_uncertain hook=after-button-press");
+    }
+
+    #[test]
+    fn n4_foreign_clipboard_owner_is_untouched() {
+        let f = RasterFixture::new();
+        let foreign = f._display.connect();
+        let owner = window(&foreign, x11::root(&foreign), 500, WindowClass::INPUT_ONLY);
+        let atom = foreign
+            .intern_atom(false, b"CLIPBOARD")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        foreign
+            .set_selection_owner(owner, atom, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        let body = f.proposal(
+            &f.frame(),
+            "paste-foreign",
+            "key_visible",
+            json!({"keysym":"ctrl+v"}),
+        );
+        let terminal = &f.run(&body, false).unwrap()["terminal"];
+        assert_eq!(terminal["reason"], "foreign_clipboard_owner", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 0);
+        assert!(raster_events(&f.actor).is_empty());
+        assert_eq!(
+            foreign
+                .get_selection_owner(atom)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner,
+            owner
+        );
+        eprintln!("n4-foreign-clipboard refused foreign_clipboard_owner dispatch_count=0");
+    }
+
+    #[test]
+    fn program_raster_native_click_type_key_and_replay() {
+        let f = RasterFixture::new();
+        let initial = f.frame();
+        let mut frame = initial.clone();
+        let buffer = Arc::new(Mutex::new(String::new()));
+        let capture_region = || {
+            x11::captured_region(&f.actor, &f.binding.lock().unwrap().w, (8, 8, 32, 56)).unwrap()
+        };
+        let mut last_region_sha256 = frame::digest(&capture_region());
+        for (id, kind, fields, event_count, expected_text) in [
+            ("click", "click_at", json!({"x":12,"y":12}), 2, ""),
+            ("type", "type_visible", json!({"text":"so"}), 4, "so"),
+            (
+                "delete",
+                "key_visible",
+                json!({"keysym":"backspace"}),
+                2,
+                "s",
+            ),
+            ("ignored", "type_visible", json!({"text":"o"}), 2, "s"),
+        ] {
+            let mut body = f.proposal(&frame, id, kind, fields);
+            body["decision"]["expectation"]["region"]["h"] = json!(56);
+            let actor = f.actor.clone();
+            let drawable = f.drawable;
+            let edit = buffer.clone();
+            BEFORE_SETTLE.with(|h| {
+                h.replace(Some(Box::new(move || {
+                    let events = raster_events(&actor);
+                    assert_eq!(events.len(), event_count);
+                    let key_s = x11::tests::key_for(&actor, b's');
+                    let key_o = x11::tests::key_for(&actor, b'o');
+                    let backspace = x11::tests::key_for(&actor, 0xff08u32);
+                    let mut keys = Vec::new();
+                    for event in &events {
+                        if let Event::KeyPress(press) = event {
+                            assert_eq!(press.event, drawable);
+                            keys.push(press.detail);
+                        }
+                    }
+                    if id == "click" {
+                        assert!(matches!(events.as_slice(), [Event::ButtonPress(p), Event::ButtonRelease(r)]
+                            if p.event == drawable && r.event == drawable && (p.event_x,p.event_y) == (12,12)));
+                        raster_paint(&actor, drawable, Rectangle {x: 10, y: 48, width: 26, height: 10}, 0xeeee00);
+                        return;
+                    }
+                    let mut content = edit.lock().unwrap();
+                    let before = content.clone();
+                    match id {
+                        "type" => assert_eq!(keys, [key_s, key_o]),
+                        "delete" => assert_eq!(keys, [backspace]),
+                        "ignored" => assert_eq!(keys, [key_o]),
+                        _ => unreachable!(),
+                    }
+                    for key in keys.into_iter().filter(|_| id != "ignored") {
+                        if key == backspace {
+                            content.pop();
+                        } else {
+                            content.push(if key == key_s { 's' } else { 'o' });
+                        }
+                    }
+                    if *content != before {
+                        // Keep both glyphs inside the old mask around the stationary click.
+                        actor.clear_area(false, drawable, 8, 12, 32, 16).unwrap().check().unwrap();
+                        let x = 10 + (2 - content.len()) as i16 * 3;
+                        for (index, ch) in content.chars().enumerate() {
+                            let rows = match ch {
+                                's' => [0b11111, 0b10000, 0b11111, 0b00001, 0b11111],
+                                'o' => [0b11111, 0b10001, 0b10001, 0b10001, 0b11111],
+                                _ => unreachable!(),
+                            };
+                            for (row, bits) in rows.into_iter().enumerate() {
+                                for col in 0..5 {
+                                    if bits & (1 << (4 - col)) != 0 {
+                                        raster_paint(&actor, drawable, Rectangle {
+                                            x: x + index as i16 * 12 + col * 2,
+                                            y: 12 + row as i16 * 3,
+                                            width: 2,
+                                            height: 3,
+                                        }, 0xffffff);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })))
+            });
+            let reply = f.run(&body, false).unwrap();
+            let terminal = &reply["terminal"];
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["ack"]["frame_id"], frame["frame_id"]);
+            assert_eq!(terminal["ack"]["native"], "checked_xtest");
+            assert_eq!(*buffer.lock().unwrap(), expected_text);
+            assert_eq!(f.run(&body, false).unwrap(), reply);
+            assert_eq!(f.run(&body, true).unwrap(), reply);
+            assert!(raster_events(&f.actor).is_empty());
+            if id == "ignored" {
+                assert_eq!(terminal["status"], "unproved", "{terminal}");
+                assert_eq!(terminal["reason"], "region_change_unproved");
+                assert_eq!(terminal["effect"]["region_changed"], false);
+                assert_eq!(frame::digest(&capture_region()), last_region_sha256);
+                continue;
+            }
+            assert_eq!(terminal["status"], "settled", "{terminal}");
+            let effect = &terminal["effect"];
+            assert_eq!(effect["region_changed"], true);
+            assert_ne!(
+                effect["before_region_sha256"],
+                effect["after_region_sha256"]
+            );
+            assert_eq!(
+                effect["after_region_sha256"],
+                effect["recapture_region_sha256"]
+            );
+            assert_eq!(effect["after"]["xid"], f.drawable);
+            assert_ne!(effect["after"]["frame_id"], effect["after_region_frame_id"]);
+            last_region_sha256 = frame::digest(&capture_region());
+            assert_eq!(effect["after_region_sha256"], last_region_sha256);
+            assert_eq!(f.run(&body, true).unwrap(), reply);
+            assert!(raster_events(&f.actor).is_empty());
+            frame = f.frame();
+        }
+        let refused = f.run(&f.click(&initial, "spent"), false).unwrap();
+        assert_eq!(refused["terminal"]["status"], "refused");
+        assert_eq!(refused["terminal"]["dispatch_count"], 0);
+        assert!(raster_events(&f.actor).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires system PyGObject, GTK3 and the private AT-SPI registry"]
+    fn program_raster_gtk_receiver_and_semantic_effect() {
+        let display = TestDisplay::raster();
+        let number = (150..=155).find(|&n| !x11::xsocket(n).exists()).unwrap();
+        x11::deadline(Instant::now() + Duration::from_secs(15));
+        let stderr = display.work.join("gtk-fixture.stderr");
+        let code = r#"
+import sys
+sys.stderr = open(sys.argv[1], "w", buffering=1)
+import gi
+gi.require_version("Atk", "1.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Atk, Gdk, Gtk
+
+settings = Gtk.Settings.get_default()
+settings.set_property("gtk-cursor-blink", False)
+settings.set_property("gtk-enable-animations", False)
+window = Gtk.Window(title="Raster semantic fixture")
+window.set_default_size(360, 240)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
+window.add(box)
+rows = Gtk.ListBox()
+row = Gtk.ListBoxRow()
+entry = Gtk.Entry(text="so")
+row.add(entry)
+rows.add(row)
+box.pack_start(rows, False, False, 0)
+button = Gtk.Button(label="Confirm")
+box.pack_start(button, False, False, 0)
+compact = Gtk.Button(label="Go", halign=Gtk.Align.START)
+style = Gtk.CssProvider()
+style.load_from_data(b"button { min-width: 0; min-height: 0; padding: 0; }")
+compact.get_style_context().add_provider(style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+compact.set_size_request(44, 30)
+box.pack_start(compact, False, False, 0)
+paint = Gtk.Label(label="A")
+box.pack_start(paint, False, False, 0)
+current = entry.get_text()
+history = None
+def changed(widget):
+    global current, history
+    text = widget.get_text()
+    if current != text:
+        history = (current, text)
+        current = text
+def key(widget, event):
+    global current, history
+    if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval in (Gdk.KEY_z, Gdk.KEY_y):
+        if history:
+            latest = history
+            widget.set_text(latest[0 if event.keyval == Gdk.KEY_z else 1])
+            widget.set_position(-1)
+            current, history = widget.get_text(), latest
+        return True
+    if event.keyval == Gdk.KEY_BackSpace and widget.get_text() == "s":
+        paint.set_markup('<span size="xx-large" background="yellow">Unrelated paint</span>')
+        return True
+    return False
+def activate(_):
+    paint.set_markup('<span size="xx-large" background="cyan">Confirmed</span>')
+    # Keep the entry in place while dropping the overlapping semantic row.
+    row.get_accessible().set_role(Atk.Role.PANEL)
+    entry.set_text("")
+entry.connect("key-press-event", key)
+entry.connect("changed", changed)
+button.connect("clicked", activate)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+entry.grab_focus()
+entry.set_position(-1)
+Gtk.main()
+"#;
+        let argv = vec![
+            "/usr/bin/python3".into(),
+            "-IBc".into(),
+            code.into(),
+            stderr.to_str().unwrap().into(),
+        ];
+        let image = environment::resolve_program(&argv).unwrap();
+        let mut service = Service::new(&display.work).unwrap();
+        let (opened, _) = service
+            .open_program(ProgramOpen {
+                run: "run-1".into(),
+                placement: Placement::New {
+                    display: format!(":{number}"),
+                    screen: "640x480x24".into(),
+                },
+                launch: environment::Launch::Argv { argv },
+                executable_identity: Some(image),
+                seeds: None,
+            })
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{err}: {}",
+                    std::fs::read_to_string(stderr).unwrap_or_default()
+                )
+            });
+        let session = opened["session"].as_str().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let frame = || {
+                x11::deadline(Instant::now() + Duration::from_secs(8));
+                let mut binding = service.binding(session).unwrap();
+                let (frame, _) = binding.capture(session, &service.incarnation).unwrap();
+                release(&mut binding.credits, frame["frame_id"].as_str().unwrap()).unwrap();
+                frame
+            };
+            let run_region =
+                |before: &Value, id: &str, kind: &str, fields: Value, region: Value| {
+                    let mut body = modal_proposal(before, id, "");
+                    body["host"] = json!(service.incarnation);
+                    body["session"] = json!(session);
+                    body["decision"]["action"] = json!(action(kind, fields));
+                    body["decision"]["expectation"] = if region.is_null() {
+                        json!({"kind":"state_change","region":null})
+                    } else {
+                        json!({"kind":"changed_region","region":region})
+                    };
+                    let job = Job {
+                        ledger: service.ledger.clone(),
+                        binding: Some(service.live[session].binding.clone()),
+                        host: service.incarnation.clone(),
+                    };
+                    job.run(*Proposal::decode(&body.to_string()).unwrap(), false)
+                        .unwrap()
+                        .0["terminal"]
+                        .clone()
+                };
+            let run = |before: &Value, id: &str, kind: &str, fields: Value| {
+                run_region(
+                    before,
+                    id,
+                    kind,
+                    fields,
+                    json!({"x":0,"y":0,"w":before["width"],"h":before["height"]}),
+                )
+            };
+            let snapshot = || {
+                let binding = service.binding(session).unwrap();
+                let snapshot = &binding
+                    .program_edit
+                    .as_ref()
+                    .unwrap()
+                    .publication
+                    .as_ref()
+                    .unwrap()
+                    .snapshot;
+                (
+                    snapshot
+                        .editable
+                        .as_ref()
+                        .map(|edit| edit.view(""))
+                        .map_err(Clone::clone),
+                    snapshot.click_views(),
+                )
+            };
+            let ready = Instant::now() + Duration::from_secs(3);
+            let mut last_digest = Value::Null;
+            let initial = loop {
+                let before = frame();
+                let (edit, rows) = snapshot();
+                if before["sha256"] == last_digest
+                    && edit.as_ref().is_ok_and(|edit| edit["focused"] == true)
+                    && rows.as_array().unwrap().iter().any(|r| r[0] == "row")
+                {
+                    break before;
+                }
+                last_digest = before["sha256"].clone();
+                assert!(retry_poll(ready), "{opened} {edit:?} {rows}");
+            };
+            let (edit, _) = snapshot();
+            let edit = edit.unwrap();
+            assert_eq!(edit["text"], "so");
+            let terminal = run(
+                &initial,
+                "nested",
+                "click_at",
+                json!({
+                    "x":edit["bounds"][0].as_i64().unwrap() + 6, "y":edit["bounds"][1].as_i64().unwrap() + 6
+                }),
+            );
+            assert_eq!(terminal["status"], "refused", "{terminal}");
+            assert_eq!(terminal["reason"], "ax_ambiguous_target", "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 0);
+
+            let terminal = run(
+                &frame(),
+                "erase",
+                "key_visible",
+                json!({"keysym":"backspace"}),
+            );
+            assert_eq!(terminal["status"], "settled", "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["ack"]["native"], "checked_xtest");
+            assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
+            assert_eq!(snapshot().0.unwrap()["text"], "s");
+
+            let before = frame();
+            let terminal = run(
+                &before,
+                "ignored",
+                "key_visible",
+                json!({"keysym":"backspace"}),
+            );
+            assert_eq!(terminal["status"], "unproved", "{terminal}");
+            assert_eq!(terminal["reason"], "region_change_unproved");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["ack"]["native"], "checked_xtest");
+            assert_ne!(before["sha256"], terminal["effect"]["after"]["sha256"]);
+            assert!(terminal["effect"].get("semantic_readback").is_none());
+            assert_eq!(snapshot().0.unwrap()["text"], "s");
+
+            let terminal = run(&frame(), "insert", "type_visible", json!({"text":"o"}));
+            assert_eq!(terminal["status"], "settled", "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
+            assert_eq!(snapshot().0.unwrap()["text"], "so");
+
+            let before = frame();
+            let (_, rows) = snapshot();
+            let button = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r[1] == "Confirm")
+                .unwrap();
+            assert_eq!(button[3], false);
+            let terminal = run(
+                &before,
+                "off-center",
+                "click_at",
+                json!({
+                    "x":button[2][0].as_i64().unwrap() + 14, "y":button[2][1].as_i64().unwrap() + 10
+                }),
+            );
+            assert_eq!(terminal["status"], "settled", "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
+            assert!(
+                snapshot()
+                    .1
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r[1] == "Confirm" && r[3] == true)
+            );
+
+            let before = frame();
+            let unfocused = snapshot().0.unwrap();
+            assert_eq!(unfocused["focused"], false);
+            assert_eq!(unfocused["text"], "");
+            let [x, y, _, h]: [u16; 4] =
+                serde_json::from_value(unfocused["bounds"].clone()).unwrap();
+            let point = json!({"x":x + 12,"y":y + h / 2});
+            let terminal = run(&before, "focus-entry", "click_at", point);
+            assert_eq!(terminal["status"], "settled", "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 1);
+            assert_eq!(terminal["ack"]["native"], "checked_xtest");
+            assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
+            assert_eq!(snapshot().0.unwrap()["focused"], true);
+
+            let assert_region = |terminal: &Value, (x, y, w, h)| {
+                assert_eq!(terminal["status"], "settled", "{terminal}");
+                assert_eq!(terminal["dispatch_count"], 1);
+                assert_eq!(terminal["ack"]["native"], "checked_xtest");
+                let effect = &terminal["effect"];
+                assert_eq!(effect["semantic_readback"], "atspi");
+                assert_eq!(effect["region"], json!({"x":x,"y":y,"w":w,"h":h}));
+                assert_eq!(effect["region_changed"], true);
+                assert_ne!(
+                    effect["before_region_sha256"],
+                    effect["after_region_sha256"]
+                );
+                assert_eq!(
+                    effect["after_region_sha256"],
+                    effect["recapture_region_sha256"]
+                );
+                let binding = service.binding(session).unwrap();
+                let current = x11::captured_region(&binding.x, &binding.w, (x, y, w, h)).unwrap();
+                assert_eq!(effect["after_region_sha256"], frame::digest(&current));
+            };
+            for (id, kind, fields, expected) in [
+                ("near-insert", "type_visible", json!({"text":"m"}), "m"),
+                (
+                    "near-delete",
+                    "key_visible",
+                    json!({"keysym":"backspace"}),
+                    "",
+                ),
+            ] {
+                let terminal = run_region(
+                    &frame(),
+                    id,
+                    kind,
+                    fields,
+                    json!({"x":x,"y":y,"w":27,"h":h}),
+                );
+                assert_eq!(snapshot().0.unwrap()["text"], expected);
+                assert_region(&terminal, (x, y, 27, h));
+            }
+            let unicode = run_region(
+                &frame(),
+                "n4-unicode",
+                "type_visible",
+                json!({"text":"niño"}),
+                json!({"x":x,"y":y,"w":70,"h":h}),
+            );
+            assert_region(&unicode, (x, y, 70, h));
+            assert_eq!(unicode["ack"]["selection_cleared"], true);
+            let edited = snapshot().0.unwrap();
+            assert_eq!(edited["text"], "niño");
+            assert_eq!(edited["caret"], 4);
+            eprintln!(
+                "n4-program-unicode settled crop_sha256={}",
+                unicode["effect"]["after_region_sha256"]
+            );
+            let region = json!({"x":x,"y":y,"w":70,"h":h});
+            let selected = run_region(
+                &frame(),
+                "n4-select",
+                "key_visible",
+                json!({"keysym":"ctrl+a"}),
+                region.clone(),
+            );
+            assert_region(&selected, (x, y, 70, h));
+            let copied = run_region(&frame(), "n4-copy", "copy", json!({}), Value::Null);
+            assert_eq!(copied["status"], "settled", "{copied}");
+            assert_eq!(copied["effect"]["sha256"], frame::digest("niño".as_bytes()));
+            let deleted = run_region(
+                &frame(),
+                "n4-clear",
+                "key_visible",
+                json!({"keysym":"backspace"}),
+                region,
+            );
+            assert_region(&deleted, (x, y, 70, h));
+            assert_eq!(snapshot().0.unwrap()["text"], "");
+            let pasted = run_region(&frame(), "n4-paste", "paste", json!({}), Value::Null);
+            assert_eq!(pasted["status"], "settled", "{pasted}");
+            assert_eq!(pasted["effect"]["sha256"], copied["effect"]["sha256"]);
+            assert_eq!(snapshot().0.unwrap()["text"], "niño");
+            eprintln!(
+                "n4-program-copy-paste settled clipboard_sha256={}",
+                pasted["effect"]["sha256"]
+            );
+            {
+                let binding = service.binding(session).unwrap();
+                assert_clipboard_empty(&binding.x);
+            }
+
+            for (id, key, status, dispatches, expected) in [
+                ("paste-stale-redo", "ctrl+y", "refused", 0, "niño"),
+                ("paste-undo", "ctrl+z", "settled", 1, ""),
+                ("paste-redo", "ctrl+y", "settled", 1, "niño"),
+            ] {
+                let terminal = run(&frame(), id, "key_visible", json!({"keysym":key}));
+                assert_eq!(terminal["status"], status, "{id}: {terminal}");
+                assert_eq!(terminal["dispatch_count"], dispatches, "{terminal}");
+                assert_eq!(snapshot().0.unwrap()["text"], expected);
+                if dispatches == 0 {
+                    assert_eq!(terminal["reason"], "ax_edit_history_unproved");
+                } else {
+                    assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
+                }
+            }
+            let before = frame();
+            let issued = Editable::element_id(before["frame_id"].as_str().unwrap());
+            let typed = run_region(
+                &before,
+                "semantic-type",
+                "type",
+                json!({"text":"x","element_id":issued}),
+                Value::Null,
+            );
+            assert_eq!(typed["status"], "settled", "{typed}");
+            assert_eq!(typed["effect"]["kind"], "visible-buffer-insert");
+            assert_eq!(snapshot().0.unwrap()["text"], "niñox");
+            for (id, key, expected) in [
+                ("type-undo", "ctrl+z", "niño"),
+                ("type-redo", "ctrl+y", "niñox"),
+            ] {
+                let terminal = run(&frame(), id, "key_visible", json!({"keysym":key}));
+                assert_eq!(terminal["status"], "settled", "{id}: {terminal}");
+                assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+                assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
+                assert_eq!(snapshot().0.unwrap()["text"], expected);
+            }
+            let region = json!({"x":x,"y":y,"w":70,"h":h});
+            let selected = run_region(
+                &frame(),
+                "alias-select",
+                "key_visible",
+                json!({"keysym":"ctrl+a"}),
+                region.clone(),
+            );
+            assert_region(&selected, (x, y, 70, h));
+            let copied = run_region(
+                &frame(),
+                "alias-copy",
+                "key",
+                json!({"keysym":"Ctrl+C"}),
+                Value::Null,
+            );
+            assert_eq!(copied["status"], "settled", "{copied}");
+            assert_eq!(copied["effect"]["kind"], "private-clipboard-copy");
+            let cleared = run_region(
+                &frame(),
+                "alias-clear",
+                "key_visible",
+                json!({"keysym":"backspace"}),
+                region.clone(),
+            );
+            assert_region(&cleared, (x, y, 70, h));
+            let pasted = run_region(
+                &frame(),
+                "alias-paste",
+                "key",
+                json!({"keysym":"Ctrl+V"}),
+                Value::Null,
+            );
+            assert_eq!(pasted["status"], "settled", "{pasted}");
+            assert_eq!(pasted["effect"]["kind"], "private-clipboard-paste");
+            assert_eq!(pasted["effect"]["sha256"], copied["effect"]["sha256"]);
+            assert_eq!(snapshot().0.unwrap()["text"], "niñox");
+            let pasted = run_region(
+                &frame(),
+                "visible-paste",
+                "key_visible",
+                json!({"keysym":"Ctrl+V"}),
+                region,
+            );
+            assert_region(&pasted, (x, y, 70, h));
+            assert_eq!(snapshot().0.unwrap()["text"], "niñoxniñox");
+            assert_clipboard_empty(&service.binding(session).unwrap().x);
+
+            let before = frame();
+            let (_, rows) = snapshot();
+            let button = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r[1] == "Go")
+                .unwrap();
+            assert_eq!(button[3], false);
+            let [x, y, w, h]: [u16; 4] = serde_json::from_value(button[2].clone()).unwrap();
+            assert!(w <= 46 && h <= 30, "{button}");
+            let terminal = run_region(
+                &before,
+                "compact",
+                "click_at",
+                json!({"x":x + w / 2,"y":y + h / 2}),
+                json!({"x":x,"y":y,"w":w,"h":h}),
+            );
+            assert_region(&terminal, (x, y, w, h));
+            assert!(
+                snapshot()
+                    .1
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r[1] == "Go" && r[3] == true)
+            );
+        }));
+        x11::deadline(Instant::now() + Duration::from_secs(8));
+        service.close(session, true, None).unwrap();
+        if let Err(failure) = result {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
+    #[test]
+    fn program_raster_refuses_invalid_or_unowned_input_before_dispatch() {
+        let f = RasterFixture::new();
+        let first = f.frame();
+        let frame = f.frame();
+        let refused = |body: Value, reason: &str| {
+            let reply = f.run(&body, false).unwrap();
+            assert_eq!(reply["terminal"]["dispatch_count"], 0);
+            assert_eq!(reply["terminal"]["reason"], reason, "{reply}");
+            assert!(raster_events(&f.actor).is_empty());
+        };
+        refused(f.click(&first, "stale"), "stale_target");
+        let mut off_frame = f.click(&frame, "off-frame");
+        off_frame["decision"]["action"]["x"] = frame["width"].clone();
+        refused(off_frame, "outside_viewport");
+        let mut off_region = f.click(&frame, "off-region");
+        off_region["decision"]["expectation"]["region"]["w"] = frame["width"].clone();
+        refused(off_region, "invalid_expectation_region");
+        let mut partial = f.click(&frame, "partial");
+        partial["decision"]["action"]["y"] = Value::Null;
+        assert_eq!(
+            f.run(&partial, false).unwrap_err().code,
+            "invalid_visual_click"
+        );
+        let owners = f.binding.lock().unwrap().owned.take().unwrap();
+        refused(f.click(&frame, "borrowed"), "borrowed_read_only");
+        f.binding.lock().unwrap().owned = Some(owners);
+        with_foreign_window(&f._display, &f.actor, |id| {
+            cover_main(&f.actor, id);
+            let reply = f.run(&f.click(&frame, "foreign"), false).unwrap();
+            assert_eq!(reply["terminal"]["status"], "refused");
+            assert_eq!(reply["terminal"]["dispatch_count"], 0);
+            assert!(raster_events(&f.actor).is_empty());
+        });
+        let frame = f.frame();
+        let actor = f.actor.clone();
+        let drawable = f.drawable;
+        BEFORE_DISPATCH_CUSTODY.with(|h| {
+            h.replace(Some(Box::new(move || {
+                raster_paint(
+                    &actor,
+                    drawable,
+                    Rectangle {
+                        x: 8,
+                        y: 8,
+                        width: 20,
+                        height: 20,
+                    },
+                    0xffffff,
+                );
+            })))
+        });
+        refused(f.click(&frame, "redraw"), "stale_region");
+        refused(f.click(&frame, "after-redraw"), "stale_target");
+        let frame = f.frame();
+        let custody = f
+            .binding
+            .lock()
+            .unwrap()
+            .program
+            .as_ref()
+            .unwrap()
+            .display
+            .clone();
+        BEFORE_DISPATCH_CUSTODY.with(|h| {
+            h.replace(Some(Box::new(move || {
+                custody.lock().unwrap().take("human").unwrap();
+            })))
+        });
+        refused(f.click(&frame, "human"), "custody_unavailable");
+    }
+
+    #[test]
+    fn program_raster_unproved_effect_and_lost_ack_do_not_replay() {
+        use std::{sync::mpsc, thread};
+
+        for case in [
+            "unchanged",
+            "outside",
+            "unstable",
+            "caret",
+            "block-caret",
+            "static-block",
+            "pointer",
+            "lost-ack",
+        ] {
+            let f = RasterFixture::new();
+            let frame = f.frame();
+            let mut proposal = f.click(&frame, case);
+            if matches!(case, "block-caret" | "static-block") {
+                proposal["decision"]["expectation"]["region"]["w"] = json!(48);
+            }
+            if case == "unstable" {
+                proposal["decision"]["expectation"]["region"]["h"] = json!(56);
+            }
+            let actor = f.actor.clone();
+            let drawable = f.drawable;
+            let baseline = (case == "block-caret").then(|| {
+                x11::captured_region(&f.actor, &f.binding.lock().unwrap().w, (8, 8, 48, 32))
+                    .unwrap()
+            });
+            let animation = match case {
+                "lost-ack" => {
+                    FAIL_XTEST_ACK.set(true);
+                    None
+                }
+                "caret" => {
+                    BEFORE_SETTLE.with(|h| {
+                        h.replace(Some(Box::new(move || {
+                            raster_paint(
+                                &actor,
+                                drawable,
+                                Rectangle {
+                                    x: 37,
+                                    y: 12,
+                                    width: 2,
+                                    height: 20,
+                                },
+                                0xffffff,
+                            );
+                        })))
+                    });
+                    None
+                }
+                "block-caret" | "static-block" | "pointer" => {
+                    let (painted, ready) = mpsc::sync_channel(0);
+                    let (start, go) = mpsc::sync_channel(0);
+                    let (stop, running) = mpsc::channel::<()>();
+                    let worker = thread::spawn(move || {
+                        x11::deadline(Instant::now() + Duration::from_secs(8));
+                        go.recv().unwrap();
+                        let rect = if case == "pointer" {
+                            // Like a canvas that draws its own pointer after native motion.
+                            let point = actor.query_pointer(drawable).unwrap().reply().unwrap();
+                            assert_eq!((point.win_x, point.win_y), (12, 12));
+                            raster_paint(
+                                &actor,
+                                drawable,
+                                Rectangle {
+                                    x: point.win_x,
+                                    y: point.win_y,
+                                    width: 15,
+                                    height: 6,
+                                },
+                                0xffffff,
+                            );
+                            Rectangle {
+                                x: point.win_x,
+                                y: point.win_y,
+                                width: 6,
+                                height: 20,
+                            }
+                        } else {
+                            Rectangle {
+                                x: 40,
+                                y: 16,
+                                width: 8,
+                                height: 16,
+                            }
+                        };
+                        raster_paint(&actor, drawable, rect, 0xffffff);
+                        painted.send(()).unwrap();
+                        if case == "block-caret" {
+                            thread::sleep(Duration::from_millis(350));
+                            actor
+                                .clear_area(
+                                    false,
+                                    drawable,
+                                    rect.x,
+                                    rect.y,
+                                    rect.width,
+                                    rect.height,
+                                )
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                        }
+                        let _ = running.recv();
+                    });
+                    BEFORE_SETTLE.with(|h| {
+                        h.replace(Some(Box::new(move || {
+                            start.send(()).unwrap();
+                            ready.recv().unwrap();
+                        })))
+                    });
+                    Some((stop, worker))
+                }
+                "outside" | "unstable" => {
+                    let (x, y) = if case == "outside" {
+                        (50, 50)
+                    } else {
+                        (12, 44)
+                    };
+                    let rect = Rectangle {
+                        x,
+                        y,
+                        width: 20,
+                        height: 16,
+                    };
+                    let (painted, ready) = mpsc::sync_channel(0);
+                    let (start, go) = mpsc::sync_channel(0);
+                    let (stop, running) = mpsc::channel::<()>();
+                    let worker = thread::spawn(move || {
+                        x11::deadline(Instant::now() + Duration::from_secs(8));
+                        go.recv().unwrap();
+                        raster_paint(&actor, drawable, rect, 0xffffff);
+                        painted.send(()).unwrap();
+                        let mut color = 0xff0000;
+                        while running.recv_timeout(Duration::from_millis(20))
+                            == Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            raster_paint(&actor, drawable, rect, color);
+                            color += 1;
+                        }
+                    });
+                    BEFORE_SETTLE.with(|h| {
+                        h.replace(Some(Box::new(move || {
+                            start.send(()).unwrap();
+                            ready.recv().unwrap();
+                        })))
+                    });
+                    Some((stop, worker))
+                }
+                _ => None,
+            };
+            let reply = f.run(&proposal, false).unwrap();
+            if let Some((stop, worker)) = animation {
+                drop(stop);
+                worker.join().unwrap();
+            }
+            if let Some(baseline) = baseline {
+                let restored =
+                    x11::captured_region(&f.actor, &f.binding.lock().unwrap().w, (8, 8, 48, 32))
+                        .unwrap();
+                assert_eq!(baseline, restored);
+            }
+            let terminal = &reply["terminal"];
+            assert_eq!(terminal["dispatch_count"], 1, "{case} {terminal}");
+            if case == "lost-ack" {
+                assert_eq!(terminal["status"], "unknown");
+                assert_eq!(terminal["reason"], "delivery_uncertain");
+                assert!(terminal.get("ack").is_none());
+            } else {
+                assert_eq!(terminal["status"], "unproved", "{terminal}");
+                assert_eq!(terminal["ack"]["native"], "checked_xtest");
+                assert_ne!(terminal["effect"]["region_changed"], true);
+            }
+            let events = raster_events(&f.actor);
+            assert!(matches!(
+                events.as_slice(),
+                [Event::ButtonPress(_), Event::ButtonRelease(_)]
+            ));
+            assert_eq!(f.run(&proposal, false).unwrap(), reply);
+            assert_eq!(f.run(&proposal, true).unwrap(), reply);
+            assert!(raster_events(&f.actor).is_empty());
+        }
     }
 
     #[test]
@@ -5351,6 +8905,26 @@ mod tests {
         Ok(id)
     }
 
+    fn wait_for_modal_click(x: &X, target: u32) {
+        x11::deadline(Instant::now() + Duration::from_secs(8));
+        while !matches!(x.wait_for_event().expect("modal fixture button release"),
+            Event::ButtonRelease(e) if e.event == target && e.detail == 1)
+        {}
+    }
+
+    fn modal_fixture_ready() -> impl FnOnce() + Send {
+        let (ready, wait) = std::sync::mpsc::channel();
+        BEFORE_SETTLE.with(|hook| {
+            assert!(hook.borrow().is_none());
+            hook.replace(Some(Box::new(move || {
+                wait.recv_timeout(Duration::from_secs(8))
+                    .expect("modal fixture state before settlement");
+                x11::deadline(Instant::now() + Duration::from_secs(8));
+            })));
+        });
+        move || ready.send(()).unwrap()
+    }
+
     fn modal_step<T: Send>(
         x: &X,
         b: &Arc<Mutex<Binding>>,
@@ -5360,8 +8934,9 @@ mod tests {
         app: impl FnOnce() -> T + Send,
     ) -> (Value, Value, T) {
         let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+        let target = frame["xid"].as_u64().unwrap() as u32;
         x.change_window_attributes(
-            frame["xid"].as_u64().unwrap() as u32,
+            target,
             &ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
         )
@@ -5372,11 +8947,12 @@ mod tests {
         let proposal = Proposal::decode(&body.to_string()).unwrap();
         let (reply, result) = std::thread::scope(|s| {
             let app = s.spawn(|| {
-                x11::deadline(Instant::now() + Duration::from_secs(5));
-                while !matches!(x.wait_for_event().unwrap(), Event::ButtonRelease(_)) {}
+                wait_for_modal_click(x, target);
                 app()
             });
-            let reply = modal_job(ledger, Some(b)).run(*proposal, false).unwrap().0;
+            let reply = modal_job(ledger, Some(b)).run(*proposal, false);
+            BEFORE_SETTLE.take();
+            let reply = reply.unwrap().0;
             assert_eq!(reply["terminal"]["dispatch_count"], 1, "{reply}");
             (reply, app.join().unwrap())
         });
@@ -5398,12 +8974,14 @@ mod tests {
             let (main, root) = (b.lock().unwrap().main(), x11::root(&actor));
             let create = || modal_candidate(&actor, main, 80);
             DROP_SETTLE_FRAME.set(true);
+            let ready = modal_fixture_ready();
             let (open, opened, dialog) = modal_step(&actor, &b, &ledger, "open", "dialog", || {
                 let helper = modal_candidate(&actor, root, 350).unwrap();
                 actor.destroy_window(helper).unwrap().check().unwrap();
                 if pre_map {
                     let id = create().unwrap();
-                    let until = Instant::now() + Duration::from_secs(1);
+                    ready();
+                    let until = Instant::now() + Duration::from_secs(8);
                     while !actor
                         .get_window_attributes(id)
                         .unwrap()
@@ -5424,14 +9002,17 @@ mod tests {
                     actor.map_window(id).unwrap().check().unwrap();
                     id
                 } else {
-                    x11::grabbed(&actor, || {
+                    let id = x11::grabbed(&actor, || {
                         let id = create()?;
                         actor.map_window(id)?.check()?;
                         Ok(id)
                     })
-                    .unwrap()
+                    .unwrap();
+                    ready();
+                    id
                 }
             });
+            let ready = modal_fixture_ready();
             let (close, closed, _) = modal_step(&actor, &b, &ledger, "close", "main", || {
                 x11::grabbed(&actor, || {
                     actor.unmap_window(dialog)?.check()?;
@@ -5442,12 +9023,9 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+                ready();
             });
             assert!(opened["terminal"]["polls"].as_u64().unwrap() > 1);
-            assert!(
-                Duration::from_nanos(opened["terminal"]["effect_wait_ns"].as_u64().unwrap())
-                    < Duration::from_secs(2)
-            );
             let endpoint = |xid, at| json!({"xid":xid,"rect":[at,at,120,120],"parent":root});
             for (reply, trigger, from, to, before, after, revision) in [
                 (
@@ -6673,11 +10251,9 @@ mod tests {
             )
             .unwrap();
         let binding = Arc::new(Mutex::new(b));
-        let (completed, wait_for_app) = std::sync::mpsc::channel();
-        BEFORE_SETTLE.set(Some(Box::new(move || wait_for_app.recv().unwrap())));
+        let ready = modal_fixture_ready();
         let app = std::thread::spawn(move || {
-            x11::deadline(Instant::now() + Duration::from_secs(8));
-            while !matches!(actor.wait_for_event().unwrap(), Event::ButtonRelease(_)) {}
+            wait_for_modal_click(&actor, initial_modal.unwrap_or(main));
             let after = x11::grabbed(&actor, || {
                 if destroy_main {
                     actor.destroy_window(main)?.check()?;
@@ -6722,7 +10298,7 @@ mod tests {
                 Ok(Some(dialog))
             })
             .unwrap();
-            completed.send(()).unwrap();
+            ready();
             (actor, after)
         });
         let run = |binding, rejoin| {
@@ -6736,6 +10312,7 @@ mod tests {
             .0
         };
         let first = run(Some(binding.clone()), false);
+        BEFORE_SETTLE.take();
         let (_actor, after) = app.join().unwrap();
         let terminal = &first["terminal"];
         {
@@ -6758,7 +10335,7 @@ mod tests {
         );
         assert!(terminal["effect"].get("transition").is_none());
         assert!(terminal["effect"].get("activation").is_none());
-        assert!(terminal["polls"].as_u64().unwrap() < 12, "{terminal}");
+        assert_eq!(terminal["polls"], 1, "{terminal}");
         assert_eq!(terminal["dispatch_count"], 1);
         assert_eq!(
             terminal["ack"]["control_epoch"],

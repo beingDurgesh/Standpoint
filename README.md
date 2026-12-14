@@ -2,29 +2,42 @@
 
 > If you are an AI agent asked to install Standpoint, read [AGENTS.md](AGENTS.md), then follow [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
 
-Standpoint lets your AI work with real Linux apps. It can open isolated browser and desktop program sessions, observe them, act, and check the effects. It can also connect to a provisioned VNC or SPICE console through a separate endpoint interface. [Why use Standpoint?](docs/WHY.md)
+Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
 ## Support
 
-| Surface | Installed evidence | Test coverage and limits |
-|---|---|---|
-| Browser | Packaged Google Chrome opened with a fresh profile or a private clone. Installed fixture runs witnessed frame capture, field focus and typing, stale-frame refusal and profile cleanup. | Tests cover catalogue and cursor binding, profile selection and source checks. Chrome input depends on an eligible owned session and a current target. Generic browser launches can lack owned input. Signed-in account actions remain unwitnessed. |
-| Programs | An owned gedit window opened on a private display. Installed runs witnessed text insertion through AT-SPI, rejected a stale frame and closed the session. | Tests cover program name resolution, edit postconditions and replay. Program click targets require a matching native frame grant. Installed Program click qualification remains open. Use the actions advertised by the observation. |
-| VM | Installed guest action proof is pending. | The saved-console interface exposes status, guest observation, proposal and rejoin. Tests exercise binding and replay with a stub. A disconnected viewer fails with `viewer_not_ready`. The prepared VM registry and supervised lifecycle are in development. |
+**Live** means a real AI client completed the workflow. **Installed** means a plain client verified it on an installed build. **Fixture/test** covers controlled tests, including tests with real applications on disposable displays. **Planned** marks qualification still to come.
 
-See the [truth map](MAP.md) for the corresponding implementation and evidence.
+| Surface | Evidence level | Scope |
+|---|---|---|
+| Browser core | Installed | An external x86_64 audit of the first public release covered the browser core. Installed Google Chrome runs with disposable profiles exercised opening, frame capture, field focus and typing, stale-frame refusal and cleanup. |
+| Browser discovery and private clones | Installed / Fixture/test | Installed clone runs used generated Chrome profiles and verified copy and removal. Tests cover catalogue and cursor binding, profile selection, consent, clone cleanup and a disposable keyring route. Input requires an owned receiver and a current target. Generic launches can lack owned input. |
+| Signed-in browser account actions | Planned | Qualification on a real account remains open. |
+| Program core | Installed | The external x86_64 audit also covered gedit. Installed runs witnessed text insertion through AT-SPI on a private display, stale-frame refusal and close. |
+| Program discovery and semantic input | Fixture/test | Tests cover name resolution, bound AT-SPI click targets, edit postconditions and replay. Use the actions advertised by the observation. |
+| MCP facade and visual input | Installed / Fixture/test | Installed smoke covers MCP tool parity, canvas-to-observation grounding, Chrome field input and gedit save readback. Controlled Program and Browser tests cover point clicks, visible typing and keys, scroll, drag, double-click, right-click, private clipboard copy and paste, Unicode text and region proof. |
+| Visual marks and OCR | Fixture/test | The lab benchmark used labelled application frames. The release notes record the measured recall, precision, exact OCR and extraction latency. |
+| Prepared VMs through MCP | Fixture/test | Tests cover discovery, custody, viewer startup, guest proposals and teardown with controlled guest and console fixtures. |
+| Saved VNC or SPICE console | Fixture/test | The endpoint interface covers status, observation, proposal and rejoin against a provisioned console. Binding and replay tests use a stub viewer. A disconnected viewer returns `viewer_not_ready`. |
+| Installed VM guest input | Planned | The smoke has conditional guest cases that require approved assets. Installed guest input qualification remains open. |
+| Native bootstrap | Installed | Lab acceptance used a plain client to verify the MCP revision, tool discovery, gedit save and cleanup from a private install. |
+| End-to-end use with a real AI client | Planned | Live end-to-end qualification with a real AI client is scheduled after this pre-release. |
+
+The truth map describes implementation paths and records the source revisions and limits of its evidence. [Truth map](MAP.md)
+
+The external audit observed `session_open` returning `HOLD` without a reason after roughly 12–14 sessions in one MCP server. A fix is in progress. The `serde_json` update for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 is pending. [Known issues](CHANGELOG.md#known-issues)
 
 ## Install on Linux
 
-Give your agent the repository location and ask it to install and use Standpoint. The agent checks the host, builds from the selected revision, and installs into a private prefix using the [native installer](docs/AGENT_INSTALL.md#native-install) or the [locked offline wheel](docs/AGENT_INSTALL.md#locked-offline-wheel-install).
+The installation guide covers host checks, building a selected revision and using a private prefix. Installed evidence for native bootstrap is listed above. [Native install](docs/AGENT_INSTALL.md#native-install) · [Locked offline wheel](docs/AGENT_INSTALL.md#locked-offline-wheel-install)
 
 ## Connect an MCP client
 
-The agent registers the installed stdio command in its own MCP client and verifies it by typing and saving a scratch document in gedit. It can then open an owned browser session with a fresh profile. [Connection and first session](docs/AGENT_INSTALL.md#connect-your-mcp-client)
+Register the installed stdio command in your MCP client. The guide walks through the gedit save and fresh Chrome sessions covered by installed plain-client checks. [Connection and first session](docs/AGENT_INSTALL.md#connect-your-mcp-client)
 
 ## Viewer origin for VM consoles
 
-The saved-console path needs an already-running console and a compatible `remote-viewer` with a pinned `standpoint.viewer-origin/v1` record. The guest viewport bridge must be available to open the console. Set `VIEWER` and `ORIGIN` to their absolute paths, and `VIEWER_SHA256` and `ORIGIN_SHA256` to their trusted digests. Check that discovery reports `scope: "vm"`, `status: "candidate"`, and the matching origin and digest.
+The saved-console path has fixture/test evidence. To exercise it, use an already-running console, the guest viewport bridge and a compatible `remote-viewer` with a pinned `standpoint.viewer-origin/v1` record. Set `VIEWER` and `ORIGIN` to their absolute paths, and `VIEWER_SHA256` and `ORIGIN_SHA256` to their trusted digests. Check that discovery reports `scope: "vm"`, `status: "candidate"`, and the matching origin and digest.
 
 ```bash
 "$HOST_BIN" --discover-viewer --viewer "$VIEWER" --viewer-sha256 "$VIEWER_SHA256" \
@@ -72,7 +85,7 @@ After closing native-install sessions, run `"$INSTALLER" uninstall --prefix "$PR
 
 ## Smoke test
 
-From the clean clone, run the installed browser and gedit cases with the same offline wheelhouse and matching interpreter. The runner needs permission to create private Bubblewrap namespaces. It uses a fresh browser profile, private displays and a loopback page.
+Run the installed parity and task cases from a clean clone with the offline wheelhouse and a matching interpreter. The runner needs private Bubblewrap namespaces, Python's `jsonschema`, Tk for the X11 canvas and Tesseract with English data for OCR. It uses private displays, disposable browser profiles and a loopback page.
 
 ```bash
 cd "$R"
@@ -80,7 +93,7 @@ cd "$R"
   --expect-rev "$(git rev-parse HEAD)" --wheelhouse "$WHEELHOUSE" --skip-vm
 ```
 
-Review the JSON case statuses for installation, MCP discovery, browser and gedit effects, the stale-frame refusal and cleanup. The VM case is reported as skipped in this example. Run `python3 -IB .github/standpoint_smoke.py --help` for the optional VM inputs.
+Review the JSON case statuses for ordered MCP contracts, raw and MCP refusals, native gesture coverage, independent task readbacks and teardown. Each vision metric records its hits and sample count. A null count means the measurement is unavailable. The VM cases are skipped in this example. The runner's help lists the approved guest, viewer and optional viewer runtime inputs for the prepared and endpoint cases. The smoke scans retained run artifacts and release assets for credentials and profile stores.
 
 ## Report a problem
 

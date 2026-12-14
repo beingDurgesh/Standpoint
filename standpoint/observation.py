@@ -14,6 +14,8 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # The native RGB extent is bounded independently. Allow encoder overhead at that limit.
 IMAGE_LIMIT = 33 * 1024 * 1024
 DESCRIPTION_LIMIT = 64 * 1024
+RASTER_ACTIONS = ("click_at", "key_visible", "type_visible")
+COMPACT_TARGET_LIMIT = 6
 
 
 class ObservationEvidence:
@@ -172,9 +174,33 @@ def _ocr(frame, meta, text):
         return {"status": "failed"}
 
 
+def _visual_targets(frame, meta, labelled):
+    try:
+        inventory = frame.marks(include_ocr=labelled)
+        require(inventory["source"] == "visual" and inventory["coordinate_space"] == "frame"
+                and inventory["frame_id"] == meta["frame_id"] and inventory["rgb_sha256"] == meta["sha256"]
+                and (inventory["width"], inventory["height"]) == (meta["width"], meta["height"]),
+                "foreign visual inventory")
+        targets = []
+        seen = set()
+        for mark in inventory["marks"]:
+            identity, bounds = mark["id"], mark["box"]
+            require(isinstance(identity, str) and identity and identity not in seen and _frame_box(bounds, meta),
+                    "invalid visual mark")
+            seen.add(identity)
+            label = mark.get("label") or {}
+            name = label["text"] if label.get("trusted") is False else ""
+            targets.append(public_target(identity, "region", name, bounds, enabled=True, focused=False,
+                                         editable=False, source="visual", actions=["click_at"]))
+        return targets, {key: inventory[key] for key in ("inventory_version", "limit", "scan_complete",
+                                                         "truncated", "omitted")}
+    except (AttributeError, OSError, ValueError, KeyError, TypeError):
+        return [], None
+
+
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
-                       program_save=False):
+                       program_save=False, raster=False, compact=False, retained_targets=None):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     limitations = list(limitations)
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
@@ -199,27 +225,49 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             source = "atspi"
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
-    image = _image(frame, evidence) if "image" in include else {"status": "omitted"}
+    visual, mark_limits = _visual_targets(frame, meta, "ocr" in include) if raster and compact else ([], None)
+    raster_only = raster and not any(target["actions"] for target in targets)
+    image = _image(frame, evidence) if "image" in include or (compact and raster_only) else {"status": "omitted"}
+    if "sha256" not in image and ("image" in include or (compact and raster_only)):
+        raster = False
+        visual = []
+        mark_limits = None
     ocr = _ocr(frame, meta, ocr_text) if "ocr" in include else {"status": "omitted"}
-    if "status" in image:
+    if "status" in image and (not compact or image["status"] != "omitted"):
         limitations.append("image_" + image["status"])
-    if ocr["status"] != "available":
+    if ocr["status"] != "available" and (not compact or "ocr" in include):
         limitations.append("ocr_" + ocr["status"])
     structure = {"source": "none"}
     if "structure" not in include:
         limitations.append("structure_omitted")
     elif source == "none":
         limitations.append("structure_unavailable")
-    else:
-        structure = {"source": source, "nodes": list(targets)}
-    inventory = list(targets) if "targets" in include else []
-    if "targets" not in include:
+    inventory = [*targets, *visual] if compact else list(targets) if "targets" in include else []
+    omitted = 0
+    if compact and "targets" not in include:
+        ordered = sorted(inventory, key=lambda row: (not row["focused"], not bool(row["actions"])))
+        inventory = ordered[:COMPACT_TARGET_LIMIT]
+        if visual and not any(row["source"] == "visual" for row in inventory):
+            inventory[-1] = visual[0]
+        omitted = len(ordered) - len(inventory)
+    if retained_targets is not None:
+        retained_targets.extend(inventory)
+    if compact and "targets" not in include:
+        inventory = [dict(row, name=row["name"][:64]) for row in inventory]
+    inventory_sha = digest(json_bytes(inventory))
+    if "structure" in include and source != "none":
+        structure = {"source": source}
+        structure.update({"inventory_sha256": inventory_sha} if compact else {"nodes": list(targets)})
+    if "targets" not in include and not compact:
         limitations.append("targets_omitted")
     elif not inventory:
         limitations.append("targets_unavailable")
+    actions = {action for target in inventory for action in target["actions"]}
+    if compact and raster:
+        actions.update(RASTER_ACTIONS)
+    input_available = input_available or raster
     if not input_available:
         limitations.append("input_unavailable")
-    actions = sorted({action for target in inventory for action in target["actions"]})
     effects = []
     if source == "atspi":
         if "type" in actions:
@@ -234,7 +282,9 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         if "key" in actions or any(not target["editable"] and "click" in target["actions"]
                                    for target in inventory):
             effects.append("structured-document-change")
-    return {
+    if raster:
+        effects.append("program-region-change")
+    result = {
         "schema": SCHEMA, "session_id": context["session_id"], "observation_id": identity, "context": context,
         # The frame digest is SHA-256 of packed RGB24. The PNG and inventory have separate digests.
         "frame": {"id": meta["frame_id"], "sequence": meta["sequence"], "generation": meta["sequence"],
@@ -246,8 +296,19 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                          "cdp": structure["source"] == "cdp" or any(t["source"] == "cdp" for t in inventory),
                          "atspi": structure["source"] == "atspi" or any(t["source"] == "atspi" for t in inventory),
                          "input": input_available,
-                         "actions": actions,
+                         "actions": sorted(actions),
                          "effects": effects},
         "image": image, "ocr": ocr, "structure": structure, "targets": inventory,
-        "inventory_sha256": digest(json_bytes(inventory)), "limitations": limitations,
+        "inventory_sha256": inventory_sha, "limitations": limitations,
     }
+    if compact:
+        if omitted:
+            result["targets_omitted"] = omitted
+        if mark_limits is not None:
+            result["visual_marks"] = mark_limits
+        for key in ("image", "ocr", "structure"):
+            if key not in include and not (key == "image" and raster_only):
+                result.pop(key)
+        result["capabilities"]["atspi"] = source == "atspi"
+        result["capabilities"]["cdp"] = source == "cdp"
+    return result

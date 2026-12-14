@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 from secrets import token_hex
 import selectors
 import shutil
@@ -22,7 +23,9 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import traceback
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,10 +35,6 @@ RUNS = SEAT / "r"
 REVISION = re.compile(r"[0-9a-f]{40}")
 TOOLS = {"git", "cargo", "rustc", "bwrap", "gedit", "Xvfb", "dbus-daemon"}
 VM_ASSETS = ("qemu", "vm_kernel", "vm_initrd", "vm_viewer", "vm_viewer_origin")
-OPERATIONS = {
-    "capabilities", "launch_list", "session_list", "session_open",
-    "observe", "propose", "wait_verify", "session_close",
-}
 PAGE = b"""<!doctype html><meta charset="utf-8"><title>Standpoint smoke</title>
 <style>body { margin: 60px; font: 28px sans-serif } input { font: inherit }</style>
 <label>Smoke field <input id="field" autocomplete="off"></label>
@@ -50,6 +49,30 @@ field.addEventListener("click", () => { clicks++; report(); });
 field.addEventListener("input", () => { inputs++; report(); });
 setInterval(report, 100);
 report();
+</script>"""
+
+CANVAS_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Standpoint canvas</title>
+<style>body { margin: 60px; background: white }</style>
+<canvas width="420" height="280"></canvas>
+<script>
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+let clicks = 0;
+function paint() {
+    ctx.fillStyle = clicks ? "#228855" : "#ee5522";
+    ctx.fillRect(74, 68, 272, 138);
+    ctx.fillStyle = "black";
+    ctx.font = "bold 36px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("COLOR", 210, 149);
+}
+canvas.addEventListener("click", event => {
+    const {offsetX: x, offsetY: y} = event;
+    if (x >= 74 && x < 346 && y >= 68 && y < 206) { clicks++; paint(); }
+});
+setInterval(() => fetch("/state", { method: "POST", cache: "no-store",
+    body: JSON.stringify({clicks, inputs: 0, value: ""}) }).catch(() => {}), 100);
+paint();
 </script>"""
 
 
@@ -119,6 +142,133 @@ def command(*args, cwd=SEAT, env=None, seconds=900, label=None, input_data=None)
 
 def json_command(*args, **kwargs):
     return json.loads(command(*args, **kwargs))
+
+
+def canonical_sha256(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def expected_tools(tool_map, profile):
+    return {row["mcp_name"]: variant for row in tool_map["operations"].values()
+            if row["mcp_name"] is not None for variant in row["variants"] if profile in variant["profiles"]}
+
+
+def tool_errors(expected, tools):
+    names = [tool["name"] for tool in tools]
+    errors = [] if names == list(expected) else [
+        f"ordered tool names differ (expected {list(expected)}, observed {names})"]
+    for tool in tools:
+        name = tool["name"]
+        if name in expected:
+            variant = expected[name]
+            if set(tool) != {"name", "description", "inputSchema"}:
+                errors.append(f"{name}: tool fields differ")
+            if tool.get("description") != variant["description"]:
+                errors.append(f"{name}: description differs")
+            if canonical_sha256(tool.get("inputSchema")) != variant["input_sha256"]:
+                errors.append(f"{name}: input SHA-256 differs")
+    return errors
+
+
+def native_errors(source, data, action=None, authority=None):
+    generator = runpy.run_path(str(source / "tools/tool_map.py"))
+    if action is None:
+        action = (source / "src/action.rs").read_text()
+    if authority is None:
+        authority = (source / "src/authority.rs").read_text()
+    return generator["check_native"](data, action, authority)
+
+
+def version_at(source):
+    def field(name, section):
+        return tomllib.loads((source / name).read_text())[section]["version"]
+
+    version = field("pyproject.toml", "project")
+    locked = {row["name"]: row["version"] for row in tomllib.loads((source / "Cargo.lock").read_text())["package"]}
+    require(all(item == version for item in (field("Cargo.toml", "package"),
+                field("bindings/Cargo.toml", "package"), locked["standpoint-engine"], locked["standpoint-bindings"])),
+            "Python, Rust and locked package versions differ")
+    require(re.search(rf"^## {re.escape(version)}(?:$| — )", (source / "CHANGELOG.md").read_text(), re.MULTILINE),
+            "release version is absent from CHANGELOG.md")
+    return version
+
+
+def exact_projection(document, section):
+    start, end = section.splitlines()[0], section.splitlines()[-1]
+    return document.count(start) == document.count(end) == 1 and section in document
+
+
+def projection_probe(source, installed_app=None):
+    import io
+
+    if installed_app is None:
+        sys.path.insert(0, str(source))
+    from standpoint import mcp
+    from standpoint.protocol import remedy
+    from standpoint.coordinator import TransportCoordinator
+    from standpoint.cli import _vm_control_contract
+
+    if installed_app is not None:
+        require(Path(mcp.__file__).resolve().is_relative_to(installed_app), "projection imported foreign package")
+    generator = runpy.run_path(str(source / "tools/tool_map.py"))
+    data = generator["load_map"]()
+    generator["validate_map"](data)
+    surface = generator["runtime_surface"]()
+    errors = generator["check_surface"](data, surface)
+    for profile, (tools, _, _) in surface[0].items():
+        if [row["name"] for row in tools] != list(expected_tools(data, profile)):
+            errors.append(f"{profile}: ordered tool names differ")
+    for kind, file in (("map", "MAP.md"), ("runbook", "docs/RUNBOOK.md")):
+        section = generator["project"](data, kind, surface)
+        document = (source / file).read_text()
+        if not exact_projection(document, section):
+            errors.append(f"{file}: tool-map projection differs")
+
+    with tempfile.TemporaryDirectory() as directory:
+        coordinator = TransportCoordinator(Path(directory), allocate=None)
+        with ExitStack() as stack:
+            stack.callback(coordinator.shutdown)
+            _vm_control_contract(coordinator)
+            op = "standpoint.wait_verify"
+            args = {"original_request_id": token_hex(12)}
+            request_id = token_hex(12)
+            packet = dict(schema="standpoint.control.req/v1", op=op, args=args, context={},
+                          dry_run=False, request_id=request_id)
+            wire = io.BytesIO()
+            mcp.serve(coordinator, io.BytesIO(
+                b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n'
+                + json.dumps(dict(jsonrpc="2.0", id=2, method="tools/call",
+                                  params=dict(name="standpoint_wait_verify", arguments=args | {
+                                      "request_id": request_id, "dry_run": False}))).encode() + b"\n"), wire)
+            reply = json.loads(wire.getvalue().splitlines()[1])
+            normalized = json.loads(reply["result"]["content"][0]["text"])
+            for name in (op, *data["operations"][op]["aliases"]):
+                raw = coordinator.dispatch_cli(name, packet | {"op": name}, coordinator.identity)
+                require(raw | (remedy(raw["code"]) or {}) == normalized,
+                        "same-principal raw/MCP wait alias reply differs")
+    return errors
+
+
+def contract_cases(entry, report):
+    tool_map = json.loads((SOURCE / "contracts/tool-map.v1.json").read_bytes())
+    with case(report, "native-parity", "all native gestures are mapped or deferred with a reason") as row:
+        errors = native_errors(SOURCE, tool_map)
+        require(not errors, "; ".join(errors))
+        row["actual_readback_digest"] = digest(SOURCE / "contracts/tool-map.v1.json")
+    script = ("import json, runpy, sys; from pathlib import Path; sys.path.append(sys.argv[2]); "
+              "smoke=runpy.run_path(sys.argv[1]); "
+              "print(json.dumps(smoke['projection_probe'](Path(sys.argv[1]).parents[1], "
+              "Path(sys.argv[3]) if len(sys.argv)>3 else None)))")
+    for name, python, extra in (("source", sys.executable, ()),
+                                ("installed-registry", entry[0], (entry[0].parent.parent,))):
+        with case(report, f"{name}-parity", "registry, handlers, schemas, aliases and generated documentation") as row:
+            row["stage"] = "profiles"
+            import jsonschema
+
+            args = [SOURCE / ".github/standpoint_smoke.py", Path(jsonschema.__file__).parents[1]]
+            errors = json_command(python, "-IB", "-c", script, *args, *extra, label=f"{name} projection")
+            require(not errors, "; ".join(errors))
+            row["actual_readback_digest"] = canonical_sha256(tool_map)
 
 
 def make_environment(work):
@@ -234,6 +384,10 @@ def run_isolated(args, work, env, report, row, rust):
                 inputs[name] = str(viewer)
             else:
                 inputs[name] = mount_input(mounts, path, name, executable=name == "qemu")
+        for name in ("vm_viewer_libraries", "vm_viewer_data"):
+            directory = getattr(args, name)
+            if directory is not None:
+                inputs[name] = mount_input(mounts, directory, name, directory=True)
     (work / "inputs.json").write_text(json.dumps(inputs))
     # A fresh mount root is owned by the namespace user. The resident rejects
     # a socket ancestor whose owner is unmapped into the user namespace.
@@ -275,15 +429,72 @@ def run_isolated(args, work, env, report, row, rust):
         proc = subprocess.Popen([*sandbox, *mounts, sys._base_executable, "-IB", "-c", runner],
                                 env=runtime_env, cwd=work, stdout=log, stderr=log)
         try:
-            require(proc.wait(timeout=1200) == 0, "private runner failed (see smoke.log)")
+            status = proc.wait(timeout=1200)
         finally:
             stop(proc)
+    require(status == 0, "private runner failed (see smoke.log)")
     child = json.loads((work / "report.json").read_bytes())
     report["cases"].extend(child["cases"])
     for key in ("artifact_digests", "dependency_versions", "vm_capability"):
         report[key] = child[key]
     row["cleanup"] = "private runner exited"
     row["stage"] = "complete"
+
+
+def scan_artifacts(scanner, root, *, wheels=False):
+    """Run the repository scanner on artifacts and on unpacked product wheel members."""
+    def scan(directory):
+        result = subprocess.run([sys.executable, "-IB", scanner, directory], capture_output=True, timeout=180)
+        if result.returncode not in (0, 1, 2):
+            raise SmokeError("artifact scanner failed")
+        findings = [json.loads(line) for output in (result.stdout, result.stderr) for line in output.splitlines()]
+        require(bool(findings) == bool(result.returncode), "artifact scanner did not report its status")
+        return findings
+
+    findings = scan(root)
+    if wheels:
+        for wheel in sorted(root.glob("*.whl")):
+            require(wheel.is_file() and not wheel.is_symlink(), "invalid product wheel for artifact scan")
+            with tempfile.TemporaryDirectory() as directory, ZipFile(wheel) as archive:
+                unpacked = Path(directory)
+                seen = set()
+                for member in archive.infolist():
+                    relative = Path(member.filename)
+                    require(not relative.is_absolute() and ".." not in relative.parts and relative.parts
+                            and relative not in seen and not stat.S_ISLNK(member.external_attr >> 16),
+                            "invalid wheel member for artifact scan")
+                    seen.add(relative)
+                    if not member.is_dir():
+                        path = unpacked / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.open(member) as content, path.open("xb") as target:
+                            shutil.copyfileobj(content, target)
+                findings.extend(dict(finding, path=f"{wheel.name}/{finding['path']}") for finding in scan(unpacked))
+    return findings
+
+
+def scan_run(work, report):
+    with case(report, "secret-scan", "SEC1 rejects credentials and profile stores in evidence or release assets") as row:
+        row["stage"] = "artifacts"
+        staged = work / "s/tools/secret_scan.py"
+        scanner = staged if staged.is_file() and staged.resolve() == staged else ROOT / "tools/secret_scan.py"
+        findings = []
+        with tempfile.TemporaryDirectory(dir=work) as directory:
+            retained = Path(directory)
+            for name in ("smoke.log", "report.json"):
+                artifact = work / name
+                if artifact.exists() or artifact.is_symlink():
+                    require(artifact.is_file() and not artifact.is_symlink(), "invalid smoke evidence file")
+                    os.link(artifact, retained / name)
+            findings.extend(scan_artifacts(scanner, retained))
+        for name in ("r", "vm", "release"):
+            directory = work / name
+            if directory.exists() or directory.is_symlink():
+                findings.extend(dict(finding, path=f"{name}/{finding['path']}")
+                                for finding in scan_artifacts(scanner, directory, wheels=name == "release"))
+        row["findings"] = findings
+        require(not findings, "SEC1 detected artifact findings")
+        row["actual_readback_digest"] = canonical_sha256(findings)
 
 
 def stop(proc):
@@ -338,6 +549,8 @@ def install(inputs, report, row, stack):
     report["artifact_digests"].update(manifest=pin, installer=digest(installer),
                                       viewer=digest(out / "standpoint-viewer"))
     wheel, = out.glob("standpoint-*.whl")
+    version = version_at(SOURCE)
+    require(wheel.name.startswith(f"standpoint-{version}-"), "release wheel version differs")
     report["artifact_digests"].update(wheel=digest(wheel), host=digest(app / "bin/standpoint-host"))
     entry = [app / "bin/python", "-IB", "-m", "standpoint"]
     row["stage"] = "identity"
@@ -352,10 +565,39 @@ def install(inputs, report, row, stack):
             "installed doctor did not verify the checkout revision")
     report["artifact_digests"]["extension"] = extension["sha256"]
     row["actual_readback_digest"] = extension["sha256"]
-    versions = "import numpy, PIL, sys; print(sys.version.split()[0], numpy.__version__, PIL.__version__)"
+    versions = ("import numpy, PIL, sys; from importlib.metadata import version; "
+                "print(sys.version.split()[0], numpy.__version__, PIL.__version__, version('standpoint'))")
     values = command(app / "bin/python", "-IB", "-c", versions).decode().split()
-    report["dependency_versions"].update(zip(("python", "numpy", "pillow"), values))
+    require(len(values) == 4 and values[-1] == version, "installed metadata version differs")
+    report["dependency_versions"].update(zip(("python", "numpy", "pillow", "standpoint"), values, strict=True))
     return entry
+
+
+def release_contrast(report):
+    with case(report, "wheel-record", "a mutated packaged contract is rejected by the product wheel verifier") as row:
+        wheel, = (SEAT / "release").glob("standpoint-*.whl")
+        verifier = runpy.run_path(str(SOURCE / "install/linux/wheel_backend.py"))
+        member_name = "contracts/tool-map.v1.json"
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory) / wheel.name
+            with ZipFile(wheel) as original, ZipFile(copy, "w") as mutated:
+                require(member_name in original.namelist(), "release wheel lacks the tool map")
+                extension, = (name for name in original.namelist() if name.startswith("standpoint/_native")
+                              and name.endswith(".so"))
+                for member in original.infolist():
+                    data = original.read(member)
+                    if member.filename == member_name:
+                        data += b"\n"
+                    mutated.writestr(member, data)
+            try:
+                for _ in verifier["wheel_members"](copy, verifier["wheel_tag"](), extension):
+                    pass
+            except ValueError as error:
+                require(str(error) == f"product wheel member differs: {member_name}",
+                        "wheel rejection did not identify the mutated member")
+                row["refusal"] = str(error)
+            else:
+                raise SmokeError("product accepted a modified wheel member")
 
 
 class Rpc:
@@ -363,9 +605,7 @@ class Rpc:
         self.process = process
         self.request = 0
 
-    def rpc(self, method, params):
-        self.request += 1
-        packet = dict(jsonrpc="2.0", id=self.request, method=method, params=params)
+    def exchange(self, packet):
         self.process.stdin.write(json.dumps(packet).encode() + b"\n")
         self.process.stdin.flush()
         # A nonblocking selector timeout also covers a partial line from a stalled server.
@@ -379,19 +619,29 @@ class Rpc:
                 require(data, "MCP closed before replying")
                 line.extend(data)
                 require(len(line) <= 16 * 1024 * 1024, "MCP reply exceeded the smoke limit")
-        reply = json.loads(line)
-        require(reply.get("jsonrpc") == "2.0" and reply.get("id") == self.request
-                and "result" in reply, "MCP returned an unbound reply or RPC error")
+        return json.loads(line)
+
+    def rpc(self, method, params, *, error=None):
+        self.request += 1
+        reply = self.exchange(dict(jsonrpc="2.0", id=self.request, method=method, params=params))
+        require(reply.get("jsonrpc") == "2.0" and reply.get("id") == self.request, "unbound MCP reply")
+        if error is not None:
+            require(reply.get("error", {}).get("code") == error and "result" not in reply,
+                    "MCP did not return the expected RPC error")
+            return reply["error"]
+        require("result" in reply and "error" not in reply, "MCP returned an RPC error")
         return reply["result"]
 
-    def initialize(self):
+    def initialize(self, inputs):
         initialized = self.rpc("initialize", {"protocolVersion": "2025-06-18"})
         require(initialized["protocolVersion"] == "2025-06-18", "MCP protocol version differs")
-        return {row["name"] for row in self.rpc("tools/list", {})["tools"]}
+        require(initialized["serverInfo"] == dict(name="standpoint", version=version_at(SOURCE),
+                                                   buildRevision=inputs["revision"]), "MCP package identity differs")
+        return self.rpc("tools/list", {})["tools"]
 
-    def call(self, operation, *, endpoint=False, **arguments):
+    def call(self, operation, *, endpoint=False, request_id=None, **arguments):
         if not endpoint:
-            arguments.update(request_id=token_hex(12), dry_run=False)
+            arguments.update(request_id=request_id or token_hex(12), dry_run=False)
             operation = "standpoint_" + operation
 
         def terminal():
@@ -409,27 +659,25 @@ class Rpc:
     def expect(self, operation, *, code="OK", endpoint=False, **arguments):
         reply, content = self.call(operation, endpoint=endpoint, **arguments)
         if not reply["ok"] or reply.get("code") != code:
-            print(operation, json.dumps(reply), file=sys.stderr)
-            # Do not publish arbitrary server detail or identifiers.
-            raise SmokeError(f"{operation} did not return {code}")
+            raise SmokeError(f"{operation} did not return {code} (got {reply.get('code')})")
         return reply["result"], content
 
 
 @contextmanager
-def mcp(*argv):
+def mcp(*argv, expected_exit=0):
     with child(*argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr) as proc:
         try:
             yield Rpc(proc)
         finally:
             proc.stdin.close()
-            require(proc.wait(timeout=25) == 0, "installed MCP teardown failed")
+            require(proc.wait(timeout=25) == expected_exit, "installed transport teardown failed")
 
 
 class Session:
-    def __init__(self, rpc, launch, inputs):
+    def __init__(self, rpc, launch, inputs, **options):
         self.rpc = rpc
         opened, _ = rpc.expect("session_open", launch=launch, pace={"min_interval_ms": 0},
-                               risk_ceiling="preparar")
+                               risk_ceiling="preparar", **options)
         self.context = opened["context"]
         self.first, self.last = map(int, inputs["display_range"].split("-"))
         endpoint = self.context["display_endpoint"]
@@ -437,7 +685,7 @@ class Session:
                 and self.first <= int(endpoint.split(":")[1]) <= self.last,
                 "session did not acquire an owned display in the requested range")
         if launch["kind"] == "browser":
-            require(opened["profile_mode"] == "fresh", "browser profile was not freshly allocated")
+            require(opened["profile_mode"] == launch["profile"]["mode"], "browser profile mode differs")
 
     def observe(self, predicate):
         def sample():
@@ -446,19 +694,21 @@ class Session:
 
         return until(sample, "expected fresh MCP target was unavailable")
 
-    def propose(self, seen, kind, expected="SETTLED", **slots):
+    def propose(self, seen, kind, expected="SETTLED", region=None, **slots):
         observation = seen["observation_id"]
         action = dict.fromkeys(("x", "y", "keysym", "ms", "text", "element_id", "mark_id"))
         action.update(kind=kind, **slots)
         decision = dict(schema="cu.action/v1", observation=observation, action=action,
-                        expectation=dict(kind="state_change", region=None), confidence=1.0, need_reasoning=None)
-        reply, _ = self.rpc.call("propose", **self.context, observation_id=observation, decision=decision)
+                        expectation=dict(kind="changed_region" if region else "state_change", region=region),
+                        confidence=1.0, need_reasoning=None)
+        reply, _ = self.rpc.call("propose", **self.context, observation_id=observation, decision=decision,
+                                 successor_include=[])
         if reply.get("code") != expected or reply["ok"] != (expected == "SETTLED"):
-            print("propose", json.dumps(reply), file=sys.stderr)
-            raise SmokeError(f"{kind} did not return {expected}")
+            raise SmokeError(f"{kind} did not return {expected} (got {reply.get('code')})")
         if expected != "SETTLED":
             return reply
         result = reply["result"]
+        self.evidence = reply["evidence"]
         previous = self.context
         self.context = result["next_context"]
         verified, _ = self.rpc.expect("wait_verify", code="SETTLED", **previous, observation_id=observation,
@@ -470,10 +720,11 @@ class Session:
     def close(self):
         closed, _ = self.rpc.expect("session_close", **self.context)
         require(closed["state"] == "CLOSED", "MCP session was not closed")
+        return closed
 
 
 @contextmanager
-def page():
+def page(html=PAGE):
     samples = []
     mutex = threading.Lock()
 
@@ -488,7 +739,7 @@ def page():
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(PAGE)
+            self.wfile.write(html)
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
@@ -536,13 +787,21 @@ def browser_case(rpc, inputs, report):
             nonce = token_hex(12)
             focused = session.observe(lambda event: any(t["focused"] and "type" in t["actions"]
                                                          for t in event["targets"]))
-            session.propose(focused, "type", text=nonce)
+            typed = session.propose(focused, "type", text=nonce)
             row["dispatch_count"] = 2
             row["stage"] = "page-readback"
             expected = dict(clicks=1, inputs=1, value=nonce)
             observed = until(lambda: next((sample for sample in snapshot() if sample == expected), None),
                              "loopback page did not return the exact typed value")
             row["actual_readback_digest"] = sha256(observed["value"].encode()).hexdigest()
+            proof, = session.evidence
+            path = (RUNS / proof["path"]).resolve(strict=True)
+            require(path.is_relative_to(RUNS) and path.is_file() and digest(path) == proof["sha256"],
+                    "Chrome native evidence identity differs")
+            native = json.loads(path.read_bytes())
+            require(typed["effect"]["kind"] == "structured-field-value"
+                    and native["effect"] == {"kind": "field_value", "sha256": row["actual_readback_digest"]},
+                    "Chrome field proof did not join the independent page value")
 
             with case(report, "stale", "a spent browser observation is refused with zero extra dispatches") as stale:
                 stale["stage"] = "replay"
@@ -581,29 +840,401 @@ def editor_case(rpc, inputs, report):
         session.close()
 
 
+PAINT = """wm title . {Standpoint Canvas}
+wm geometry . 420x280+40+40
+canvas .c -width 420 -height 280 -background white -highlightthickness 0
+pack .c -fill both -expand 1
+.c create rectangle 74 68 346 206 -width 4 -outline black -fill #ee5522 -tags swatch
+.c create text 210 137 -text {COLOR} -font {Helvetica 27 bold} -tags swatch
+.c bind swatch <ButtonRelease-1> {
+    .c itemconfigure 1 -fill #228855
+    set stream [open [lindex $argv 0] a]
+    puts $stream click
+    close $stream
+}
+"""
+
+PIXELS = """import io, json, sys
+from hashlib import sha256
+from PIL import Image
+image = Image.open(io.BytesIO(sys.stdin.buffer.read())).convert("RGB")
+rgb = image.tobytes()
+color = bytes.fromhex(sys.argv[1])
+pixels = [(i % image.width, i // image.width) for i in range(image.width * image.height)
+          if rgb[i*3:i*3+3] == color]
+box = None
+if pixels:
+    xs, ys = zip(*pixels, strict=True)
+    box = [min(xs), min(ys), max(xs) + 1, max(ys) + 1]
+region = json.loads(sys.argv[2])
+crop = sha256(image.crop(region).tobytes()).hexdigest() if region else None
+print(json.dumps(dict(box=box, sha256=sha256(rgb).hexdigest(), crop_sha256=crop,
+                      width=image.width, height=image.height)))
+"""
+
+
+def image_bytes(content):
+    require(len(content) == 1 and content[0].get("type") == "image" and content[0].get("mimeType") == "image/png",
+            "MCP did not provide a PNG")
+    return base64.b64decode(content[0]["data"], validate=True)
+
+
+def pixels(python, png, frame, color, region=None):
+    view = json_command(python, "-IB", "-c", PIXELS, color, json.dumps(region), input_data=png, seconds=15,
+                        label="independent PNG measurement")
+    require(all(view[key] == frame[key] for key in ("sha256", "width", "height")), "PNG does not match the RGB frame")
+    return view
+
+
+def metric(hits=None, samples=None):
+    return dict(hits=hits, samples=samples, rate=hits / samples if samples else None)
+
+
+def visual_case(python, rpc, inputs, report, *, browser=False):
+    name = "browser-canvas" if browser else "program-visual"
+    with case(report, name, "an owned pixel-only canvas changes after exactly one click") as row, ExitStack() as stack:
+        row["vision"] = {name: metric() for name in
+                         ("mark_recall", "mark_precision", "first_try_pixel_click", "ocr_label_accuracy")}
+        row["stage"] = "open"
+        if browser:
+            url, snapshots = stack.enter_context(page(CANVAS_PAGE))
+            launch = dict(kind="browser", executable="google-chrome", url=url, profile={"mode": "fresh"})
+        else:
+            fixture, readback = SEAT / "paint.tcl", SEAT / "paint-clicks.txt"
+            fixture.write_text(PAINT)
+            readback.touch(mode=0o600)
+            launch = dict(kind="program", argv=["wish", str(fixture), str(readback)])
+        session = Session(rpc, launch, inputs, ready_include=[])
+        try:
+            if browser:
+                until(lambda: snapshots() or None, "browser canvas did not report readiness")
+            row["stage"] = "grounding"
+            seen, content = rpc.expect("observe", **session.context, include=["image", "ocr", "structure", "targets"])
+            require((browser or seen["capabilities"]["atspi"] is False)
+                    and all(target["source"] not in {"atspi", "cdp"} for target in seen["targets"]),
+                    "canvas exposed semantic grounding")
+            png = image_bytes(content)
+            require(sha256(png).hexdigest() == seen["image"]["sha256"], "PNG evidence hash differs")
+            before = pixels(python, png, seen["frame"], "ee5522")
+            require(before["box"] is not None, "independent canvas control is absent")
+            left, top, right, bottom = before["box"]
+            x, y = (left + right) // 2, (top + bottom) // 2
+            marks = [target for target in seen["targets"] if target["source"] == "visual"]
+
+            def covers_control(mark):
+                box = mark["box"]
+                width, height = right - left, bottom - top
+                return (abs(box["x"] - left) <= width * .15 and abs(box["y"] - top) <= height * .15
+                        and abs(box["w"] - width) <= width * .25 and abs(box["h"] - height) <= height * .25)
+
+            matches = [mark for mark in marks if covers_control(mark)]
+            if "visual_marks" in seen:
+                row["vision"]["mark_recall"] = metric(int(len(matches) == 1), 1)
+                row["vision"]["mark_precision"] = metric(len(matches), len(marks))
+            ocr = seen.get("ocr", {})
+            ocr_available = ocr.get("status") == "available"
+            label = None
+            if len(matches) == 1:
+                mark_name = (matches[0].get("name") or "").strip()
+                if mark_name or ocr_available:
+                    label = mark_name
+            elif not browser and ocr_available:
+                label = ocr["text"]
+            if label is not None:
+                row["vision"]["ocr_label_accuracy"] = metric(int(" ".join(label.split()) == "COLOR"), 1)
+            if browser and "click_at" not in seen["capabilities"]["actions"]:
+                row.update(status="skip", reason="AUSENTE — browser canvas has no public visual click offer")
+                return
+            require("click_at" in seen["capabilities"]["actions"], "canvas lacks the visual click offer")
+            row["stage"] = "first-click"
+            row["vision"]["first_try_pixel_click"] = metric(0, 1)
+            region = dict(x=left, y=top, w=right-left, h=bottom-top)
+            coordinates = {"element_id": matches[0]["id"]} if len(matches) == 1 else {"x": x, "y": y}
+            result = session.propose(seen, "click_at", region=region, **coordinates)
+            require(result["effect"]["kind"] == "program-region-change"
+                    and result["effect"]["region"] == region and "region_changed" in result["evidence_levels"],
+                    "canvas click lacked its declared region proof")
+            after, after_content = rpc.expect("observe", **session.context, include=["image"])
+            crop = (left, top, right, bottom)
+            prior = pixels(python, png, seen["frame"], "ee5522", crop)
+            current = pixels(python, image_bytes(after_content), after["frame"], "228855", crop)
+            if browser:
+                until(lambda: any(sample["clicks"] >= 1 for sample in snapshots()), "canvas page did not report click")
+                clicked_once = snapshots()[-1]["clicks"] == 1
+            else:
+                clicked_once = readback.read_bytes() == b"click\n"
+            require(current["box"] == before["box"] and clicked_once
+                    and prior["crop_sha256"] == result["effect"]["before_region_sha256"]
+                    and current["crop_sha256"] == result["effect"]["after_region_sha256"]
+                    and prior["crop_sha256"] != current["crop_sha256"], "independent canvas readback differs")
+            row["vision"]["first_try_pixel_click"] = metric(1, 1)
+            row["dispatch_count"] = 1
+            row["actual_readback_digest"] = current["crop_sha256"]
+        finally:
+            session.close()
+
+
+def clone_paths(root):
+    return [path for path in root.glob("*/host/e-*/*")
+            if path.name in {"chrome", "Local State", "Default", ".standpoint-clone-owner.json",
+                             ".standpoint-clone-owner.pending"}]
+
+
+def assert_no_clones(root):
+    require(not clone_paths(root), "private Chrome clone or clone ownership marker remained")
+
+
+def clone_cases(entry, inputs, report):
+    with tempfile.TemporaryDirectory(prefix="generated-chrome-source-", dir=SEAT) as source:
+        profile = Path(source)
+        (profile / "Default").mkdir(mode=0o700)
+        (profile / "Local State").write_text(json.dumps({"profile": {"info_cache": {"Default": {"name": "Smoke"}}}}))
+        (profile / "Default/Preferences").write_text("{}")
+        launch = dict(kind="browser", executable="google-chrome", url="about:blank",
+                      profile=dict(mode="private_clone", user_data_dir=source, profile_label="Default",
+                                   secrets_access=False))
+        check_clone_teardown(entry, inputs, report, launch)
+
+
+def check_clone_teardown(entry, inputs, report, launch):
+    for mode in ("close", "eof", "sigkill"):
+        with case(report, f"clone-{mode}", f"an enrolled disposable Chrome clone is removed after {mode}") as row:
+            row["stage"] = "open"
+            initial = process_ids()
+            exit_code = -signal.SIGKILL if mode == "sigkill" else 0
+            # The close and EOF cases must return cleanly. The killed controller cannot write its own receipt.
+            with child(*entry, "mcp", "--runs", RUNS, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=sys.stderr) as process:
+                rpc = Rpc(process)
+                rpc.initialize(inputs)
+                session = Session(rpc, launch, inputs)
+                paths = clone_paths(RUNS)
+                require(any(path.name == ".standpoint-clone-owner.json" for path in paths),
+                        "private Chrome clone was never witnessed")
+                if mode == "close":
+                    session.close()
+                    assert_no_clones(RUNS)
+                row["stage"] = "teardown"
+                if mode == "sigkill":
+                    report["killed_runs"] = sorted({path.parents[2].name for path in paths})
+                    process.kill()
+                process.stdin.close()
+                require(process.wait(timeout=25) == exit_code, "controller teardown status differs")
+            until(lambda: not (process_ids() - initial) and not clone_paths(RUNS),
+                  "private clone or owned processes remained after controller exit")
+            assert_no_clones(RUNS)
+            row["cleanup"] = "verified"
+
+
+def parity_case(entry, rpc, inputs, report, data):
+    tools = rpc.initialize(inputs)
+    with case(report, "installed-D-parity", "ordered tools, descriptions and schemas match tool-map.v1.json") as row:
+        errors = tool_errors(expected_tools(data, "D"), tools)
+        require(not errors, "; ".join(errors))
+        row["actual_readback_digest"] = canonical_sha256(tools)
+    with case(report, "raw-mcp-parity", "raw and MCP agree on discovery, valid aliases and refused arguments") as row:
+        with mcp(*entry, "control", "--runs", RUNS) as raw:
+            def raw_call(op, args, request_id):
+                return raw.exchange(dict(verb=op, request=dict(schema="standpoint.control.req/v1", op=op,
+                    request_id=request_id, args=args, context={}, dry_run=False)))
+
+            for operation, op, args in (
+                ("capabilities", "standpoint.capabilities", {}),
+                ("launch_list", "standpoint.launch.list", {"kind": "program", "query": "gedit"}),
+                ("launch_list", "standpoint.launch.list", {"kind": "browser"}),
+                ("launch_list", "standpoint.launch.list", {"kind": "vm"}),
+                ("session_list", "standpoint.session.list", {}),
+                ("wait_verify", "standpoint.wait_verify", {"original_request_id": token_hex(12)}),
+            ):
+                request_id = token_hex(12)
+                reply, _ = rpc.call(operation, request_id=request_id, **args)
+                expected = {key: reply[key] for key in ("ok", "op", "code", "result")}
+                for name in (op, *data["operations"][op]["aliases"]):
+                    observed = raw_call(name, args, request_id)
+                    require(all(observed.get(key) == value for key, value in expected.items()),
+                            f"raw/MCP reply differs for {name}")
+                if operation == "capabilities":
+                    require(reply["ok"] and reply["result"]["async_sessions"] is True
+                            and reply["result"]["tools"] == tools, "MCP capabilities disagree with tools/list")
+                elif args.get("kind") == "program":
+                    require(reply["ok"] and any(item["name"] == "gedit" for item in reply["result"]["candidates"]),
+                            "MCP did not discover gedit")
+                elif args.get("kind") == "browser":
+                    require(reply["ok"] and any("type" in item["capabilities"] for item in reply["result"]["candidates"]),
+                            "MCP did not discover a browser with owned input")
+                elif args.get("kind") == "vm":
+                    require(reply["ok"] and isinstance(reply["result"]["candidates"], list),
+                            "MCP could not reach the VM discovery handler")
+                elif operation == "session_list":
+                    require(reply["ok"], "MCP could not reach session list")
+                else:
+                    require(not reply["ok"], "unknown request ID returned a terminal")
+            valid = {"request_id": token_hex(12), "dry_run": False}
+            extra = token_hex(12)
+            params = dict(name="standpoint_launch_list", arguments=valid | {"kind": "program", "extra": extra})
+            refused = rpc.rpc("tools/call", params, error=-32602)
+            require(refused["data"]["reason"] == "unexpected_property" and extra not in json.dumps(refused),
+                    "MCP did not sanitize the extra-field diagnostic")
+            missing = rpc.rpc("tools/call", dict(name="standpoint_launch_list", arguments=valid), error=-32602)
+            require(missing["data"]["path"] == "/kind" and missing["data"]["reason"] == "required",
+                    "MCP did not identify the missing kind")
+            require(raw_call("standpoint.launch.list", {"kind": "program", "extra": extra}, valid["request_id"])
+                    == {"error": -32602}, "raw accepted fields forbidden by MCP")
+            rpc.rpc("tools/call", dict(name="standpoint_unregistered", arguments=valid), error=-32601)
+            require(raw_call("standpoint.unregistered", {}, valid["request_id"]) == {"error": -32601},
+                    "raw accepted an unregistered operation")
+        row["dispatch_count"] = 0
+
+
 def gui_cases(entry, inputs, report):
+    data = json.loads((SOURCE / "contracts/tool-map.v1.json").read_bytes())
     with mcp(*entry, "mcp", "--runs", RUNS) as rpc:
-        with case(report, "mcp", "installed initialize, tools/list, capabilities and Program/Browser discovery") as row:
+        parity_case(entry, rpc, inputs, report, data)
+        browser_case(rpc, inputs, report)
+        if not inputs["inject_failure"]:
+            editor_case(rpc, inputs, report)
+            visual_case(entry[0], rpc, inputs, report)
+            visual_case(entry[0], rpc, inputs, report, browser=True)
+    if not inputs["inject_failure"]:
+        catalog = json.loads((SOURCE / "profiles/public/tasks.json").read_bytes())
+        task, = [item["text"] for item in catalog["tasks"] if item["id"] == "P1"]
+        for viewer, profile in (("none", "P"), ("private", "P-viewer")):
+            with case(report, f"installed-{profile}-parity", "task-bound CLI selects the expected viewer manifest"):
+                with mcp(*entry, "mcp", task, "--viewer", viewer, "--runs", RUNS) as rpc:
+                    errors = tool_errors(expected_tools(data, profile), rpc.initialize(inputs))
+                    require(not errors, "; ".join(errors))
+        clone_cases(entry, inputs, report)
+
+
+def guest_state(serial, tick=-1):
+    states = [tuple(map(int, line.split()[1:])) for line in serial.read_bytes().split(b"\n")[:-1]
+              if line.startswith(b"V-GUEST ")] if serial.is_file() else []
+    return states[-1] if states and len(states[-1]) >= 8 and states[-1][0] > tick else None
+
+
+GUEST_CROP = (40, 40, 56, 56)
+GUEST_REGION = dict(x=40, y=40, w=16, h=16)
+
+
+def guest_point(python, frame, content):
+    view = pixels(python, image_bytes(content), frame, "ee5522", GUEST_CROP)
+    require(view["box"] is not None, "approved guest fixture did not publish its click target")
+    left, top, right, bottom = view["box"]
+    return (left + right) // 2, (top + bottom) // 2, view["crop_sha256"]
+
+
+def guest_readback(python, serial, prior, successor, content, expected, row):
+    def buttons():
+        after = guest_state(serial, prior[0])
+        return after if after and after[4] > prior[4] and after[7] > prior[7] else None
+
+    after = until(buttons, "guest did not report both button edges")
+    require((after[4] - prior[4], after[7] - prior[7]) == (1, 1),
+            "independent guest button counters differ")
+    updated = pixels(python, image_bytes(content), successor, "ee5522", GUEST_CROP)
+    require(updated["crop_sha256"] == expected, "guest raster did not join the effect")
+    row["actual_readback_digest"] = canonical_sha256({"guest": after, "crop": expected})
+    row["vision"]["first_try_pixel_click"] = metric(1, 1)
+
+
+def guest_click(python, rpc, serial, row):
+    status, _ = rpc.expect("endpoint_status", endpoint=True, code=None)
+    frame, content = rpc.expect("endpoint_observe", endpoint=True, code=None)
+    x, y, prior_digest = guest_point(python, frame, content)
+    prior = until(lambda: guest_state(serial), "independent guest serial readback AUSENTE")
+    live = status["live"]
+    decision = dict(schema="cu.action/v1", observation="guest", confidence=1.0, need_reasoning=None,
+                    action=dict(kind="guest_click", x=x, y=y, keysym=None,
+                                text=None, ms=None, element_id=None, mark_id=None),
+                    expectation=dict(kind="changed_region", region=GUEST_REGION))
+    body = dict(run=live["run"], proposal_id=token_hex(24), host=status["host"], session=live["session"],
+                frame=frame["frame_id"], target=frame["guest"]["target"], decision=decision)
+    row["stage"] = "guest-click"
+    row["vision"] = {"first_try_pixel_click": metric(0, 1)}
+    reply, _ = rpc.expect("endpoint_propose", endpoint=True, code=None, proposal=body)
+    row["dispatch_count"] = reply["terminal"]["dispatch_count"]
+    terminal = reply["terminal"]
+    joined, _ = rpc.expect("endpoint_rejoin", endpoint=True, code=None, proposal=body)
+    require(terminal == joined["terminal"] and terminal["status"] == "settled" and row["dispatch_count"] == 1
+            and terminal["before"]["sha256"] == prior_digest
+            and terminal["effect"]["sha256"] != prior_digest, "guest click did not prove one settled dispatch")
+    successor, content = rpc.expect("endpoint_observe", endpoint=True, code=None)
+    guest_readback(python, serial, prior, successor, content, terminal["effect"]["sha256"], row)
+
+
+def vm_argv(inputs, acceleration, serial_path):
+    arch = platform.machine()
+    require(arch in {"aarch64", "x86_64"}, "no QEMU machine for this host architecture")
+    machine, serial = ("virt", "ttyAMA0") if arch == "aarch64" else ("q35", "ttyS0")
+    return [inputs["qemu"], "-machine", machine, "-accel", acceleration,
+            "-cpu", "host" if acceleration == "kvm" else "max", "-m", "512", "-nodefaults",
+            "-kernel", inputs["vm_kernel"], "-initrd", inputs["vm_initrd"],
+            "-append", f"console=tty0 console={serial} fbcon=nodefer video=Virtual-1:1280x800@60 quiet rdinit=/init",
+            "-device", "virtio-gpu-pci,xres=1280,yres=800", "-device", "virtio-keyboard-pci",
+            "-device", "virtio-tablet-pci", "-nic", "none", "-monitor", "none", "-serial", f"file:{serial_path}"]
+
+
+def prepared_guest(entry, inputs, report, acceleration):
+    with case(report, "installed-D-guest", "task-free MCP discovers, clicks and closes its prepared guest") as row:
+        vm = SEAT / "vm"
+        serial = vm / "prepared-serial.log"
+        registry = Path(os.environ["XDG_CONFIG_HOME"]) / "standpoint/vms"
+        registry.mkdir(mode=0o700, parents=True, exist_ok=True)
+        viewer, origin = (inputs[name] for name in ("vm_viewer", "vm_viewer_origin"))
+        record = dict(schema="standpoint.prepared-vm/v1", id="smoke", label="Smoke guest", revision=1,
+                      launch=dict(mode="supervised", sha256=digest(Path(inputs["qemu"])),
+                                  argv=[*vm_argv(inputs, acceleration, serial), "-display", "none",
+                                        "-vnc", "unix:{console}"]),
+                      assets=[dict(path=inputs[name], sha256=digest(Path(inputs[name])))
+                              for name in ("vm_kernel", "vm_initrd")],
+                      console=dict(kind="vnc", socket_template=str(vm / "{preparation_id}.sock")),
+                      readiness=dict(kind="launcher_receipt", timeout_ms=20000),
+                      viewer=dict(kind="remote-viewer", path=viewer, sha256=digest(Path(viewer)),
+                                  origin_record=origin, origin_sha256=digest(Path(origin))))
+        runtime = {field: [inputs[name]] if name in inputs else [] for field, name in
+                   (("library_dirs", "vm_viewer_libraries"), ("data_dirs", "vm_viewer_data"))}
+        if any(runtime.values()):
+            rows = [(f"{field}/{index}/{path.relative_to(root).as_posix()}", digest(path))
+                    for field, roots in runtime.items() for index, value in enumerate(roots)
+                    for root in (Path(value),) for path in root.rglob("*") if path.is_file()]
+            manifest = json.dumps(sorted(rows), ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            record["viewer"]["runtime"] = runtime | {"manifest_sha256": sha256(manifest).hexdigest()}
+        record["digest"] = canonical_sha256(record)
+        (registry / "smoke.json").write_text(json.dumps(record))
+        with mcp(*entry, "mcp", "--runs", RUNS) as rpc:
+            rpc.initialize(inputs)
             row["stage"] = "discovery"
-            tools = {"standpoint_" + name for name in OPERATIONS}
-            require(tools <= rpc.initialize(), "expected MCP tools are missing")
-            capabilities, _ = rpc.expect("capabilities")
-            require(capabilities["async_sessions"] is True, "MCP session capability is missing")
-            programs, _ = rpc.expect("launch_list", kind="program", query="gedit")
-            require(any(item["name"] == "gedit" for item in programs["candidates"]), "MCP did not discover gedit")
-            private_inventory = SEAT / "empty-chrome-inventory"
-            private_inventory.mkdir(mode=0o700)
-            browsers, _ = rpc.expect("launch_list", kind="browser", query=str(private_inventory))
-            require(any("type" in item["capabilities"] for item in browsers["candidates"]),
-                    "MCP did not discover a browser with owned input")
-        if row["status"] == "pass":
-            browser_case(rpc, inputs, report)
-            if not inputs["inject_failure"]:
-                editor_case(rpc, inputs, report)
+            candidates, _ = rpc.expect("launch_list", kind="vm", query=record["label"])
+            candidate, = candidates["candidates"]
+            require(candidate["digest"] == record["digest"], "VM discovery did not return the registered guest")
+            row["stage"] = "open"
+            session = Session(rpc, dict(kind="vm", preparation_id=candidate["preparation_id"],
+                                        revision=str(candidate["revision"])), inputs)
+            try:
+                row["stage"] = "guest-click"
+                prior = until(lambda: guest_state(serial), "independent guest serial readback AUSENTE")
+                seen, content = rpc.expect("observe", **session.context, include=["image", "targets"])
+                require(seen["frame"]["coordinate_space"] == "guest"
+                        and "guest_click" in seen["capabilities"]["actions"], "prepared guest input is unavailable")
+                x, y, before = guest_point(entry[0], seen["frame"], content)
+                row["vision"] = {"first_try_pixel_click": metric(0, 1)}
+                settled = session.propose(seen, "guest_click", x=x, y=y, region=GUEST_REGION)
+                effect = settled["effect"]
+                require(effect["kind"] == "guest-region-readback" and effect["sha256"] != before,
+                        "prepared guest did not prove its declared crop changed")
+                row["dispatch_count"] = 1
+                successor, content = rpc.expect("observe", **session.context, include=["image"])
+                guest_readback(entry[0], serial, prior, successor["frame"], content, effect["sha256"], row)
+            finally:
+                closed = session.close()
+                require(all(closed["vm_cleanup"][key] is True for key in
+                            ("endpoint_detached", "owned_objects_absent", "guest_absent", "console_absent")),
+                        "prepared guest cleanup is unproved")
+                row["cleanup"] = "verified"
 
 
 def vm_case(entry, inputs, report):
-    with case(report, "vm", "an approved loopback QEMU guest yields an installed MCP console observation") as row:
+    with case(report, "vm", "approved loopback QEMU guest settles a pixel click with serial and raster readback") as row:
         row["stage"] = "assets"
         missing = inputs["vm_missing"]
         if inputs["skip_vm"] or missing:
@@ -612,8 +1243,6 @@ def vm_case(entry, inputs, report):
             report["vm_capability"] = dict(status="skip", acceleration=None, reason=reason)
             return
         require(entry is not None, "the installed VM runtime is unavailable")
-        arch = platform.machine()
-        require(arch in {"aarch64", "x86_64"}, "no QEMU machine for this host architecture")
         acceleration = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
         report["vm_capability"] = dict(status="available", acceleration=acceleration)
         row["stage"] = "console"
@@ -635,6 +1264,7 @@ def vm_case(entry, inputs, report):
         require(candidate["status"] == "candidate", "VM viewer discovery did not admit the supplied viewer")
         vm = SEAT / "vm"
         vm.mkdir(mode=0o700)
+        prepared_guest(entry, inputs, report, acceleration)
         sock = vm / "host.sock"
         bus = os.environ["DBUS_SESSION_BUS_ADDRESS"].removeprefix("unix:path=")
         with ExitStack() as stack:
@@ -642,15 +1272,8 @@ def vm_case(entry, inputs, report):
                                              "-auth", auth, "-nolisten", "tcp"))
             until(lambda: Path(f"/tmp/.X11-unix/X{first}").is_socket() and xvfb.poll() is None,
                   "private VM Xvfb did not start")
-            machine, cpu, serial = ("virt", "max", "ttyAMA0") if arch == "aarch64" else ("q35", "max", "ttyS0")
             guest = stack.enter_context(child(
-                inputs["qemu"], "-machine", machine, "-accel", acceleration,
-                "-cpu", "host" if acceleration == "kvm" else cpu, "-m", "512", "-nodefaults",
-                "-kernel", inputs["vm_kernel"], "-initrd", inputs["vm_initrd"],
-                "-append", f"console=tty0 console={serial} fbcon=nodefer video=Virtual-1:1280x800@60 quiet rdinit=/init",
-                "-device", "virtio-gpu-pci,xres=1280,yres=800", "-device", "virtio-keyboard-pci",
-                "-device", "virtio-tablet-pci", "-nic", "none", "-monitor", "none",
-                "-serial", f"file:{vm / 'serial.log'}", "-vnc", "127.0.0.1:4"))
+                *vm_argv(inputs, acceleration, vm / "serial.log"), "-vnc", "127.0.0.1:4"))
 
             def console_ready():
                 try:
@@ -660,9 +1283,14 @@ def vm_case(entry, inputs, report):
                     return False
 
             until(console_ready, "QEMU did not provide the loopback VNC console")
+            viewer_env = dict(os.environ)
+            if "vm_viewer_libraries" in inputs:
+                viewer_env["LD_LIBRARY_PATH"] = inputs["vm_viewer_libraries"]
+            if "vm_viewer_data" in inputs:
+                viewer_env["XDG_DATA_DIRS"] = inputs["vm_viewer_data"] + ":/usr/share"
             resident = stack.enter_context(child(host, "--work-dir", vm, "--socket", sock, *provenance,
                                                  "--viewer-display", display, "--viewer-xauthority", auth,
-                                                 "--viewer-bus", bus))
+                                                 "--viewer-bus", bus, env=viewer_env))
             until(lambda: sock.is_socket() and resident.poll() is None, "VM resident did not start")
             endpoint = [*entry, "host", "--socket", sock]
             added = json_command(*endpoint, "endpoint-add", "Smoke VM", "vnc://127.0.0.1:5904",
@@ -673,15 +1301,13 @@ def vm_case(entry, inputs, report):
             row["stage"] = "observe"
             try:
                 with mcp(*endpoint, "endpoint-mcp", *selector) as rpc:
-                    require("endpoint_observe" in rpc.initialize(), "VM endpoint observation tool is missing")
-                    reply, content = rpc.call("endpoint_observe", endpoint=True)
-                    require(reply["ok"] and len(content) == 1 and content[0]["mimeType"] == "image/png",
-                            "VM MCP did not provide a guest raster")
-                    frame = base64.b64decode(content[0]["data"], validate=True)
-                    require(frame.startswith(b"\x89PNG\r\n\x1a\n") and guest.poll() is None,
-                            "VM raster or guest liveness was unproved")
-                    row["actual_readback_digest"] = sha256(frame).hexdigest()
-                    row["dispatch_count"] = 0
+                    tools = rpc.initialize(inputs)
+                    with case(report, "installed-E-parity", "live endpoint tool list matches the map"):
+                        data = json.loads((SOURCE / "contracts/tool-map.v1.json").read_bytes())
+                        errors = tool_errors(expected_tools(data, "E"), tools)
+                        require(not errors, "; ".join(errors))
+                    guest_click(entry[0], rpc, vm / "serial.log", row)
+                    require(guest.poll() is None, "guest liveness was unproved")
             finally:
                 detached = json_command(*endpoint, "endpoint-detach", *selector, label="VM endpoint detach")
                 status = json_command(*endpoint, "endpoint-status", *selector, label="VM endpoint status")
@@ -693,6 +1319,14 @@ def process_ids():
     return {entry.name for entry in Path("/proc").iterdir() if entry.name.isdecimal()}
 
 
+def assert_no_processes(baseline, *, seconds=0):
+    reason = "owned processes remained in the private PID namespace"
+    if seconds:
+        until(lambda: not (process_ids() - baseline), reason, seconds=seconds)
+    else:
+        require(not (process_ids() - baseline), reason)
+
+
 def leaked_sockets():
     # Build inputs and recorded evidence are retained. The private runtime must have no live sockets.
     return any(stat.S_ISSOCK(path.lstat().st_mode)
@@ -701,7 +1335,7 @@ def leaked_sockets():
 
 def isolated():
     inputs = json.loads((SEAT / "inputs.json").read_bytes())
-    report = dict(cases=[], artifact_digests={}, dependency_versions={}, vm_capability=None)
+    report = dict(cases=[], artifact_digests={}, dependency_versions={}, vm_capability=None, killed_runs=[])
     baseline = process_ids()
     entry = None
     try:
@@ -732,6 +1366,8 @@ def isolated():
                         report["dependency_versions"]["Xvfb"] = value
                 entry = install(inputs, report, row, stack)
             if entry is not None:
+                release_contrast(report)
+                contract_cases(entry, report)
                 with case(report, "transport", "installed MCP reaches EOF and cleans up its sessions") as transport:
                     transport["stage"] = "stdio"
                     gui_cases(entry, inputs, report)
@@ -743,26 +1379,286 @@ def isolated():
     finally:
         with case(report, "cleanup", "no owned processes, sockets or displays survive") as row:
             row["stage"] = "inspect"
-            until(lambda: not (process_ids() - baseline), "owned processes remained in the private PID namespace")
+            assert_no_processes(baseline, seconds=15)
+            if RUNS.is_dir():
+                assert_no_clones(RUNS)
             require(not leaked_sockets(), "owned sockets remained in the private work directory")
             require(not list(SEAT.glob(".X*-lock")) and not list((SEAT / ".X11-unix").glob("X*")),
                     "an owned display remained after teardown")
             receipts = list(RUNS.glob("*/control-receipt.json"))
             starts = set(p.parent for p in RUNS.glob("*/resident.json"))
-            require(starts <= {path.parent for path in receipts}, "resident close receipt missing")
+            killed = {RUNS / name for name in report["killed_runs"]}
+            require(starts - killed <= {path.parent for path in receipts}, "resident close receipt missing")
             for path in receipts:
                 closed = json.loads(path.read_bytes())
                 require(closed["status"] == "closed" and closed["owned_objects_absent"] is True,
                         "resident close receipt did not prove owned objects absent")
             row["cleanup"] = "verified"
         for item in report["cases"]:
-            if item["case"] in {"runtime", "transport", "browser", "stale", "gedit", "vm"} and item["status"] != "skip":
+            if item["case"] in {"runtime", "transport", "browser", "stale", "gedit", "vm",
+                                "program-visual", "browser-canvas"} and item["status"] != "skip":
                 item["cleanup"] = row["cleanup"] or "unproved"
         (SEAT / "report.json").write_text(json.dumps(report))
 
 
 def cancelled(_signum, _frame):
     raise KeyboardInterrupt
+
+
+def gate_self_test():
+    """Run gate contrasts without building or installing Standpoint."""
+    from contextlib import redirect_stderr
+    from io import StringIO
+    import runpy
+    import unittest
+    from unittest.mock import Mock, patch
+
+    scanner = ROOT / "tools/secret_scan.py"
+
+    class GateTests(unittest.TestCase):
+        def test_tools(self):
+            tool_map = runpy.run_path(str(ROOT / "tools/tool_map.py"))
+            schema = {"type": "object"}
+            variant = dict(description="Resume", input_sha256=tool_map["schema_digest"](schema))
+            expected = {"standpoint_session_resume": variant}
+            valid = [dict(name="standpoint_session_resume", description="Resume", inputSchema=schema)]
+            self.assertEqual(tool_errors(expected, valid), [])
+            for changed in ([], [valid[0] | {"description": "Changed"}],
+                            [valid[0] | {"inputSchema": {"type": "string"}}], valid * 2):
+                with self.subTest(changed=changed):
+                    self.assertTrue(tool_errors(expected, changed))
+            two = expected | {"standpoint_observe": variant}
+            observed = valid + [valid[0] | {"name": "standpoint_observe"}]
+            self.assertEqual(tool_errors(two, observed), [])
+            self.assertTrue(tool_errors(two, observed[::-1]))
+
+        def test_hidden_native_gesture(self):
+            data = json.loads((ROOT / "contracts/tool-map.v1.json").read_bytes())
+            action = (ROOT / "src/action.rs").read_text()
+            authority = (ROOT / "src/authority.rs").read_text()
+            errors = native_errors(ROOT, data, action, authority)
+            self.assertEqual(errors, [])
+            changed = authority.replace("enum Gesture {", "enum Gesture {\n    UnmappedGesture(i16),", 1)
+            self.assertNotEqual(changed, authority)
+            self.assertIn("unmapped native capability: visual:UnmappedGesture",
+                          native_errors(ROOT, data, action, changed))
+            for row in data["operations"].values():
+                for item in row.get("actions", ()):
+                    if "visual:Click" in item["native"]:
+                        item["native"].remove("visual:Click")
+            self.assertIn("unmapped native capability: visual:Click", native_errors(ROOT, data, action, authority))
+
+        def test_live_description_drift(self):
+            generator = runpy.run_path(str(ROOT / "tools/tool_map.py"))
+            data = generator["load_map"]()
+            with patch.object(sys, "path", [str(ROOT), *sys.path]):
+                tools, *_ = generator["runtime_surface"]()[0]["D"]
+            expected = expected_tools(data, "D")
+            self.assertEqual(tool_errors(expected, tools), [])
+            changed = [tools[0] | {"description": tools[0]["description"] + " Changed."}, *tools[1:]]
+            self.assertEqual(tool_errors(expected, changed), [f"{tools[0]['name']}: description differs"])
+
+        def test_docs(self):
+            generator = runpy.run_path(str(ROOT / "tools/tool_map.py"))
+            data = generator["load_map"]()
+            for kind, filename in (("map", "MAP.md"), ("runbook", "docs/RUNBOOK.md")):
+                section = generator["project"](data, kind, None)
+                text = (ROOT / filename).read_text()
+                self.assertTrue(exact_projection(text, section))
+                self.assertFalse(exact_projection(text.replace(section, section.replace("|", "/", 1)), section))
+
+        def test_artifacts(self):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.assertEqual(scan_artifacts(scanner, root), [])
+                for name, value in (("trace.log", "Bearer " + token_hex(16)), ("Cookies", "")):
+                    path = root / name
+                    path.write_text(value)
+                    with self.subTest(name=name):
+                        self.assertTrue(scan_artifacts(scanner, root))
+                    path.unlink()
+                with ZipFile(root / "fixture.whl", "w") as archive:
+                    archive.writestr("nested/Cookies", "")
+                self.assertTrue(scan_artifacts(scanner, root, wheels=True))
+
+        def test_dependency_cache_exclusions(self):
+            with tempfile.TemporaryDirectory() as directory:
+                parent = Path(directory)
+                root = parent / "sp-fixture0"
+                root.mkdir()
+                (root / "smoke.log").touch()
+                value = "Bearer " + token_hex(16)
+                for name in ("c/registry/src", ".cargo/registry/cache", "vendor", "s/vendor"):
+                    cache = root / name
+                    cache.mkdir(parents=True)
+                    (cache / "fixture.log").write_text(value)
+                self.assertEqual(scan_artifacts(scanner, root), [])
+                self.assertEqual(scan_artifacts(scanner, parent), [])
+                for name in ("c/credentials.log", "r/vendor/trace.log", "vendor-copy/trace.log"):
+                    evidence = root / name
+                    evidence.parent.mkdir(parents=True, exist_ok=True)
+                    evidence.write_text(value)
+                    self.assertEqual(scan_artifacts(scanner, root), [{"path": name, "pattern": "bearer_token"}])
+                    self.assertEqual(scan_artifacts(scanner, parent),
+                                     [{"path": f"{root.name}/{name}", "pattern": "bearer_token"}])
+                    evidence.unlink()
+                unrelated = parent / "sp-unmarked/vendor/trace.log"
+                unrelated.parent.mkdir(parents=True)
+                unrelated.write_text(value)
+                self.assertEqual(scan_artifacts(scanner, parent),
+                                 [{"path": "sp-unmarked/vendor/trace.log", "pattern": "bearer_token"}])
+
+        def test_generated_profile_removed_after_clone_failure(self):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                witnessed = []
+
+                def failing_child(*args, **kwargs):
+                    source, = root.glob("generated-chrome-source*")
+                    self.assertTrue((source / "Local State").is_file())
+                    self.assertTrue((source / "Default/Preferences").is_file())
+                    witnessed.append(source)
+                    raise SmokeError("injected clone failure")
+
+                report = {"cases": []}
+                with patch.dict(clone_cases.__globals__, SEAT=root, child=failing_child):
+                    clone_cases((sys.executable,), {}, report)
+                self.assertEqual([row["reason"] for row in report["cases"]], ["injected clone failure"] * 3)
+                self.assertEqual(len(set(witnessed)), 1)
+                self.assertEqual(list(root.iterdir()), [])
+
+        def test_scan_run_selects_scanner(self):
+            with tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                for name in ("smoke.log", "report.json"):
+                    (work / name).write_text("{}")
+                staged = work / "s/tools/secret_scan.py"
+
+                def scan(path, retained):
+                    self.assertEqual({file.name for file in retained.iterdir()}, {"smoke.log", "report.json"})
+                    return []
+
+                with patch.dict(scan_run.__globals__, scan_artifacts=Mock(side_effect=scan)) as namespace:
+                    for expected in (scanner, staged):
+                        if expected == staged:
+                            staged.parent.mkdir(parents=True)
+                            staged.touch()
+                        report = {"cases": []}
+                        scan_run(work, report)
+                        self.assertEqual(report["cases"][0]["status"], "pass")
+                        self.assertEqual(namespace["scan_artifacts"].call_args.args[0], expected)
+
+        def test_scan_run_rejects_evidence_links(self):
+            with tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                target = work / "ordinary"
+                target.touch()
+                for name in ("smoke.log", "report.json"):
+                    for destination in (target, work / "missing"):
+                        with self.subTest(name=name, destination=destination.name):
+                            artifact = work / name
+                            artifact.symlink_to(destination)
+                            report = {"cases": []}
+                            scan_run(work, report)
+                            artifact.unlink()
+                            row, = report["cases"]
+                            self.assertEqual(row["status"], "fail")
+                            self.assertEqual(row["reason"], "invalid smoke evidence file")
+
+        def test_contract_cases_isolate_schema_dependency(self):
+            probe = Mock(return_value=[])
+            native = Mock(return_value=[])
+            for package, status in ((Mock(__file__="/fixture/jsonschema/__init__.py"), "pass"), (None, "fail")):
+                with self.subTest(status=status), patch.dict(sys.modules, jsonschema=package), redirect_stderr(StringIO()):
+                    report = {"cases": []}
+                    with patch.dict(contract_cases.__globals__, SOURCE=ROOT, native_errors=native, json_command=probe):
+                        contract_cases((Path(sys.executable),), report)
+                    self.assertEqual([(row["case"], row["status"]) for row in report["cases"]],
+                                     [("native-parity", "pass"), ("source-parity", status),
+                                      ("installed-registry-parity", status)])
+                    if package is None:
+                        self.assertTrue(all(row["reason"] == "ModuleNotFoundError" for row in report["cases"][1:]))
+            self.assertEqual(native.call_count, 2)
+            self.assertEqual(probe.call_count, 2)
+
+        def canvas(self, targets, *, browser=True, ocr_text="COLOR", atspi=False):
+            png = b"canvas"
+            seen = dict(capabilities=dict(atspi=atspi, actions=[]), targets=targets,
+                        image={"sha256": sha256(png).hexdigest()}, frame={},
+                        ocr={"status": "unavailable"} if ocr_text is None else dict(status="available", text=ocr_text))
+            rpc = Mock()
+            rpc.expect.return_value = (seen, None)
+            session = Mock(context={})
+            report = {"cases": []}
+            with tempfile.TemporaryDirectory() as directory, patch.dict(
+                visual_case.__globals__, SEAT=Path(directory), Session=Mock(return_value=session),
+                page=lambda _: nullcontext(("http://fixture/", lambda: [True])),
+                image_bytes=lambda _: png, pixels=lambda *_: {"box": (0, 0, 20, 20)},
+            ), patch.object(subprocess, "run", side_effect=SmokeError("canvas metric launched a subprocess")) as process:
+                visual_case(sys.executable, rpc, {}, report, browser=browser)
+            process.assert_not_called()
+            session.propose.assert_not_called()
+            session.close.assert_called_once_with()
+            row, = report["cases"]
+            return row
+
+        def test_canvas_rejects_semantic_targets(self):
+            for source in ("atspi", "cdp"):
+                with self.subTest(source=source):
+                    row = self.canvas([{"source": source}])
+                    self.assertEqual((row["stage"], row["status"]), ("grounding", "fail"))
+                    self.assertEqual(row["vision"]["ocr_label_accuracy"], metric())
+            row = self.canvas([], browser=False, atspi=True)
+            self.assertEqual((row["stage"], row["status"]), ("grounding", "fail"))
+            self.assertEqual(row["vision"]["ocr_label_accuracy"], metric())
+            row = self.canvas([], atspi=True, ocr_text=None)
+            self.assertEqual(row["status"], "skip")
+            self.assertEqual(row["vision"]["ocr_label_accuracy"], metric())
+            mark = dict(source="visual", name="COLOR", box=dict(x=0, y=0, w=20, h=20))
+            row = self.canvas([mark], atspi=True, ocr_text=None)
+            self.assertEqual(row["status"], "skip")
+            self.assertEqual(row["vision"]["ocr_label_accuracy"], metric(1, 1))
+
+        def test_canvas_scores_the_control_label(self):
+            mark = dict(source="visual", box=dict(x=0, y=0, w=20, h=20))
+            for targets, ocr_text, expected in (
+                ([mark | {"name": "  COLOR\n"}], None, metric(1, 1)),
+                ([mark | {"name": "WRONG"}], "COLOR", metric(0, 1)),
+                ([mark | {"name": ""}], "COLOR", metric(0, 1)),
+                ([mark | {"name": ""}], None, metric()),
+                ([mark | {"name": "COLOR", "box": dict(x=30, y=0, w=20, h=20)}], "COLOR", metric()),
+                ([], "COLOR", metric()),
+                ([], None, metric()),
+            ):
+                with self.subTest(targets=targets, ocr_text=ocr_text):
+                    row = self.canvas(targets, ocr_text=ocr_text)
+                    self.assertEqual(row["status"], "skip")
+                    self.assertEqual(row["vision"]["ocr_label_accuracy"], expected)
+            row = self.canvas([mark | {"name": ""}], browser=False, ocr_text="COLOR")
+            self.assertEqual(row["vision"]["ocr_label_accuracy"], metric(0, 1))
+            for text, expected in (("COLOR", metric(1, 1)), ("Other COLOR", metric(0, 1)), (None, metric())):
+                with self.subTest(ocr_text=text):
+                    row = self.canvas([], browser=False, ocr_text=text)
+                    self.assertEqual(row["vision"]["ocr_label_accuracy"], expected)
+
+        def test_residue(self):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                assert_no_clones(root)
+                clone = root / "sp-fixture/host/e-fixture/chrome"
+                clone.mkdir(parents=True)
+                with self.assertRaisesRegex(SmokeError, "private Chrome clone"):
+                    assert_no_clones(root)
+            initial = process_ids()
+            assert_no_processes(initial)
+            with child(sys.executable, "-IB", "-c", "import time; time.sleep(20)") as proc:
+                self.assertIn(str(proc.pid), process_ids())
+                with self.assertRaisesRegex(SmokeError, "owned processes remained"):
+                    assert_no_processes(initial)
+            assert_no_processes(initial)
+
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(GateTests))
+    return int(not result.wasSuccessful())
 
 
 def main():
@@ -775,6 +1671,8 @@ def main():
     parser.add_argument("--skip-vm", action="store_true")
     for option in ("qemu", "vm-kernel", "vm-initrd", "vm-viewer", "vm-viewer-origin"):
         parser.add_argument("--" + option, type=Path)
+    parser.add_argument("--vm-viewer-libraries", type=Path, help="directory of approved viewer libraries")
+    parser.add_argument("--vm-viewer-data", type=Path, help="directory of approved viewer data")
     parser.add_argument("--inject-failure", action="store_true", help="fail after the browser opens to exercise EOF cleanup")
     args = parser.parse_args()
     report = dict(commit=None, os=platform.system(), arch=platform.machine(),
@@ -795,9 +1693,12 @@ def main():
                 work = Path(raw).resolve()
                 if args.workdir:
                     print(f"Standpoint smoke diagnostics: {work / 'smoke.log'}", file=sys.stderr)
-                env = make_environment(work)
-                rust = stage_checkout(args, work, env, report, row)
-                run_isolated(args, work, env, report, row, rust)
+                try:
+                    env = make_environment(work)
+                    rust = stage_checkout(args, work, env, report, row)
+                    run_isolated(args, work, env, report, row, rust)
+                finally:
+                    scan_run(work, report)
     except KeyboardInterrupt:
         row.update(status="fail", reason="interrupted")
     report["duration_ms"] = elapsed(began)

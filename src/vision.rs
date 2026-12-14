@@ -21,6 +21,392 @@ use std::{
 /// Top-left origin, width and height in pixels of the published drawable.
 pub type BoxPx = (usize, usize, usize, usize);
 
+const MARK_VERSION: u8 = 1;
+const MARK_LIMIT: usize = 128;
+const MARK_CANDIDATE_LIMIT: usize = 2 * MARK_LIMIT;
+const MARK_SAMPLE_LIMIT: usize = 1 << 20;
+const MARK_PROBE_LIMIT: usize = 1 << 20;
+const LABEL_LIMIT: usize = 64;
+const LABEL_WORKERS: usize = 4;
+const LABEL_CROP_LIMIT: usize = 1024;
+const LABEL_PAGE_LIMIT: usize = 1024;
+const LABEL_PIXEL_LIMIT: usize = 256 * 1024;
+const LABEL_CHAR_LIMIT: usize = 128;
+const LABEL_TIMEOUT: Duration = Duration::from_millis(750);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VisualMarks {
+    frame_id: String,
+    rgb_sha256: String,
+    inventory_version: u8,
+    source: &'static str,
+    coordinate_space: &'static str,
+    width: u16,
+    height: u16,
+    sample_step: usize,
+    limit: usize,
+    scan_complete: bool,
+    truncated: bool,
+    omitted: usize,
+    marks: Vec<VisualMark>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VisualMark {
+    pub id: String,
+    #[serde(rename = "box")]
+    pub area: BoxPx,
+    pub label: Option<MarkLabel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarkLabel {
+    pub text: String,
+    pub trusted: bool,
+}
+
+impl MarkLabel {
+    fn from_ocr(text: &str) -> Option<Self> {
+        let text: String = text
+            .split_whitespace()
+            .filter(|word| !word.chars().any(char::is_control))
+            .take(LABEL_CHAR_LIMIT)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(LABEL_CHAR_LIMIT)
+            .collect();
+        (!text.is_empty()).then_some(Self {
+            text,
+            trusted: false,
+        })
+    }
+}
+
+impl VisualMarks {
+    pub fn entries(&self) -> &[VisualMark] {
+        &self.marks
+    }
+
+    /// Resolve within this retained frame's inventory. Input authorization is checked at dispatch.
+    pub fn resolve(&self, id: &str) -> Result<(usize, usize)> {
+        let mut matches = self.marks.iter().filter(|mark| mark.id == id);
+        let mark = matches
+            .next()
+            .ok_or_else(|| Fault::refuse("unknown_visual_mark"))?;
+        require(matches.next().is_none(), "ambiguous_visual_mark")?;
+        let (x, y, w, h) = mark.area;
+        Ok((x + w / 2, y + h / 2))
+    }
+}
+
+const LIGHTER: u8 = 1;
+const DARKER: u8 = 2;
+const EDGE_ABOVE: u8 = LIGHTER | DARKER;
+const EDGE_LEFT: u8 = 4;
+const LOW_CONTRAST: u8 = 8;
+
+fn contrast(pixel: [u8; 3], neighbor: [u8; 3]) -> u8 {
+    let channel = if pixel[0].abs_diff(neighbor[0]) >= 20 {
+        0
+    } else if pixel[1].abs_diff(neighbor[1]) >= 20 {
+        1
+    } else if pixel[2].abs_diff(neighbor[2]) >= 20 {
+        2
+    } else {
+        return if pixel.iter().zip(neighbor).any(|(&a, b)| a.abs_diff(b) >= 8) {
+            LOW_CONTRAST
+        } else {
+            0
+        };
+    };
+    if pixel[channel] > neighbor[channel] {
+        LIGHTER
+    } else {
+        DARKER
+    }
+}
+
+struct Edges {
+    pixels: Vec<u8>,
+    width: usize,
+    height: usize,
+    step: usize,
+}
+
+impl Edges {
+    fn sample(rgb: &[u8], width: usize, height: usize) -> Self {
+        let step = (1..)
+            .find(|&step| width.div_ceil(step) * height.div_ceil(step) <= MARK_SAMPLE_LIMIT)
+            .unwrap();
+        let rgb = rgb.as_chunks::<3>().0;
+        let mut pixels = Vec::with_capacity(width.div_ceil(step) * height.div_ceil(step));
+        for y in (0..height).step_by(step) {
+            let row = y * width;
+            for x in (0..width).step_by(step) {
+                let i = row + x;
+                let above = if y > 0 {
+                    contrast(rgb[i], rgb[i - width * step])
+                } else {
+                    0
+                };
+                let left = if x > 0 {
+                    contrast(rgb[i], rgb[i - step])
+                } else {
+                    0
+                };
+                pixels.push(
+                    above | (left & LOW_CONTRAST) | (u8::from(left & EDGE_ABOVE != 0) * EDGE_LEFT),
+                );
+            }
+        }
+        Self {
+            pixels,
+            width: width.div_ceil(step),
+            height: height.div_ceil(step),
+            step,
+        }
+    }
+
+    fn row(&self, y: usize) -> &[u8] {
+        &self.pixels[y * self.width..(y + 1) * self.width]
+    }
+
+    // Rounded corners may shorten a top edge a few samples before the sides.
+    fn side(&self, y: usize, x: usize, depth: usize, before: usize, after: usize) -> Option<usize> {
+        (x.saturating_sub(before).max(1)..=x.saturating_add(after).min(self.width - 1))
+            .map(|column| {
+                let hits = (y + 1..=y + depth)
+                    .filter(|&row| self.row(row)[column] & EDGE_LEFT != 0)
+                    .count();
+                (hits, std::cmp::Reverse(x.abs_diff(column)), column)
+            })
+            .max()
+            .filter(|&(hits, _, _)| hits * 2 >= depth)
+            .map(|(_, _, column)| column)
+    }
+
+    fn close_box(&self, top: usize, start: usize, end: usize, budget: &mut usize) -> Option<BoxPx> {
+        let min_height = 12_usize.div_ceil(self.step).max(3);
+        let depth = (160 / self.step).min(self.height - 1 - top);
+        if depth < min_height {
+            return None;
+        }
+        let radius = 10_usize.div_ceil(self.step);
+        let corner_depth = 12_usize.div_ceil(self.step).clamp(3, depth);
+        let probe_cost = 2 * (radius + 2) * corner_depth + depth;
+        *budget = budget.checked_sub(probe_cost).unwrap_or_default();
+        if *budget == 0 {
+            return None;
+        }
+        let left = self.side(top, start, corner_depth, radius, 1)?;
+        let right = self.side(top, end, corner_depth, 1, radius)?;
+        let width = right.checked_sub(left)?;
+        if width < 12_usize.div_ceil(self.step).max(3) {
+            return None;
+        }
+        let closing = (self.row(top)[start] & EDGE_ABOVE) ^ EDGE_ABOVE;
+        let (mut left_hits, mut right_hits) = (0, 0);
+        for dy in 1..=depth {
+            let row = self.row(top + dy);
+            if dy >= min_height
+                && left_hits * 2 >= dy - 1
+                && right_hits * 2 >= dy - 1
+                && row[left + width / 2] & EDGE_ABOVE == closing
+            {
+                *budget = budget.checked_sub(width).unwrap_or_default();
+                if *budget == 0 {
+                    return None;
+                }
+                let bottom_hits = row[left..right]
+                    .iter()
+                    .filter(|&&edge| edge & EDGE_ABOVE == closing)
+                    .count();
+                if bottom_hits * 5 >= width * 3 {
+                    return Some((
+                        left * self.step,
+                        top * self.step,
+                        width * self.step,
+                        dy * self.step,
+                    ));
+                }
+            }
+            left_hits += usize::from(row[left] & EDGE_LEFT != 0);
+            right_hits += usize::from(row[right] & EDGE_LEFT != 0);
+        }
+        None
+    }
+
+    fn boxes(&self) -> (Vec<BoxPx>, bool) {
+        let mut boxes = Vec::new();
+        let mut budget = MARK_PROBE_LIMIT;
+        let min_width = 12_usize.div_ceil(self.step).max(3);
+        for y in 1..self.height {
+            let mut start = 0;
+            for run in self
+                .row(y)
+                .chunk_by(|a, b| a & EDGE_ABOVE == b & EDGE_ABOVE)
+            {
+                let end = start + run.len();
+                if (min_width..=480 / self.step).contains(&run.len())
+                    && run[0] & EDGE_ABOVE != 0
+                    && let Some(area) = self.close_box(y, start, end, &mut budget)
+                    && !boxes.iter().any(|&old| same_box(old, area))
+                {
+                    boxes.push(area);
+                    // Bound comparisons even on densely tiled screens.
+                    if boxes.len() == MARK_CANDIDATE_LIMIT {
+                        return (boxes, false);
+                    }
+                }
+                if budget == 0 {
+                    return (boxes, false);
+                }
+                start = end;
+            }
+        }
+        (boxes, true)
+    }
+
+    fn regions(&self, boxes: &mut Vec<BoxPx>) -> bool {
+        let mut remaining = self.pixels.clone();
+        let (width, height, step) = (self.width, self.height, self.step);
+        let mut component = Vec::new();
+        for start in 0..remaining.len() {
+            if remaining[start] == 0 {
+                continue;
+            }
+            if boxes.len() == MARK_CANDIDATE_LIMIT {
+                return false;
+            }
+            remaining[start] = 0;
+            component.clear();
+            component.push(start);
+            let (mut left, mut top) = (start % width, start / width);
+            let (mut right, mut bottom) = (left, top);
+            let mut cursor = 0;
+            // Each sampled edge enters one component and is visited once.
+            while let Some(&index) = component.get(cursor) {
+                cursor += 1;
+                let (x, y) = (index % width, index / width);
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x);
+                bottom = bottom.max(y);
+                for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for column in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        let neighbor = row * width + column;
+                        if remaining[neighbor] != 0 {
+                            remaining[neighbor] = 0;
+                            component.push(neighbor);
+                        }
+                    }
+                }
+            }
+            let (w, h) = (right - left, bottom - top);
+            let (pixel_w, pixel_h) = (w * step, h * step);
+            if !(12..=480).contains(&pixel_w)
+                || !(11..=160).contains(&pixel_h)
+                || pixel_w > 5 * pixel_h
+                || pixel_h > 2 * pixel_w
+                || component.len() < 12
+            {
+                continue;
+            }
+            let mut area = (left * step, top * step, pixel_w, pixel_h);
+            let central_edges = component
+                .iter()
+                .filter(|&&index| {
+                    let (x, y) = (index % width - left, index / width - top);
+                    (w / 3..=2 * w / 3).contains(&x) && (h / 3..=2 * h / 3).contains(&y)
+                })
+                .count();
+            let outline = pixel_w >= 16 && pixel_h >= 16 && central_edges * 8 <= component.len();
+            if outline
+                && let Some(old) = boxes
+                    .iter_mut()
+                    .find(|old| same_box(**old, area) && covers(area, **old))
+            {
+                if area.2 * area.3 > old.2 * old.3 {
+                    *old = area;
+                }
+                continue;
+            }
+            if boxes.iter().any(|&old| covers(old, area)) {
+                continue;
+            }
+            if !outline {
+                if pixel_w > 40
+                    || pixel_h > 40
+                    || pixel_w * 2 > pixel_h * 3
+                    || pixel_h * 2 > pixel_w * 3
+                {
+                    continue;
+                }
+                // Include a little of the hit area around the glyph itself.
+                let padding = (pixel_w.max(pixel_h) / 4).clamp(6, 10);
+                let (x, y) = (
+                    area.0.saturating_sub(padding),
+                    area.1.saturating_sub(padding),
+                );
+                area = (
+                    x,
+                    y,
+                    ((right * step) + padding).min((width - 1) * step + 1) - x,
+                    ((bottom * step) + padding).min((height - 1) * step + 1) - y,
+                );
+            }
+            if !boxes.iter().any(|&old| same_box(old, area)) {
+                boxes.push(area);
+            }
+        }
+        true
+    }
+}
+
+fn intersection((ax, ay, aw, ah): BoxPx, (bx, by, bw, bh): BoxPx) -> usize {
+    let w = (ax + aw).min(bx + bw).saturating_sub(ax.max(bx));
+    let h = (ay + ah).min(by + bh).saturating_sub(ay.max(by));
+    w * h
+}
+
+fn same_box(a: BoxPx, b: BoxPx) -> bool {
+    // Compare against the larger area so touching or nested controls survive.
+    intersection(a, b) * 4 >= (a.2 * a.3).max(b.2 * b.3) * 3
+}
+
+fn covers(outer: BoxPx, inner: BoxPx) -> bool {
+    intersection(outer, inner) * 4 >= inner.2 * inner.3 * 3
+}
+
+fn inside_compact_box((x, y, w, h): BoxPx, boxes: &[BoxPx]) -> bool {
+    boxes.iter().any(|&(bx, by, bw, bh)| {
+        bh <= 120
+            && bw >= bh
+            && w * 2 <= bw
+            && h * 2 <= bh
+            && x > bx
+            && y > by
+            && x + w < bx + bw
+            && y + h < by + bh
+    })
+}
+
+fn spans_adjacent_boxes((x, y, w, h): BoxPx, boxes: &[BoxPx]) -> bool {
+    let aligned = |(_, by, bw, bh): BoxPx| {
+        by.abs_diff(y) <= 3 && (by + bh).abs_diff(y + h) <= 3 && bw + 12 <= w
+    };
+    boxes.iter().copied().any(|left @ (lx, _, lw, _)| {
+        aligned(left)
+            && lx.abs_diff(x) <= 3
+            && boxes.iter().copied().any(|right @ (rx, _, rw, _)| {
+                aligned(right) && rx.abs_diff(lx + lw) <= 3 && (rx + rw).abs_diff(x + w) <= 3
+            })
+    })
+}
+
 const TESSDATA: &str = "/usr/share/tesseract-ocr/5/tessdata";
 const OCR_DATA_UNAVAILABLE: &str = "ocr_data_unavailable";
 const OCR_BINARY_UNAVAILABLE: &str = "ocr_binary_unavailable";
@@ -83,6 +469,91 @@ impl<'a> Raster<'a> {
     pub fn new(frame: &'a Frame, rgb: &'a [u8]) -> Result<Self> {
         frame.verify(&frame.session, rgb.len())?;
         Ok(Self { frame, rgb })
+    }
+
+    /// Find contrasting boxes and isolated outlines or glyphs in the immutable RGB snapshot.
+    /// A fixed sample and probe budget keeps the geometric result independent of scheduling.
+    pub fn marks(&self) -> VisualMarks {
+        let f = self.frame;
+        let edges = Edges::sample(self.rgb, usize::from(f.width), usize::from(f.height));
+        let (mut candidates, box_scan_complete) = edges.boxes();
+        let region_scan_complete = edges.regions(&mut candidates);
+        let scan_complete = box_scan_complete && region_scan_complete;
+        // A shared outline can span two controls with their own retained boxes.
+        let boxes: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|&area| {
+                !inside_compact_box(area, &candidates) && !spans_adjacent_boxes(area, &candidates)
+            })
+            .collect();
+        // When the scan stopped early, omitted counts only the boxes actually found.
+        let omitted = boxes.len().saturating_sub(MARK_LIMIT);
+        let scope = format!(
+            "visual/{MARK_VERSION}/{}/{}/{}",
+            f.host, f.frame_id, f.sha256
+        );
+        let marks = boxes
+            .into_iter()
+            .take(MARK_LIMIT)
+            .map(|area| VisualMark {
+                id: crate::frame::digest(format!("{scope}/{area:?}").as_bytes()),
+                area,
+                label: None,
+                label_reason: None,
+            })
+            .collect();
+        VisualMarks {
+            frame_id: f.frame_id.clone(),
+            rgb_sha256: f.sha256.clone(),
+            inventory_version: MARK_VERSION,
+            source: "visual",
+            coordinate_space: "frame",
+            width: f.width,
+            height: f.height,
+            sample_step: edges.step,
+            limit: MARK_LIMIT,
+            scan_complete,
+            truncated: !scan_complete || omitted != 0,
+            omitted,
+            marks,
+        }
+    }
+
+    /// Enrich an existing inventory with best-effort OCR. Labels cannot change a mark or its ID.
+    pub fn label_marks(&self, marks: &VisualMarks) -> Result<VisualMarks> {
+        require(
+            marks.frame_id == self.frame.frame_id && marks.rgb_sha256 == self.frame.sha256,
+            "foreign_visual_marks",
+        )?;
+        let mut result = marks.clone();
+        let ocr = Ocr::resolve();
+        let attempted = result.marks.len().min(LABEL_LIMIT);
+        for mark in &mut result.marks[attempted..] {
+            mark.label = None;
+            mark.label_reason = Some("ocr_label_limit".into());
+        }
+        let chunk = attempted.div_ceil(LABEL_WORKERS).max(1);
+        thread::scope(|scope| {
+            for marks in result.marks[..attempted].chunks_mut(chunk) {
+                let ocr = &ocr;
+                scope.spawn(move || {
+                    for mark in marks {
+                        match self.mark_label(mark.area, ocr.as_ref()) {
+                            Ok(label) => {
+                                mark.label_reason = label.is_none().then(|| "ocr_no_text".into());
+                                mark.label = label;
+                            }
+                            Err(fault) => {
+                                mark.label = None;
+                                mark.label_reason = Some(fault.code);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Ok(result)
     }
 
     pub fn describe(&self, previous: Option<Self>) -> Result<Description<'a>> {
@@ -155,6 +626,24 @@ impl<'a> Raster<'a> {
         })
     }
 
+    fn mark_label(
+        &self,
+        (x, y, w, h): BoxPx,
+        ocr: std::result::Result<&Ocr, &Fault>,
+    ) -> Result<Option<MarkLabel>> {
+        let deadline = Instant::now() + LABEL_TIMEOUT;
+        let dx = (h / 12).clamp(4, 8).min(w.saturating_sub(2) / 2);
+        let dy = (h / 7).clamp(4, 10).min(h.saturating_sub(2) / 2);
+        let area = (
+            x.saturating_add(dx),
+            y.saturating_add(dy),
+            w - 2 * dx,
+            h - 2 * dy,
+        );
+        let page = self.crop(Some(area))?.label_page()?;
+        ocr.map_err(Clone::clone)?.label(deadline, &page)
+    }
+
     pub fn crop(&self, area: Option<BoxPx>) -> Result<Crop<'a>> {
         let (width, height) = (
             usize::from(self.frame.width),
@@ -216,18 +705,471 @@ impl Crop<'_> {
 
     pub fn ocr(&self) -> Result<String> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        Ocr::resolve()?.read(deadline, "6", None, None, |out| self.encode(out))
+    }
+
+    fn label_page(&self) -> Result<LabelPage> {
+        require(
+            self.width.max(self.height) <= LABEL_CROP_LIMIT
+                && self.width * self.height <= LABEL_PIXEL_LIMIT,
+            "ocr_crop_limit",
+        )?;
+        let pixels: Vec<_> = self
+            .rows()
+            .flat_map(|row| {
+                row.as_chunks::<3>().0.iter().map(|&[r, g, b]| {
+                    ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8
+                })
+            })
+            .collect();
+        let mut histogram = [0; 256];
+        for &value in &pixels {
+            histogram[usize::from(value)] += 1;
+        }
+        let threshold = otsu(&histogram).ok_or_else(|| Fault::refuse("ocr_no_text"))?;
+        let width = self.width;
+        let height = self.height;
+        let (mut dark, mut total) = (0, 0);
+        for (i, &value) in pixels.iter().enumerate() {
+            if i < width || i >= (height - 1) * width || i % width == 0 || i % width == width - 1 {
+                dark += usize::from(value <= threshold);
+                total += 1;
+            }
+        }
+        let invert = dark * 2 > total;
+        let mut ink: Vec<_> = pixels
+            .iter()
+            .map(|&value| (value <= threshold) != invert)
+            .collect();
+        let mut gray: Vec<_> = pixels
+            .into_iter()
+            .map(|value| if invert { 255 - value } else { value })
+            .collect();
+        let white = gray.iter().copied().max().unwrap_or(255);
+        // Corners of a rounded control can show the surrounding window in the ink polarity.
+        let mut edge = vec![0, width - 1, (height - 1) * width, height * width - 1];
+        while let Some(i) = edge.pop() {
+            if !std::mem::replace(&mut ink[i], false) {
+                continue;
+            }
+            gray[i] = white;
+            if i % width > 0 {
+                edge.push(i - 1);
+            }
+            if i % width + 1 < width {
+                edge.push(i + 1);
+            }
+            if i >= width {
+                edge.push(i - width);
+            }
+            if i + width < ink.len() {
+                edge.push(i + width);
+            }
+        }
+        LabelPage::from_ink(width, height, &ink, &gray)
+    }
+}
+
+fn otsu(histogram: &[usize; 256]) -> Option<u8> {
+    let total: usize = histogram.iter().sum();
+    let weighted: usize = histogram.iter().enumerate().map(|(i, n)| i * n).sum();
+    let (mut count, mut sum) = (0, 0);
+    let (mut best, mut threshold) = (0.0, None);
+    for (i, &n) in histogram.iter().enumerate() {
+        count += n;
+        sum += i * n;
+        if count == 0 || count == total {
+            continue;
+        }
+        let other = total - count;
+        let gap = sum as f64 / count as f64 - (weighted - sum) as f64 / other as f64;
+        let score = count as f64 * other as f64 * gap * gap;
+        if score > best {
+            (best, threshold) = (score, Some(i as u8));
+        }
+    }
+    threshold
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LabelPage {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+    segmentation: &'static str,
+    glyph: Option<&'static str>,
+    whitelist: Option<&'static str>,
+    ink_size: (usize, usize),
+    ink_bands: usize,
+}
+
+impl LabelPage {
+    fn from_ink(width: usize, height: usize, ink: &[bool], gray: &[u8]) -> Result<Self> {
+        let (mut left, mut top) = (width, height);
+        let (mut right, mut bottom) = (0, 0);
+        let occupied: Vec<_> = ink
+            .chunks_exact(width)
+            .enumerate()
+            .map(|(y, row)| {
+                let mut occupied = false;
+                for (x, _) in row.iter().enumerate().filter(|(_, value)| **value) {
+                    occupied = true;
+                    left = left.min(x);
+                    right = right.max(x + 1);
+                    top = top.min(y);
+                    bottom = bottom.max(y + 1);
+                }
+                occupied
+            })
+            .collect();
+        require(right > left && bottom > top, "ocr_no_text")?;
+        let h = bottom - top;
+        if let Some(text_end) = strip_dropdown(width, ink, left, top, right, bottom) {
+            right = text_end;
+        }
+        let w = right - left;
+        let glyph = geometric_glyph(
+            ink.chunks_exact(width)
+                .skip(top)
+                .take(h)
+                .map(|row| &row[left..right]),
+            w,
+            h,
+        );
+        let whitelist = (h >= 7 && h >= 3 * w)
+            .then(|| {
+                parenthesis_ink(
+                    ink.chunks_exact(width)
+                        .skip(top)
+                        .take(h)
+                        .map(|row| &row[left..right]),
+                    h,
+                )
+            })
+            .filter(|&is_parenthesis| is_parenthesis)
+            .map(|_| "()");
+        let multiline = h >= 16
+            && occupied[top + h / 4..bottom - h / 4]
+                .windows(2)
+                .any(|gap| gap == [false, false]);
+        let segmentation = if multiline {
+            "6"
+        } else if w <= h {
+            "10"
+        } else if w <= 2 * h {
+            "8"
+        } else {
+            "7"
+        };
+        let line_bands = occupied[top..bottom]
+            .split(|row| !*row)
+            .filter(|band| !band.is_empty())
+            .count();
+        let darkest = gray.iter().copied().min().unwrap_or(0);
+        let lightest = gray.iter().copied().max().unwrap_or(255);
+        let range = u32::from(lightest.saturating_sub(darkest)).max(1);
+        let normalize = |value: u8| (255 * u32::from(value - darkest) / range) as u8;
+
+        const MARGIN: usize = 12;
+        let mut scale = 32_usize
+            .div_ceil(h.max(4))
+            .min(8)
+            .min((LABEL_PAGE_LIMIT - 2 * MARGIN) / w.max(h));
+        while (w * scale + 2 * MARGIN) * (h * scale + 2 * MARGIN) > LABEL_PIXEL_LIMIT && scale > 0 {
+            scale -= 1;
+        }
+        require(scale != 0, "ocr_crop_limit")?;
+        let (out_w, out_h) = (w * scale + 2 * MARGIN, h * scale + 2 * MARGIN);
+        let mut pixels = vec![255; out_w * out_h];
+        let horizontal = cubic_samples(w, scale);
+        let vertical = cubic_samples(h, scale);
+        // Keep antialiased strokes through enlargement. Otsu only determines the ink bounds.
+        let mut rows = vec![0.0; w * scale * h];
+        for y in 0..h {
+            let start = (top + y) * width + left;
+            for (x, taps) in horizontal.iter().enumerate() {
+                let value: f32 = taps
+                    .iter()
+                    .map(|&(i, a)| f32::from(normalize(gray[start + i])) * a)
+                    .sum();
+                rows[y * w * scale + x] = value.round().clamp(0.0, 255.0);
+            }
+        }
+        for (y, taps) in vertical.iter().enumerate() {
+            for x in 0..w * scale {
+                let value: f32 = taps.iter().map(|&(i, a)| rows[i * w * scale + x] * a).sum();
+                pixels[(y + MARGIN) * out_w + x + MARGIN] = value.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Ok(Self {
+            width: out_w,
+            height: out_h,
+            pixels,
+            segmentation,
+            glyph,
+            whitelist,
+            ink_size: (w, h),
+            ink_bands: line_bands,
+        })
+    }
+
+    fn encode(&self, mut out: impl Write) -> Result<()> {
+        write!(out, "P5\n{} {}\n255\n", self.width, self.height)?;
+        out.write_all(&self.pixels)?;
+        Ok(())
+    }
+}
+
+// A detached solid down-arrow is an affordance, not a trailing text glyph.
+fn strip_dropdown(
+    stride: usize,
+    ink: &[bool],
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+) -> Option<usize> {
+    let rows = &ink[top * stride..bottom * stride];
+    let column_ink = |x| rows.chunks_exact(stride).any(|row| row[x]);
+    let icon_left = (left..right).rev().find(|&x| !column_ink(x))? + 1;
+    let text_right = (left..icon_left - 1).rev().find(|&x| column_ink(x))? + 1;
+    let width = right - icon_left;
+    if width < 5 || text_right - left < width || icon_left - text_right < 3 {
+        return None;
+    }
+    let mut previous = (0, width);
+    let mut height = 0;
+    for row in rows.chunks_exact(stride).map(|row| &row[icon_left..right]) {
+        let Some(lo) = row.iter().position(|&pixel| pixel) else {
+            continue;
+        };
+        let hi = row.iter().rposition(|&pixel| pixel).unwrap() + 1;
+        if lo < previous.0 || hi > previous.1 || row[lo..hi].contains(&false) {
+            return None;
+        }
+        previous = (lo, hi);
+        height += 1;
+    }
+    (height >= 3
+        && height <= width
+        && previous.0 > 0
+        && previous.1 < width
+        && previous.1 - previous.0 <= width / 2)
+        .then_some(text_right)
+}
+
+fn geometric_glyph<'a>(
+    rows: impl Iterator<Item = &'a [bool]>,
+    width: usize,
+    height: usize,
+) -> Option<&'static str> {
+    let spans: Vec<_> = rows
+        .map(|row| {
+            let Some(left) = row.iter().position(|&v| v) else {
+                return Some(None);
+            };
+            let right = row.iter().rposition(|&v| v).unwrap() + 1;
+            row[left..right]
+                .iter()
+                .all(|&v| v)
+                .then_some(Some((left, right)))
+        })
+        .collect::<Option<_>>()?;
+    if width <= 3 && height <= 3 && spans.iter().all(Option::is_some) {
+        return Some(".");
+    }
+    if (4..=6).contains(&width) && height == 1 {
+        return Some("-");
+    }
+    let bands: Vec<_> = spans
+        .split(Option::is_none)
+        .filter(|band| !band.is_empty())
+        .collect();
+    match bands.as_slice() {
+        [top, bottom]
+            if width >= 4
+                && top.len().max(bottom.len()) <= 2
+                && top
+                    .iter()
+                    .chain(*bottom)
+                    .all(|span| *span == Some((0, width))) =>
+        {
+            Some("=")
+        }
+        [top, bar, bottom]
+            if width >= 5
+                && bar.len() <= 2
+                && bar.iter().all(|span| *span == Some((0, width)))
+                && top.len().max(bottom.len()) <= 3
+                && top
+                    .iter()
+                    .chain(*bottom)
+                    .flatten()
+                    .all(|&(left, right)| left >= width / 4 && right <= width - width / 4) =>
+        {
+            Some("÷")
+        }
+        _ => None,
+    }
+}
+
+fn parenthesis_ink<'a>(rows: impl Iterator<Item = &'a [bool]>, height: usize) -> bool {
+    let centers: Vec<_> = rows
+        .map(|row| {
+            let left = row.iter().position(|&v| v)?;
+            let right = row.iter().rposition(|&v| v)?;
+            row[left..=right].iter().all(|&v| v).then_some(left + right)
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    let [start, .., end] = centers.as_slice() else {
+        return false;
+    };
+    let mid = centers[height / 2];
+    let monotone = |slice: &[usize], rising| {
+        slice
+            .windows(2)
+            .all(|pair| (pair[0] <= pair[1] && rising) || (pair[0] >= pair[1] && !rising))
+    };
+    let rises = *start < mid;
+    *start != mid
+        && *end != mid
+        && (*end < mid) == rises
+        && monotone(&centers[..=height / 2], rises)
+        && monotone(&centers[height / 2..], !rises)
+}
+
+// Catmull–Rom weights at output pixel centers, normalized at the source edges.
+fn cubic_samples(length: usize, scale: usize) -> Vec<[(usize, f32); 4]> {
+    (0..length * scale)
+        .map(|i| {
+            let center = (i as f32 + 0.5) / scale as f32 - 0.5;
+            let first = center.floor() as isize - 1;
+            let mut taps = std::array::from_fn(|j| {
+                let index = first + j as isize;
+                if !(0..length as isize).contains(&index) {
+                    return (0, 0.0);
+                }
+                let d = (center - index as f32).abs();
+                let weight = if d < 1.0 {
+                    ((1.5 * d - 2.5) * d) * d + 1.0
+                } else {
+                    ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0
+                };
+                (index as usize, weight)
+            });
+            let sum: f32 = taps.iter().map(|&(_, weight)| weight).sum();
+            for (_, weight) in &mut taps {
+                *weight /= sum;
+            }
+            taps
+        })
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct RecognizedLabel {
+    text: String,
+    confidence: f32,
+}
+
+fn read_label_pages(tsv: &str, count: usize) -> Result<Vec<RecognizedLabel>> {
+    let mut rows = tsv.lines();
+    let invalid = "ocr_invalid_pages";
+    require(
+        rows.next()
+            .is_some_and(|row| row.starts_with("level\tpage_num\t")),
+        invalid,
+    )?;
+    let mut text = Vec::<RecognizedLabel>::with_capacity(count);
+    for row in rows {
+        let mut fields = row.splitn(12, '\t');
+        let level = fields.next().unwrap_or_default();
+        let page = fields.next().and_then(|field| field.parse::<usize>().ok());
+        if level == "1" {
+            require(page == Some(text.len() + 1) && text.len() < count, invalid)?;
+            text.push(RecognizedLabel::default());
+        } else {
+            require(page == Some(text.len()) && !text.is_empty(), invalid)?;
+            if level == "5" {
+                let confidence: f32 = fields
+                    .nth(8)
+                    .and_then(|field| field.parse().ok())
+                    .filter(|value: &f32| (0.0..=100.0).contains(value))
+                    .ok_or_else(|| Fault::refuse(invalid))?;
+                let word = fields.next().ok_or_else(|| Fault::refuse(invalid))?;
+                let label = text.last_mut().unwrap();
+                if !word.is_empty() && label.text.len() < 4 * LABEL_CHAR_LIMIT {
+                    if label.text.is_empty() {
+                        label.confidence = confidence;
+                    } else {
+                        label.confidence = label.confidence.min(confidence);
+                        label.text.push(' ');
+                    }
+                    label.text.push_str(word);
+                }
+            }
+        }
+    }
+    require(text.len() == count, invalid)?;
+    Ok(text)
+}
+
+impl Ocr {
+    fn label(&self, deadline: Instant, page: &LabelPage) -> Result<Option<MarkLabel>> {
+        remaining(deadline)?;
+        if let Some(glyph) = page.glyph {
+            return Ok(MarkLabel::from_ocr(glyph));
+        }
+        let (w, h) = page.ink_size;
+        let recognize = |mode| -> Result<RecognizedLabel> {
+            let text = self.read(deadline, mode, Some("tsv"), page.whitelist, |out| {
+                page.encode(out)
+            })?;
+            let mut label = read_label_pages(&text, 1)?.pop().unwrap();
+            // Small one-band glyphs can be misread as two disconnected bars.
+            if h <= 12 && label.text == "=" && page.ink_bands != 2 {
+                label = RecognizedLabel::default();
+            }
+            Ok(label)
+        };
+        let mut label = recognize(page.segmentation)?;
+        if page.segmentation != "6" && label.confidence < 85.0 {
+            let alternate = recognize(match page.segmentation {
+                "8" => "7",
+                "10" if h >= 10 && w <= h => "6",
+                _ => "13",
+            })?;
+            if alternate.confidence > label.confidence
+                || (w <= h
+                    && alternate.text.chars().count() == 1
+                    && label.text.chars().count() > 1
+                    && alternate.confidence >= 60.0)
+            {
+                label = alternate;
+            }
+        }
+        Ok(MarkLabel::from_ocr(&label.text))
+    }
+
+    fn read(
+        &self,
+        deadline: Instant,
+        segmentation: &str,
+        config: Option<&str>,
+        whitelist: Option<&str>,
+        encode: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<String> {
         // An anonymous seekable stdin avoids a blocked input writer if the child stalls.
         let mut input = File::from(
             memfd_create("standpoint-ocr", MemfdFlags::CLOEXEC).map_err(Fault::runtime)?,
         );
-        let ocr = Ocr::resolve()?;
-        self.encode(&mut input)?;
+        encode(&mut input)?;
         input.rewind()?;
         remaining(deadline)?;
-        ocr.english.unchanged(OCR_DATA_UNAVAILABLE)?;
-        let child = ocr
-            .binary
-            .command()
+        self.english.unchanged(OCR_DATA_UNAVAILABLE)?;
+        let mut command = self.binary.command();
+        command
             .env_clear()
             .env("OMP_THREAD_LIMIT", "1")
             .args(["stdin", "stdout", "--tessdata-dir"])
@@ -236,10 +1178,15 @@ impl Crop<'_> {
                 "-l",
                 "eng",
                 "--psm",
-                "6",
+                segmentation,
                 "-c",
                 "preserve_interword_spaces=1",
-            ])
+            ]);
+        if let Some(characters) = whitelist {
+            command.args(["-c", &format!("tessedit_char_whitelist={characters}")]);
+        }
+        let child = command
+            .args(config)
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -251,7 +1198,7 @@ impl Crop<'_> {
                 _ => Fault::runtime(e),
             })?;
         let text = OcrChild(child).text(deadline);
-        ocr.english.unchanged(OCR_DATA_UNAVAILABLE)?;
+        self.english.unchanged(OCR_DATA_UNAVAILABLE)?;
         text
     }
 }
@@ -318,6 +1265,270 @@ impl OcrChild {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    fn mark_frame(width: u16, height: u16, rgb: &[u8]) -> Frame {
+        Frame {
+            host: "a".repeat(48),
+            session: "b".repeat(48),
+            frame_id: "c".repeat(48),
+            pid: 2,
+            start_time: 1,
+            geometry_epoch: 1,
+            control_epoch: 1,
+            sequence: 1,
+            xid: 1,
+            width,
+            height,
+            stride: usize::from(width) * 3,
+            depth: 24,
+            bpp: 32,
+            source: "x11.GetImage".into(),
+            guest: None,
+            sha256: crate::frame::digest(rgb),
+            capture_ns: 0,
+            normalize_ns: 0,
+            hash_ns: 0,
+            publish_ns: 0,
+        }
+    }
+
+    #[test]
+    fn visual_marks_bind_exact_frame_and_resolve_only_retained_ids() {
+        let mut rgb = vec![0; 128 * 64 * 3];
+        for row in rgb.chunks_exact_mut(128 * 3).skip(12).take(24) {
+            // Deliberately use opposite colors with similar luminance.
+            for pixel in row[18 * 3..66 * 3].chunks_exact_mut(3) {
+                pixel.copy_from_slice(&[0, 0, 255]);
+            }
+        }
+        let mut frame = mark_frame(128, 64, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let marks = raster.marks();
+        assert_eq!(marks, raster.marks());
+        assert_eq!(marks.rgb_sha256, frame.sha256);
+        assert_eq!(marks.marks.len(), 1);
+        let mark = &marks.marks[0];
+        assert_eq!(mark.area, (18, 12, 48, 24));
+        assert_eq!(marks.resolve(&mark.id).unwrap(), (42, 24));
+        assert!(mark.label.is_none());
+        assert_eq!(
+            marks.resolve("unknown").unwrap_err().code,
+            "unknown_visual_mark"
+        );
+
+        frame.frame_id = "d".repeat(48);
+        frame.sequence += 1;
+        let later = Raster::new(&frame, &rgb).unwrap();
+        assert_ne!(later.marks().marks[0].id, mark.id);
+        assert!(later.marks().resolve(&mark.id).is_err());
+        assert!(later.label_marks(&marks).is_err());
+    }
+
+    #[test]
+    fn visual_marks_detect_round_and_bare_icon_controls() {
+        let (width, height) = (192, 96);
+        let mut rgb = vec![235; width * height * 3];
+        for (y, row) in rgb.chunks_exact_mut(width * 3).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                let rounded = (24..80).contains(&x)
+                    && (24..56).contains(&y)
+                    && x.abs_diff(x.clamp(39, 64)).pow(2) + y.abs_diff(y.clamp(39, 40)).pow(2)
+                        <= 15 * 15;
+                let icon = (118..135).contains(&x)
+                    && (32..49).contains(&y)
+                    && ((x - 118).abs_diff(y - 32) <= 1 || (134 - x).abs_diff(y - 32) <= 1);
+                if rounded || icon {
+                    pixel.fill(32);
+                }
+            }
+        }
+        let frame = mark_frame(width as u16, height as u16, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let marks = raster.marks();
+        assert_eq!(marks, raster.marks());
+        assert_eq!(marks.entries().len(), 2, "{:?}", marks.entries());
+        for (mark, point) in marks.entries().iter().zip([(52, 40), (127, 40)]) {
+            let (x, y) = marks.resolve(&mark.id).unwrap();
+            assert!(x.abs_diff(point.0) <= 2 && y.abs_diff(point.1) <= 2);
+            assert!(mark.label.is_none());
+        }
+    }
+
+    #[test]
+    fn visual_marks_bound_oversized_and_pathological_images() {
+        let rejected = mark_frame(4096, 4096, &[]);
+        assert!(Raster::new(&rejected, &[]).is_err());
+
+        let rgb: Vec<u8> = (0..2560 * 1440)
+            .flat_map(|i| [if (i / 9 + i / 2560) % 2 == 0 { 0 } else { 255 }; 3])
+            .collect();
+        let frame = mark_frame(2560, 1440, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let start = Instant::now();
+        let marks = raster.marks();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(marks, raster.marks());
+        assert!(marks.sample_step > 1);
+        assert!(marks.marks.len() <= MARK_LIMIT);
+        for mark in &marks.marks {
+            let (x, y) = marks.resolve(&mark.id).unwrap();
+            assert!(x < 2560 && y < 1440);
+            assert!(mark.label.is_none());
+        }
+    }
+
+    #[test]
+    fn visual_marks_report_truncation_on_a_dense_control_grid() {
+        let (width, height) = (800, 600);
+        let mut rgb = vec![0; width * height * 3];
+        for top in (6..height - 20).step_by(30) {
+            for left in (6..width - 20).step_by(30) {
+                for row in rgb.chunks_exact_mut(width * 3).skip(top).take(18) {
+                    row[left * 3..(left + 20) * 3].fill(255);
+                }
+            }
+        }
+        let frame = mark_frame(width as u16, height as u16, &rgb);
+        let marks = Raster::new(&frame, &rgb).unwrap().marks();
+        assert_eq!(marks.entries().len(), MARK_LIMIT);
+        assert!(marks.truncated && marks.omitted > 0 && !marks.scan_complete);
+    }
+
+    #[test]
+    fn visual_mark_ocr_keeps_narrow_blank_invalid_and_over_limit_marks() {
+        let (width, height) = (426, 266);
+        let tall = (6, 6, 12, 96);
+        let mut rgb = vec![0; width * height * 3];
+        let mut draw = |(x, y, w, h): BoxPx| {
+            for row in rgb.chunks_exact_mut(width * 3).skip(y).take(h) {
+                row[x * 3..(x + w) * 3].fill(255);
+            }
+        };
+        draw(tall);
+        for y in (116..=236).step_by(30) {
+            for x in (6..=396).step_by(30) {
+                draw((x, y, 20, 18));
+            }
+        }
+
+        let frame = mark_frame(width as u16, height as u16, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let mut marks = raster.marks();
+        assert_eq!(marks.entries()[0].area, tall);
+        assert!(marks.entries().len() > LABEL_LIMIT);
+        marks.marks[1].area.0 = width;
+
+        let labeled = raster.label_marks(&marks).unwrap();
+        assert_eq!(labeled.entries().len(), marks.entries().len());
+        for (index, (before, after)) in marks.entries().iter().zip(labeled.entries()).enumerate() {
+            let reason = match index {
+                1 => "invalid_crop",
+                LABEL_LIMIT.. => "ocr_label_limit",
+                _ => "ocr_no_text",
+            };
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.area, before.area);
+            assert!(after.label.is_none());
+            assert_eq!(after.label_reason.as_deref(), Some(reason), "{index}");
+        }
+    }
+
+    #[test]
+    fn visual_mark_labels_are_bounded_untrusted_text() {
+        let text = format!(
+            "\n click\t{{\"id\":\"foreign\"}} \u{0}\n{}",
+            "a".repeat(256)
+        );
+        let label = MarkLabel::from_ocr(&text).unwrap();
+        assert_eq!(label.text.chars().count(), LABEL_CHAR_LIMIT);
+        assert!(label.text.starts_with("click {\"id\":\"foreign\"} "));
+        assert!(!label.trusted);
+        assert!(MarkLabel::from_ocr("\0\n\t").is_none());
+    }
+
+    #[test]
+    fn visual_mark_ocr_normalizes_both_polarities_and_rejects_blank_pixels() {
+        let mut pixels = vec![240; 20 * 16 * 3];
+        for row in pixels.chunks_exact_mut(60).skip(5).take(6) {
+            row[21..36].fill(32);
+        }
+        let frame = mark_frame(20, 16, &pixels);
+        let normal = |rgb| {
+            Raster::new(&frame, rgb)
+                .unwrap()
+                .crop(None)
+                .unwrap()
+                .label_page()
+        };
+        let light = normal(&pixels).unwrap();
+        let inverse: Vec<_> = pixels.iter().map(|&value| 255 - value).collect();
+        assert_eq!(light, normal(&inverse).unwrap());
+        assert_eq!((light.width, light.height), (54, 60));
+        assert_eq!(
+            light.pixels.iter().filter(|&&value| value == 0).count(),
+            1080
+        );
+        assert_eq!(normal(&[240; 960]).unwrap_err().code, "ocr_no_text");
+    }
+
+    #[test]
+    fn visual_mark_ocr_refuses_pathological_crop_before_enlarging() {
+        let (width, height) = (2048, 24);
+        let mut pixels = vec![240; usize::from(width) * usize::from(height) * 3];
+        let stride = usize::from(width) * 3;
+        for row in pixels.chunks_exact_mut(stride).skip(8).take(7) {
+            row[12..stride - 12].fill(32);
+        }
+        let frame = mark_frame(width, height, &pixels);
+        let crop = Raster::new(&frame, &pixels).unwrap().crop(None).unwrap();
+        assert_eq!(crop.label_page().err().unwrap().code, "ocr_crop_limit");
+    }
+
+    #[test]
+    fn visual_mark_ocr_preserves_two_low_contrast_lines_at_both_polarities() {
+        let (width, height) = (48, 36);
+        let mut pixels = vec![142; usize::from(width) * usize::from(height) * 3];
+        for y in (5..13).chain(23..31) {
+            let start = (y * usize::from(width) + 10) * 3;
+            pixels[start..start + 18 * 3].fill(126);
+        }
+        let page = |rgb: &[u8]| {
+            let frame = mark_frame(width, height, rgb);
+            let crop = Raster::new(&frame, rgb).unwrap().crop(None).unwrap();
+            crop.label_page().unwrap()
+        };
+        let light = page(&pixels);
+        let inverse: Vec<_> = pixels.iter().map(|&value| 255 - value).collect();
+        assert_eq!(light, page(&inverse));
+        assert_eq!(light.segmentation, "6");
+        assert_eq!(light.ink_bands, 2);
+        assert!(light.pixels.contains(&0));
+        assert!(light.pixels.contains(&255));
+        assert!(light.glyph.is_none());
+    }
+
+    #[test]
+    fn visual_mark_ocr_keeps_empty_pages_in_place_and_refuses_malformed_order() {
+        let page1 = "1\t1\t0\t0\t0\t0\t0\t0\t40\t44\t-1\t";
+        let page2 = "1\t2\t0\t0\t0\t0\t0\t0\t40\t44\t-1\t";
+        let word2 = "5\t2\t1\t1\t1\t1\t2\t2\t20\t20\t96\tSave";
+        let tsv = format!("level\tpage_num\ttext\n{page1}\n{page2}\n{word2}");
+        let labels = read_label_pages(&tsv, 2).unwrap();
+        assert!(labels[0].text.is_empty());
+        let label = MarkLabel::from_ocr(&labels[1].text).unwrap();
+        assert_eq!(label.text, "Save");
+        assert!(!label.trusted);
+        for broken in [
+            format!("level\tpage_num\ttext\n{page2}\n{page1}\n{word2}"),
+            format!("level\tpage_num\ttext\n{page1}\n{word2}"),
+            format!("level\tpage_num\ttext\n{page1}"),
+        ] {
+            assert_eq!(
+                read_label_pages(&broken, 2).unwrap_err().code,
+                "ocr_invalid_pages"
+            );
+        }
+    }
 
     #[test]
     fn missing_english_data_is_unavailable() {

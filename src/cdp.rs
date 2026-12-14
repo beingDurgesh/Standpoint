@@ -1,6 +1,11 @@
 //! Bound Chromium transport. The trusted launcher selects the page and
 //! browser instance. Decisions never contain an endpoint, method or script.
-use crate::{Fault, Result, action::mono_ns, require, x11};
+use crate::{
+    Fault, Result,
+    action::{PointerAction, mono_ns},
+    authority::Gesture,
+    require, x11,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -703,18 +708,33 @@ pub(crate) struct OwnedDocument {
     visibility: u64,
 }
 
+impl OwnedDocument {
+    fn same_page(&self, other: &Self) -> bool {
+        self.window == other.window
+            && self.context == other.context
+            && self.target == other.target
+            && self.root.frame == other.root.frame
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserInput {
     Click { target: String },
     Type { target: String, text: String },
     Key { target: String, keysym: String },
+    Copy { target: String },
+    Paste { target: String },
 }
 
 impl BrowserInput {
     pub(crate) fn target(&self) -> &str {
         match self {
-            Self::Click { target } | Self::Type { target, .. } | Self::Key { target, .. } => target,
+            Self::Click { target }
+            | Self::Type { target, .. }
+            | Self::Key { target, .. }
+            | Self::Copy { target }
+            | Self::Paste { target } => target,
         }
     }
     pub(crate) fn kind(&self) -> &'static str {
@@ -722,18 +742,20 @@ impl BrowserInput {
             Self::Click { .. } => "click",
             Self::Type { .. } => "type",
             Self::Key { .. } => "key",
+            Self::Copy { .. } => "copy",
+            Self::Paste { .. } => "paste",
         }
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct BrowserField {
     node: BrowserNode,
     point: [i64; 2],
     pub(crate) row: Value,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct BrowserNode {
     backend: i64,
     name: String,
@@ -764,6 +786,13 @@ impl BrowserField {
             b[1].as_i64().unwrap() + b[3].as_i64().unwrap() / 2,
         ]
     }
+
+    fn covers(&self, x: i64, y: i64) -> bool {
+        let b = &self.row["box"];
+        let coord = |i: usize| b[i].as_i64().expect("projected field box");
+        let (left, top) = (coord(0), coord(1));
+        x11::covers([left, top, left + coord(2), top + coord(3)], [x, y])
+    }
 }
 
 fn safe_activation(activation: &Value) -> bool {
@@ -776,30 +805,245 @@ fn safe_activation(activation: &Value) -> bool {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct FieldValue {
     focused: bool,
     value: String,
     start: usize,
     end: usize,
+    backward: bool,
+}
+
+pub(crate) struct BrowserRasterReadback {
+    document: OwnedDocument,
+    effect: BrowserRasterEffect,
+}
+
+enum BrowserRasterEffect {
+    Focus(BrowserField, FieldValue),
+    Text(BrowserField, FieldValue, String, usize),
+    Navigation,
+    Key(BrowserField, FieldValue, KeyReadback),
+    Selection(BrowserField, FieldValue),
+    Dismiss,
+    Menu {
+        before: Vec<[i64; 4]>,
+        region: [i64; 4],
+        exposed: std::cell::Cell<bool>,
+    },
+    Scroll {
+        backend: i64,
+        before: Vec<ScrollOffset>,
+        dx: i16,
+        dy: i16,
+    },
+}
+
+impl BrowserRasterReadback {
+    pub(crate) fn reports_semantic(&self) -> bool {
+        match &self.effect {
+            BrowserRasterEffect::Menu { exposed, .. } => exposed.get(),
+            _ => true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ScrollOffset {
+    x: f64,
+    y: f64,
+    horizontal: bool,
+    vertical: bool,
+}
+
+struct EditorKey {
+    key: &'static str,
+    code: &'static str,
+    virtual_key: u8,
+    modifiers: u8,
+}
+
+enum KeyReadback {
+    Selection(usize, usize),
+    Text(String, usize),
+    Focus,
+    Vertical(bool),
+    History(String),
+}
+
+impl EditorKey {
+    const CTRL_SHIFT: u8 = 2 | 8;
+
+    fn new(name: &str) -> Option<Self> {
+        let (key, code, virtual_key, modifiers) = match name {
+            "enter" | "return" => ("Enter", "Enter", 13, 0),
+            "tab" => ("Tab", "Tab", 9, 0),
+            "shift+tab" => ("Tab", "Tab", 9, 8),
+            "left" => ("ArrowLeft", "ArrowLeft", 37, 0),
+            "up" => ("ArrowUp", "ArrowUp", 38, 0),
+            "right" => ("ArrowRight", "ArrowRight", 39, 0),
+            "down" => ("ArrowDown", "ArrowDown", 40, 0),
+            "home" => ("Home", "Home", 36, 0),
+            "end" => ("End", "End", 35, 0),
+            "backspace" => ("Backspace", "Backspace", 8, 0),
+            "delete" => ("Delete", "Delete", 46, 0),
+            "escape" => ("Escape", "Escape", 27, 0),
+            "ctrl+a" => ("a", "KeyA", 65, 2),
+            "ctrl+shift+home" => ("Home", "Home", 36, Self::CTRL_SHIFT),
+            "ctrl+z" => ("z", "KeyZ", 90, 2),
+            "ctrl+y" => ("y", "KeyY", 89, 2),
+            _ => return None,
+        };
+        Some(Self {
+            key,
+            code,
+            virtual_key,
+            modifiers,
+        })
+    }
+
+    fn by_x_keys(keys: &[u32]) -> Option<Self> {
+        Self::new(match keys {
+            [0xff0d] => "return",
+            [0xff09] => "tab",
+            [0xffe1, 0xff09] => "shift+tab",
+            [0xff51] => "left",
+            [0xff52] => "up",
+            [0xff53] => "right",
+            [0xff54] => "down",
+            [0xff50] => "home",
+            [0xff57] => "end",
+            [0xff08] => "backspace",
+            [0xffff] => "delete",
+            [0xffe3, 0x61] => "ctrl+a",
+            [0xffe3, 0xffe1, 0xff50] => "ctrl+shift+home",
+            [0xffe3, 0x7a] => "ctrl+z",
+            [0xffe3, 0x79] => "ctrl+y",
+            _ => return None,
+        })
+    }
+
+    fn readback(&self, before: &FieldValue) -> Result<KeyReadback> {
+        let (start, end) = before.offsets()?;
+        let units = |byte| before.value[..byte].encode_utf16().count();
+        let previous = before.value[..start]
+            .char_indices()
+            .next_back()
+            .map_or(start, |(i, _)| i);
+        let next = end + before.value[end..].chars().next().map_or(0, char::len_utf8);
+        Ok(match self.key {
+            "Tab" => KeyReadback::Focus,
+            "ArrowUp" => KeyReadback::Vertical(false),
+            "ArrowDown" => KeyReadback::Vertical(true),
+            "a" => KeyReadback::Selection(0, units(before.value.len())),
+            "Home" if self.modifiers == Self::CTRL_SHIFT => {
+                let anchor = if before.backward {
+                    before.end
+                } else {
+                    before.start
+                };
+                KeyReadback::Selection(0, anchor)
+            }
+            "Backspace" | "Delete" | "Enter" => {
+                let (left, right) = match (start == end, self.key) {
+                    (true, "Backspace") => (previous, end),
+                    (true, "Delete") => (start, next),
+                    _ => (start, end),
+                };
+                let inserted = if self.key == "Enter" { "\n" } else { "" };
+                KeyReadback::Text(
+                    [&before.value[..left], inserted, &before.value[right..]].concat(),
+                    units(left) + inserted.len(),
+                )
+            }
+            "ArrowLeft" | "ArrowRight" | "Home" | "End" => {
+                let byte = match self.key {
+                    "ArrowLeft" if start == end => previous,
+                    "ArrowRight" if start == end => next,
+                    "ArrowLeft" => start,
+                    "ArrowRight" => end,
+                    "Home" => before.value[..start].rfind('\n').map_or(0, |i| i + 1),
+                    _ => before.value[end..]
+                        .find('\n')
+                        .map_or(before.value.len(), |i| end + i),
+                };
+                KeyReadback::Selection(units(byte), units(byte))
+            }
+            _ => return Err(Fault::refuse("browser_key_unproved")),
+        })
+    }
+}
+
+impl KeyReadback {
+    fn proves(&self, before: &FieldValue, after: &FieldValue) -> bool {
+        if before == after {
+            return false;
+        }
+        match self {
+            Self::Selection(start, end) => {
+                after.focused
+                    && before.value == after.value
+                    && after.start == *start
+                    && after.end == *end
+            }
+            Self::Text(value, caret) => {
+                after.focused
+                    && &after.value == value
+                    && after.start == *caret
+                    && after.end == *caret
+            }
+            Self::Focus => !after.focused && before.value == after.value,
+            Self::Vertical(down) => {
+                let line = |value: &FieldValue| {
+                    value.offsets().ok().map(|(start, _)| {
+                        value.value[..start].bytes().filter(|&b| b == b'\n').count()
+                    })
+                };
+                after.focused
+                    && before.value == after.value
+                    && after.start == after.end
+                    && line(before)
+                        .zip(line(after))
+                        .is_some_and(|(a, b)| if *down { b > a } else { b < a })
+            }
+            Self::History(wanted) => {
+                after.focused && &after.value == wanted && after.offsets().is_ok()
+            }
+        }
+    }
+}
+
+struct BrowserEdit {
+    document: OwnedDocument,
+    backend: i64,
+    before: String,
+    after: String,
 }
 
 impl FieldValue {
-    fn replace(&self, text: &str) -> Result<String> {
-        let value: Vec<_> = self.value.encode_utf16().collect();
-        require(
-            self.start <= self.end && self.end <= value.len(),
-            "invalid_field_selection",
-        )?;
-        String::from_utf16(
-            &value[..self.start]
-                .iter()
-                .copied()
-                .chain(text.encode_utf16())
-                .chain(value[self.end..].iter().copied())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|_| Fault::refuse("invalid_field_selection"))
+    fn offsets(&self) -> Result<(usize, usize)> {
+        require(self.start <= self.end, "invalid_field_selection")?;
+        let mut units = 0;
+        let (mut start, mut end) = (None, None);
+        for (byte, ch) in self.value.char_indices().chain([(self.value.len(), '\0')]) {
+            if units == self.start {
+                start = Some(byte);
+            }
+            if units == self.end {
+                end = Some(byte);
+                break;
+            }
+            units += ch.len_utf16();
+        }
+        start
+            .zip(end)
+            .ok_or_else(|| Fault::refuse("invalid_field_selection"))
+    }
+
+    fn replace(&self, text: &str) -> Result<(String, usize)> {
+        let (start, end) = self.offsets()?;
+        let value = [&self.value[..start], text, &self.value[end..]].concat();
+        Ok((value, self.start + text.encode_utf16().count()))
     }
 }
 
@@ -811,8 +1055,24 @@ pub(crate) struct ProfilePort {
     context: Option<String>,
     need_path: bool,
     owned_target: Option<String>,
+    clipboard: Option<(OwnedDocument, u64, String)>,
+    edit: Option<BrowserEdit>,
 }
 impl ProfilePort {
+    #[cfg(test)]
+    pub(crate) fn evaluate_browser_fixture(&mut self, expression: &str) -> Result<Value> {
+        self.owned_deadline();
+        let reply = self.port.call(
+            "Runtime.evaluate",
+            json!({"expression":expression,"returnByValue":true}),
+        )?;
+        require(
+            reply.get("exceptionDetails").is_none(),
+            "browser_fixture_script_failed",
+        )?;
+        Ok(reply["result"]["value"].clone())
+    }
+
     pub(crate) fn pipe(cmd: &mut Command) -> Result<Self> {
         let (writer, input) = UnixStream::pair()?;
         let (reader, output) = UnixStream::pair()?;
@@ -856,6 +1116,8 @@ impl ProfilePort {
             context: None,
             need_path: false,
             owned_target: None,
+            clipboard: None,
+            edit: None,
         }
     }
     pub(crate) fn invalidate(&mut self) {
@@ -1082,6 +1344,19 @@ impl ProfilePort {
         self.port
             .transport
             .deadline(Instant::now() + Duration::from_secs(2));
+    }
+
+    pub(crate) fn check_owned_document(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        document: &OwnedDocument,
+    ) -> Result<()> {
+        require(
+            &self.owned_document(p, x, w)? == document,
+            "rotated_document",
+        )
     }
 
     /// Keep a page attachment so navigation events contribute to the document identity.
@@ -1344,7 +1619,8 @@ impl ProfilePort {
                                          t.startsWith("cc-"))) return null;
                 }
                 return {focused:document.activeElement === this, value:this.value,
-                        start:this.selectionStart, end:this.selectionEnd};
+                        start:this.selectionStart, end:this.selectionEnd,
+                        backward:this.selectionDirection === "backward"};
             }"#
             }),
         );
@@ -1356,12 +1632,437 @@ impl ProfilePort {
             .map_err(|_| Fault::refuse("unproved_browser_field"))
     }
 
+    pub(crate) fn prepare_raster_readback(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        fields: &[BrowserField],
+        issued: Option<&[BrowserField]>,
+        gesture: &Gesture,
+        region: (u16, u16, u16, u16),
+    ) -> Result<Option<BrowserRasterReadback>> {
+        if matches!(gesture, Gesture::Pointer(PointerAction::RightClick(_))) {
+            let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
+            let (_, _, left, top) = viewport(w.width.into(), w.height.into(), &metrics)?;
+            let (x, y, width, height) = region;
+            let (x, y) = (i64::from(x) - left as i64, i64::from(y) - top as i64);
+            let region = [x, y, x + i64::from(width), y + i64::from(height)];
+            let before = self.visible_overlays(doc, region)?;
+            return Ok(Some(BrowserRasterReadback {
+                document: doc.clone(),
+                effect: BrowserRasterEffect::Menu {
+                    before,
+                    region,
+                    exposed: false.into(),
+                },
+            }));
+        }
+        if matches!(gesture, Gesture::Chord(keys) if keys.as_slice() == [0xff1b])
+            && self.has_dom_overlay(doc)?
+        {
+            return Ok(Some(BrowserRasterReadback {
+                document: doc.clone(),
+                effect: BrowserRasterEffect::Dismiss,
+            }));
+        }
+        if let Gesture::Pointer(PointerAction::Scroll((x, y), dx, dy)) = *gesture {
+            let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
+            let (vw, vh, left, top) = viewport(w.width.into(), w.height.into(), &metrics)?;
+            let (x, y) = (f64::from(x) - left, f64::from(y) - top);
+            if x < 0.0 || y < 0.0 || x >= vw || y >= vh {
+                return Ok(None);
+            }
+            let hit = self
+                .port
+                .call("DOM.getNodeForLocation", json!({"x":x as i64,"y":y as i64}))?;
+            if hit["frameId"] != doc.root.frame {
+                return Ok(None);
+            }
+            let backend = hit["backendNodeId"].as_i64().ok_or_else(invalid)?;
+            let before = self.scroll_offsets(doc, backend)?;
+            return Ok(before
+                .iter()
+                .any(|offset| dx != 0 && offset.horizontal || dy != 0 && offset.vertical)
+                .then(|| BrowserRasterReadback {
+                    document: doc.clone(),
+                    effect: BrowserRasterEffect::Scroll {
+                        backend,
+                        before,
+                        dx,
+                        dy,
+                    },
+                }));
+        }
+        let matches_gesture = |field: &&BrowserField| match gesture {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                field.covers(i64::from(*x), i64::from(*y))
+            }
+            Gesture::VisualText(_) | Gesture::Chord(_) => {
+                field.editable() && field.row["focused"] == true
+            }
+            Gesture::Pointer(PointerAction::Drag((x, y), (a, b))) => {
+                field.editable()
+                    && field.covers(i64::from(*x), i64::from(*y))
+                    && field.covers(i64::from(*a), i64::from(*b))
+            }
+            _ => false,
+        };
+        let mut candidates = fields.iter().filter(matches_gesture);
+        if let Some(issued) = issued {
+            let mut observed = issued.iter().filter(matches_gesture).peekable();
+            require(
+                observed.peek().is_none() || observed.eq(candidates.clone()),
+                "stale_browser_target",
+            )?;
+        }
+        let Some(first) = candidates.next() else {
+            return Ok(None);
+        };
+        let effect = match gesture {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                let [x, y] = [i64::from(*x), i64::from(*y)];
+                let [cx, cy] = first.center();
+                let point = [x - cx + first.point[0], y - cy + first.point[1]];
+                let hit = self
+                    .port
+                    .call("DOM.getNodeForLocation", json!({"x":point[0],"y":point[1]}))?;
+                if hit["frameId"] != doc.root.frame {
+                    return Ok(None);
+                }
+                let mut target = None;
+                for field in std::iter::once(first).chain(candidates) {
+                    let same_node = hit["backendNodeId"] == field.node.backend;
+                    if same_node
+                        || !field.editable() && {
+                            let hit = self.control_details(doc, field.node.backend, "hit", point);
+                            self.release_controls(hit)? == true
+                        }
+                    {
+                        require(target.replace(field).is_none(), "stale_browser_target")?;
+                    }
+                }
+                let Some(field) = target else {
+                    return Ok(None);
+                };
+                if field.editable() {
+                    BrowserRasterEffect::Focus(field.clone(), self.field_value(doc, field)?)
+                } else {
+                    let activation =
+                        self.control_details(doc, field.node.backend, "activation", point);
+                    require(
+                        self.release_controls(activation)? == field.node.activation,
+                        "stale_browser_target",
+                    )?;
+                    if !matches!(
+                        field.node.activation["kind"].as_str(),
+                        Some("link" | "form")
+                    ) {
+                        return Ok(None);
+                    }
+                    BrowserRasterEffect::Navigation
+                }
+            }
+            _ => {
+                require(candidates.next().is_none(), "stale_browser_target")?;
+                let field = first;
+                match gesture {
+                    Gesture::VisualText(text) => {
+                        let before = self.field_value(doc, field)?;
+                        require(before.focused, "stale_browser_target")?;
+                        let (wanted, caret) = before.replace(text)?;
+                        require(
+                            wanted.encode_utf16().count() <= 8192,
+                            "invalid_browser_text",
+                        )?;
+                        require(
+                            wanted != before.value || before.start != before.end,
+                            "browser_effect_already_present",
+                        )?;
+                        BrowserRasterEffect::Text(field.clone(), before, wanted, caret)
+                    }
+                    Gesture::Chord(key)
+                        if key.as_slice() == [0xff0d]
+                            && field.node.kind == BrowserControl::SingleLine =>
+                    {
+                        require(field.enters(), "unsupported_capability")?;
+                        let activation =
+                            self.control_details(doc, field.node.backend, "enter", field.point);
+                        require(
+                            self.release_controls(activation)? == field.node.activation,
+                            "stale_browser_target",
+                        )?;
+                        if !matches!(
+                            field.node.activation["kind"].as_str(),
+                            Some("link" | "form")
+                        ) {
+                            return Ok(None);
+                        }
+                        BrowserRasterEffect::Navigation
+                    }
+                    Gesture::Chord(keys) if let Some(key) = EditorKey::by_x_keys(keys) => {
+                        let before = self.field_value(doc, field)?;
+                        require(before.focused, "stale_browser_target")?;
+                        let readback = self.key_readback(doc, field, &before, &key)?;
+                        BrowserRasterEffect::Key(field.clone(), before, readback)
+                    }
+                    Gesture::Pointer(PointerAction::Drag(from, to)) => {
+                        let [cx, cy] = field.center();
+                        for (x, y) in [from, to] {
+                            let point = [
+                                i64::from(*x) - cx + field.point[0],
+                                i64::from(*y) - cy + field.point[1],
+                            ];
+                            let hit = self.port.call(
+                                "DOM.getNodeForLocation",
+                                json!({"x":point[0],"y":point[1]}),
+                            )?;
+                            if hit["frameId"] != doc.root.frame
+                                || hit["backendNodeId"] != field.node.backend
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        BrowserRasterEffect::Selection(field.clone(), self.field_value(doc, field)?)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(BrowserRasterReadback {
+            document: doc.clone(),
+            effect,
+        }))
+    }
+
+    fn scroll_offsets(&mut self, doc: &OwnedDocument, backend: i64) -> Result<Vec<ScrollOffset>> {
+        let result = (|| {
+            let object = self.port.call(
+                "DOM.resolveNode",
+                json!({
+                    "backendNodeId":backend,"executionContextId":doc.world,
+                    "objectGroup":"standpoint-owned-control"
+                }),
+            )?;
+            let result = self.port.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":field(&object, "/object/objectId")?, "returnByValue":true,
+                    "functionDeclaration":r#"function () {
+                    if (!this.isConnected || this.ownerDocument !== document) return null;
+                    const offsets = [];
+                    const root = document.scrollingElement;
+                    function sample(node) {
+                        const style = getComputedStyle(node);
+                        const permits = value => /^(auto|scroll|overlay)$/.test(value);
+                        const horizontal = node.scrollWidth > node.clientWidth &&
+                            (node === root || permits(style.overflowX));
+                        const vertical = node.scrollHeight > node.clientHeight &&
+                            (node === root || permits(style.overflowY));
+                        if (horizontal || vertical) offsets.push({
+                            x:node.scrollLeft, y:node.scrollTop, horizontal, vertical
+                        });
+                    }
+                    let node = this.nodeType === 1 ? this : this.parentElement;
+                    for (let depth = 0; node && depth < 32; node = node.parentElement, depth++) {
+                        if (node !== root) sample(node);
+                    }
+                    if (node) return null;
+                    if (root) sample(root);
+                    return offsets;
+                }"#
+                }),
+            )?;
+            serde_json::from_value(result["result"]["value"].clone())
+                .map_err(|_| Fault::refuse("unproved_browser_scroll"))
+        })();
+        self.release_controls(result)
+    }
+
+    fn has_dom_overlay(&mut self, doc: &OwnedDocument) -> Result<bool> {
+        self.visible_overlays(doc, [i64::MIN, i64::MIN, i64::MAX, i64::MAX])
+            .map(|overlays| !overlays.is_empty())
+    }
+
+    fn visible_overlays(&mut self, doc: &OwnedDocument, region: [i64; 4]) -> Result<Vec<[i64; 4]>> {
+        let value = self.port.call("Runtime.evaluate", json!({
+            "contextId":doc.world, "returnByValue":true,
+            "expression":r#"(() => {
+                const overlays = document.querySelectorAll('[role="menu"],[role="dialog"],dialog[open]');
+                if (overlays.length > 32) return null;
+                return Array.from(overlays).flatMap(node => {
+                    if (!node.checkVisibility({opacityProperty:true,visibilityProperty:true})) return [];
+                    const r = node.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 ?
+                        [[Math.floor(r.left),Math.floor(r.top),Math.ceil(r.right),Math.ceil(r.bottom)]] : [];
+                });
+            })()"#
+        }))?;
+        let bounds: Vec<[i64; 4]> = serde_json::from_value(value["result"]["value"].clone())
+            .map_err(|_| Fault::refuse("unproved_browser_menu"))?;
+        let [left, top, right, bottom] = region;
+        Ok(bounds
+            .into_iter()
+            .filter(|&[l, t, r, b]| l < right && r > left && t < bottom && b > top)
+            .collect())
+    }
+
+    pub(crate) fn prove_raster_readback(
+        &mut self,
+        surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        after: &OwnedDocument,
+        proof: &BrowserRasterReadback,
+    ) -> Result<bool> {
+        let before = &proof.document;
+        if matches!(proof.effect, BrowserRasterEffect::Navigation) {
+            return Ok(after.same_page(before)
+                && after.root.loader != before.root.loader
+                && after.root.url != "about:blank");
+        }
+        if after != before {
+            return Ok(false);
+        }
+        let (p, x, w) = surface;
+        let proved = match &proof.effect {
+            BrowserRasterEffect::Focus(field, prior) => {
+                self.field_value(after, field).map(|current| {
+                    current.focused
+                        && current.value == prior.value
+                        && (!prior.focused
+                            || current.start != prior.start
+                            || current.end != prior.end)
+                })
+            }
+            BrowserRasterEffect::Text(field, _, value, caret) => {
+                self.field_value(after, field).map(|current| {
+                    current.focused
+                        && &current.value == value
+                        && current.start == *caret
+                        && current.end == *caret
+                })
+            }
+            BrowserRasterEffect::Key(field, before, readback) => self
+                .field_value(after, field)
+                .map(|current| readback.proves(before, &current)),
+            BrowserRasterEffect::Selection(field, before) => {
+                self.field_value(after, field).map(|current| {
+                    current.focused
+                        && before.value == current.value
+                        && current.start < current.end
+                        && (before.start, before.end) != (current.start, current.end)
+                })
+            }
+            BrowserRasterEffect::Menu {
+                before,
+                region,
+                exposed,
+            } => self.visible_overlays(after, *region).map(|current| {
+                exposed.set(&current != before);
+                exposed.get() || current.is_empty()
+            }),
+            BrowserRasterEffect::Dismiss => self.has_dom_overlay(after).map(|open| !open),
+            BrowserRasterEffect::Scroll {
+                backend,
+                before,
+                dx,
+                dy,
+            } => self.scroll_offsets(after, *backend).map(|offsets| {
+                let moved = |axis, sign: i16| {
+                    offsets.iter().zip(before).any(|(new, old)| {
+                        let delta = if axis { new.x - old.x } else { new.y - old.y };
+                        delta * f64::from(sign.signum()) > 0.0
+                    })
+                };
+                offsets.len() == before.len()
+                    && (*dx == 0 || moved(true, *dx))
+                    && (*dy == 0 || moved(false, *dy))
+            }),
+            BrowserRasterEffect::Navigation => unreachable!("checked navigation"),
+        };
+        match self.check_owned_document(p, x, w, after) {
+            Err(error) if error.code == "rotated_document" => return Ok(false),
+            result => result?,
+        }
+        if matches!(proved, Ok(true))
+            && let BrowserRasterEffect::Text(field, prior, value, _)
+            | BrowserRasterEffect::Key(field, prior, KeyReadback::Text(value, _)) = &proof.effect
+            && &prior.value != value
+        {
+            self.edit = Some(BrowserEdit {
+                document: after.clone(),
+                backend: field.node.backend,
+                before: prior.value.clone(),
+                after: value.clone(),
+            });
+        }
+        match proved {
+            Err(error) if error.code == "unproved_browser_field" => Ok(false),
+            result => result,
+        }
+    }
+
+    pub(crate) fn clear_clipboard(&mut self) {
+        self.clipboard = None;
+        self.edit = None;
+    }
+
+    pub(crate) fn insert_raster_text(
+        &mut self,
+        surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        proof: &BrowserRasterReadback,
+        text: &str,
+        attempted: &mut bool,
+    ) -> Result<()> {
+        let BrowserRasterEffect::Text(field, before, _, _) = &proof.effect else {
+            return Err(Fault::refuse("unproved_browser_field"));
+        };
+        require(
+            crate::action::valid_text(text, false),
+            "invalid_browser_text",
+        )?;
+        let (p, x, w) = surface;
+        self.check_owned_document(p, x, w, &proof.document)?;
+        require(
+            self.field_value(&proof.document, field)? == *before,
+            "stale_browser_target",
+        )?;
+        self.check_owned_document(p, x, w, &proof.document)?;
+        *attempted = true;
+        self.port.call("Input.insertText", json!({"text":text}))?;
+        Ok(())
+    }
+
+    fn key_readback(
+        &self,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        before: &FieldValue,
+        key: &EditorKey,
+    ) -> Result<KeyReadback> {
+        if matches!(key.key, "y" | "z") {
+            let edit = self
+                .edit
+                .as_ref()
+                .filter(|edit| edit.document == *doc && edit.backend == field.node.backend)
+                .ok_or_else(|| Fault::refuse("browser_edit_history_unproved"))?;
+            let (current, wanted) = if key.key == "z" {
+                (&edit.after, &edit.before)
+            } else {
+                (&edit.before, &edit.after)
+            };
+            require(&before.value == current, "browser_edit_history_unproved")?;
+            Ok(KeyReadback::History(wanted.clone()))
+        } else {
+            key.readback(before)
+        }
+    }
+
     pub(crate) fn owned_input(
         &mut self,
         surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
         doc: &OwnedDocument,
         field: &BrowserField,
         input: &BrowserInput,
+        generation: u64,
         attempted: &mut bool,
     ) -> Result<(Value, Option<OwnedDocument>)> {
         let (p, x, w) = surface;
@@ -1375,7 +2076,53 @@ impl ProfilePort {
         } else {
             None
         };
-        let navigates = !field.editable() || matches!(input, BrowserInput::Key { .. });
+        let keysym = match input {
+            BrowserInput::Key { keysym, .. } => keysym.to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        let copy = matches!(input, BrowserInput::Copy { .. }) || keysym == "ctrl+c";
+        let paste = matches!(input, BrowserInput::Paste { .. }) || keysym == "ctrl+v";
+        if copy || paste {
+            x11::clipboard_vacant(x)?;
+        }
+        let key = if !keysym.is_empty() && !copy && !paste {
+            Some(EditorKey::new(&keysym).ok_or_else(|| Fault::refuse("unsupported_capability"))?)
+        } else {
+            None
+        };
+        let navigates = !field.editable()
+            || key
+                .as_ref()
+                .is_some_and(|key| key.key == "Enter" && field.enters());
+        let dismiss = key.as_ref().is_some_and(|key| key.key == "Escape");
+        let mut key_readback = None;
+        let insertion = match input {
+            BrowserInput::Type { text, .. } => Some(text.clone()),
+            _ if paste => Some(
+                self.clipboard
+                    .as_ref()
+                    .filter(|(owner, previous, _)| owner == doc && *previous < generation)
+                    .ok_or_else(|| Fault::refuse("clipboard_source_unproved"))?
+                    .2
+                    .clone(),
+            ),
+            _ => None,
+        };
+        let copied = if copy {
+            let before = before
+                .as_ref()
+                .filter(|value| value.focused)
+                .ok_or_else(|| Fault::refuse("clipboard_source_unproved"))?;
+            let (start, end) = before.offsets()?;
+            let selected = &before.value[start..end];
+            require(
+                crate::action::valid_text(selected, false),
+                "invalid_clipboard_text",
+            )?;
+            Some(selected.to_owned())
+        } else {
+            None
+        };
         let wanted = match input {
             BrowserInput::Click { .. } => {
                 require(
@@ -1394,37 +2141,59 @@ impl ProfilePort {
                 }
                 None
             }
-            BrowserInput::Type { text, .. } => {
+            _ if insertion.is_some() => {
+                let text = insertion.as_deref().unwrap();
                 let before = before
                     .as_ref()
                     .ok_or_else(|| Fault::refuse("unsupported_capability"))?;
                 require(
-                    before.focused
-                        && !text.is_empty()
-                        && text.len() <= 8192
-                        && !text.chars().any(char::is_control),
+                    before.focused && crate::action::valid_text(text, false),
                     "invalid_browser_text",
                 )?;
                 let next = before.replace(text)?;
-                require(next.encode_utf16().count() <= 8192, "invalid_browser_text")?;
-                require(next != before.value, "browser_effect_already_present")?;
+                require(
+                    next.0.encode_utf16().count() <= 8192,
+                    "invalid_browser_text",
+                )?;
+                require(
+                    next.0 != before.value || before.start != before.end,
+                    "browser_effect_already_present",
+                )?;
                 Some(next)
             }
+            _ if copy => None,
             BrowserInput::Key { keysym, .. } => {
-                require(
-                    keysym.eq_ignore_ascii_case("enter") || keysym.eq_ignore_ascii_case("return"),
-                    "unsupported_capability",
-                )?;
-                require(
-                    field.enters() && before.as_ref().is_some_and(|value| value.focused),
-                    "stale_browser_target",
-                )?;
+                let before = before
+                    .as_ref()
+                    .filter(|value| value.focused)
+                    .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+                let key = key
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("unsupported_capability"))?;
+                if !navigates {
+                    require(
+                        !keysym.eq_ignore_ascii_case("enter")
+                            && !keysym.eq_ignore_ascii_case("return")
+                            || field.node.kind == BrowserControl::Field,
+                        "unsupported_capability",
+                    )?;
+                    if dismiss {
+                        require(self.has_dom_overlay(doc)?, "browser_overlay_unproved")?;
+                    } else {
+                        key_readback = Some(self.key_readback(doc, field, before, key)?);
+                    }
+                }
                 None
             }
+            _ => return Err(Fault::refuse("unsupported_capability")),
         };
-        require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
+        self.check_owned_document(p, x, w, doc)?;
         x11::grabbed(x, || {
             let popups = x11::browser_surface(x, w)?;
+            if copy || paste {
+                require(popups.is_empty(), "unproved_browser_popup")?;
+                x11::clipboard_vacant(x)?;
+            }
             if matches!(input, BrowserInput::Click { .. }) {
                 require(
                     !popups.iter().any(|&rect| x11::covers(rect, field.center())),
@@ -1433,6 +2202,20 @@ impl ProfilePort {
             }
             Ok(())
         })?;
+        if let Some(text) = copied {
+            require(
+                self.field_value(doc, field).ok().as_ref() == before.as_ref(),
+                "stale_browser_target",
+            )?;
+            self.check_owned_document(p, x, w, doc)?;
+            *attempted = true;
+            let sha256 = crate::frame::digest(text.as_bytes());
+            self.clipboard = Some((doc.clone(), generation, text));
+            return Ok((
+                json!({"kind":"private-clipboard-copy","sha256":sha256,"generation":generation}),
+                None,
+            ));
+        }
         *attempted = true;
         match input {
             BrowserInput::Click { .. } => {
@@ -1446,20 +2229,30 @@ impl ProfilePort {
                     )?;
                 }
             }
-            BrowserInput::Type { text, .. } => {
-                self.port.call("Input.insertText", json!({"text":text}))?;
+            _ if insertion.is_some() => {
+                self.port
+                    .call("Input.insertText", json!({"text":insertion.unwrap()}))?;
             }
             BrowserInput::Key { .. } => {
-                for kind in ["keyDown", "keyUp"] {
-                    let mut event = json!({"type":kind,"key":"Enter","code":"Enter",
-                                           "windowsVirtualKeyCode":13,"modifiers":0});
-                    if kind == "keyDown" {
+                let key = key.as_ref().expect("checked key");
+                for kind in [
+                    if key.key == "Enter" {
+                        "keyDown"
+                    } else {
+                        "rawKeyDown"
+                    },
+                    "keyUp",
+                ] {
+                    let mut event = json!({"type":kind,"key":key.key,"code":key.code,
+                                           "windowsVirtualKeyCode":key.virtual_key,"modifiers":key.modifiers});
+                    if kind == "keyDown" && key.key == "Enter" {
                         event["text"] = json!("\r");
                         event["unmodifiedText"] = json!("\r");
                     }
                     self.port.call("Input.dispatchKeyEvent", event)?;
                 }
             }
+            _ => unreachable!("checked browser input"),
         }
         if navigates {
             let successor = self.navigation_successor(p, x, w, doc)?;
@@ -1469,10 +2262,39 @@ impl ProfilePort {
         let end = Instant::now() + Duration::from_millis(450);
         loop {
             require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
+            if dismiss {
+                if !self.has_dom_overlay(doc)? {
+                    self.check_owned_document(p, x, w, doc)?;
+                    return Ok((json!({"kind":"modal_closed"}), None));
+                }
+                require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+                continue;
+            }
             let after = self.field_value(doc, field)?;
-            if after.focused && wanted.as_ref().is_none_or(|value| &after.value == value) {
+            let settled = if let Some(proof) = &key_readback {
+                proof.proves(before.as_ref().expect("issued key field"), &after)
+            } else {
+                after.focused
+                    && wanted.as_ref().is_none_or(|(value, caret)| {
+                        &after.value == value && after.start == *caret && after.end == *caret
+                    })
+            };
+            if settled {
                 require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
-                let effect = if let Some(value) = wanted {
+                if let Some(before) = before.as_ref().filter(|before| before.value != after.value)
+                    && !matches!(key_readback, Some(KeyReadback::History(_)))
+                {
+                    self.edit = Some(BrowserEdit {
+                        document: doc.clone(),
+                        backend: field.node.backend,
+                        before: before.value.clone(),
+                        after: after.value.clone(),
+                    });
+                }
+                let effect = if key_readback.is_some() {
+                    json!({"kind":"field_key","sha256":crate::frame::digest(after.value.as_bytes()),
+                        "focused":after.focused,"selection":[after.start,after.end]})
+                } else if let Some((value, _)) = wanted {
                     json!({"kind":"field_value","sha256":crate::frame::digest(value.as_bytes())})
                 } else {
                     json!({"kind":"focused_control"})
@@ -1497,13 +2319,7 @@ impl ProfilePort {
         loop {
             match self.owned_document(p, x, w) {
                 Ok(after) => {
-                    require(
-                        after.window == before.window
-                            && after.context == before.context
-                            && after.target == before.target
-                            && after.root.frame == before.root.frame,
-                        "foreign_target",
-                    )?;
+                    require(after.same_page(before), "foreign_target")?;
                     if after.root.loader != before.root.loader && after.root.url != "about:blank" {
                         if previous.as_ref() == Some(&after) {
                             return Ok(after);

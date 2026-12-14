@@ -3,10 +3,14 @@
 The console template expands {preparation_id} to the record's ID. The resulting
 absolute socket path replaces {console} in the registered launcher arguments.
 The console's directory must already be private to the owner.
+
+The viewer manifest hashes compact ASCII JSON of sorted [path, sha256] pairs.
+Paths are relative to the runtime and start with the list name and zero-based
+root index, for example "library_dirs/0/libviewer.so".
 """
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 from hmac import compare_digest
@@ -21,6 +25,7 @@ import struct
 import subprocess
 from threading import Lock
 from time import monotonic, sleep
+from weakref import ReferenceType, ref
 
 from standpoint.session import ENV, digest, identifier, json_bytes
 
@@ -28,6 +33,8 @@ SCHEMA = "standpoint.prepared-vm/v1"
 _RECORD_LIMIT = 64 << 10
 _ORIGIN_LIMIT = 16 << 10
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_RUNTIME_UNSAFE = "VM_VIEWER_RUNTIME_UNSAFE"
 
 
 class PreparedVmError(Exception):
@@ -45,11 +52,19 @@ class LauncherReceipt:
 
 
 @dataclass(frozen=True)
+class ViewerRuntime:
+    library_dirs: tuple[Path, ...]
+    data_dirs: tuple[Path, ...]
+    manifest_sha256: str
+
+
+@dataclass(frozen=True)
 class ViewerPin:
     path: Path
     sha256: str
     origin_record: Path
     origin_sha256: str
+    runtime: ViewerRuntime | None = None
 
 
 @dataclass(frozen=True)
@@ -83,11 +98,10 @@ def _path(value):
 
 @contextmanager
 def _directory(path):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open("/", flags)
+    fd = os.open("/", _DIR_FLAGS)
     try:
         for part in path.parts[1:]:
-            next_fd = os.open(part, flags, dir_fd=fd)
+            next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = next_fd
         yield fd
@@ -137,6 +151,16 @@ def _pin_text(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
 
 
+def _runtime_pin(row):
+    _fields(row, "library_dirs data_dirs manifest_sha256")
+    library, data, pin = (row[key] for key in ("library_dirs", "data_dirs", "manifest_sha256"))
+    _require(_pin_text(pin) and isinstance(library, list) and isinstance(data, list), "VM_RECORD_INVALID")
+    # The dynamic loader expands dollar tokens and splits on both separators.
+    _require(all(isinstance(value, str) and not any(ch in value for ch in ":;$")
+                 for value in library + data), "VM_PATH_INVALID")
+    return ViewerRuntime(tuple(map(_path, library)), tuple(map(_path, data)), pin)
+
+
 def _read_record(directory, name):
     try:
         fd = os.open(name, _FILE_FLAGS, dir_fd=directory)
@@ -172,7 +196,11 @@ def _registration(directory, preparation_id):
     _fields(launch, "argv mode sha256")
     _fields(console, "kind socket_template")
     _fields(readiness, "kind timeout_ms")
-    _fields(viewer, "kind path sha256 origin_record origin_sha256")
+    viewer_fields = "kind path sha256 origin_record origin_sha256"
+    has_runtime = isinstance(viewer, dict) and "runtime" in viewer
+    _fields(viewer, viewer_fields + (" runtime" if has_runtime else ""))
+    if has_runtime:
+        _runtime_pin(viewer["runtime"])
     argv = launch["argv"]
     _require(launch["mode"] == "supervised" and isinstance(argv, list) and argv and
              all(isinstance(arg, str) and "\0" not in arg for arg in argv) and
@@ -200,6 +228,46 @@ def _registration(directory, preparation_id):
 
 def _stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _runtime_entries(directory, prefix, entries):
+    info = os.fstat(directory)
+    _require(info.st_uid == os.getuid() and not info.st_mode & 0o022, _RUNTIME_UNSAFE)
+    for name in os.listdir(directory):
+        relative = f"{prefix}/{name}"
+        entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISDIR(entry.st_mode):
+            child = os.open(name, _DIR_FLAGS, dir_fd=directory)
+            try:
+                _require(_stamp(entry) == _stamp(os.fstat(child)), "VM_PIN_MISMATCH")
+                _runtime_entries(child, relative, entries)
+            finally:
+                os.close(child)
+        else:
+            _require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid() and
+                     not entry.st_mode & 0o022, _RUNTIME_UNSAFE)
+            with os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=directory), "rb") as stream:
+                _require(_stamp(entry) == _stamp(os.fstat(stream.fileno())), "VM_PIN_MISMATCH")
+                entries.append((relative, hashlib.file_digest(stream, "sha256").hexdigest()))
+                _require(_stamp(entry) == _stamp(os.fstat(stream.fileno())), "VM_PIN_MISMATCH")
+        _require(_stamp(entry) == _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)),
+                 "VM_PIN_MISMATCH")
+    _require(_stamp(info) == _stamp(os.fstat(directory)), "VM_PIN_MISMATCH")
+
+
+def _verify_runtime(runtime):
+    entries = []
+    try:
+        for kind in ("library_dirs", "data_dirs"):
+            for index, path in enumerate(getattr(runtime, kind)):
+                with _directory(path) as directory:
+                    info = os.fstat(directory)
+                    _runtime_entries(directory, f"{kind}/{index}", entries)
+                    _require(_stamp(info) == _stamp(os.stat(path, follow_symlinks=False)), "VM_PIN_MISMATCH")
+    except (OSError, RecursionError) as error:
+        raise PreparedVmError(_RUNTIME_UNSAFE) from error
+    manifest = json.dumps(sorted(entries), ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    _require(compare_digest(digest(manifest), runtime.manifest_sha256), "VM_PIN_MISMATCH")
 
 
 @contextmanager
@@ -244,8 +312,11 @@ def _verify_pins(row):
             raise PreparedVmError(origin_error) from error
         _require(origin["schema"] == "standpoint.viewer-origin/v1" and origin["executable"] == viewer["path"] and
                  origin["sha256"] == viewer["sha256"] and origin_fields_valid, origin_error)
+    runtime = _runtime_pin(viewer["runtime"]) if "runtime" in viewer else None
+    if runtime is not None:
+        _verify_runtime(runtime)
     with _pinned(row["launch"]["argv"][0], row["launch"]["sha256"], executable=True) as (fd, _):
-        yield fd
+        yield fd, runtime
 
 
 def _birth(pid):
@@ -280,11 +351,27 @@ class _Reservation:
     resources: ExitStack
     path: Path
     directory: int
+    lease: int
+    owner: ReferenceType
     proc: subprocess.Popen | None = None
     birth: int | None = None
     pidfd: int | None = None
     socket_file: tuple[int, int] | None = None
     handle: PreparedVmHandle | None = None
+    quarantined: bool = False
+    guard: Lock = field(default_factory=Lock)
+
+    def record_custody(self, data):
+        # A partial or interrupted update is read as unresolved. Never
+        # truncate the file to zero before recording the launcher identity.
+        if os.pwrite(self.lease, data, 0) != len(data):
+            raise OSError("incomplete VM custody record")
+        os.ftruncate(self.lease, len(data))
+        os.fsync(self.lease)
+
+    def clear_custody(self):
+        os.ftruncate(self.lease, 0)
+        os.fsync(self.lease)
 
     def console_inode(self, timeout):
         info = _socket_stat(self.directory, self.path.name)
@@ -331,25 +418,29 @@ class _Reservation:
                 except subprocess.TimeoutExpired:
                     continue
                 break
-        _require(self.proc.returncode is not None and (self.birth is None or _birth(self.proc.pid) != self.birth),
-                 "CLEANUP_UNPROVED")
+        observed_birth = _birth(self.proc.pid)
+        _require(self.proc.returncode is not None and (observed_birth is None or
+                 self.birth is not None and observed_birth != self.birth), "CLEANUP_UNPROVED")
         _require(not _listeners(self.path), "CLEANUP_UNPROVED")
         info = _socket_stat(self.directory, self.path.name)
         if info is not None:
             _require(stat.S_ISSOCK(info.st_mode) and _file_id(info) == self.socket_file, "CLEANUP_UNPROVED")
             os.unlink(self.path.name, dir_fd=self.directory)
         _require(_socket_stat(self.directory, self.path.name) is None and
-                 not os.path.lexists(self.path), "CLEANUP_UNPROVED")
+                 _socket_stat(None, self.path) is None and not _listeners(self.path), "CLEANUP_UNPROVED")
 
 
 class PreparedVmRegistry:
     """List checked registrations, reserve a guest and release the returned handle."""
 
+    # A failed open returns no handle and its allocation can be discarded.
+    # Keep the live ExitStack and pidfd reachable independently of callers.
+    _reservations = {}
+    _lock = Lock()
+
     def __init__(self):
         config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
         self._root = _path(config) / "standpoint" / "vms"
-        self._active = {}
-        self._lock = Lock()
 
     def _registry(self):
         return _private_directory(self._root, "VM_REGISTRY_UNSAFE", missing="VM_NOT_REGISTERED")
@@ -390,6 +481,66 @@ class PreparedVmRegistry:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise PreparedVmError("VM_RESERVED") from error
+        try:
+            data = os.pread(fd, _RECORD_LIMIT + 1, 0)
+            if data:
+                # The flock alone goes away on process death. Recover only
+                # when the recorded launcher identity and console are absent.
+                _require(len(data) <= _RECORD_LIMIT, "VM_RESERVED")
+                row = _json(data, "VM_RESERVED")
+                _require(isinstance(row, list) and len(row) == 3, "VM_RESERVED")
+                pid, birth, console = row
+                _require(type(pid) is int and 0 < pid <= 2**31 - 1 and
+                         type(birth) is int and birth >= 0, "VM_RESERVED")
+                path = _path(console)
+                _require(_birth(pid) != birth and _socket_stat(None, path) is None and
+                         not _listeners(path), "VM_RESERVED")
+        except (OSError, PreparedVmError) as error:
+            raise PreparedVmError("VM_RESERVED") from error
+        os.fsync(directory)
+        return fd
+
+    def _lookup(self, key):
+        with self._lock:
+            return self._reservations.get(key)
+
+    def _discard(self, key, reservation):
+        with self._lock:
+            reservation.resources.close()
+            if self._reservations.get(key) is reservation:
+                del self._reservations[key]
+
+    def _finish(self, key, reservation):
+        try:
+            reservation.stop()
+            reservation.clear_custody()
+        except BaseException as error:
+            reservation.quarantined = True
+            if isinstance(error, (OSError, PreparedVmError)):
+                raise PreparedVmError("CLEANUP_UNPROVED") from error
+            raise
+        self._discard(key, reservation)
+
+    def _recover_quarantine(self, key):
+        reservation = self._lookup(key)
+        if reservation is None:
+            return
+        with reservation.guard:
+            if self._lookup(key) is not reservation:
+                return
+            _require(reservation.quarantined, "VM_RESERVED")
+            # Only the originating registry may retry signalling a launcher
+            # from a failed open. Competitors can verify an already dead one.
+            owner = reservation.owner()
+            if owner is self and reservation.handle is None:
+                self._finish(key, reservation)
+                return
+            _require(reservation.handle is None or owner is None, "VM_RESERVED")
+            _require(reservation.proc.poll() is not None, "VM_RESERVED")
+            try:
+                self._finish(key, reservation)
+            except PreparedVmError as error:
+                raise PreparedVmError("VM_RESERVED") from error
 
     def reserve(self, preparation_id, revision):
         resources = ExitStack()
@@ -398,25 +549,35 @@ class PreparedVmRegistry:
             with self._registry() as directory:
                 row, path = _registration(directory, preparation_id)
                 _require(type(revision) is int and row["revision"] == revision, "VM_REVISION_MISMATCH")
-                self._lease(resources, directory, preparation_id)
+                key = self._root, preparation_id
+                self._recover_quarantine(key)
+                lease = self._lease(resources, directory, preparation_id)
             console_directory = resources.enter_context(_private_directory(path.parent, "VM_CONSOLE_UNSAFE"))
-            reservation = _Reservation(resources, path, console_directory)
+            reservation = _Reservation(resources, path, console_directory, lease, ref(self))
             argv = (row["launch"]["argv"][0], *(
                 part.replace("{console}", str(path)) for part in row["launch"]["argv"][1:]
             ))
-            with _verify_pins(row) as launcher_fd:
+            with _verify_pins(row) as (launcher_fd, runtime):
                 _require(_file_id(os.stat(path.parent, follow_symlinks=False)) ==
                          _file_id(os.fstat(console_directory)), "VM_CONSOLE_UNSAFE")
                 _require(_socket_stat(console_directory, path.name) is None and not _listeners(path),
                          "VM_CONSOLE_IN_USE")
                 # The executed file is the same open file whose bytes were hashed.
-                reservation.proc = subprocess.Popen(
-                    argv, executable=f"/proc/self/fd/{launcher_fd}", pass_fds=(launcher_fd,),
-                    cwd=path.parent, env=dict(ENV, HOME=str(path.parent)), start_new_session=True,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-            reservation.birth = _birth(reservation.proc.pid)
-            _require(reservation.birth is not None, "VM_IDENTITY_UNPROVED")
+                reservation.record_custody(b"pending")
+                with self._lock:
+                    self._reservations[key] = reservation
+                try:
+                    reservation.proc = subprocess.Popen(
+                        argv, executable=f"/proc/self/fd/{launcher_fd}", pass_fds=(launcher_fd,),
+                        cwd=path.parent, env=dict(ENV, HOME=str(path.parent)), start_new_session=True,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    reservation.clear_custody()
+                    raise
+                reservation.birth = _birth(reservation.proc.pid)
+                _require(reservation.birth is not None, "VM_IDENTITY_UNPROVED")
+                reservation.record_custody(json_bytes([reservation.proc.pid, reservation.birth, str(path)]))
             reservation.pidfd = os.pidfd_open(reservation.proc.pid)
             resources.callback(os.close, reservation.pidfd)
             deadline = monotonic() + row["readiness"]["timeout_ms"] / 1000
@@ -427,38 +588,34 @@ class PreparedVmRegistry:
                     receipt = LauncherReceipt(argv, row["launch"]["sha256"], reservation.proc.pid, reservation.birth)
                     pin = row["viewer"]
                     viewer = ViewerPin(Path(pin["path"]), pin["sha256"], Path(pin["origin_record"]),
-                                       pin["origin_sha256"])
+                                       pin["origin_sha256"], runtime)
                     handle = PreparedVmHandle(preparation_id, revision, row["digest"], row["console"]["kind"], path,
                                               inode, receipt, viewer)
                     reservation.handle = handle
-                    with self._lock:
-                        self._active[preparation_id] = reservation
                     return handle
                 sleep(min(0.05, max(0, deadline - monotonic())))
             raise PreparedVmError("VM_READINESS_TIMEOUT")
         except BaseException as error:
-            try:
-                if reservation is not None and reservation.proc is not None:
-                    reservation.stop()
-            except (PreparedVmError, OSError) as cleanup:
-                raise PreparedVmError("CLEANUP_UNPROVED") from cleanup
-            finally:
+            if reservation is None:
                 resources.close()
+            elif reservation.proc is None:
+                self._discard(key, reservation)
+            else:
+                with reservation.guard:
+                    self._finish(key, reservation)
             if isinstance(error, OSError):
                 raise PreparedVmError("VM_LAUNCH_UNAVAILABLE") from error
             raise
 
     def release(self, handle):
         _require(isinstance(handle, PreparedVmHandle), "VM_HANDLE_UNOWNED")
-        with self._lock:
-            reservation = self._active.get(handle.preparation_id)
-            _require(reservation is not None and reservation.handle is handle, "VM_HANDLE_UNOWNED")
-            try:
-                reservation.stop()
-            except OSError as error:
-                raise PreparedVmError("CLEANUP_UNPROVED") from error
-            reservation.resources.close()
-            del self._active[handle.preparation_id]
+        key = self._root, handle.preparation_id
+        reservation = self._lookup(key)
+        _require(reservation is not None and reservation.owner() is self and reservation.handle is handle,
+                 "VM_HANDLE_UNOWNED")
+        with reservation.guard:
+            _require(self._lookup(key) is reservation, "VM_HANDLE_UNOWNED")
+            self._finish(key, reservation)
         return {
             "status": "CLOSED", "pid": handle.launcher.pid, "birth": handle.launcher.birth,
             "exit_code": reservation.proc.returncode, "guest_absent": True, "console_absent": True,

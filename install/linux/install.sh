@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "${1-}" = bootstrap ]; then
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+    exec /usr/bin/python3 -IB "$script_dir/release.py" "$@"
+fi
 if [ "${1-}" = native ]; then
     shift
     if [ "$#" -lt 6 ] || [ "$1" != --installer ] || [ "$3" != --installer-sha256 ] || [ "$5" != -- ]; then
@@ -55,5 +59,6 @@ except (OSError, ValueError) as error:
     sys.exit(f"standpoint installer: {error}")
 ' "$@"
 fi
+echo 'usage: install.sh bootstrap --revision REV --prefix DIR --json [--wheelhouse DIR]' >&2
 echo 'usage: install.sh native --installer PATH --installer-sha256 SHA256 -- install|verify|uninstall ...' >&2
 exit 2

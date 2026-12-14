@@ -70,6 +70,8 @@ SOURCE_FILES = {
     "contracts/planner-adapter-v1.schema.json",
     "contracts/standpoint_l1.py",
     "contracts/task-profiles-l5.json",
+    "contracts/tool-map.v1.json",
+    "contracts/tool-map.v1.schema.json",
     "install/linux/wheel_backend.py",
     "lab.lock",
     "profiles/linux.json",
@@ -157,6 +159,8 @@ SOURCE_ONLY = {
     "src/vision.rs",
     "src/vm.rs",
     "src/x11.rs",
+    "tools/secret_scan.py",
+    "tools/tool_map.py",
 }
 
 

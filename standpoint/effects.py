@@ -1,8 +1,9 @@
 """Provider-independent evidence for one admitted proposal."""
 
 from dataclasses import dataclass, replace
+from hashlib import sha256
 
-from contracts.standpoint_l1 import Binding, Frame
+from contracts.standpoint_l1 import Binding, Frame, sha256 as valid_sha256
 
 
 _EDIT_LIMIT = 8192
@@ -38,6 +39,10 @@ _EFFECTS = {
     "visible-file-selection": ("state_changed", {"click"}),
     "visible-filename-selection": ("state_changed", {"key"}),
     "visible-control-focus": ("state_changed", {"click"}),
+    "program-control-value": ("state_changed", {"click"}),
+    "program-control-state": ("state_changed", {"click"}),
+    "program-modal-closed": ("state_changed", {"key"}),
+    "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible"}),
 }
 _GOAL_STATES = {"not_evaluated", "unmet", "verified", "unverified"}
 
@@ -68,11 +73,11 @@ def delivery_evidence(terminal, *, joined=False, attempted=True):
         count = None
     if not attempted or status in ("refused", "settled") and count == 0:
         result = {"status": "not_sent", "dispatch_count": 0}
-    elif joined and status == "settled" and count == 1:
+    elif joined and status in {"settled", "unproved"} and count == 1:
         result = {"status": "delivered", "dispatch_count": 1}
     else:
         result = {"status": "unknown", "dispatch_count": count}
-    if status in {"settled", "refused", "unknown"}:
+    if status in {"settled", "refused", "unknown", "unproved"}:
         result["native_terminal"] = status
     if isinstance(terminal.get("reason"), str):
         result["reason"] = terminal["reason"]
@@ -87,10 +92,27 @@ class _EffectProof:
     action: str
     target: str
     before_frame: str
-    after_frame: str
+    after_frame: str | None
+    control_epoch: int | None = None
+    exit_status: int | None = None
+    value_sha256: str | None = None
+    region: tuple[int, int, int, int] | None = None
+    region_before_sha256: str | None = None
+    region_after_sha256: str | None = None
 
     def level(self):
         effect = _EFFECTS.get(self.kind)
+        if self.kind == "program-modal-closed":
+            if (self.action == "key" and self.target and self.before_frame and self.after_frame is None
+                    and type(self.control_epoch) is int and self.control_epoch > 0
+                    and type(self.exit_status) is int and self.exit_status in (0, 1)):
+                return effect[0]
+            return None
+        if self.kind == "program-region-change" and not (
+                self.region and valid_sha256(self.region_before_sha256)
+                and valid_sha256(self.region_after_sha256)
+                and self.region_before_sha256 != self.region_after_sha256):
+            return None
         if (effect and self.action in effect[1] and self.target
                 and self.before_frame and self.after_frame and self.before_frame != self.after_frame):
             return effect[0]
@@ -109,10 +131,21 @@ def verification_result(proposal_id, observation_id, delivery, *, pending=False,
     effect = {}
     if pending:
         status, effect_status = "pending", "pending"
-    elif level and delivery["status"] == "delivered":
+    elif level and delivery["status"] == "delivered" and delivery["dispatch_count"] == 1:
         status, effect_status = "settled", "verified"
-        effect.update(kind=proof.kind, before_frame=proof.before_frame, after_frame=proof.after_frame)
-        levels.append(level)
+        effect.update(kind=proof.kind, before_frame=proof.before_frame)
+        if proof.kind == "program-modal-closed":
+            effect.update(control_epoch=proof.control_epoch, exit_status=proof.exit_status)
+        else:
+            effect["after_frame"] = proof.after_frame
+            if proof.value_sha256 is not None:
+                effect["value_sha256"] = proof.value_sha256
+            if proof.region is not None:
+                effect.update(region=dict(zip(("x", "y", "w", "h"), proof.region, strict=True)),
+                              before_region_sha256=proof.region_before_sha256,
+                              after_region_sha256=proof.region_after_sha256)
+        if level not in levels:
+            levels.append(level)
     elif delivery["status"] == "not_sent":
         status = "already_satisfied" if already_satisfied else "refused"
         effect_status = "not_applicable"
@@ -132,6 +165,16 @@ def box_in_bounds(box, width, height):
         return False
     x, y, w, h = box
     return x >= 0 and y >= 0 and 0 < w <= width - x and 0 < h <= height - y
+
+
+def crop_sha256(rgb, width, box):
+    x, y, w, h = box
+    hashed = sha256()
+    view = memoryview(rgb)
+    for row in range(y, y + h):
+        offset = (row * width + x) * 3
+        hashed.update(view[offset:offset + w * 3])
+    return hashed.hexdigest()
 
 
 @dataclass(frozen=True)

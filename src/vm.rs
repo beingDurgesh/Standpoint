@@ -572,17 +572,21 @@ pub mod endpoint {
         collections::HashSet,
         fs::{self, File, Metadata},
         io::{Read, Write},
-        net::{Ipv4Addr, Ipv6Addr},
+        net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener, TcpStream},
         os::{
             fd::AsRawFd,
             unix::{
                 fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+                net::UnixStream,
                 process::CommandExt,
             },
         },
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -612,6 +616,10 @@ pub mod endpoint {
             key: String,
             label: String,
             target: String,
+        },
+        AddPrepared {
+            key: String,
+            guest: PreparedGuest,
         },
         List,
         Status {
@@ -700,6 +708,220 @@ pub mod endpoint {
         pub label: String,
         pub target: String,
         pub retired: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub guest: Option<PreparedGuest>,
+    }
+
+    #[derive(Clone, PartialEq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PreparedGuest {
+        pub preparation_id: String,
+        pub digest: String,
+        console: PathBuf,
+        protocol: Protocol,
+        pid: u32,
+        birth: u64,
+        inode: u64,
+    }
+
+    impl PreparedGuest {
+        fn valid(&self) -> bool {
+            label_ok(&self.preparation_id)
+                && native::digest_form(&self.digest, 64)
+                && self.pid > 1
+                && self.birth > 0
+                && self.inode > 0
+                && self.console.is_absolute()
+        }
+
+        fn owns_listener(&self) -> Result<bool> {
+            if x11::start(self.pid)? != self.birth {
+                return Ok(false);
+            }
+            let listeners = fs::read_to_string("/proc/net/unix")?;
+            let console = self
+                .console
+                .to_str()
+                .ok_or_else(|| Fault::refuse("vm_identity_unproved"))?;
+            let mut inodes = listeners
+                .lines()
+                .filter_map(|line| unix_listener_inode(line, console));
+            Ok(inodes.next() == Some(self.inode)
+                && inodes.next().is_none()
+                && process_has_socket(self.pid, self.inode))
+        }
+
+        fn connect(&self) -> Result<UnixStream> {
+            let checked = (|| {
+                require(self.valid(), "vm_identity_unproved")?;
+                ipc::endpoint(&self.console)?;
+                let before = fs::symlink_metadata(&self.console)?;
+                require(
+                    before.file_type().is_socket()
+                        && before.uid() == rustix::process::getuid().as_raw()
+                        && self.owns_listener()?,
+                    "vm_identity_unproved",
+                )?;
+                let stream = ipc::connect_local(&self.console)?;
+                let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+                require(
+                    u32::try_from(peer.pid.as_raw_pid()).ok() == Some(self.pid)
+                        && peer.uid == rustix::process::getuid()
+                        && self.owns_listener()?
+                        && identity(&before) == identity(&fs::symlink_metadata(&self.console)?),
+                    "vm_identity_unproved",
+                )?;
+                Ok::<_, Fault>(stream)
+            })();
+            checked.map_err(|_| Fault::refuse("vm_identity_unproved"))
+        }
+    }
+
+    fn unix_listener_inode(mut path: &str, console: &str) -> Option<u64> {
+        let mut fields = [""; 7];
+        // Consume only the kernel fields and keep the socket path verbatim.
+        for field in &mut fields {
+            (*field, path) = path
+                .trim_ascii_start()
+                .split_once(|ch: char| ch.is_ascii_whitespace())?;
+        }
+        let [_, _, _, flags, kind, _, inode] = fields;
+        if path != console || kind != "0001" || u32::from_str_radix(flags, 16).ok()? & 0x10000 == 0
+        {
+            return None;
+        }
+        inode.parse().ok()
+    }
+
+    fn process_has_socket(pid: u32, inode: u64) -> bool {
+        let socket = PathBuf::from(format!("socket:[{inode}]"));
+        fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry
+                    .ok()
+                    .and_then(|fd| fs::read_link(fd.path()).ok())
+                    .as_ref()
+                    == Some(&socket)
+            })
+        })
+    }
+
+    fn viewer_owns_connection(stream: &TcpStream, pid: u32, birth: u64) -> bool {
+        fn address(addr: std::io::Result<std::net::SocketAddr>) -> Option<String> {
+            let std::net::SocketAddr::V4(addr) = addr.ok()? else {
+                return None;
+            };
+            Some(format!(
+                "{:08X}:{:04X}",
+                u32::from_ne_bytes(addr.ip().octets()),
+                addr.port()
+            ))
+        }
+        let (Some(client), Some(server)) =
+            (address(stream.peer_addr()), address(stream.local_addr()))
+        else {
+            return false;
+        };
+        fs::read_to_string("/proc/net/tcp").is_ok_and(|table| {
+            table.lines().skip(1).any(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                fields.next() == Some(client.as_str())
+                    && fields.next() == Some(server.as_str())
+                    && fields.next() == Some("01")
+                    && fields
+                        .nth(5)
+                        .and_then(|inode| inode.parse().ok())
+                        .is_some_and(|inode| process_has_socket(pid, inode))
+            })
+        }) && x11::start(pid).is_ok_and(|current| current == birth)
+    }
+
+    struct ConsoleRelay {
+        stop: Arc<AtomicBool>,
+        ready: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<Result<()>>>,
+    }
+
+    impl ConsoleRelay {
+        fn start(
+            listener: TcpListener,
+            guest: UnixStream,
+            pid: u32,
+            birth: u64,
+            end: Instant,
+        ) -> Result<Self> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicBool::new(false));
+            let (stopping, connected) = (stop.clone(), ready.clone());
+            listener.set_nonblocking(true)?;
+            let thread = thread::Builder::new()
+                .name("prepared-console".into())
+                .spawn(move || {
+                    let viewer = loop {
+                        if stopping.load(Ordering::Acquire) || Instant::now() >= end {
+                            return Err(Fault::refuse("viewer_not_ready"));
+                        }
+                        match listener.accept() {
+                            Ok((socket, _)) if viewer_owns_connection(&socket, pid, birth) => {
+                                break socket;
+                            }
+                            Ok(_) => (),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                            Err(error) => return Err(error.into()),
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    };
+                    // This listener is one-use and the upstream is the same connected
+                    // socket authenticated before launch. There is no reconnect path.
+                    drop(listener);
+                    guest.set_nonblocking(true)?;
+                    viewer.set_nonblocking(true)?;
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(async {
+                            let mut guest = tokio::net::UnixStream::from_std(guest)?;
+                            let mut viewer = tokio::net::TcpStream::from_std(viewer)?;
+                            connected.store(true, Ordering::Release);
+                            let mut copy = std::pin::pin!(tokio::io::copy_bidirectional(
+                                &mut viewer,
+                                &mut guest
+                            ));
+                            while !stopping.load(Ordering::Acquire) {
+                                if let Ok(result) =
+                                    tokio::time::timeout(Duration::from_millis(100), &mut copy)
+                                        .await
+                                {
+                                    result?;
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        })
+                })?;
+            Ok(Self {
+                stop,
+                ready,
+                thread: Some(thread),
+            })
+        }
+
+        fn ready(&self) -> bool {
+            self.ready.load(Ordering::Acquire)
+                && self
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+        }
+    }
+
+    impl Drop for ConsoleRelay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     #[derive(Clone, PartialEq, Deserialize, Serialize)]
@@ -795,7 +1017,12 @@ pub mod endpoint {
                             && handles.insert(&r.record.handle)
                             && r.record.revision == if r.record.retired { 2 } else { 1 }
                             && label_ok(&r.record.label)
-                            && target(&r.record.target).is_ok_and(|(_, uri)| uri == r.record.target)
+                            && if let Some(guest) = &r.record.guest {
+                                r.record.target.is_empty() && guest.valid()
+                            } else {
+                                target(&r.record.target)
+                                    .is_ok_and(|(_, uri)| uri == r.record.target)
+                            }
                     })
                     && hex(&Sha256::digest(serde_json::to_vec(&records)?)) == sha,
                 "corrupt_endpoint_store",
@@ -876,14 +1103,27 @@ pub mod endpoint {
             self.sync_publication()
         }
 
-        pub(crate) fn add(&mut self, key: String, label: String, uri: String) -> Result<Record> {
+        pub(crate) fn add(
+            &mut self,
+            key: String,
+            label: String,
+            uri: String,
+            guest: Option<PreparedGuest>,
+        ) -> Result<Record> {
             require(native::digest_form(&key, 48), "invalid_create_key")?;
             require(label_ok(&label), "invalid_endpoint_label")?;
-            let (_, target) = target(&uri)?;
+            let target = if let Some(guest) = &guest {
+                require(guest.valid() && uri.is_empty(), "vm_identity_unproved")?;
+                uri
+            } else {
+                target(&uri)?.1
+            };
             let rows = self.rows()?;
             if let Some(saved) = rows.iter().find(|r| r.key == key) {
                 require(
-                    saved.record.label == label && saved.record.target == target,
+                    saved.record.label == label
+                        && saved.record.target == target
+                        && saved.record.guest == guest,
                     "endpoint_create_conflict",
                 )?;
                 return Ok(saved.record.clone());
@@ -904,6 +1144,7 @@ pub mod endpoint {
                 label,
                 target,
                 retired: false,
+                guest,
             };
             let mut rows = rows.to_vec();
             rows.push(Row {
@@ -960,6 +1201,65 @@ pub mod endpoint {
         }
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ViewerRuntime {
+        registration_digest: String,
+        library_dirs: Vec<String>,
+        data_dirs: Vec<String>,
+    }
+
+    impl ViewerRuntime {
+        fn read(work: &Path, guest: &PreparedGuest) -> Result<Option<Self>> {
+            let invalid = || Fault::refuse("invalid_viewer_runtime");
+            let directory = native::open(work)?;
+            let file = match fd::openat(
+                &directory,
+                "viewer-runtime.json",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(file) => File::from(file),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(_) => return Err(invalid()),
+            };
+            let meta = file.metadata()?;
+            require(
+                meta.is_file()
+                    && meta.uid() == rustix::process::getuid().as_raw()
+                    && meta.mode() & 0o7777 == 0o600
+                    && meta.nlink() == 1
+                    && meta.len() <= LIMIT as u64,
+                "invalid_viewer_runtime",
+            )?;
+            let mut bytes = vec![];
+            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            let config: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            require(
+                bytes.len() as u64 == meta.len() && config.registration_digest == guest.digest,
+                "invalid_viewer_runtime",
+            )?;
+            Ok(Some(config))
+        }
+
+        fn apply(&self, command: &mut Command) -> Result<()> {
+            let invalid = || Fault::refuse("invalid_viewer_runtime");
+            if !self.library_dirs.is_empty() {
+                let libraries = std::env::join_paths(&self.library_dirs).map_err(|_| invalid())?;
+                command.env("LD_LIBRARY_PATH", libraries);
+            }
+            let data = std::env::join_paths(
+                self.data_dirs
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["/usr/share"]),
+            )
+            .map_err(|_| invalid())?;
+            command.env("XDG_DATA_DIRS", data);
+            Ok(())
+        }
+    }
+
     pub struct Launch {
         file: File,
         qualified: Metadata,
@@ -999,7 +1299,30 @@ pub mod endpoint {
             stop: &AtomicBool,
             staged: &mut Option<ViewerChild>,
         ) -> Result<(ViewerChild, provider::Registration)> {
-            let (protocol, uri) = target(&record.target)?;
+            let viewer_runtime = if let Some(guest) = &record.guest {
+                ViewerRuntime::read(work, guest)?
+            } else {
+                None
+            };
+            let relay = record
+                .guest
+                .as_ref()
+                .map(|guest| {
+                    let upstream = guest.connect()?;
+                    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+                    Ok::<_, Fault>((listener, upstream))
+                })
+                .transpose()?;
+            let (protocol, uri) = if let Some((listener, _)) = &relay {
+                let protocol = record.guest.as_ref().unwrap().protocol;
+                let scheme = match protocol {
+                    Protocol::Vnc => "vnc",
+                    Protocol::Spice => "spice",
+                };
+                (protocol, format!("{scheme}://{}", listener.local_addr()?))
+            } else {
+                target(&record.target)?
+            };
             let n = x11::display_number(&self.display)?;
             let x = x11::connect(n, &x11::cookie(&self.auth, n)?, None)?;
             let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -1035,7 +1358,9 @@ pub mod endpoint {
             let mut viewer = ViewerChild::stage(work, &run)?;
             let bridge = viewer.bridge.clone();
             let result = (|| {
-                let child = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+                let mut stable = None;
+                let mut command = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+                command
                     .arg0("remote-viewer")
                     .args(["--zoom=70", &uri])
                     .current_dir(work)
@@ -1059,8 +1384,16 @@ pub mod endpoint {
                     .env("STANDPOINT_VIEWPORT_RESIDENT_START", &resident_start)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
+                    .stderr(Stdio::null());
+                if record.guest.is_some() {
+                    command
+                        .env_remove("LD_LIBRARY_PATH")
+                        .env_remove("XDG_DATA_DIRS");
+                }
+                if let Some(config) = &viewer_runtime {
+                    config.apply(&mut command)?;
+                }
+                let child = command.spawn()?;
                 let child = viewer.child.insert(child);
                 let pid = child.id();
                 let start_time = x11::start(pid)?;
@@ -1068,12 +1401,20 @@ pub mod endpoint {
                     identity(&fs::metadata(format!("/proc/{pid}/exe"))?) == identity(&meta),
                     "viewer_file_changed",
                 )?;
+                if let Some((listener, upstream)) = relay {
+                    viewer.relay = Some(ConsoleRelay::start(
+                        listener, upstream, pid, start_time, end,
+                    )?);
+                }
                 let polled = poll_startup(
                     end,
                     stop,
                     Duration::from_millis(50),
                     || Ok(child.try_wait()?.is_some()),
                     |ready| {
+                        if viewer.relay.as_ref().is_some_and(|relay| !relay.ready()) {
+                            return Ok(Probe::Pending);
+                        }
                         let m = match fs::symlink_metadata(&bridge) {
                             Ok(m) => m,
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1148,10 +1489,34 @@ pub mod endpoint {
                             return Ok(Probe::Pending);
                         };
                         // GTK can map its connecting screen or rebuild a transient node before the guest widget exists.
-                        if let Err(error) =
-                            bounded_for(&runtime, limit, registration.widget(&bus, &w))
-                        {
-                            return Ok(Probe::WidgetFault(error));
+                        let widget =
+                            match bounded_for(&runtime, limit, registration.widget(&bus, &w)) {
+                                Ok(widget) => widget,
+                                Err(error)
+                                    if record.guest.is_some()
+                                        && error.code == "viewer_widget_bounds" =>
+                                {
+                                    stable = None;
+                                    return Ok(Probe::Pending);
+                                }
+                                Err(error) => return Ok(Probe::WidgetFault(error)),
+                            };
+                        if record.guest.is_some() {
+                            // A stopped guest can resize its console during boot. Delay
+                            // attachment until consecutive witnesses agree over startup.
+                            let shape = (w.clone(), widget.path, widget.rect);
+                            let now = Instant::now();
+                            match &stable {
+                                Some((last, since)) if *last == shape => {
+                                    if now.duration_since(*since) < Duration::from_secs(4) {
+                                        return Ok(Probe::Pending);
+                                    }
+                                }
+                                _ => {
+                                    stable = Some((shape, now));
+                                    return Ok(Probe::Pending);
+                                }
+                            }
                         }
                         Ok(Probe::Ready(provider::Registration::RemoteViewer {
                             surface: provider::Surface {
@@ -1239,6 +1604,7 @@ pub mod endpoint {
 
     pub(crate) struct ViewerChild {
         child: Option<Child>,
+        relay: Option<ConsoleRelay>,
         bridge: PathBuf,
         directory: PathBuf,
         identity: (u64, u64),
@@ -1264,6 +1630,7 @@ pub mod endpoint {
             }
             Ok(Self {
                 child: None,
+                relay: None,
                 bridge,
                 identity: identity(&meta),
                 directory,
@@ -1276,6 +1643,7 @@ pub mod endpoint {
                 return Ok(());
             }
             (|| -> Result<()> {
+                drop(self.relay.take());
                 if let Some(child) = &mut self.child
                     && child.try_wait()?.is_none()
                 {
@@ -1310,6 +1678,13 @@ pub mod endpoint {
             })()
             .map_err(Fault::cleanup)
         }
+
+        pub(crate) fn console_live(&self, guest: Option<&PreparedGuest>) -> bool {
+            guest.is_none_or(|guest| {
+                self.relay.as_ref().is_some_and(ConsoleRelay::ready)
+                    && x11::start(guest.pid).is_ok_and(|birth| birth == guest.birth)
+            })
+        }
     }
 
     impl Drop for ViewerChild {
@@ -1317,6 +1692,77 @@ pub mod endpoint {
             if let Err(e) = self.close() {
                 eprintln!("{e}");
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn prepared_console_parses_padded_listener_inode() {
+        let console = "/tmp/guest  console.sock";
+        let listener =
+            format!("0000000000000000: 00000002 00000000 00010000 0001 01    42 {console}");
+        assert_eq!(unix_listener_inode(&listener, console), Some(42));
+        assert_eq!(
+            unix_listener_inode(&listener, "/tmp/guest console.sock"),
+            None
+        );
+        assert_eq!(
+            unix_listener_inode(&listener.replace("00010000", "00000000"), console),
+            None
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn prepared_console_refuses_a_reachable_foreign_listener() {
+        use std::{io::Read, os::unix::net::UnixListener};
+
+        let directory = std::env::temp_dir().join(format!("sp-v2-{}", token().unwrap()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let console = directory.join("guest console.sock");
+        let listener = UnixListener::bind(&console).unwrap();
+        let pid = std::process::id();
+        let birth = x11::start(pid).unwrap();
+        let socket = fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap();
+        let inode = socket.to_str().unwrap()[8..]
+            .trim_end_matches(']')
+            .parse()
+            .unwrap();
+        let guest = PreparedGuest {
+            preparation_id: "guest".into(),
+            digest: "a".repeat(64),
+            console,
+            protocol: Protocol::Vnc,
+            pid,
+            birth,
+            inode,
+        };
+        let mut exact = guest.connect().unwrap();
+        let (mut verified, _) = listener.accept().unwrap();
+        exact.write_all(b"owned").unwrap();
+        let mut bytes = [0; 5];
+        verified.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"owned");
+        listener.set_nonblocking(true).unwrap();
+        let refusals = [(birth + 1, inode), (birth, inode + 1)].map(|(birth, inode)| {
+            let foreign = PreparedGuest {
+                birth,
+                inode,
+                ..guest.clone()
+            };
+            (
+                foreign.connect().unwrap_err().code,
+                listener.accept().err().map(|error| error.kind()),
+            )
+        });
+        fs::remove_file(guest.console).unwrap();
+        fs::remove_dir(directory).unwrap();
+        for (code, accept_error) in refusals {
+            assert_eq!(code, "vm_identity_unproved");
+            assert_eq!(accept_error, Some(std::io::ErrorKind::WouldBlock));
         }
     }
 }

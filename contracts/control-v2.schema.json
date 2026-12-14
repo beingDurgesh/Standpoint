@@ -83,7 +83,26 @@
       "required": ["min_interval_ms"],
       "properties": {"min_interval_ms": {"type": "integer", "minimum": 0, "maximum": 60000}}
     },
-    "Risk": {"enum": ["observar", "leer", "preparar", "enviar", "publicar", "destructivo", "irreversible"]},
+    "Risk": {
+      "oneOf": [
+        {"enum": ["observe", "read", "prepare", "send", "publish", "destructive", "irreversible"]},
+        {"enum": ["observar", "leer", "preparar", "enviar", "publicar", "destructivo"], "deprecated": true}
+      ]
+    },
+    "OpaqueContext": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}(?![\\s\\S])",
+      "description": "Expiring action reference from the context field of a successful MCP observation reply."
+    },
+    "MinimalProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "action"],
+      "properties": {
+        "context": {"$ref": "#/$defs/OpaqueContext"},
+        "action": {"$ref": "decision-v1.schema.json#/$defs/MinimalAction"}
+      }
+    },
     "Envelope": {
       "type": "object",
       "additionalProperties": false,
@@ -150,6 +169,46 @@
       "properties": {
         "proposal_id": {"$ref": "#/$defs/Id"},
         "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}
+      }
+    },
+    "ProvisionedWaitVerify": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "proposal_id": {"$ref": "#/$defs/Id"},
+        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}
+      }
+    },
+    "EndpointProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["proposal"],
+      "properties": {
+        "proposal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["run", "proposal_id", "host", "session", "frame", "target", "decision"],
+          "properties": {
+            "run": {"$ref": "#/$defs/EndpointId"},
+            "proposal_id": {"$ref": "#/$defs/EndpointId"},
+            "host": {"$ref": "#/$defs/EndpointId"},
+            "session": {"$ref": "#/$defs/EndpointId"},
+            "frame": {"$ref": "#/$defs/EndpointId"},
+            "target": {"$ref": "#/$defs/EndpointId"},
+            "decision": {"type": "object", "description": "cu.action/v1 guest_click or guest_key decision"}
+          }
+        }
+      }
+    },
+    "EndpointId": {"type": "string", "pattern": "^[a-f0-9]{48}$"},
+    "EndpointTools": {
+      "type": "object",
+      "properties": {
+        "endpoint_status": {"$ref": "#/$defs/Empty"},
+        "endpoint_observe": {"$ref": "#/$defs/Empty"},
+        "endpoint_propose": {"$ref": "#/$defs/EndpointProposal"},
+        "endpoint_rejoin": {"$ref": "#/$defs/EndpointProposal"}
       }
     },
     "LegacyUnbound": {
@@ -311,6 +370,14 @@
             "context": {"$ref": "#/$defs/Target"},
             "args": {"$ref": "#/$defs/WaitVerify"}
           }
+        },
+        {
+          "description": "Resume after the native viewer returns control.",
+          "properties": {
+            "op": {"const": "standpoint.session.resume"},
+            "context": {"$ref": "#/$defs/Session"},
+            "args": {"$ref": "#/$defs/Empty"}
+          }
         }
       ]
     },
@@ -362,7 +429,7 @@
           "properties": {
             "op": {"enum": ["standpoint.wait_verify", "standpoint.wait.verify"]},
             "context": {"$ref": "#/$defs/LegacyTarget"},
-            "args": {"$ref": "#/$defs/Empty"}
+            "args": {"$ref": "#/$defs/ProvisionedWaitVerify"}
           }
         },
         {
@@ -383,6 +450,19 @@
         }
       ],
       "description": "Only provisioned transports accept this branch. Any raw identity fields must match the transport principal."
+    },
+    "ExternalProvisionedRequest": {
+      "description": "Replace the recorded proposal branch when the lane accepts external decisions.",
+      "oneOf": [
+        {
+          "description": "Submit one decision for the bound observation.",
+          "properties": {
+            "op": {"const": "standpoint.propose"},
+            "context": {"$ref": "#/$defs/LegacyTarget"},
+            "args": {"$ref": "#/$defs/Propose"}
+          }
+        }
+      ]
     },
     "Evidence": {
       "type": "object",
@@ -410,6 +490,9 @@
         "op": {"type": "string", "minLength": 1},
         "ok": {"type": "boolean"},
         "code": {"type": "string", "minLength": 1},
+        "context": {"$ref": "#/$defs/OpaqueContext"},
+        "retryable": {"type": "boolean"},
+        "next_action": {"type": "string", "minLength": 1},
         "result": {"type": "object"},
         "effective_request_sha256": {"$ref": "#/$defs/Digest"},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/Evidence"}},

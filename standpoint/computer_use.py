@@ -13,10 +13,11 @@ import subprocess
 import stat
 import threading
 import time
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from contracts import standpoint_l1 as wire
-from standpoint.decision_source import ConfiguredPlannerSource, ExternalDecisionSource
+from standpoint.decision_source import ExternalDecisionSource
 from standpoint.effects import TextSample, edited_value, exact_edit, text_effect
 from standpoint.goal_readback import browser_readback, same_readback
 from standpoint.observation import public_target
@@ -25,8 +26,17 @@ from standpoint.session import (
     Capture, ENV, FIXTURE_MEMBER_LIMIT, FIXTURE_TOTAL_LIMIT, ProgramWindow, ROOT, digest, json_bytes,
     program_seed_name,
 )
-from standpoint.task_profiles import ProgramSnapshot, load_profile
 from tools import check_pins
+
+if TYPE_CHECKING:
+    from standpoint.task_profiles import ProgramSnapshot
+
+
+def __getattr__(name):
+    if name == "ProgramSnapshot":
+        from standpoint.task_profiles import ProgramSnapshot
+        return ProgramSnapshot
+    raise AttributeError(name)
 
 
 _EDIT_ROLES = frozenset({"textbox", "searchbox", "combobox", "spinbutton"})
@@ -808,6 +818,8 @@ class ComputerUse:
             if source is None and (scope := self._decision_scope.get()) is not None:
                 source, cancellation = scope
             if source is None:
+                from standpoint.decision_source import ConfiguredPlannerSource
+
                 _check(self.planner is not None, "PLANNER_DISABLED")
                 source = ConfiguredPlannerSource(self.planner)
             external = isinstance(source, ExternalDecisionSource)
@@ -1390,6 +1402,8 @@ def _exchange_current(owned):
 
 def read_program_exchange(owned, session, request, capture, *, expected_exchange=None):
     """Bind independent directory samples to this publication and the host's SeedRef destination."""
+    from standpoint.task_profiles import ProgramSnapshot
+
     _check(session.profile == request.profile and session.profile.kind == "program"
            and request.run_id == session.binding.run_id and owned.session.id == session.binding.surface_id
            and owned.metadata["host"] == session.binding.capsule_generation
@@ -1413,6 +1427,8 @@ class LinuxPerception:
     """Read the admitted guest only, using private CDP or scoped full-frame VE."""
 
     def __init__(self, profiles, request):
+        from standpoint.task_profiles import load_profile
+
         self.request = request
         self.row = profiles.stimulus(request.task)
         self.profile = load_profile(profiles, request)

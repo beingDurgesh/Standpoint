@@ -78,6 +78,57 @@ def _display_paths(number):
     return Path(f"/tmp/.X{number}-lock"), Path(f"/tmp/.X11-unix/X{number}")
 
 
+def _x_socket_absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        # Linux X11 also binds an abstract socket with the same name.
+        abstract = f"@{path}"
+        with Path("/proc/net/unix").open() as sockets:
+            for line in sockets:
+                fields = line.rstrip("\n").split(maxsplit=7)
+                if len(fields) == 8 and fields[7] == abstract:
+                    return False
+        return True
+    return False
+
+
+def _reclaim_display(lock, path):
+    try:
+        if not _x_socket_absent(path):
+            return False
+        try:
+            fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return True
+        try:
+            original = os.fstat(fd)
+            if not (stat.S_ISREG(original.st_mode) and original.st_uid == os.getuid()
+                    and original.st_nlink == 1 and 0 < original.st_size <= 32):
+                return False
+            match = re.fullmatch(rb"[ \t]*([1-9][0-9]{0,9})\n?", os.read(fd, 33))
+            if match is None:
+                return False
+            try:
+                os.kill(int(match[1]), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                return False
+            if not _x_socket_absent(path):
+                return False
+            current = lock.lstat()
+            if (_input_identity(current) != _input_identity(original)
+                    or (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid)):
+                return False
+            lock.unlink()
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, OverflowError):
+        return False
+
+
 @contextmanager
 def _reserve_display(numbers=None):
     # The kernel serializes binds across processes. Xvfb still arbitrates
@@ -104,7 +155,7 @@ def _reserve_display(numbers=None):
                 if exc.errno != errno.EADDRINUSE:
                     raise
                 continue
-            if any(os.path.lexists(path) for path in _display_paths(number)):
+            if not _reclaim_display(*_display_paths(number)):
                 continue
             yield f":{number}", reservation
             return

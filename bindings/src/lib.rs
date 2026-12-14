@@ -7,12 +7,13 @@ use standpoint_engine::{
     authority::Operation,
     environment, frame,
     ipc::{self, Credit, Received},
-    vision::{BoxPx, Raster},
+    vision::{BoxPx, Raster, VisualMarks},
     vm::endpoint,
 };
 use std::{
     ffi::c_int,
     path::PathBuf,
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +52,8 @@ struct Frame {
     metadata: String,
     descriptor: frame::Frame,
     bytes: Vec<u8>,
+    marks: OnceLock<VisualMarks>,
+    labelled_marks: OnceLock<standpoint_engine::Result<VisualMarks>>,
     credit: Option<Credit>,
     capture_socket: Option<PathBuf>,
     capture_pin: Option<ipc::PeerPin>,
@@ -63,6 +66,8 @@ impl Frame {
                 .frame
                 .ok_or_else(|| error(Fault::refuse("invalid_frame")))?,
             bytes: r.bytes,
+            marks: OnceLock::new(),
+            labelled_marks: OnceLock::new(),
             capture_socket: None,
             capture_pin: None,
             credit: Some(
@@ -74,6 +79,10 @@ impl Frame {
 
     fn raster(&self) -> PyResult<Raster<'_>> {
         Raster::new(&self.descriptor, &self.bytes).map_err(error)
+    }
+
+    fn visual_marks(&self, raster: &Raster<'_>) -> &VisualMarks {
+        self.marks.get_or_init(|| raster.marks())
     }
 }
 fn crop_box(value: &Bound<'_, PyAny>) -> PyResult<BoxPx> {
@@ -113,6 +122,31 @@ impl Frame {
         let previous = previous.map(Frame::raster).transpose()?;
         let projection = py.detach(|| current.describe(previous)).map_err(error)?;
         Ok(pythonize::pythonize(py, &projection)?)
+    }
+
+    /// Project deterministic visual candidates, optionally with untrusted OCR labels.
+    #[pyo3(signature = (*, include_ocr=false))]
+    fn marks<'py>(&self, py: Python<'py>, include_ocr: bool) -> PyResult<Bound<'py, PyAny>> {
+        let raster = self.raster()?;
+        let inventory = py.detach(|| -> standpoint_engine::Result<&VisualMarks> {
+            let marks = self.visual_marks(&raster);
+            if include_ocr {
+                self.labelled_marks
+                    .get_or_init(|| raster.label_marks(marks))
+                    .as_ref()
+                    .map_err(Clone::clone)
+            } else {
+                Ok(marks)
+            }
+        });
+        Ok(pythonize::pythonize(py, inventory.map_err(error)?)?)
+    }
+
+    /// Return the retained center of a visual mark issued for this frame.
+    fn resolve_mark(&self, py: Python<'_>, id: &str) -> PyResult<(usize, usize)> {
+        let raster = self.raster()?;
+        py.detach(|| self.visual_marks(&raster).resolve(id))
+            .map_err(error)
     }
 
     /// Encode the full frame or an explicit (x, y, width, height) crop.

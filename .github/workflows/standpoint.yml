@@ -37,11 +37,32 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config python3-dev python3-pip python3-venv \
             bubblewrap dbus-daemon at-spi2-core gedit xvfb xauth \
-            x11-utils libgl1 libxkbcommon-x11-0
+            x11-utils xdotool tk tesseract-ocr tesseract-ocr-eng python3-jsonschema \
+            libgl1 libxkbcommon-x11-0
           command -v google-chrome
           cargo fetch --locked
           /usr/bin/python3 -IB -m pip --isolated --disable-pip-version-check download \
             --only-binary=:all: --dest "${RUNNER_TEMP}/standpoint-wheelhouse" 'numpy==2.2.6' 'Pillow==11.3.0'
+
+      - name: Scan tracked source with Gitleaks
+        shell: bash
+        run: |
+          GOBIN="${RUNNER_TEMP}/standpoint-tools" go install github.com/zricethezav/gitleaks/v8@v8.28.0
+          cat > "${RUNNER_TEMP}/standpoint-gitleaks.toml" <<'EOF'
+          [extend]
+          useDefault = true
+
+          [[allowlists]]
+          description = "Public fixture storage key names"
+          condition = "AND"
+          paths = ['''(^|/)profiles/public/tasks\.json$''']
+          regexTarget = "line"
+          regexes = ['''^\s*"readback_storage_key"\s*:\s*"standpoint\.fixture\.B[1-5]"\s*,?\s*$''']
+          EOF
+          mkdir -p "${RUNNER_TEMP}/standpoint-source"
+          git archive HEAD | tar -xf - -C "${RUNNER_TEMP}/standpoint-source"
+          "${RUNNER_TEMP}/standpoint-tools/gitleaks" dir --redact --no-banner \
+            --config "${RUNNER_TEMP}/standpoint-gitleaks.toml" "${RUNNER_TEMP}/standpoint-source"
 
       - name: Build and verify installed Standpoint offline
         shell: bash

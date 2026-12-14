@@ -1,11 +1,17 @@
 """Serve the bound registry over the parent process's private stdio lane."""
 
 from base64 import b64encode
+from copy import deepcopy
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
 import json
+from pathlib import Path
 import re
+import tomllib
 
 from standpoint.control import OBSERVE, InvalidRequest, decode_message, stdio_lines
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
+from standpoint.protocol import endpoint_tools, remedy, validate
 from standpoint.session import json_bytes
 
 
@@ -13,6 +19,32 @@ VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
 
 def serve(control, source, sink, *, identity=None, cancelled=None):
+    try:
+        _serve(control, source, sink, identity=identity, cancelled=cancelled)
+    finally:
+        clear = getattr(control.dispatcher, "clear_action_contexts", None)
+        if clear is not None:
+            clear()
+
+
+@cache
+def _server_info():
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if project.is_file():
+        release = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
+    else:
+        try:
+            release = version("standpoint")
+        except PackageNotFoundError:
+            release = "AUSENTE"
+    try:
+        from standpoint._native import BUILD_REVISION
+    except ImportError:
+        BUILD_REVISION = None
+    return {"name": "standpoint", "version": release, "buildRevision": BUILD_REVISION}
+
+
+def _serve(control, source, sink, *, identity, cancelled):
     identity = control.identity if identity is None else identity
     initialized = False
     for line in stdio_lines(source, cancelled):
@@ -41,13 +73,13 @@ def serve(control, source, sink, *, identity=None, cancelled=None):
                 message_id = candidate
                 method, params = message["method"], message.get("params", {})
                 if not isinstance(params, dict):
-                    raise InvalidRequest(-32602)
+                    raise InvalidRequest(-32602, "/params", "type", "object")
                 if method == "initialize":
                     version = params.get("protocolVersion")
                     if initialized or not isinstance(version, str):
-                        raise InvalidRequest(-32602)
+                        raise InvalidRequest(-32602, "/protocolVersion", "invalid", "protocol version at initialization")
                     result = {"protocolVersion": version if version in VERSIONS else "2025-06-18",
-                              "serverInfo": {"name": "standpoint", "version": "0.0.1"},
+                              "serverInfo": _server_info(),
                               "capabilities": {"tools": {}}}
                     initialized = True
                 elif method == "ping":
@@ -58,14 +90,18 @@ def serve(control, source, sink, *, identity=None, cancelled=None):
                     result = {"tools": control.manifest["tools"]}
                 elif method == "tools/call":
                     name, arguments = params.get("name"), params.get("arguments", {})
-                    if not isinstance(name, str) or not isinstance(arguments, dict):
-                        raise InvalidRequest(-32602)
+                    if not isinstance(name, str):
+                        raise InvalidRequest(-32602, "/name", "type", "tool name")
+                    if not isinstance(arguments, dict):
+                        raise InvalidRequest(-32602, "/arguments", "type", "object")
                     reply = control.dispatcher.dispatch_mcp(name, arguments, identity)
                     image = reply.get("_endpoint_image")
                     if "_endpoint_image" in reply:
                         reply = {key: value for key, value in reply.items() if key != "_endpoint_image"}
                     elif reply["ok"] and reply.get("op") == OBSERVE and reply["result"].get("schema") == OBSERVATION_SCHEMA:
                         reply, image = _observation_content(reply, control.dispatcher, identity)
+                    if (recovery := remedy(reply.get("code"))) is not None:
+                        reply = reply | recovery
                     result = {"isError": not reply["ok"],
                               "content": [{"type": "text", "text": json_bytes(reply).decode()}]}
                     if image is not None:
@@ -75,7 +111,10 @@ def serve(control, source, sink, *, identity=None, cancelled=None):
                 encoded = _reply(message_id, result=result)
         except InvalidRequest as error:
             code = error.code if type(error.code) is int else -32602
-            encoded = _reply(message_id, error={"code": code, "message": "Request refused"})
+            refusal = {"code": code, "message": "Request refused"}
+            if code == -32602:
+                refusal["data"] = error.data
+            encoded = _reply(message_id, error=refusal)
         except Exception:
             encoded = _reply(message_id, error={"code": -32603, "message": "Internal error"})
         sink.write(encoded + b"\n")
@@ -118,22 +157,11 @@ class EndpointControl:
         self.session = live["session"]
         self.run = live["run"]
         self.frame = None
-        proposal = {field: {"type": "string", "pattern": "^[a-f0-9]{48}$"} for field in
-                    ("run", "proposal_id", "host", "session", "frame", "target")}
-        proposal["decision"] = {"type": "object", "description": "cu.action/v1 guest_click or guest_key decision"}
-        schema = {"type": "object", "properties": proposal, "required": list(proposal),
-                  "additionalProperties": False}
-        tools = (
-            ("endpoint_status", "Inspect the selected live endpoint and run.", {}),
-            ("endpoint_observe", "Capture a fresh guest frame and one-use input target.", {}),
-            ("endpoint_propose", "Submit a guest action against the issued frame and target.", {"proposal": schema}),
-            ("endpoint_rejoin", "Look up a terminal for the original proposal in this binding.", {"proposal": schema}),
-        )
-        self.manifest = {"tools": [
-            {"name": name, "description": text, "inputSchema": {"type": "object", "properties": properties,
-             "required": list(properties), "additionalProperties": False}}
-            for name, text, properties in tools
-        ]}
+        self._tools = endpoint_tools()
+
+    @property
+    def manifest(self):
+        return {"tools": deepcopy(list(self._tools.values()))}
 
     @property
     def dispatcher(self):
@@ -155,12 +183,12 @@ class EndpointControl:
                 and terminal.get("reason") != "intent_without_terminal")
 
     def dispatch_mcp(self, name, arguments, _identity):
-        if name not in {tool["name"] for tool in self.manifest["tools"]}:
-            return {"ok": False, "code": "unknown_tool"}
+        if not isinstance(name, str) or name not in self._tools:
+            raise InvalidRequest(-32601)
         submits = name in {"endpoint_propose", "endpoint_rejoin"}
-        if (submits and (set(arguments) != {"proposal"} or not isinstance(arguments["proposal"], dict))
-                or not submits and arguments):
-            raise InvalidRequest(-32602)
+        schema = self._tools[name]["inputSchema"]
+        # Native endpoint validation owns the nested proposal and exact journal match.
+        validate(arguments, schema | {"properties": {"proposal": {"type": "object"}}} if submits else schema)
         try:
             if name == "endpoint_status":
                 result = self._status()
@@ -177,7 +205,7 @@ class EndpointControl:
                 self.frame = frame
                 return {"ok": True, "result": result,
                         "_endpoint_image": {"type": "image", "mimeType": "image/png", "data": image}}
-            else:
+            elif submits:
                 proposal = arguments["proposal"]
                 result = json.loads(self.client.endpoint_proposal(
                     self.identity, self.selector, self.session, json_bytes(proposal).decode(),
@@ -185,6 +213,8 @@ class EndpointControl:
                 ))
                 if name == "endpoint_propose" or self._rejoined_frame(proposal, result):
                     self.frame = None
+            else:
+                raise InvalidRequest(-32601)
             return {"ok": True, "result": result}
         except self.error as error:
             proposal = arguments.get("proposal", {})

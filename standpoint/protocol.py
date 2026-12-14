@@ -10,9 +10,10 @@ import re
 
 
 class InvalidRequest(ValueError):
-    def __init__(self, code: int):
+    def __init__(self, code: int, path="", reason="invalid", expected="valid arguments", next_action="correct_field"):
         super().__init__(code)
         self.code = code
+        self.data = dict(path=path or "/", reason=reason, expected=expected, next_action=next_action)
 
 
 class _Contracts:
@@ -20,6 +21,7 @@ class _Contracts:
 
     def __init__(self):
         contracts = Path(__file__).resolve().parents[1] / "contracts"
+        self.tool_map = json.loads((contracts / "tool-map.v1.json").read_bytes())
         self.documents = {
             name: json.loads((contracts / name).read_bytes())
             for name in ("control-v2.schema.json", "launch-v1.schema.json", "decision-v1.schema.json")
@@ -45,51 +47,126 @@ _ENVELOPE = _CONTRACTS.resolve(_DEFS["Envelope"])
 REQUEST = _ENVELOPE["properties"]["schema"]["const"]
 REPLY = _DEFS["Reply"]["properties"]["schema"]["const"]
 WAIT_VERIFY = "standpoint.wait_verify"
+_PROPOSE = "standpoint.propose"
+_MINIMAL = _CONTRACTS.resolve(_DEFS["MinimalProposal"])
+_GUEST_CLICK = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/MinimalGuestClick"})
+_ALIASES = {alias: op for op, row in _CONTRACTS.tool_map["operations"].items() for alias in row["aliases"]}
+_RISK_ALIASES = {
+    "observar": "observe", "leer": "read", "preparar": "prepare",
+    "enviar": "send", "publicar": "publish", "destructivo": "destructive",
+}
 _PRINCIPAL = ("caller", "agent_instance")
 
 
-def _matches(value, schema):
-    """Validate the JSON Schema vocabulary used by the closed input contracts."""
-    if "oneOf" in schema:
-        return sum(_matches(value, branch) for branch in schema["oneOf"]) == 1
+def _expected(schema):
     if "const" in schema:
-        return value == schema["const"]
+        return str(schema["const"])
     if "enum" in schema:
-        return value in schema["enum"]
-    match schema["type"]:
-        case "object":
-            if not isinstance(value, dict):
-                return False
-            properties = schema.get("properties", {})
-            return (value.keys() >= set(schema.get("required", ()))
-                    and (schema.get("additionalProperties", True) or value.keys() <= properties.keys())
-                    and all(_matches(value[key], properties[key]) for key in value.keys() & properties.keys()))
-        case "array":
-            if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
-                return False
-            prefix = schema.get("prefixItems", ())
-            return (all(_matches(item, prefix[index] if index < len(prefix) else schema["items"])
-                        for index, item in enumerate(value))
-                    and (not schema.get("uniqueItems") or len(value) == len(set(value))))
-        case "string":
-            return (isinstance(value, str) and schema.get("minLength", 0) <= len(value)
-                    and len(value) <= schema.get("maxLength", math.inf)
-                    and ("pattern" not in schema or re.search(schema["pattern"], value) is not None))
-        case "integer":
-            # Keep the integer-token requirement of the existing wire and Rust receiver.
-            return type(value) is int and schema["minimum"] <= value <= schema.get("maximum", math.inf)
-        case "number":
-            return (type(value) in (int, float) and schema["minimum"] <= value <= schema["maximum"])
-        case "boolean":
-            return type(value) is bool
-        case "null":
-            return value is None
-        case kind:
-            raise ValueError(f"unsupported input schema type {kind}")
+        return " | ".join(schema["enum"])
+    if "oneOf" in schema:
+        return " | ".join(dict.fromkeys(_expected(branch) for branch in schema["oneOf"]))
+    return schema["type"]
+
+
+def _violation(value, schema, path):
+    """Report a schema-owned path and constraints without quoting submitted values."""
+    if "oneOf" in schema:
+        branches = schema["oneOf"]
+        kinds = [branch.get("properties", {}).get("kind", {}).get("const") for branch in branches]
+        if isinstance(value, dict) and None not in kinds and len(set(kinds)) == len(branches):
+            kind = value.get("kind")
+            if kind in kinds:
+                return _violation(value, branches[kinds.index(kind)], path)
+            return InvalidRequest(-32602, path + "/kind", "required" if "kind" not in value else "invalid",
+                                  " | ".join(kinds))
+        errors = [_violation(value, branch, path) for branch in branches]
+        matches = errors.count(None)
+        if matches == 1:
+            return None
+        if not matches and any(error.data["path"].startswith(path + "/") for error in errors):
+            return max(errors, key=lambda error: error.data["path"].count("/"))
+        return InvalidRequest(-32602, path, "invalid", _expected(schema))
+    if "const" in schema:
+        valid = value == schema["const"]
+    elif "enum" in schema:
+        valid = value in schema["enum"]
+    else:
+        match schema["type"]:
+            case "object":
+                if not isinstance(value, dict):
+                    return InvalidRequest(-32602, path, "type", "object")
+                properties = schema.get("properties", {})
+                for key in schema.get("required", ()):
+                    if key not in value:
+                        action = "complete_point" if key in {"x", "y"} else "correct_field"
+                        return InvalidRequest(-32602, f"{path}/{key}", "required", _expected(properties[key]), action)
+                if not schema.get("additionalProperties", True) and value.keys() - properties.keys():
+                    return InvalidRequest(-32602, path, "unexpected_property", " | ".join(properties) or "empty object")
+                for key, spec in properties.items():
+                    if key in value and (error := _violation(value[key], spec, f"{path}/{key}")):
+                        return error
+                return None
+            case "array":
+                valid = (isinstance(value, list) and schema.get("minItems", 0) <= len(value)
+                         <= schema.get("maxItems", math.inf))
+                if valid:
+                    prefix = schema.get("prefixItems", ())
+                    for index, item in enumerate(value):
+                        spec = prefix[index] if index < len(prefix) else schema["items"]
+                        if error := _violation(item, spec, f"{path}/{index}"):
+                            return error
+                    valid = not schema.get("uniqueItems") or all(
+                        item not in value[:index] for index, item in enumerate(value))
+            case "string":
+                if isinstance(value, str):
+                    try:
+                        value.encode("utf-8")
+                    except UnicodeError:
+                        return InvalidRequest(-32602, path, "invalid_utf8", "UTF-8 string")
+                valid = (isinstance(value, str) and schema.get("minLength", 0) <= len(value)
+                         <= schema.get("maxLength", math.inf)
+                         and ("pattern" not in schema or re.search(schema["pattern"], value) is not None))
+            case "integer":
+                # Preserve the integer-token requirement of the native wire.
+                valid = type(value) is int and schema.get("minimum", -math.inf) <= value <= schema.get("maximum", math.inf)
+            case "number":
+                valid = type(value) in (int, float) and schema["minimum"] <= value <= schema["maximum"]
+            case "boolean":
+                valid = type(value) is bool
+            case "null":
+                valid = value is None
+            case kind:
+                raise ValueError(f"unsupported input schema type {kind}")
+    if not valid:
+        return InvalidRequest(-32602, path, "invalid", _expected(schema))
+    return None
+
+
+def validate(value, schema, path=""):
+    if error := _violation(value, schema, path):
+        raise error
 
 
 def _canonical_op(name):
-    return WAIT_VERIFY if name == "standpoint.wait.verify" else name
+    return _ALIASES.get(name, name)
+
+
+def _declared(op, profile):
+    row = _CONTRACTS.tool_map["operations"][op]
+    variant, = (variant for variant in row["variants"] if profile in variant["profiles"])
+    return row["mcp_name"], variant["description"]
+
+
+def endpoint_tools():
+    tools = {}
+    for op, schema in _CONTRACTS.resolve(_DEFS["EndpointTools"]["properties"]).items():
+        name, description = _declared(op, "E")
+        tools[name] = dict(name=name, description=description, inputSchema=schema)
+    return tools
+
+
+def remedy(code):
+    return _CONTRACTS.tool_map["remedies"].get(code)
 
 
 @dataclass(frozen=True)
@@ -98,14 +175,35 @@ class _Operation:
     request_id: dict
     context: dict
     args: dict
+    minimal: dict | None = None
 
     @cached_property
-    def input_schema(self):
+    def legacy_schema(self):
         props = {"request_id": self.request_id, "dry_run": _ENVELOPE["properties"]["dry_run"]}
         props.update((key, spec) for key, spec in self.context["properties"].items() if key not in _PRINCIPAL)
         props.update(self.args["properties"])
         return {"type": "object", "additionalProperties": False, "properties": props,
                 "required": ["request_id", "dry_run", *self.context["required"], *self.args["required"]]}
+
+
+    @cached_property
+    def minimal_schema(self):
+        names = ("request_id", "dry_run")
+        proposal = deepcopy(self.minimal["properties"])
+        legacy_actions = self.args["properties"]["decision"]["properties"]["action"]["oneOf"]
+        if any(branch["properties"]["kind"].get("const") == "guest_click" for branch in legacy_actions):
+            proposal["action"]["oneOf"].append(_GUEST_CLICK)
+        properties = {key: self.legacy_schema["properties"][key] for key in names} | proposal
+        return self.minimal | {"properties": properties, "required": [*names, *self.minimal["required"]]}
+
+    @cached_property
+    def input_schema(self):
+        legacy = self.legacy_schema
+        if self.minimal is None:
+            return legacy
+        modern = self.minimal_schema
+        return legacy | {"properties": legacy["properties"] | modern["properties"],
+                         "required": ["request_id", "dry_run"], "oneOf": [legacy, modern]}
 
 
 def _operations(profile):
@@ -123,31 +221,57 @@ def _operations(profile):
 
 _DYNAMIC = _operations("DynamicRequest")
 _PROVISIONED = _operations("ProvisionedRequest")
+_EXTERNAL = _operations("ExternalProvisionedRequest")
 
 
-def _validate_arguments(context, args):
-    # JSON Schema cannot compare fields, sum UTF-8 byte lengths or add region extents.
+def _validate_arguments(context, args, *, mcp):
+    # JSON Schema cannot relate observations, sum UTF-8 bytes or add region extents.
+    base = "" if mcp else "/args"
     launch = args.get("launch")
-    if launch and launch["kind"] == "program":
-        try:
-            length = sum(len(arg.encode()) + 1 for arg in launch["argv"])
-        except UnicodeError:
-            raise InvalidRequest(-32602) from None
-        if length > 8192:
-            raise InvalidRequest(-32602)
+    if launch and launch["kind"] == "program" and sum(len(arg.encode()) + 1 for arg in launch["argv"]) > 8192:
+        raise InvalidRequest(-32602, base + "/launch/argv", "byte_limit", "at most 8192 UTF-8 bytes with terminators")
     if decision := args.get("decision"):
         if decision["observation"] != context["observation_id"]:
-            raise InvalidRequest(-32602)
+            raise InvalidRequest(-32602, base + "/decision/observation", "mismatch", "current observation ID",
+                                 "observe_again")
         if region := decision["expectation"]["region"]:
             if region["x"] + region["w"] > 65535 or region["y"] + region["h"] > 65535:
-                raise InvalidRequest(-32602)
+                raise InvalidRequest(-32602, base + "/decision/expectation/region", "out_of_bounds",
+                                     "region within the coordinate limit")
+
+
+def _minimal_decision(observation, action):
+    kind = action["kind"]
+    slots = dict.fromkeys(("x", "y", "keysym", "text", "ms", "element_id", "mark_id"))
+    expectation = {"kind": "state_change", "region": None}
+    if kind == "guest_click":
+        slots.update(x=action["x"], y=action["y"])
+        expectation = {"kind": "changed_region", "region": action["region"]}
+    elif kind == "click":
+        slots["element_id"] = action["target"]
+    else:
+        field = {"type": "text", "key": "keysym"}[kind]
+        slots[field] = action[field]
+    return dict(schema="cu.action/v1", observation=observation, action=dict(kind=kind, **slots),
+                expectation=expectation, confidence=1, need_reasoning=None)
 
 
 class OperationRegistry:
-    def __init__(self, handlers, *, provisioned=False):
-        definitions = _PROVISIONED if provisioned else _DYNAMIC
-        self._operations = {op: spec for op, spec in definitions.items() if callable(handlers.get(op))}
-        self._tools = {op.replace(".", "_"): op for op in self._operations}
+    def __init__(self, handlers, *, provisioned=False, external_decisions=False, facade=False):
+        definitions = _DYNAMIC
+        profile = "D"
+        if provisioned:
+            definitions = _PROVISIONED | (_EXTERNAL if external_decisions else {})
+            viewer = "standpoint.window.summon" in handlers or "standpoint.window.dismiss" in handlers
+            profile = ("P-viewer" if viewer else "P") if facade or viewer else ("R-program" if external_decisions else "R")
+        self._operations, self._tools = {}, {}
+        for op, spec in definitions.items():
+            if not callable(handlers.get(op)):
+                continue
+            name, description = _declared(op, profile)
+            minimal = _MINIMAL if op == _PROPOSE and (not provisioned or facade) else None
+            self._operations[op] = _Operation(description, spec.request_id, spec.context, spec.args, minimal)
+            self._tools[name] = op
 
     def manifest(self):
         return {"tools": [
@@ -157,41 +281,53 @@ class OperationRegistry:
         ]}
 
     def from_raw(self, verb, envelope, identity):
-        op = envelope.get("op") if isinstance(envelope, dict) else None
-        if not isinstance(op, str) or not isinstance(verb, str):
-            raise InvalidRequest(-32602)
-        canonical = _canonical_op(op)
-        if _canonical_op(verb) != canonical or canonical not in self._operations:
+        validate(envelope, _ENVELOPE)
+        op = _canonical_op(envelope["op"])
+        if not isinstance(verb, str) or _canonical_op(verb) != op or op not in self._operations:
             raise InvalidRequest(-32601)
-        return self._normalize(canonical, envelope, identity)
+        return self._normalize(op, envelope, identity)
 
-    def from_mcp(self, tool, params, identity):
+    def mcp_operation(self, tool):
         if not isinstance(tool, str):
-            raise InvalidRequest(-32602)
+            raise InvalidRequest(-32602, "/name", "type", "tool name")
         if tool not in self._tools:
             raise InvalidRequest(-32601)
-        op = self._tools[tool]
+        return self._tools[tool]
+
+    def from_mcp(self, tool, params, identity, *, resolve_context=None):
+        op = self.mcp_operation(tool)
         spec = self._operations[op]
-        if not isinstance(params, dict) or not params.keys() <= spec.input_schema["properties"].keys():
-            raise InvalidRequest(-32602)
+        if spec.minimal is not None and isinstance(params, dict) and {"action", "context"} & params.keys():
+            if (params.keys() - {"request_id", "dry_run", "context", "action"}) & spec.legacy_schema["properties"].keys():
+                raise InvalidRequest(-32602, "/context", "mixed_forms", "opaque context with a minimal action")
+            validate(params, spec.minimal_schema)
+            if resolve_context is None:
+                raise InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
+            flat = resolve_context(params["context"], params["action"], identity)
+            params = {key: params[key] for key in ("request_id", "dry_run")} | flat | {
+                "decision": _minimal_decision(flat["observation_id"], params["action"])
+            }
+        validate(params, spec.legacy_schema)
         context = {key: params[key] for key in spec.context["properties"].keys() & params.keys()}
         args = {key: params[key] for key in spec.args["properties"].keys() & params.keys()}
         envelope = dict(schema=REQUEST, op=op, context=context, args=args,
-                        request_id=params.get("request_id"), dry_run=params.get("dry_run"))
-        return self._normalize(op, envelope, identity)
+                        request_id=params["request_id"], dry_run=params["dry_run"])
+        return self._normalize(op, envelope, identity, mcp=True)
 
-    def _normalize(self, op, envelope, identity):
+    def _normalize(self, op, envelope, identity, *, mcp=False):
         spec = self._operations[op]
-        if not _matches(envelope, _ENVELOPE):
-            raise InvalidRequest(-32602)
         context, args = envelope["context"], envelope["args"]
-        if (not _matches(envelope["request_id"], spec.request_id)
-                or not _matches(context, spec.context) or not _matches(args, spec.args)):
-            raise InvalidRequest(-32602)
+        if not mcp:
+            validate(envelope["request_id"], spec.request_id, "/request_id")
+            validate(context, spec.context, "/context")
+            validate(args, spec.args, "/args")
         principal = {key: getattr(identity, key, None) for key in _PRINCIPAL}
         if (principal["caller"] not in ("agent", "operator")
                 or not isinstance(principal["agent_instance"], str) or not principal["agent_instance"]
                 or any(context[key] != principal[key] for key in context.keys() & principal.keys())):
-            raise InvalidRequest(-32602)
-        _validate_arguments(context, args)
-        return envelope | {"op": op, "context": context | principal}
+            raise InvalidRequest(-32602, "/context", "invalid_principal", "authenticated transport principal")
+        _validate_arguments(context, args, mcp=mcp)
+        if "risk_ceiling" in args:
+            risk = args["risk_ceiling"]
+            args = args | {"risk_ceiling": _RISK_ALIASES.get(risk, risk)}
+        return envelope | {"op": op, "context": context | principal, "args": args}

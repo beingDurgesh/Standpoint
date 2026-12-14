@@ -1,4 +1,4 @@
-use crate::{Fault, Result, frame, require};
+use crate::{Fault, Result, action::PointerAction, frame, require};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::{net::sockopt::socket_peercred, process::getuid};
 use serde::Serialize;
@@ -12,12 +12,13 @@ use std::{
 use std::{io, os::fd::AsFd};
 use x11rb::{
     connection::{Connection, RequestConnection, SequenceNumber},
-    protocol::{res, xinput, xproto::*, xtest},
+    protocol::{Event, res, xinput, xproto::*, xtest},
     rust_connection::{DefaultStream, RustConnection},
 };
 use x11rb::{
     rust_connection::{PollMode, Stream},
     utils::RawFdContainer,
+    wrapper::ConnectionExt as _,
 };
 pub type X = RustConnection<TimedStream>;
 pub struct TimedStream(DefaultStream, AtomicBool);
@@ -673,7 +674,34 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
     Ok(deepest.1)
 }
 pub fn captured(x: &X, w: &Witness) -> Result<(Vec<u8>, u8, u64, u64)> {
-    capture_rectangle(x, w, w.xid, (0, 0), (w.depth, w.visual))
+    capture_rectangle(
+        x,
+        w,
+        w.xid,
+        (0, 0),
+        (w.width, w.height),
+        (w.depth, w.visual),
+    )
+}
+
+pub(crate) fn captured_region(
+    x: &X,
+    w: &Witness,
+    (left, top, width, height): (u16, u16, u16, u16),
+) -> Result<Vec<u8>> {
+    require(
+        left.checked_add(width)
+            .is_some_and(|right| right <= w.width)
+            && top
+                .checked_add(height)
+                .is_some_and(|bottom| bottom <= w.height),
+        "invalid_expectation_region",
+    )?;
+    let coordinate =
+        |value| i16::try_from(value).map_err(|_| Fault::refuse("invalid_expectation_region"));
+    let origin = (coordinate(left)?, coordinate(top)?);
+    // GetImage samples the drawable without the X server cursor sprite.
+    Ok(capture_rectangle(x, w, w.xid, origin, (width, height), (w.depth, w.visual))?.0)
 }
 
 fn capture_rectangle(
@@ -681,9 +709,10 @@ fn capture_rectangle(
     w: &Witness,
     drawable: u32,
     (left, top): (i16, i16),
+    (width, height): (u16, u16),
     (depth, visual): (u8, u32),
 ) -> Result<(Vec<u8>, u8, u64, u64)> {
-    frame::extent(w.width, w.height)?;
+    frame::extent(width, height)?;
     let now = Instant::now();
     let image = x
         .get_image(
@@ -691,8 +720,8 @@ fn capture_rectangle(
             drawable,
             left,
             top,
-            w.width,
-            w.height,
+            width,
+            height,
             u32::MAX,
         )?
         .reply()
@@ -716,14 +745,7 @@ fn capture_rectangle(
         .find(|v| v.visual_id == visual)
         .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
     let now = Instant::now();
-    let rgb = frame::normalize(
-        w.width,
-        w.height,
-        *fmt,
-        *v,
-        setup.image_byte_order,
-        &image.data,
-    )?;
+    let rgb = frame::normalize(width, height, *fmt, *v, setup.image_byte_order, &image.data)?;
     Ok((rgb, fmt.bits_per_pixel, capture, frame::ns(now)))
 }
 pub(crate) fn disconnect(x: &X) {
@@ -769,25 +791,30 @@ pub fn grabbed<T>(x: &X, work: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// Probe current grab availability under the server grab.
-pub(crate) fn input_idle(x: &X, id: u32) -> Result<()> {
+pub(crate) fn input_idle(x: &X, id: u32) -> Result<[u16; 4]> {
     let mode = GrabMode::ASYNC;
     let time = x11rb::CURRENT_TIME;
-    let k = x.grab_keyboard(false, id, time, mode, mode)?.reply()?;
-    require(k.status == GrabStatus::SUCCESS, "stale_focus")?;
-    x.ungrab_keyboard(time)?
-        .check()
-        .inspect_err(|_| disconnect(x))?;
-    let p = x
-        .grab_pointer(false, id, EventMask::NO_EVENT, mode, mode, 0u32, 0u32, time)?
-        .reply()?;
-    require(p.status == GrabStatus::SUCCESS, "stale_focus")?;
-    x.ungrab_pointer(time)?
-        .check()
-        .inspect_err(|_| disconnect(x))?;
-    Ok(())
+    let k = x.grab_keyboard(false, id, time, mode, mode)?;
+    let keyboard = k.sequence_number() as u16;
+    require(k.reply()?.status == GrabStatus::SUCCESS, "stale_focus")?;
+    let k = x.ungrab_keyboard(time)?;
+    let ungrab_keyboard = k.sequence_number() as u16;
+    k.check().inspect_err(|_| disconnect(x))?;
+    let p = x.grab_pointer(false, id, EventMask::NO_EVENT, mode, mode, 0u32, 0u32, time)?;
+    let pointer = p.sequence_number() as u16;
+    require(p.reply()?.status == GrabStatus::SUCCESS, "stale_focus")?;
+    let p = x.ungrab_pointer(time)?;
+    let ungrab_pointer = p.sequence_number() as u16;
+    p.check().inspect_err(|_| disconnect(x))?;
+    Ok([keyboard, ungrab_keyboard, pointer, ungrab_pointer])
 }
 pub struct Stroke {
     codes: Vec<u8>,
+}
+impl Stroke {
+    pub(crate) fn event_count(&self) -> usize {
+        self.codes.len() * 2
+    }
 }
 /// Look up keysyms on keymap levels 0-1 once Shift and Control are proved modifiers.
 fn keycode(x: &X) -> Result<impl Fn(u32) -> Result<(u8, usize)>> {
@@ -834,7 +861,7 @@ pub fn strokes(x: &X, text: Option<&str>) -> Result<Vec<Stroke>> {
 pub fn text(x: &X, text: &str) -> Result<Vec<Stroke>> {
     typed(&keycode(x)?, text, false)
 }
-/// Encode printable ASCII and LF, led by Ctrl+End only when `append` asks for end-of-document.
+/// Preflight level 0/1 strokes for the entire string before sending input.
 fn typed(
     find: &impl Fn(u32) -> Result<(u8, usize)>,
     text: &str,
@@ -844,14 +871,19 @@ fn typed(
     let ctrl = find(0xffe3)?.0;
     let mut result = Vec::new();
     require(!text.is_empty() && text.len() <= 1024, "invalid_text")?;
+    require(crate::action::valid_text(text, true), "unsupported_key")?;
     if append {
         result.push(Stroke {
             codes: vec![ctrl, find(0xff57)?.0],
         });
     }
-    for b in text.bytes() {
-        require(b == b'\n' || (32..127).contains(&b), "unsupported_key")?;
-        let (k, level) = find(if b == b'\n' { 0xff0d } else { b.into() })?;
+    for c in text.chars() {
+        let sym = match c {
+            '\n' => 0xff0d,
+            c if u32::from(c) <= 0xff => u32::from(c),
+            c => 0x01000000 | u32::from(c),
+        };
+        let (k, level) = find(sym)?;
         result.push(Stroke {
             codes: if level == 1 { vec![shift, k] } else { vec![k] },
         });
@@ -950,9 +982,112 @@ pub fn click(x: &X, w: &Witness, px: u16, py: u16) -> Result<()> {
 }
 pub(crate) fn click_at(x: &X, pos: (i16, i16)) -> Result<()> {
     inject(x, MOTION_NOTIFY_EVENT, 0, pos)?;
-    let pressed = inject(x, BUTTON_PRESS_EVENT, 1, (0, 0));
-    pressed.and(inject(x, BUTTON_RELEASE_EVENT, 1, (0, 0)))
+    button(x, 1, || Ok(()))
 }
+
+fn button(x: &X, detail: u8, held: impl FnOnce() -> Result<()>) -> Result<()> {
+    let result = inject(x, BUTTON_PRESS_EVENT, detail, (0, 0)).and_then(|_| held());
+    result.and(inject(x, BUTTON_RELEASE_EVENT, detail, (0, 0)))
+}
+
+pub(crate) struct PointerInput {
+    start: (i16, i16),
+    path: Vec<(i16, i16)>,
+    clicks: Vec<u8>,
+    double_click: bool,
+}
+
+impl PointerInput {
+    /// Certify every point crossed, including points between injected move events.
+    pub(crate) fn prepare(
+        x: &X,
+        w: &Witness,
+        action: PointerAction,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<Self> {
+        let to = action.destination();
+        let from = match action {
+            PointerAction::Drag(from, _) => from,
+            _ => to,
+        };
+        let start = program_hit(x, w, from.0, from.1, &owned)?.point;
+        let mut path = Vec::new();
+        let (dx, dy) = (
+            i32::from(to.0) - i32::from(from.0),
+            i32::from(to.1) - i32::from(from.1),
+        );
+        let steps = dx.abs().max(dy.abs());
+        for i in 1..=steps {
+            let px = (i32::from(from.0) + (i * dx).div_euclid(steps)) as u16;
+            let py = (i32::from(from.1) + (i * dy).div_euclid(steps)) as u16;
+            let hit = program_hit(x, w, px, py, &owned)?;
+            if i % 8 == 0 || i == steps {
+                path.push(hit.point);
+            }
+        }
+        let logical = match action {
+            PointerAction::Scroll(_, dx, dy) => {
+                let horizontal =
+                    std::iter::repeat_n(if dx < 0 { 6 } else { 7 }, usize::from(dx.unsigned_abs()));
+                let vertical =
+                    std::iter::repeat_n(if dy < 0 { 4 } else { 5 }, usize::from(dy.unsigned_abs()));
+                vertical.chain(horizontal).collect()
+            }
+            PointerAction::Drag(..) => vec![1],
+            PointerAction::DoubleClick(..) => vec![1, 1],
+            PointerAction::RightClick(..) => vec![3],
+        };
+        let mapping = x.get_pointer_mapping()?.reply()?.map;
+        let clicks = logical
+            .into_iter()
+            .map(|logical| {
+                mapping
+                    .iter()
+                    .position(|&b| b == logical)
+                    .and_then(|i| u8::try_from(i + 1).ok())
+                    .ok_or_else(|| Fault::refuse("unsupported_button"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            start,
+            path,
+            clicks,
+            double_click: matches!(action, PointerAction::DoubleClick(_)),
+        })
+    }
+
+    pub(crate) fn event_count(&self) -> usize {
+        1 + self.path.len() + self.clicks.len() * 2
+    }
+
+    pub(crate) fn deliver(&self, x: &X) -> Result<()> {
+        inject(x, MOTION_NOTIFY_EVENT, 0, self.start)?;
+        let start = Instant::now();
+        for (index, &detail) in self.clicks.iter().enumerate() {
+            if self.double_click && index == 1 {
+                // Give the server distinct event times for the two genuine clicks.
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            button(x, detail, || {
+                for &point in &self.path {
+                    #[cfg(test)]
+                    require(!tests::FAIL_DRAG_MOVE.replace(false), "delivery_uncertain")?;
+                    inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
+                }
+                Ok(())
+            })?;
+        }
+        require(
+            !self.double_click || start.elapsed() < Duration::from_millis(200),
+            "double_click_interval_unproved",
+        )?;
+        require(
+            u16::from(x.query_pointer(root(x))?.reply()?.mask) == 0,
+            "pointer_release_unproved",
+        )
+    }
+}
+
 pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
     let send = |kind, key| -> Result<()> {
         xtest::fake_input(x, kind, key, 0, root(x), 0, 0, 0)?.check()?;
@@ -976,6 +1111,179 @@ pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
         result.and(released)?;
     }
     Ok(())
+}
+
+pub(crate) fn clipboard_vacant(x: &X) -> Result<()> {
+    let clipboard = x.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    require(
+        x.get_selection_owner(clipboard)?.reply()?.owner == 0,
+        "foreign_clipboard_owner",
+    )
+}
+
+/// A separate authenticated connection owns the selection only for this transfer.
+pub(crate) struct Selection {
+    x: X,
+    window: Window,
+    clipboard: Atom,
+    targets: Atom,
+    utf8: Atom,
+    plain: Atom,
+}
+
+impl Selection {
+    pub(crate) fn offer(x: X) -> Result<Self> {
+        let atom = |name| Ok::<_, Fault>(x.intern_atom(false, name)?.reply()?.atom);
+        let (clipboard, targets, utf8, plain) = (
+            atom(b"CLIPBOARD")?,
+            atom(b"TARGETS")?,
+            atom(b"UTF8_STRING")?,
+            atom(b"text/plain;charset=utf-8")?,
+        );
+        let window = x.generate_id().map_err(Fault::runtime)?;
+        grabbed(&x, || {
+            clipboard_vacant(&x)?;
+            x.create_window(
+                0,
+                window,
+                root(&x),
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+            x.set_selection_owner(window, clipboard, 0u32)?.check()?;
+            require(
+                x.get_selection_owner(clipboard)?.reply()?.owner == window,
+                "clipboard_owner_changed",
+            )
+        })?;
+        Ok(Self {
+            x,
+            window,
+            clipboard,
+            targets,
+            utf8,
+            plain,
+        })
+    }
+
+    pub(crate) fn check(&self, x: &X) -> Result<()> {
+        require(
+            x.get_selection_owner(self.clipboard)?.reply()?.owner == self.window,
+            "clipboard_owner_changed",
+        )
+    }
+
+    pub(crate) fn transfer(&self, w: &Witness, text: &str) -> Result<()> {
+        let until = Instant::now() + Duration::from_millis(650);
+        loop {
+            match self.x.poll_for_event()? {
+                Some(Event::SelectionClear(_)) => {
+                    return Err(Fault::refuse("clipboard_owner_changed"));
+                }
+                Some(Event::SelectionRequest(request)) if request.response_type & 0x80 == 0 => {
+                    if let Some(property) = grabbed(&self.x, || self.answer(w, text, request))? {
+                        return self.consumed(request.requestor, property, until);
+                    }
+                }
+                _ => require(
+                    crate::authority::retry_poll(until),
+                    "clipboard_transfer_unproved",
+                )?,
+            }
+            require(Instant::now() < until, "clipboard_transfer_unproved")?;
+        }
+    }
+
+    fn answer(
+        &self,
+        w: &Witness,
+        text: &str,
+        request: SelectionRequestEvent,
+    ) -> Result<Option<Atom>> {
+        let x = &self.x;
+        self.check(x)?;
+        require(
+            request.owner == self.window && request.selection == self.clipboard,
+            "clipboard_owner_changed",
+        )?;
+        let allowed = client_pid(x, request.requestor)? == Some(w.pid)
+            && process_identity(w.pid)? == (w.start_time, w.executable.clone())
+            && focus(x, w.xid).is_ok();
+        let property = if request.property == 0 {
+            request.target
+        } else {
+            request.property
+        };
+        let mut reply = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property: 0,
+        };
+        let mut transferred = false;
+        if allowed && request.target == self.targets {
+            x.change_property32(
+                PropMode::REPLACE,
+                request.requestor,
+                property,
+                AtomEnum::ATOM,
+                &[self.targets, self.utf8, self.plain],
+            )?
+            .check()?;
+            reply.property = property;
+        } else if allowed && (request.target == self.utf8 || request.target == self.plain) {
+            x.change_property8(
+                PropMode::REPLACE,
+                request.requestor,
+                property,
+                request.target,
+                text.as_bytes(),
+            )?
+            .check()?;
+            reply.property = property;
+            transferred = true;
+        }
+        x.send_event(false, request.requestor, EventMask::NO_EVENT, reply)?
+            .check()?;
+        Ok(transferred.then_some(property))
+    }
+
+    fn consumed(&self, requestor: Window, property: Atom, until: Instant) -> Result<()> {
+        let x = &self.x;
+        loop {
+            self.check(x)?;
+            if x.get_property(false, requestor, property, AtomEnum::ANY, 0, 0)?
+                .reply()?
+                .type_
+                == 0
+            {
+                return Ok(());
+            }
+            if !crate::authority::retry_poll(until) {
+                x.delete_property(requestor, property)?.check()?;
+                return Err(Fault::refuse("clipboard_transfer_unproved"));
+            }
+        }
+    }
+
+    pub(crate) fn clear(self) -> Result<()> {
+        grabbed(&self.x, || {
+            let still_owned = self.check(&self.x);
+            self.x.destroy_window(self.window)?.check()?;
+            still_owned?;
+            clipboard_vacant(&self.x)
+        })
+    }
 }
 
 const RECORD_SEQUENCE: u8 = 4;
@@ -1595,6 +1903,7 @@ pub(crate) fn capture_browser(
             w,
             screen.root,
             (w.x, w.y),
+            (w.width, w.height),
             (screen.root_depth, screen.root_visual),
         )
     })
@@ -1668,22 +1977,37 @@ pub(crate) mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader},
+        os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixListener},
+        },
         process::{Child, Command, Stdio},
-        sync::{Mutex, MutexGuard},
+        sync::{Mutex, MutexGuard, mpsc},
         time::Duration,
     };
 
     static XVFB: Mutex<()> = Mutex::new(());
+    thread_local! {
+        pub(super) static FAIL_DRAG_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn fail_next_drag_move() {
+        FAIL_DRAG_MOVE.set(true);
+    }
     pub(crate) struct TestDisplay {
         pub(crate) work: PathBuf,
         n: u16,
         auth: [u8; 16],
         server: Child,
+        _reservation: UnixListener,
         _serial: MutexGuard<'static, ()>,
     }
     impl TestDisplay {
         pub(crate) fn new() -> Self {
             Self::with_args(&[])
+        }
+        pub(crate) fn raster() -> Self {
+            Self::new()
         }
         pub(crate) fn without_record() -> Self {
             Self::with_args(&["-extension", "RECORD"])
@@ -1691,11 +2015,9 @@ pub(crate) mod tests {
         fn with_args(args: &[&str]) -> Self {
             use std::os::unix::fs::DirBuilderExt;
             let _serial = XVFB.lock().unwrap_or_else(|e| e.into_inner());
+            let (n, reservation) = Self::reserve();
             let work = std::env::temp_dir().join(format!("sp-modal-{}", crate::token().unwrap()));
             fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
-            let n = (121..=u16::MAX)
-                .find(|&n| !xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
-                .unwrap();
             let auth: [u8; 16] = crate::token().unwrap().as_bytes()[..16].try_into().unwrap();
             write_auth(&work.join("auth"), n, &auth).unwrap();
             let server = Command::new("/usr/bin/Xvfb")
@@ -1719,14 +2041,45 @@ pub(crate) mod tests {
                 n,
                 auth,
                 server,
+                _reservation: reservation,
                 _serial,
             };
-            let mut ready = String::new();
-            BufReader::new(display.server.stdout.take().unwrap())
-                .read_line(&mut ready)
-                .unwrap();
-            assert_eq!(ready.trim(), n.to_string());
+            let stdout = display.server.stdout.take().unwrap();
+            let (ready, wait) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+                let _ = ready.send(result);
+            });
+            let line = wait
+                .recv_timeout(Duration::from_secs(8))
+                .expect("Xvfb readiness deadline")
+                .expect("Xvfb displayfd read");
+            assert_eq!(line.trim(), n.to_string(), "Xvfb readiness on :{n}");
             display
+        }
+
+        fn reserve() -> (u16, UnixListener) {
+            let until = Instant::now() + Duration::from_secs(8);
+            loop {
+                for n in 150..=155 {
+                    // Use the same abstract address as standpoint.session._reserve_display.
+                    let address =
+                        SocketAddr::from_abstract_name(format!("standpoint-display-{n}")).unwrap();
+                    let reservation = match UnixListener::bind_addr(&address) {
+                        Ok(reservation) => reservation,
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                        Err(e) => panic!("Xvfb reservation on :{n}: {e}"),
+                    };
+                    if !xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists() {
+                        return (n, reservation);
+                    }
+                }
+                assert!(
+                    crate::authority::retry_poll(until),
+                    "no free Xvfb display in :150–:155"
+                );
+            }
         }
         pub(crate) fn connect(&self) -> X {
             deadline(Instant::now() + Duration::from_secs(8));
@@ -1748,8 +2101,8 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn key_for(x: &X, symbol: u8) -> u8 {
-        keycode(x).unwrap()(u32::from(symbol)).unwrap().0
+    pub(crate) fn key_for(x: &X, symbol: impl Into<u32>) -> u8 {
+        keycode(x).unwrap()(symbol.into()).unwrap().0
     }
 
     #[test]

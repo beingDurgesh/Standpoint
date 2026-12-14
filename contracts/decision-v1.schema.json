@@ -41,15 +41,61 @@
         "keysym": {"type": "null"},
         "text": {"type": "null"},
         "ms": {"type": "null"},
-        "element_id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[A-Za-z0-9_.-]+(?![\\s\\S])"
-        },
+        "element_id": {"$ref": "#/$defs/TargetId"},
         "mark_id": {"type": "null"}
       }
     },
+    "TargetId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.-]+(?![\\s\\S])"
+    },
+    "Keysym": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[cC][tT][rR][lL]\\+[aA]|[cC][tT][rR][lL]\\+[sS]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
+    },
+    "TypeText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[\\u0020-\\u007e\\n]+(?![\\s\\S])"
+    },
+    "MinimalAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "target"],
+          "properties": {"kind": {"const": "click"}, "target": {"$ref": "#/$defs/TargetId"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "keysym"],
+          "properties": {"kind": {"const": "key"}, "keysym": {"$ref": "#/$defs/Keysym"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "text"],
+          "properties": {"kind": {"const": "type"}, "text": {"$ref": "#/$defs/TypeText"}}
+        }
+      ]
+    },
+    "MinimalGuestClick": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "region"],
+      "properties": {
+        "kind": {"const": "guest_click"},
+        "x": {"$ref": "#/$defs/Coordinate"},
+        "y": {"$ref": "#/$defs/Coordinate"},
+        "region": {"$ref": "#/$defs/Region"}
+      }
+    },
+    "Coordinate": {"type": "integer", "minimum": 0, "maximum": 65535},
     "Key": {
       "type": "object",
       "additionalProperties": false,
@@ -58,11 +104,7 @@
         "kind": {"const": "key"},
         "x": {"type": "null"},
         "y": {"type": "null"},
-        "keysym": {
-          "type": "string",
-          "minLength": 1,
-          "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[cC][tT][rR][lL]\\+[aA]|[cC][tT][rR][lL]\\+[sS]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
-        },
+        "keysym": {"$ref": "#/$defs/Keysym"},
         "text": {"type": "null"},
         "ms": {"type": "null"},
         "element_id": {"type": "null"},
@@ -78,12 +120,7 @@
         "x": {"type": "null"},
         "y": {"type": "null"},
         "keysym": {"type": "null"},
-        "text": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 1024,
-          "pattern": "^[\\u0020-\\u007e\\n]+(?![\\s\\S])"
-        },
+        "text": {"$ref": "#/$defs/TypeText"},
         "ms": {"type": "null"},
         "element_id": {"type": "null"},
         "mark_id": {"type": "null"}

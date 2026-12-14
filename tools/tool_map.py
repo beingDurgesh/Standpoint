@@ -1,0 +1,423 @@
+"""Validate the facade map and project the checked source surface.
+
+Run with Python and jsonschema (the lab's Draft 2020-12 validator). This
+source-only tool never opens a Standpoint session or writes generated docs.
+"""
+
+import argparse
+from contextlib import closing, ExitStack
+from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from jsonschema import Draft202012Validator
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MAP = ROOT / "contracts/tool-map.v1.json"
+SCHEMA = ROOT / "contracts/tool-map.v1.schema.json"
+PROFILES = {"D": "D", "P": "P", "P-viewer": "P", "R": "R", "R-program": "R", "E": "E"}
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def read_json(path):
+    return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+
+
+def load_map():
+    return read_json(MAP)
+
+
+def schema_digest(schema):
+    normalized = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return sha256(normalized.encode()).hexdigest()
+
+
+def schema_reference(ref, parents=()):
+    """Verify local schema pointers and the reachable reference graph."""
+    path, _, pointer = ref.partition("#")
+    key = path, pointer
+    if key in parents:
+        raise ValueError(f"cyclic schema reference: {ref}")
+    node = read_json(ROOT / path)
+    for token in pointer.removeprefix("/").split("/") if pointer else ():
+        token = token.replace("~1", "/").replace("~0", "~")
+        node = node[int(token)] if isinstance(node, list) else node[token]
+
+    def visit(value):
+        if isinstance(value, dict):
+            if "$ref" in value:
+                reference = value["$ref"]
+                if not re.fullmatch(r"(?:[\w.-]+\.json)?#/[\w./~$-]+", reference):
+                    raise ValueError(f"unsupported schema reference: {reference}")
+                target = reference if reference.startswith("#") else "contracts/" + reference
+                schema_reference(path + target if target.startswith("#") else target, (*parents, key))
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(node)
+
+
+def validate_map(data):
+    schema = read_json(SCHEMA)
+    Draft202012Validator.check_schema(schema)
+    if error := next(Draft202012Validator(schema).iter_errors(data), None):
+        raise ValueError(f"{error.json_path}: {error.message}")
+
+    names = {op: op for op in data["operations"]}
+    refs = set()
+    active = set()
+    for op, row in data["operations"].items():
+        is_cli = row["mcp_name"] is None
+        if is_cli != ("cli" in row):
+            raise ValueError(f"{op}: CLI link must have a null MCP name")
+        names_to_add = list(row["aliases"])
+        if not is_cli and row["mcp_name"] != op:
+            names_to_add.append(row["mcp_name"])
+        for name in names_to_add:
+            if name in names:
+                raise ValueError(f"alias collision: {name} ({names[name]}, {op})")
+            names[name] = op
+
+        selected = set()
+        for variant in row["variants"]:
+            selectors = set(variant["profiles"])
+            if selected & selectors:
+                raise ValueError(f"{op}: ambiguous guard for {sorted(selected & selectors)}")
+            selected.update(selectors)
+            refs.update(variant["schema_refs"])
+            if any(code not in data["remedies"] for code in variant["remedies"]):
+                raise ValueError(f"{op}: unknown remedy")
+            expected = {"description", "input_sha256"} if row["mcp_name"] else set()
+            if variant.keys() & {"description", "input_sha256"} != expected:
+                raise ValueError(f"{op}: missing or unexpected MCP input pin")
+        if is_cli != (selected == {"CLI"}) or (not is_cli and "CLI" in selected):
+            raise ValueError(f"{op}: invalid CLI/MCP profile")
+        if sorted({PROFILES.get(profile, profile) for profile in selected}) != sorted(row["lane_profiles"]):
+            raise ValueError(f"{op}: variant profiles disagree with lane_profiles")
+        if any(link not in data["operations"] for link in row.get("related_ops", ())):
+            raise ValueError(f"{op}: unresolved related operation")
+
+        actions = set()
+        for action in row.get("actions", ()):
+            if not set(action["profiles"]) <= selected:
+                raise ValueError(f"{op}: action {action['kind']} has an unavailable profile")
+            for profile in action["profiles"]:
+                for surface in action["surfaces"]:
+                    key = (action["kind"], action["lane"], profile, surface)
+                    if key in actions:
+                        raise ValueError(f"{op}: ambiguous action {key}")
+                    actions.add(key)
+            if action["status"] == "active" and not is_cli:
+                active.update(action["native"])
+            if action["refusal"] not in data["remedies"]:
+                raise ValueError(f"{op}: unknown action remedy {action['refusal']}")
+
+    deferred = [row["capability"] for row in data["deferred"]]
+    if len(set(deferred)) != len(deferred) or set(deferred) & active:
+        raise ValueError("duplicate or contradictory deferred capability")
+    for ref in sorted(refs):
+        try:
+            schema_reference(ref)
+        except (OSError, KeyError, IndexError, TypeError) as error:
+            raise ValueError(f"unresolved schema reference: {ref}") from error
+
+
+def native_inventory(action, authority):
+    """Read the action normalizer, gesture enum and guest/visual route selectors."""
+    def capture(pattern, source, label):
+        match = re.search(pattern, source, re.MULTILINE | re.DOTALL)
+        if match is None:
+            raise ValueError(f"cannot enumerate native {label}")
+        return match[1]
+
+    def arms(body):
+        # Only arm patterns. String operands in branch bodies are not gestures.
+        patterns = re.findall(r'^\s*("[\w-]+"(?:\s*\|\s*"[\w-]+")*)(?=\s*(?:if\b|=>))', body, re.MULTILINE)
+        return {name for pattern in patterns for name in re.findall(r'"([\w-]+)"', pattern)}
+
+    normalized = capture(r'\bmatch a\.kind\.as_str\(\)\s*\{(.*?)^        \}', action, "action arms")
+    visual = capture(r'^(?:pub(?:\([^)]*\))?\s+)?enum Gesture\s*\{(.*?)^\}', authority, "gesture enum")
+    direct = capture(r'^fn visual_gesture\b.*?\bmatch a\.kind\.as_str\(\)\s*\{(.*?)\n    \}\)',
+                     authority, "visual route")
+    guest = capture(r'let guest\s*=\s*matches!\(\s*p\.decision\.action\.kind\.as_str\(\),\s*(.*?)\);',
+                    authority, "guest route")
+    kinds = arms(normalized)
+    visual_names = set(re.findall(r'^\s+([A-Z]\w*)\s*(?:\(|\{|,)', visual, re.MULTILINE))
+    guest_names = set(re.findall(r'"([\w-]+)"', guest)) | {kind for kind in kinds if kind.startswith("guest_")}
+    direct_names = arms(direct)
+    if not all((kinds, visual_names, guest_names, direct_names)):
+        raise ValueError("empty native capability inventory")
+    return ({f"action:{name}" for name in kinds} | {f"visual:{name}" for name in visual_names}
+            | {f"visual_route:{name}" for name in direct_names}
+            | {f"guest:{name}" for name in guest_names})
+
+
+def qualified(handler):
+    return f"{handler.__module__}:{handler.__qualname__}"
+
+
+def advertised(control, mcp):
+    """Exercise the real tools/list message path with no application allocation."""
+    source = BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n'
+                     b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+    sink = BytesIO()
+    mcp.serve(control, source, sink)
+    replies = [json.loads(line) for line in sink.getvalue().splitlines()]
+    return replies[1]["result"]["tools"]
+
+
+def runtime_surface():
+    from standpoint import cli, computer_use, control, mcp, protocol, session
+    from standpoint.coordinator import TransportCoordinator
+
+    def snapshot(server, registry=None):
+        tools = advertised(server, mcp)
+        if registry is None:
+            dispatch = qualified(server.dispatch_mcp)
+            return tools, {tool["name"]: dispatch for tool in tools}, {}
+        handlers = {op: qualified(handler) for op, handler in server.dispatcher.handlers.items()}
+        return tools, handlers, registry._tools.copy()
+
+    with TemporaryDirectory(prefix="standpoint-tool-map-") as directory, ExitStack() as stack:
+        state = Path(directory)
+        coordinator = TransportCoordinator(state, allocate=None, vm_actor=cli._PreparedVmActor,
+                                           vm_registry=cli.PreparedVmRegistry)
+        stack.callback(coordinator.shutdown)
+        cli._vm_control_contract(coordinator)
+        profiles = {"D": snapshot(coordinator, coordinator.registry)}
+        for name, viewer in (("P", None), ("P-viewer", object())):
+            subdir = state / name
+            subdir.mkdir(mode=0o700)
+            lane = control.BoundControl(subdir, request=object(), view=viewer, private_view=viewer is not None)
+            stack.callback(lane.shutdown)
+            profiles[name] = snapshot(lane, lane.dispatcher.registry)
+
+        for name, config in (("R", {"replay_sha256": "fixture"}), ("R-program", {"placement": "private"})):
+            subdir = state / name
+            subdir.mkdir(mode=0o700)
+            with (patch.object(control, "_configuration", return_value=config),
+                  patch.object(control, "_peer"),
+                  patch.object(computer_use, "EditorRecording", return_value=SimpleNamespace(sha="fixture"))):
+                with closing(control.ResidentControl(subdir)) as lane:
+                    profiles[name] = snapshot(lane, lane.dispatcher.registry)
+
+        class EndpointClient:
+            def endpoint(self, _host, _request):
+                return '{"live":{"session":"fixture","run":"fixture"}}'
+
+        # EndpointControl imports HostError even when the status is supplied by the fixture.
+        if "standpoint._native" not in sys.modules:
+            stack.enter_context(patch.dict(sys.modules, {"standpoint._native": SimpleNamespace(HostError=RuntimeError)}))
+        profiles["E"] = snapshot(mcp.EndpointControl(EndpointClient(), "fixture", {}))
+
+    parser = cli._parser()
+    commands = next(action.choices for action in parser._actions if action.dest == "command")
+    host = next(action.choices for action in commands["host"]._actions if action.dest == "op")
+    cli_commands = {(name,) for name in commands if name != "host"} | {("host", name) for name in host}
+    cli_symbols = {qualified(value) for module in (cli, session) for value in vars(module).values()
+                   if callable(value) and getattr(value, "__module__", None) == module.__name__}
+
+    aliases = {}
+    for name in ("DynamicRequest", "ProvisionedRequest"):
+        for branch in protocol._DEFS[name]["oneOf"]:
+            op = branch["properties"]["op"]
+            if "enum" in op:
+                canonical, *spellings = op["enum"]
+                aliases.setdefault(canonical, set()).update(spellings)
+    return profiles, cli_commands, aliases, protocol._canonical_op, cli_symbols
+
+
+def projected_variants(data, selector):
+    for op, row in data["operations"].items():
+        if row["mcp_name"] is not None:
+            for variant in row["variants"]:
+                if selector in variant["profiles"]:
+                    yield op, row, variant
+
+
+def branch_names(schema, path):
+    node = schema
+    for part in path.split("."):
+        node = node.get("properties", {}).get(part, {})
+    return {branch.get("properties", {}).get("kind", {}).get("const") for branch in node.get("oneOf", ())}
+
+
+def check_surface(data, surface):
+    profiles, cli_commands, aliases, canonicalize, cli_symbols = surface
+    errors = []
+    cli_expected = {tuple(row["cli"]): row["variants"][0]["handler"]
+                    for row in data["operations"].values() if "cli" in row}
+    for path in sorted(cli_commands ^ cli_expected.keys()):
+        errors.append(f"CLI command drift: {' '.join(path)}")
+    for path, handler in cli_expected.items():
+        if handler not in cli_symbols:
+            errors.append(f"CLI: unresolved handler for {' '.join(path)}: {handler}")
+    for op, row in data["operations"].items():
+        if set(row["aliases"]) != aliases.get(op, set()) or any(canonicalize(alias) != op for alias in row["aliases"]):
+            errors.append(f"raw alias drift: {op}")
+    for selector, (tools, handlers, registered) in profiles.items():
+        expected = {row["mcp_name"]: (op, variant) for op, row, variant in projected_variants(data, selector)}
+        live = {tool["name"]: tool for tool in tools}
+        if len(live) != len(tools):
+            errors.append(f"{selector}: duplicate MCP tool name")
+        for name in sorted(live.keys() ^ expected.keys()):
+            errors.append(f"{selector}: {'undeclared' if name in live else 'missing'} MCP tool {name}")
+        expected_ops = {op for op, _ in expected.values()}
+        for op in sorted(handlers.keys() - expected_ops):
+            errors.append(f"{selector}: undeclared handler {op}")
+
+        for name, (op, variant) in expected.items():
+            if handlers.get(op) != variant["handler"]:
+                errors.append(f"{selector}: handler drift for {op}: expected {variant['handler']}")
+            if selector != "E" and registered.get(name) != op:
+                errors.append(f"{selector}: registry binding drift for {name}")
+            tool = live.get(name)
+            if tool is None:
+                continue
+            if tool.get("description") != variant["description"]:
+                errors.append(f"{selector}: description drift for {name}")
+            schema = tool.get("inputSchema", {})
+            if schema_digest(schema) != variant["input_sha256"]:
+                errors.append(f"{selector}: input schema drift for {name}")
+            for path, branches in variant.get("branches", {}).items():
+                actual = branch_names(schema, path)
+                label = path.split(".")[-1]
+                for kind in sorted(set(branches) - actual):
+                    errors.append(f"{selector}: missing {label} branch {kind}")
+                for kind in sorted(actual - set(branches), key=str):
+                    errors.append(f"{selector}: undeclared {label} branch {kind}")
+                if path in {"action", "decision.action"} and selector in {"D", "P", "P-viewer"}:
+                    declared = {action["kind"] for action in data["operations"][op].get("actions", ())
+                                if action["status"] == "active" and selector in action["profiles"]}
+                    for kind in sorted(set(branches) ^ declared):
+                        errors.append(f"{selector}: action declaration drift for {kind}")
+    return errors
+
+
+def check_native(data, action, authority):
+    actual = native_inventory(action, authority)
+    active = {cap for row in data["operations"].values() if row["mcp_name"] for item in row.get("actions", ())
+              if item["status"] == "active" for cap in item["native"]}
+    deferred = {row["capability"] for row in data["deferred"] if row["reason"].strip()}
+    return ([f"unmapped native capability: {cap}" for cap in sorted(actual - active - deferred)]
+            + [f"stale native capability: {cap}" for cap in sorted((active | deferred) - actual)])
+
+
+def check(data, surface=None):
+    validate_map(data)
+    if surface is None:
+        surface = runtime_surface()
+    return check_surface(data, surface) + check_native(data, (ROOT / "src/action.rs").read_text(),
+                                                       (ROOT / "src/authority.rs").read_text())
+
+
+def tools_projection(data, surface):
+    result = {}
+    for selector, (tools, _, _) in surface[0].items():
+        schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
+        result[selector] = {"tools": [
+            {"name": name, "description": variant["description"], "inputSchema": schemas[name]}
+            for _, row, variant in projected_variants(data, selector) if (name := row["mcp_name"])
+        ]}
+    return result
+
+
+def project(data, kind, surface):
+    if kind == "tools":
+        return json.dumps(tools_projection(data, surface), indent=2, ensure_ascii=False)
+    if kind == "capabilities":
+        profiles = {}
+        for selector in PROFILES:
+            variants = list(projected_variants(data, selector))
+            profiles[selector] = {
+                "profile": PROFILES[selector],
+                "tools": [row["mcp_name"] for _, row, _ in variants],
+                "lanes": sorted({a["lane"] for _, row, _ in variants for a in row.get("actions", ())
+                                 if a["status"] == "active" and selector in a["profiles"]}),
+                "async_sessions": selector == "D",
+            }
+        return json.dumps(profiles, indent=2)
+    if kind == "map":
+        lines = ["<!-- BEGIN TOOL MAP INVENTORY -->", "| Operation | MCP tool or CLI | Profile |",
+                 "|---|---|---|"]
+        for op, row in data["operations"].items():
+            entry = row["mcp_name"] or "standpoint " + " ".join(row["cli"])
+            lines.append(f"| `{op}` | `{entry}` | {', '.join(row['lane_profiles'])} |")
+        lines.extend(["", "| Action | Lane | Profile | Surface | Status | Minimum proof | Reason |",
+                      "|---|---|---|---|---|---|---|"])
+        for row in data["operations"].values():
+            for action in row.get("actions", ()):
+                levels = ", ".join(sorted({entry["level"] for entry in action["proof"]}))
+                status = action["status"] + (f" ({action['unit']})" if "unit" in action else "")
+                lines.append(f"| `{action['kind']}` | {action['lane']} | {', '.join(action['profiles'])} | "
+                             f"{', '.join(action['surfaces'])} | {status} | {levels} | {action.get('reason', '')} |")
+        lines.extend(["", "| Deferred native capability | Reason |", "|---|---|"])
+        for item in data["deferred"]:
+            lines.append(f"| `{item['capability']}` | {item['reason']} |")
+        lines.append("<!-- END TOOL MAP INVENTORY -->")
+        return "\n".join(lines)
+
+    lines = ["<!-- BEGIN TOOL MAP REFUSALS -->", "| Reply or symptom | Retryable | Next action |", "|---|---|---|"]
+    for code, remedy in data["remedies"].items():
+        lines.append(f"| `{code}` | {'yes' if remedy['retryable'] else 'no'} | {remedy['next_action']} |")
+    lines.append("<!-- END TOOL MAP REFUSALS -->")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="compare the map with the current source runtime")
+    mode.add_argument("--emit", choices=("tools", "capabilities", "map", "runbook"),
+                      help="print a checked projection; map and runbook include insertion markers")
+    args = parser.parse_args()
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT))
+    try:
+        data = load_map()
+        surface = runtime_surface()
+        errors = check(data, surface)
+        if errors:
+            for error in errors:
+                print(error, file=sys.stderr)
+            return 1
+        if args.emit:
+            print(project(data, args.emit, surface))
+        else:
+            tools = {row["mcp_name"] for row in data["operations"].values() if row["mcp_name"] is not None}
+            print(f"{len(tools)} MCP tools, 0 unexplained drift")
+            for op, row in data["operations"].items():
+                for work in row.get("planned", ()):
+                    print(f"planned {op} ({work['unit']}): {work['change']}")
+                for action in row.get("actions", ()):
+                    if action["status"] == "planned":
+                        print(f"planned {op} {action['kind']} ({', '.join(action['surfaces'])}, {action['unit']}): "
+                              f"{action['reason']}")
+            for row in data["deferred"]:
+                print(f"deferred {row['capability']}: {row['reason']}")
+        return 0
+    except (OSError, ValueError, ImportError, KeyError, TypeError) as error:
+        print(f"tool map: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

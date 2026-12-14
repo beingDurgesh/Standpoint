@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standpoint tool map v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "lanes", "operations", "remedies", "deferred"],
+  "properties": {
+    "version": {"const": "standpoint.tool-map/v1"},
+    "lanes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["visual", "atspi", "cdp", "guest"],
+      "properties": {
+        "visual": {"$ref": "#/$defs/Text"},
+        "atspi": {"$ref": "#/$defs/Text"},
+        "cdp": {"$ref": "#/$defs/Text"},
+        "guest": {"$ref": "#/$defs/Text"}
+      }
+    },
+    "operations": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"pattern": "^(standpoint[.]|endpoint_)[a-z][a-z0-9._-]*$"},
+      "additionalProperties": {"$ref": "#/$defs/Operation"}
+    },
+    "remedies": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"$ref": "#/$defs/Remedy"}
+    },
+    "deferred": {"type": "array", "items": {"$ref": "#/$defs/Deferred"}}
+  },
+  "$defs": {
+    "Text": {"type": "string", "minLength": 1, "pattern": "\\S"},
+    "Texts": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/Text"}},
+    "Profile": {"enum": ["D", "P", "P-viewer", "R", "R-program", "E", "CLI"]},
+    "Profiles": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/Profile"}
+    },
+    "Digest": {"type": "string", "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+    "Level": {
+      "enum": ["read_only", "custody_verified", "region_changed", "state_changed", "edit_verified", "persistence_verified"]
+    },
+    "Proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "predicate", "evidence"],
+      "properties": {
+        "level": {"$ref": "#/$defs/Level"},
+        "predicate": {"$ref": "#/$defs/Text"},
+        "evidence": {
+          "oneOf": [
+            {"const": "AUSENTE"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["case_id", "lane", "revision", "generation", "artifact_sha256", "level", "predicate", "receipt_ref"],
+              "properties": {
+                "case_id": {"$ref": "#/$defs/Text"},
+                "lane": {"enum": ["visual", "atspi", "cdp", "guest"]},
+                "revision": {"$ref": "#/$defs/Text"},
+                "generation": {"$ref": "#/$defs/Text"},
+                "artifact_sha256": {"$ref": "#/$defs/Digest"},
+                "level": {"$ref": "#/$defs/Level"},
+                "predicate": {"$ref": "#/$defs/Text"},
+                "receipt_ref": {"$ref": "#/$defs/Text"}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Proofs": {
+      "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/Proof"}
+    },
+    "Operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mcp_name", "aliases", "purpose", "lane_profiles", "variants"],
+      "properties": {
+        "mcp_name": {"oneOf": [{"type": "string", "pattern": "^(standpoint|endpoint)_[a-z][a-z_]*$"}, {"type": "null"}]},
+        "aliases": {"$ref": "#/$defs/Texts"},
+        "purpose": {"$ref": "#/$defs/Text"},
+        "lane_profiles": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["D", "P", "R", "E", "CLI"]}
+        },
+        "cli": {"$ref": "#/$defs/Texts", "minItems": 1, "maxItems": 2},
+        "related_ops": {"$ref": "#/$defs/Texts", "minItems": 1},
+        "variants": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Variant"}},
+        "actions": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Action"}},
+        "planned": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "unit", "change"],
+            "properties": {
+              "status": {"const": "planned"},
+              "unit": {"$ref": "#/$defs/Unit"},
+              "change": {"$ref": "#/$defs/Text"}
+            }
+          }
+        }
+      }
+    },
+    "Variant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profiles", "schema_refs", "handler", "guards", "prerequisites", "consent", "live_offers",
+                   "grant_spent", "proof", "remedies", "recovery", "cleanup_owner", "limits", "cost", "refusal_tests", "lifecycle"],
+      "properties": {
+        "profiles": {"$ref": "#/$defs/Profiles"},
+        "description": {"$ref": "#/$defs/Text"},
+        "input_sha256": {"$ref": "#/$defs/Digest"},
+        "schema_refs": {
+          "type": "array", "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^contracts/[a-z][a-z0-9.-]*[.]json(?:#/[A-Za-z0-9_$./~-]+)?$"}
+        },
+        "handler": {"type": "string", "pattern": "^standpoint[.][a-z_]+:[A-Za-z_][A-Za-z0-9_.]*$"},
+        "guards": {"$ref": "#/$defs/Texts", "minItems": 1},
+        "prerequisites": {"$ref": "#/$defs/Texts"},
+        "consent": {"$ref": "#/$defs/Text"},
+        "live_offers": {"$ref": "#/$defs/Texts", "minItems": 1},
+        "grant_spent": {"$ref": "#/$defs/Text"},
+        "proof": {"$ref": "#/$defs/Proofs"},
+        "remedies": {"$ref": "#/$defs/Texts", "minItems": 1},
+        "recovery": {"$ref": "#/$defs/Text"},
+        "cleanup_owner": {"$ref": "#/$defs/Text"},
+        "limits": {"$ref": "#/$defs/Texts"},
+        "cost": {"$ref": "#/$defs/Text"},
+        "refusal_tests": {"$ref": "#/$defs/Texts", "minItems": 1},
+        "lifecycle": {"enum": ["active", "compatibility"]},
+        "branches": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"pattern": "^[a-z_]+(?:[.][a-z_]+)*$"},
+          "additionalProperties": {"$ref": "#/$defs/Texts", "minItems": 1}
+        }
+      }
+    },
+    "Unit": {"enum": ["N1", "N2", "N3", "N4", "F1", "F2", "F3", "FA-OWN"]},
+    "NativeCapability": {
+      "type": "string", "pattern": "^(action|visual|visual_route|guest):[A-Za-z][A-Za-z0-9_-]*$"
+    },
+    "Action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "status", "profiles", "surfaces", "lane", "parameters", "executor", "effect", "proof", "refusal", "native"],
+      "properties": {
+        "kind": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "status": {"enum": ["active", "planned"]},
+        "unit": {"$ref": "#/$defs/Unit"},
+        "reason": {"$ref": "#/$defs/Text"},
+        "profiles": {"$ref": "#/$defs/Profiles"},
+        "surfaces": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["Program", "Browser", "VM"]}
+        },
+        "lane": {"enum": ["visual", "atspi", "cdp", "guest"]},
+        "parameters": {"$ref": "#/$defs/Texts"},
+        "executor": {"$ref": "#/$defs/Text"},
+        "effect": {"$ref": "#/$defs/Text"},
+        "proof": {"$ref": "#/$defs/Proofs"},
+        "refusal": {"$ref": "#/$defs/Text"},
+        "native": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/NativeCapability"}}
+      },
+      "if": {"properties": {"status": {"const": "planned"}}},
+      "then": {"required": ["unit", "reason"]},
+      "else": {"properties": {"unit": false, "reason": false}}
+    },
+    "Remedy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["retryable", "next_action"],
+      "properties": {
+        "retryable": {"type": "boolean"},
+        "next_action": {"$ref": "#/$defs/Text"}
+      }
+    },
+    "Deferred": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capability", "reason"],
+      "properties": {
+        "capability": {"$ref": "#/$defs/NativeCapability"},
+        "reason": {"$ref": "#/$defs/Text"}
+      }
+    }
+  }
+}

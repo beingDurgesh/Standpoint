@@ -86,3 +86,104 @@ Python paths below start at `standpoint/` unless otherwise qualified. Host lab t
 | Runtime contracts | `contracts/`, `profiles/linux.json` |
 | Packaging and native release | `install/linux/release.py` builds the release and writes `runtime-manifest.json`. `install/linux/wheel_backend.py` defines `SOURCE_FILES` and `SOURCE_ONLY`. |
 | Qualification, docs and full index | In standpoint-lab at `lab.lock`, open `docs/README.md`, `catalogue/nodes.jsonl` or `route/route_query.py` |
+
+The inventory below is generated from `contracts/tool-map.v1.json`. The installed smoke compares the running registry and native gesture inventory with those declarations. Actual run evidence appears in the smoke report.
+
+<!-- BEGIN TOOL MAP INVENTORY -->
+| Operation | MCP tool or CLI | Profile |
+|---|---|---|
+| `standpoint.capabilities` | `standpoint_capabilities` | D |
+| `standpoint.launch.list` | `standpoint_launch_list` | D |
+| `standpoint.session.open` | `standpoint_session_open` | D, P, R |
+| `standpoint.session.list` | `standpoint_session_list` | D, P, R |
+| `standpoint.session.close` | `standpoint_session_close` | D, P, R |
+| `standpoint.observe` | `standpoint_observe` | D, P, R |
+| `standpoint.propose` | `standpoint_propose` | D, P, R |
+| `standpoint.wait_verify` | `standpoint_wait_verify` | D, P, R |
+| `standpoint.session.resume` | `standpoint_session_resume` | D |
+| `standpoint.window.summon` | `standpoint_window_summon` | P |
+| `standpoint.window.dismiss` | `standpoint_window_dismiss` | P |
+| `endpoint_status` | `endpoint_status` | E |
+| `endpoint_observe` | `endpoint_observe` | E |
+| `endpoint_propose` | `endpoint_propose` | E |
+| `endpoint_rejoin` | `endpoint_rejoin` | E |
+| `standpoint.cli.control` | `standpoint control` | CLI |
+| `standpoint.cli.mcp` | `standpoint mcp` | CLI |
+| `standpoint.cli.doctor` | `standpoint doctor` | CLI |
+| `standpoint.cli.run` | `standpoint run` | CLI |
+| `standpoint.cli.tasks` | `standpoint tasks` | CLI |
+| `standpoint.cli.host.profiles` | `standpoint host profiles` | CLI |
+| `standpoint.cli.host.profile-open` | `standpoint host profile-open` | CLI |
+| `standpoint.cli.host.open` | `standpoint host open` | CLI |
+| `standpoint.cli.host.attach` | `standpoint host attach` | CLI |
+| `standpoint.cli.host.observe-profile` | `standpoint host observe-profile` | CLI |
+| `standpoint.cli.host.capture` | `standpoint host capture` | CLI |
+| `standpoint.cli.host.type` | `standpoint host type` | CLI |
+| `standpoint.cli.host.key` | `standpoint host key` | CLI |
+| `standpoint.cli.host.cancel` | `standpoint host cancel` | CLI |
+| `standpoint.cli.host.close` | `standpoint host close` | CLI |
+| `standpoint.cli.host.detach` | `standpoint host detach` | CLI |
+| `standpoint.cli.host.endpoint-add` | `standpoint host endpoint-add` | CLI |
+| `standpoint.cli.host.endpoint-list` | `standpoint host endpoint-list` | CLI |
+| `standpoint.cli.host.endpoint-status` | `standpoint host endpoint-status` | CLI |
+| `standpoint.cli.host.endpoint-open` | `standpoint host endpoint-open` | CLI |
+| `standpoint.cli.host.endpoint-detach` | `standpoint host endpoint-detach` | CLI |
+| `standpoint.cli.host.endpoint-retire` | `standpoint host endpoint-retire` | CLI |
+| `standpoint.cli.host.endpoint-mcp` | `standpoint host endpoint-mcp` | CLI |
+
+| Action | Lane | Profile | Surface | Status | Minimum proof | Reason |
+|---|---|---|---|---|---|---|
+| `click` | atspi | D, P, P-viewer | Program | active | state_changed |  |
+| `type` | atspi | D, P, P-viewer | Program | active | edit_verified |  |
+| `key` | atspi | D, P, P-viewer | Program | active | edit_verified, persistence_verified, state_changed |  |
+| `copy` | atspi | D | Program | planned (N4) | state_changed | The public proposal contract needs explicit clipboard action routing. |
+| `paste` | atspi | D | Program | planned (N4) | edit_verified | The public proposal contract needs explicit clipboard action routing. |
+| `click` | cdp | D, P, P-viewer | Browser | active | state_changed |  |
+| `type` | cdp | D, P, P-viewer | Browser | active | edit_verified |  |
+| `key` | cdp | D, P, P-viewer | Browser | active | edit_verified, state_changed |  |
+| `copy` | cdp | D | Browser | planned (N4) | state_changed | The public proposal contract needs explicit clipboard action routing. |
+| `paste` | cdp | D | Browser | planned (N4) | edit_verified | The public proposal contract needs explicit clipboard action routing. |
+| `click_at` | visual | D | Program | active | region_changed |  |
+| `type_visible` | visual | D | Program | active | region_changed |  |
+| `key_visible` | visual | D | Program | active | region_changed |  |
+| `scroll` | visual | D | Program | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `drag` | visual | D | Program | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `double_click` | visual | D | Program | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `right_click` | visual | D | Program | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `click_at` | visual | D | Browser | active | region_changed |  |
+| `type_visible` | visual | D | Browser | active | region_changed |  |
+| `key_visible` | visual | D | Browser | active | region_changed |  |
+| `scroll` | visual | D | Browser | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `drag` | visual | D | Browser | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `double_click` | visual | D | Browser | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `right_click` | visual | D | Browser | planned (N4) | region_changed | The public proposal contract needs this pointer gesture and its effect settlement. |
+| `guest_click` | guest | D | VM | active | state_changed |  |
+| `type` | visual | R | Program | active | edit_verified |  |
+| `key` | visual | R | Program | active | persistence_verified |  |
+| `wait` | visual | R | Program | active | read_only |  |
+| `done` | visual | R | Program | active | persistence_verified |  |
+| `guest_click` | guest | E | VM | active | state_changed |  |
+| `guest_key` | guest | E | VM | active | state_changed |  |
+| `type` | visual | CLI | Program | active | edit_verified |  |
+| `key` | visual | CLI | Program | active | persistence_verified |  |
+
+| Deferred native capability | Reason |
+|---|---|
+| `action:wait` | Recorded editor and internal planner control. Direct client wait uses verification and transport waits. |
+| `action:done` | Recorded editor and internal planner control. Direct clients judge goal completion and close. |
+| `action:copy` | Native clipboard support. Explicit clipboard actions await public proposal routing. |
+| `action:double_click` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `action:drag` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `action:paste` | Native clipboard support. Explicit clipboard actions await public proposal routing. |
+| `action:right_click` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `action:scroll` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `visual:Copy` | Native clipboard support. Explicit clipboard actions await public proposal routing. |
+| `visual:Paste` | Native clipboard support. Explicit clipboard actions await public proposal routing. |
+| `visual:Pointer` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `visual_route:copy` | Native clipboard support. Explicit clipboard actions await public proposal routing. |
+| `visual_route:double_click` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `visual_route:drag` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `visual_route:paste` | Native clipboard support. Explicit clipboard actions await public proposal routing. |
+| `visual_route:right_click` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+| `visual_route:scroll` | Native pointer support. Public proposal routing and effect settlement are planned for this gesture. |
+<!-- END TOOL MAP INVENTORY -->

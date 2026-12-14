@@ -1680,6 +1680,7 @@ pub struct Owned {
 }
 impl Owned {
     pub fn new(work: &Path, display: u16) -> Result<Self> {
+        crate::profile::sweep_orphan_clones(work);
         let dir = work.join(format!("e-{}", &token()?[..16]));
         let directory = create_private_directory(&dir)?;
         Ok(Self {

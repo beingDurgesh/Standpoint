@@ -47,7 +47,53 @@ Expect `Linux aarch64` or `Linux x86_64`, CPython 3.12 or newer, pip for that in
 
 Report the specific missing executable, Python headers, AT-SPI service, architecture or permission if a check fails. Use the approved package source and obtain the user's explicit authorization before using sudo. For a source archive, obtain matching Git metadata from the approved clone before building. The release builder verifies its inputs against the selected commit. [Packaging and runtime evidence](../MAP.md#promises)
 
-## Build and verify a release
+## Bootstrap once
+
+Run bootstrap from a clean Git checkout to build from its committed files using the local Cargo cache and approved offline wheelhouse. Bootstrap verifies the installer and installed generation, checks the requested revision against doctor and the installed MCP handshake, and verifies a gedit save and cleanup.
+
+```bash
+PREFIX="$WORK/native"
+PIP_FIND_LINKS="$WHEELHOUSE" "$R/install/linux/install.sh" bootstrap \
+  --revision "$(git -C "$R" rev-parse HEAD)" --prefix "$PREFIX" --json \
+  --python "$PYTHON" > "$WORK/bootstrap.json"
+jq -e '.schema == "standpoint.bootstrap-receipt/v1" and .cleanup.owned_objects_absent' "$WORK/bootstrap.json"
+```
+
+The receipt contains the exact revision and generation, the installer, manifest and host hashes, the doctor result with the extension hash, and the saved-file and cleanup hashes. Register its `client` entry in your own MCP client. Keep the receipt and its private client directories for reuse until the installation drifts. Use a short absolute prefix so the private run directory leaves room for Unix socket paths.
+
+For a Git archive, run its installer with a supplied native release for the same commit. Set `EXPORT` to the extracted source tree, and obtain `REV`, `INSTALLER_SHA256` and `MANIFEST_SHA256` from the release owner. Keep the release file modes and use the matching offline wheelhouse and Python interpreter. A source build requires a checkout with Git metadata.
+
+```bash
+PIP_FIND_LINKS="$WHEELHOUSE" "$EXPORT/install/linux/install.sh" bootstrap \
+  --revision "$REV" --prefix "$WORK/native-export" --json --python "$PYTHON" \
+  --release "$RELEASE" --installer-sha256 "$INSTALLER_SHA256" \
+  --manifest-sha256 "$MANIFEST_SHA256" > "$WORK/bootstrap-export.json"
+```
+
+Bootstrap verifies an existing active generation against the requested release. Use a fresh private prefix to select a different generation.
+
+If bootstrap fails, check stderr for the failing stage. A digest mismatch produces no receipt and leaves the active generation in place. A missing, malformed or different `initialize.result.serverInfo.buildRevision` fails before the probe opens a session and produces no receipt. If the disposable probe fails after a valid install, a subsequent bootstrap can check the same installed release again.
+
+## Native install
+
+To install manually, prepare a verified release using the build and manifest checks under [Locked offline wheel install](#locked-offline-wheel-install), or use a supplied release with both digests from its release owner. Set `INSTALLER` and `MANIFEST` to the release's `standpoint-install` and `runtime-manifest.json`.
+
+```bash
+PREFIX="$WORK/native"
+"$R/install/linux/install.sh" native --installer "$INSTALLER" \
+  --installer-sha256 "$INSTALLER_SHA256" -- install --prefix "$PREFIX" \
+  --manifest "$MANIFEST" --manifest-sha256 "$MANIFEST_SHA256" \
+  --python "$PYTHON" --wheelhouse "$WHEELHOUSE"
+"$INSTALLER" verify --prefix "$PREFIX" --manifest "$MANIFEST" \
+  --manifest-sha256 "$MANIFEST_SHA256" --python "$PYTHON"
+APP=$(realpath -e "$PREFIX/current/app")
+```
+
+Use a fresh private prefix. Expect install and verify to report the same revision, generation and manifest digest. Use `"$APP/bin/standpoint"` as the absolute command in the [MCP client template](#connect-your-mcp-client).
+
+## Locked offline wheel install
+
+Use this route as an alternative to native bootstrap. Build from the same clean checkout and approved offline dependencies.
 
 Use the clean checkout and a local Cargo cache for the locked dependencies. The release build uses an offline wheelhouse with compatible NumPy and Pillow wheels for your interpreter and architecture.
 
@@ -65,28 +111,7 @@ test "$(jq -er '.revision' "$MANIFEST")" = "$(git -C "$R" rev-parse HEAD)"
 
 Expect a JSON record with `manifest`, `manifest_sha256` and `installer_sha256`, then an `OK` checksum and a successful revision comparison. For a supplied release, obtain the expected digests from its release owner. Keep its file modes. If the build fails offline, identify the missing locked Cargo dependency or compatible wheel. Retry into a new release directory.
 
-## Native install
-
-Install into a fresh private prefix. The bootstrap checks the installer digest before it runs.
-
-```bash
-PREFIX="$WORK/native"
-"$R/install/linux/install.sh" native --installer "$INSTALLER" \
-  --installer-sha256 "$INSTALLER_SHA256" -- install --prefix "$PREFIX" \
-  --manifest "$MANIFEST" --manifest-sha256 "$MANIFEST_SHA256" \
-  --python "$PYTHON" --wheelhouse "$WHEELHOUSE"
-"$INSTALLER" verify --prefix "$PREFIX" --manifest "$MANIFEST" \
-  --manifest-sha256 "$MANIFEST_SHA256"
-APP=$(realpath -e "$PREFIX/current/app")
-SP=("$APP/bin/standpoint")
-HOST_BIN="$APP/bin/standpoint-host"
-```
-
-Expect installation and verification to report the same revision, generation and manifest digest. Keep using the resolved generation path for the session.
-
-## Locked offline wheel install
-
-Use this route as an alternative to native install. Save the verified manifest alongside the private venv so the installed runtime can check the extension and resident.
+Save the verified manifest alongside the private venv so the installed runtime can check the extension and resident.
 
 ```bash
 PIP_ROOT="$WORK/wheel"
@@ -116,7 +141,7 @@ HOST_BIN="$PIP_APP/bin/standpoint-host"
 
 Expect an `OK` wheel checksum and `No broken requirements found.` If venv creation fails, check the selected Python's venv and bundled pip support. For a digest, ABI or architecture mismatch, obtain a matching release and use a fresh prefix.
 
-## Check the installed identity
+## Check the wheel installation identity
 
 Run outside the checkout with the private client environment.
 
@@ -138,7 +163,13 @@ Expect help to list `mcp`, tasks to print task IDs with profile and text, and th
 
 ## Connect your MCP client
 
-Register a stdio server named `standpoint` in the MCP client you use for this task, with the installed command and private environment. A generic standalone `mcp_server.json`-style entry has this shape.
+Register a stdio server named `standpoint` using the bootstrap receipt's absolute command, args and private environment. For clients that accept an `mcpServers` JSON object, extract the entry with this command.
+
+```bash
+jq '{mcpServers: {standpoint: .client}}' "$WORK/bootstrap.json"
+```
+
+For a manual wheel install, use this template. Set `command` to the absolute venv `bin/python` and prepend `["-IB", "-m", "standpoint"]` to `args`.
 
 ```json
 {
@@ -153,7 +184,7 @@ Register a stdio server named `standpoint` in the MCP client you use for this ta
 }
 ```
 
-For the wheel route, use the absolute venv `bin/python` as `command` and prepend `["-IB", "-m", "standpoint"]` to the arguments. Pass the server environment explicitly so the client can keep its own home and settings.
+Pass the server environment explicitly so the client can keep its own home and settings.
 
 For Claude Code, register it in the local configuration of the project your session uses. Expect `claude mcp list` to report `Connected`.
 
@@ -178,7 +209,7 @@ codex mcp add standpoint --env HOME="<absolute-path-to-private-home>" \
 codex mcp list
 ```
 
-Load the updated configuration in your client and call `tools/list`. Expect `standpoint_launch_list`, `standpoint_session_open`, `standpoint_observe`, `standpoint_propose`, `standpoint_wait_verify` and `standpoint_session_close`. If your client cannot load a server into the current session, use its supported reload or a fresh client session. To diagnose a handshake failure, run the same installed command and environment over stdio, sending one JSON-RPC object per line. Expect an initialized server named `standpoint` and the same tool names.
+Load the updated configuration in your client and call `initialize` and `tools/list`. For a bootstrap registration, compare `initialize.result.serverInfo.buildRevision` independently with the requested Git revision, the receipt's `revision`, and the installed `doctor` result's `extension.revision`. Compare the application name and version in `serverInfo.name` and `serverInfo.version` with the receipt. Expect `standpoint_launch_list`, `standpoint_session_open`, `standpoint_observe`, `standpoint_propose`, `standpoint_wait_verify` and `standpoint_session_close`. If your client needs a reload, use its supported reload or a fresh client session. To diagnose a handshake failure, run the same installed command and environment over stdio, sending one JSON-RPC object per line.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}

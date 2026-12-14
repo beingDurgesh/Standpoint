@@ -7,8 +7,10 @@ use crate::{
     x11::{self, Witness, X},
 };
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{self as fd, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags},
     io::Errno,
+    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,8 +20,8 @@ use std::{
     ffi::{CStr, CString, OsStr},
     fs,
     fs::File,
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
-    os::fd::BorrowedFd,
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    os::fd::{AsFd, BorrowedFd},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -697,10 +699,33 @@ fn unlink_owned(dir: BorrowedFd<'_>, name: &CStr, inode: (u64, u64), flags: AtFl
 }
 
 pub(crate) fn drain_directory(dir: &File) -> Result<()> {
+    // The existing close and rollback paths drain the pinned clone directory. Keep its ownership
+    // marker until the credential files are gone, so an interrupted drain can be retried.
+    let staging =
+        clone_directory_path(dir).filter(|path| path.file_name().and_then(clone_run_id).is_some());
+    let tracked = staging.as_deref().is_some_and(|path| {
+        path.file_name()
+            .and_then(clone_run_id)
+            .is_some_and(|run| CloneOwner::read(dir, run).is_ok())
+    });
+    drain_entries(dir, tracked)?;
+    if tracked {
+        fd::unlinkat(dir, CLONE_OWNER, AtFlags::empty())?;
+    }
+    if let Some(work) = staging.as_deref().and_then(Path::parent) {
+        sweep_orphan_clones(work);
+    }
+    Ok(())
+}
+
+fn drain_entries(dir: &File, keep_owner: bool) -> Result<()> {
     let mut walk = vec![(Dir::read_from(dir)?, None)];
-    while let Some((parent, _)) = walk.last_mut() {
+    while let Some((parent, entry_in_parent)) = walk.last_mut() {
         if let Some(entry) = parent.find(is_entry).transpose()? {
             let name = entry.file_name();
+            if keep_owner && entry_in_parent.is_none() && name == CLONE_OWNER {
+                continue;
+            }
             let parent = parent.fd()?;
             let m = fd::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
             let inode = (m.st_dev, m.st_ino);
@@ -724,6 +749,371 @@ pub(crate) fn drain_directory(dir: &File) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const CLONE_OWNER: &CStr = c".standpoint-clone-owner.json";
+const CLONE_OWNER_UPDATE: &CStr = c".standpoint-clone-owner.pending";
+const OWNER_LIMIT: u64 = 1024;
+
+fn clone_run_id(name: &OsStr) -> Option<&str> {
+    let run = name.to_str()?.strip_prefix("e-")?;
+    (run.len() == 16 && run.bytes().all(|b| b.is_ascii_hexdigit())).then_some(run)
+}
+
+fn clone_directory_path(dir: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+
+    fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
+}
+
+fn private_mode(meta: &fs::Metadata, mode: u32) -> bool {
+    meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o7777 == mode
+}
+
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CloneOwner {
+    pid: u32,
+    start_time: u64,
+    run_id: String,
+    boot: String,
+    pid_namespace: (u64, u64),
+    work: (u64, u64),
+    directory: (u64, u64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser: Option<BrowserProcess>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct BrowserProcess {
+    pid: u32,
+    start_time: u64,
+    image: (u64, u64),
+}
+
+fn process_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 1)
+        .and_then(Pid::from_raw)
+}
+
+fn process_exited(handle: &impl AsFd, timeout: Timespec) -> bool {
+    let mut events = [PollFd::new(handle, PollFlags::IN)];
+    poll(&mut events, Some(&timeout)).is_ok() && events[0].revents().contains(PollFlags::IN)
+}
+
+const IMMEDIATE: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+};
+
+fn process_scope() -> Result<(String, (u64, u64))> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let namespace = fs::metadata("/proc/self/ns/pid")?;
+    Ok((boot.trim().to_owned(), file_id(&namespace)))
+}
+
+impl CloneOwner {
+    fn record(path: &Path, dir: &File, meta: &fs::Metadata) -> Result<()> {
+        // Production copies target a native Owned staging directory. Copy-only fixtures can
+        // use their own private destinations and leave no marker for the resident to sweep.
+        let Some(run_id) = path.file_name().and_then(clone_run_id) else {
+            return Ok(());
+        };
+        let work = read_directory(
+            path.parent()
+                .ok_or_else(|| Fault::refuse("staging_replaced"))?,
+        )?
+        .metadata()?;
+        require(
+            private_mode(meta, 0o700) && private_mode(&work, 0o700),
+            "staging_replaced",
+        )?;
+        let (boot, pid_namespace) = process_scope()?;
+        let pid = std::process::id();
+        let owner = Self {
+            pid,
+            start_time: x11::start(pid)?,
+            run_id: run_id.to_owned(),
+            boot,
+            pid_namespace,
+            work: file_id(&work),
+            directory: file_id(meta),
+            browser: None,
+        };
+        owner.write(dir)
+    }
+
+    fn write(&self, dir: &File) -> Result<()> {
+        self.write_marker(dir, CLONE_OWNER)
+    }
+
+    fn write_marker(&self, dir: &File, name: &CStr) -> Result<()> {
+        let marker = File::from(fd::openat(
+            dir,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        serde_json::to_writer(&marker, self)?;
+        marker.sync_all()?;
+        dir.sync_all()?;
+        Ok(())
+    }
+
+    fn read(dir: &File, run: &str) -> Result<Self> {
+        let entry = fd::statat(dir, CLONE_OWNER, AtFlags::SYMLINK_NOFOLLOW)?;
+        require(
+            FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile,
+            "clone_owner_unproved",
+        )?;
+        let marker = open_source(dir, CLONE_OWNER, OFlags::empty())?;
+        let meta = marker.metadata()?;
+        let directory = dir.metadata()?;
+        require(
+            private_mode(&directory, 0o700)
+                && meta.is_file()
+                && file_id(&meta) == (entry.st_dev, entry.st_ino)
+                && private_mode(&meta, 0o600)
+                && meta.nlink() == 1
+                && meta.len() <= OWNER_LIMIT,
+            "clone_owner_unproved",
+        )?;
+        let owner: Self = serde_json::from_reader(marker.take(OWNER_LIMIT))?;
+        require(
+            owner.run_id == run && owner.directory == file_id(&directory) && owner.start_time > 0,
+            "clone_owner_unproved",
+        )?;
+        Ok(owner)
+    }
+
+    fn witness_browser(root: &File, pid: u32) -> Result<()> {
+        let path = clone_directory_path(root).ok_or_else(|| Fault::refuse("staging_replaced"))?;
+        let stage = if path.file_name() == Some(OsStr::new("chrome")) {
+            path.parent()
+                .ok_or_else(|| Fault::refuse("staging_replaced"))?
+        } else {
+            path.as_path()
+        };
+        let Some(run) = stage.file_name().and_then(clone_run_id) else {
+            return Ok(());
+        };
+        let dir = read_directory(stage)?;
+        let mut owner = Self::read(&dir, run)?;
+        require(owner.pid == std::process::id(), "clone_owner_unproved")?;
+        let browser = Some(BrowserProcess {
+            pid,
+            start_time: x11::start(pid)?,
+            image: file_id(&fs::metadata(format!("/proc/{pid}/exe"))?),
+        });
+        if owner.browser == browser {
+            return Ok(());
+        }
+        owner.browser = browser;
+        owner.write_marker(&dir, CLONE_OWNER_UPDATE)?;
+        fd::renameat(&dir, CLONE_OWNER_UPDATE, &dir, CLONE_OWNER)?;
+        dir.sync_all()?;
+        Ok(())
+    }
+
+    fn gone(&self, boot: &str, pid_namespace: (u64, u64)) -> bool {
+        let Some(pid) = process_pid(self.pid) else {
+            return false;
+        };
+        if self.boot != boot {
+            return true;
+        }
+        if self.pid_namespace != pid_namespace {
+            return false;
+        }
+        match pidfd_open(pid, PidfdFlags::empty()) {
+            Err(Errno::SRCH) => true,
+            Err(_) => false,
+            Ok(handle) => {
+                if matches!(x11::start(self.pid), Ok(birth) if birth != self.start_time) {
+                    return true;
+                }
+                process_exited(&handle, IMMEDIATE)
+            }
+        }
+    }
+
+    fn stop_browser(&self, boot: &str) -> Result<()> {
+        let Some(browser) = self.browser.as_ref().filter(|_| self.boot == boot) else {
+            return Ok(());
+        };
+        let pid = process_pid(browser.pid).ok_or_else(|| Fault::refuse("clone_owner_unproved"))?;
+        let handle = match pidfd_open(pid, PidfdFlags::empty()) {
+            Err(Errno::SRCH) => return Ok(()),
+            result => result?,
+        };
+        if process_exited(&handle, IMMEDIATE) || x11::start(browser.pid)? != browser.start_time {
+            return Ok(());
+        }
+        require(
+            file_id(&fs::metadata(format!("/proc/{}/exe", browser.pid))?) == browser.image,
+            "clone_browser_image_unproved",
+        )?;
+        // The resident witnessed this member of its browser launch group before publishing
+        // the session. A pinned process handle cannot signal a later user of the same PID.
+        match pidfd_send_signal(&handle, Signal::KILL) {
+            Err(Errno::SRCH) => return Ok(()),
+            result => result?,
+        }
+        require(
+            process_exited(
+                &handle,
+                Timespec {
+                    tv_sec: 1,
+                    tv_nsec: 0,
+                },
+            ),
+            "clone_browser_exit_unproved",
+        )
+    }
+}
+
+fn private_child(parent: &File, name: &CStr) -> Option<File> {
+    let dir = open_source(parent, name, OFlags::DIRECTORY).ok()?;
+    private_mode(&dir.metadata().ok()?, 0o700).then_some(dir)
+}
+
+fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
+    let meta = work.metadata()?;
+    if !private_mode(&meta, 0o700) {
+        return Ok(());
+    }
+    for entry in entries(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(run) = clone_run_id(OsStr::from_bytes(name.to_bytes())) else {
+            continue;
+        };
+        let Some(dir) = private_child(work, name) else {
+            continue;
+        };
+        let Ok(owner) = CloneOwner::read(&dir, run) else {
+            continue;
+        };
+        if owner.work != file_id(&meta) || !owner.gone(&scope.0, scope.1) {
+            continue;
+        }
+        // Check the owner before locking, so an active clone can acquire its own lease. Only
+        // one sweeper may remove the dead owner's directory and publish its receipt.
+        if fd::flock(&dir, fd::FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        if !CloneOwner::read(&dir, run).is_ok_and(|confirmed| confirmed == owner) {
+            continue;
+        }
+        let remove = || {
+            let current = fd::statat(work, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            require(
+                (current.st_dev, current.st_ino) == owner.directory,
+                "staging_replaced",
+            )?;
+            drain_entries(&dir, true)?;
+            fd::unlinkat(&dir, CLONE_OWNER, AtFlags::empty())?;
+            if let Err(error) =
+                unlink_owned(work.as_fd(), name, owner.directory, AtFlags::REMOVEDIR)
+            {
+                // Preserve ownership for retry if another member appeared during the drain.
+                let _ = owner.write(&dir);
+                return Err(error);
+            }
+            require(
+                matches!(
+                    fd::statat(work, name, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(Errno::NOENT)
+                ),
+                "staging_replaced",
+            )
+        };
+        // A recorded browser can outlive its resident and recreate the clone. Stop it by
+        // its witnessed process identity before removing the directory it was writing.
+        let outcome = owner.stop_browser(&scope.0).and_then(|()| {
+            let mut outcome = remove();
+            for _ in 0..4 {
+                if outcome.is_ok()
+                    || !CloneOwner::read(&dir, run).is_ok_and(|confirmed| confirmed == owner)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+                outcome = remove();
+            }
+            outcome
+        });
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{}",
+            json!({"schema":"standpoint.clone-removal/v1", "run_id":owner.run_id,
+                   "pid":owner.pid, "start_time":owner.start_time,
+                   "status":if outcome.is_ok() {"removed"} else {"removal_unproved"}}),
+        );
+    }
+    Ok(())
+}
+
+fn managed_run(name: &CStr) -> bool {
+    let name = name.to_bytes();
+    (name.len() == 23
+        && name[0] == b's'
+        && name[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        || name
+            .strip_prefix(b"sp-")
+            .is_some_and(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit))
+}
+
+/// Sweep this private resident work directory and the other hosts in its dynamic runs directory.
+pub(crate) fn sweep_orphan_clones(work: &Path) {
+    let (Ok(scope), Ok(dir)) = (process_scope(), read_directory(work)) else {
+        return;
+    };
+    let _ = sweep_work(&dir, &scope);
+    // A task-free controller creates a new run/host for each allocation. The work directory
+    // name and the run id constrain discovery to that layout, even with custom --runs roots.
+    let Some(run) = work
+        .parent()
+        .filter(|_| work.file_name() == Some(OsStr::new("host")))
+    else {
+        return;
+    };
+    let Some(name) = run
+        .file_name()
+        .and_then(|n| CString::new(n.as_bytes()).ok())
+    else {
+        return;
+    };
+    if !managed_run(&name) {
+        return;
+    }
+    let Some(runs) = run.parent().and_then(|path| read_directory(path).ok()) else {
+        return;
+    };
+    if !runs.metadata().is_ok_and(|meta| private_mode(&meta, 0o700)) {
+        return;
+    }
+    let Ok(siblings) = entries(&runs) else {
+        return;
+    };
+    for sibling in siblings.flatten() {
+        let candidate = sibling.file_name();
+        if candidate != name.as_c_str()
+            && managed_run(candidate)
+            && let Some(sibling_run) = private_child(&runs, candidate)
+            && let Some(host) = private_child(&sibling_run, c"host")
+        {
+            let _ = sweep_work(&host, &scope);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -842,6 +1232,7 @@ impl NativeMarkers {
     pub(crate) fn witnessed(root: &File, owner: NativeOwner) -> Result<Self> {
         let markers = Self::read(root)?;
         require(markers.0[0] == Some(owner.inode), "window_profile_unproved")?;
+        CloneOwner::witness_browser(root, owner.pid)?;
         Ok(markers)
     }
 
@@ -1098,6 +1489,7 @@ impl Candidate {
             dest.canonicalize()? == dest && directory_identity(dest)? == (meta.dev(), meta.ino()),
             "staging_replaced",
         )?;
+        CloneOwner::record(dest, target, &meta)?;
         let began = Instant::now();
         let mut copy = CopySource::open(self, began)?;
         if owned {
@@ -1853,6 +2245,13 @@ pub(crate) fn fixture(root: &Path) -> Result<Candidate> {
     let package = ChromePackage::resolve(launcher)?;
     let mut p = Candidate::new(launcher, root, &root.join("Default"), Some(package))?;
     p.prepare()?;
+    // A fresh profile can acquire credentials once its browser runs. Track the same private
+    // staging directory as a clone, with the owner record outside the browser's user-data root.
+    let stage = root
+        .parent()
+        .ok_or_else(|| Fault::refuse("staging_replaced"))?;
+    let staging = read_directory(stage)?;
+    CloneOwner::record(stage, &staging, &staging.metadata()?)?;
     Ok(p)
 }
 pub(crate) fn select(app: &str, id: Option<&str>, root: Option<&Path>) -> Result<Candidate> {
@@ -1910,7 +2309,11 @@ pub struct Open {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::{
+        ops::Deref,
+        os::unix::fs::DirBuilderExt,
+        sync::{Mutex, MutexGuard, PoisonError},
+    };
 
     /// The tests that read or change a store beside a copy run one at a time, and not beside a
     /// profile being copied: a writer waiting for a processor is a browser that stands still,
@@ -1957,15 +2360,110 @@ mod unit_tests {
         }
     }
 
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!(
+                "sp-clone-{name}-{}",
+                &crate::token().unwrap()[..16]
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0)
+                && !thread::panicking()
+            {
+                panic!("private fixture cleanup failed: {error}");
+            }
+        }
+    }
+
+    fn private_dir(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+    }
+
+    fn private_write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(data.as_ref())
+    }
+
+    #[test]
+    fn private_scratch_is_removed_during_unwind() {
+        let mut path = PathBuf::new();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let root = Scratch::new("unwind");
+            path = root.to_path_buf();
+            private_write(root.join("Cookies"), b"synthetic fixture").unwrap();
+            assert!(private_mode(&root.metadata().unwrap(), 0o700));
+            assert!(private_mode(
+                &root.join("Cookies").metadata().unwrap(),
+                0o600
+            ));
+            panic!("fixture unwind contrast");
+        }));
+        assert_eq!(
+            failed.unwrap_err().downcast_ref::<&str>(),
+            Some(&"fixture unwind contrast")
+        );
+        assert!(!path.as_os_str().is_empty() && !path.exists());
+    }
+
+    #[test]
+    fn clone_close_sweeps_stale_birth_and_keeps_live_and_replaced_directories() {
+        let work = Scratch::new("sweep");
+        let stage = |label| {
+            let path = work.join(format!("e-{label:016x}"));
+            private_dir(&path).unwrap();
+            let dir = read_directory(&path).unwrap();
+            CloneOwner::record(&path, &dir, &dir.metadata().unwrap()).unwrap();
+            private_write(path.join("Cookies"), b"synthetic fixture").unwrap();
+            (path, dir)
+        };
+        let (closing, directory) = stage(1);
+        let (live, _) = stage(2);
+        let (orphan, orphan_dir) = stage(3);
+        let mut stale = CloneOwner::read(&orphan_dir, "0000000000000003").unwrap();
+        stale.start_time += 1;
+        fd::unlinkat(&orphan_dir, CLONE_OWNER, AtFlags::empty()).unwrap();
+        stale.write(&orphan_dir).unwrap();
+
+        let (foreign, foreign_dir) = stage(4);
+        stale.run_id = "0000000000000004".to_owned();
+        fd::unlinkat(&foreign_dir, CLONE_OWNER, AtFlags::empty()).unwrap();
+        stale.write(&foreign_dir).unwrap();
+        std::os::unix::fs::symlink(&foreign, orphan.join("outside")).unwrap();
+
+        drain_directory(&directory).unwrap();
+        assert!(fs::read_dir(closing).unwrap().next().is_none());
+        assert!(!orphan.exists());
+        assert!(live.join("Cookies").is_file());
+        assert!(foreign.join("Cookies").is_file());
+    }
+
     /// A profile tree standing in for one its browser may be using.
-    fn profile_in_use(name: &str) -> (PathBuf, PathBuf, Candidate) {
-        use std::os::unix::fs::DirBuilderExt;
-        let scratch = env::temp_dir().join(format!(
-            "sp-clone-{name}-{}",
-            &crate::token().unwrap()[..16]
-        ));
-        let mut mkdir = fs::DirBuilder::new();
-        mkdir.mode(0o755).create(&scratch).unwrap();
+    fn profile_in_use(name: &str) -> (Scratch, PathBuf, Candidate) {
+        let scratch = Scratch::new(name);
         let root = scratch.join("root");
         let profile = root.join("Default");
         for dir in [
@@ -1974,7 +2472,7 @@ mod unit_tests {
             profile.join("nested/deeper"),
             profile.join("Cache"),
         ] {
-            fs::create_dir_all(&dir).unwrap();
+            private_dir(&dir).unwrap();
         }
         for (path, data) in [
             (root.join("Local State"), &b"state"[..]),
@@ -1987,7 +2485,7 @@ mod unit_tests {
             (profile.join("nested/deeper/blob"), &b"blob"[..]),
             (profile.join("Cache/entry"), &b"cache"[..]),
         ] {
-            fs::write(path, data).unwrap();
+            private_write(path, data).unwrap();
         }
         std::os::unix::fs::symlink("browser-in-use", root.join("SingletonLock")).unwrap();
         let candidate =
@@ -1999,7 +2497,7 @@ mod unit_tests {
     fn clone_copies_a_profile_its_browser_may_be_using() {
         let (scratch, _root, candidate) = profile_in_use("in-use");
         let dest = scratch.join("clone");
-        fs::create_dir(&dest).unwrap();
+        private_dir(&dest).unwrap();
         let directory = read_directory(&dest).unwrap();
         let (clone, receipt) = candidate.copy_to(&dest, &directory).unwrap();
         let mut fields: Vec<_> = receipt.as_object().unwrap().keys().cloned().collect();
@@ -2052,7 +2550,6 @@ mod unit_tests {
         assert!(!dest.join("Default/Cache").exists());
         assert!(!dest.join("SingletonLock").exists());
         drain_directory(&directory).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2060,7 +2557,7 @@ mod unit_tests {
         for changed in ["root", "Default", "in place", "none"] {
             let (scratch, root, candidate) = profile_in_use(changed.replace(' ', "-").as_str());
             let dest = scratch.join("clone");
-            fs::create_dir(&dest).unwrap();
+            private_dir(&dest).unwrap();
             let directory = read_directory(&dest).unwrap();
             let mut copy = CopySource::open(&candidate, Instant::now()).unwrap();
             copy.local_state(&directory).unwrap();
@@ -2068,14 +2565,14 @@ mod unit_tests {
             match changed {
                 "root" => {
                     fs::rename(&root, scratch.join("held")).unwrap();
-                    fs::create_dir_all(root.join("Default")).unwrap();
+                    private_dir(root.join("Default")).unwrap();
                 }
                 "Default" => {
                     fs::rename(&candidate.dir, scratch.join("held")).unwrap();
-                    fs::create_dir(&candidate.dir).unwrap();
+                    private_dir(&candidate.dir).unwrap();
                 }
                 // The browser that owns the profile keeps writing it under the copy.
-                "in place" => fs::write(candidate.dir.join("history"), b"new page").unwrap(),
+                "in place" => private_write(candidate.dir.join("history"), b"new page").unwrap(),
                 _ => (),
             }
             let outcome = copy.finish(&dest, false).map(|_| ());
@@ -2089,7 +2586,6 @@ mod unit_tests {
                 replaced,
                 "{changed}"
             );
-            fs::remove_dir_all(scratch).unwrap();
         }
     }
 
@@ -2098,7 +2594,7 @@ mod unit_tests {
         let (scratch, _root, candidate) = profile_in_use("left");
         let from = read_directory(&candidate.dir).unwrap();
         let out = scratch.join("out");
-        fs::create_dir(&out).unwrap();
+        private_dir(&out).unwrap();
         let to = read_directory(&out).unwrap();
         let mut copy = CopyProfile::new(Instant::now());
         copy.store(
@@ -2119,26 +2615,25 @@ mod unit_tests {
         assert!(!out.join("gone").exists());
         assert_eq!(fs::read(out.join("Cookies-wal")).unwrap(), b"wal");
         drain_directory(&to).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     /// The fixture with a journal long enough for a read of it to meet an append.
-    fn restless(name: &str) -> (PathBuf, File, File, PathBuf, PathBuf) {
+    fn restless(name: &str) -> (Scratch, File, File, PathBuf, PathBuf) {
         let (scratch, _root, candidate) = profile_in_use(name);
         let from = read_directory(&candidate.dir).unwrap();
         let out = scratch.join("out");
-        fs::create_dir(&out).unwrap();
+        private_dir(&out).unwrap();
         let to = read_directory(&out).unwrap();
-        fs::write(candidate.dir.join("SampleStore"), b"fixture").unwrap();
+        private_write(candidate.dir.join("SampleStore"), b"fixture").unwrap();
         let wal = candidate.dir.join("SampleStore-wal");
-        fs::write(&wal, vec![b'w'; 512 << 10]).unwrap();
+        private_write(&wal, vec![b'w'; 512 << 10]).unwrap();
         (scratch, from, to, wal, out.join("SampleStore-wal"))
     }
 
     #[test]
     fn clone_rereads_a_store_that_changed_under_its_read() {
         let _changing = changing();
-        let (scratch, from, to, wal, dest) = restless("reread");
+        let (_scratch, from, to, wal, dest) = restless("reread");
         // The owning browser appends until the copy has begun to write its side, then rests.
         let writer = {
             let (source, dest) = (wal.clone(), dest.clone());
@@ -2175,13 +2670,12 @@ mod unit_tests {
             assert!(began.elapsed() >= RESTING_PAUSE);
         }
         drain_directory(&to).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
     fn clone_names_a_store_that_never_rests() {
         let _changing = changing();
-        let (scratch, from, to, wal, dest) = restless("restless");
+        let (_scratch, from, to, wal, dest) = restless("restless");
         let mut journal = fs::OpenOptions::new().append(true).open(&wal).unwrap();
         let initial_len = journal.metadata().unwrap().len() as usize;
         let mut copy = CopyProfile::new(Instant::now());
@@ -2203,7 +2697,6 @@ mod unit_tests {
         assert_eq!(copy.copied + copy.reflink, 2);
         assert_eq!(copy.bytes, 7 + copied.len() as u64);
         drain_directory(&to).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2211,12 +2704,12 @@ mod unit_tests {
         let _changing = changing();
         let (scratch, _root, candidate) = profile_in_use("orphan-journal");
         // A journal beside a directory, or beside an entry no clone keeps, is an entry of its own.
-        fs::write(candidate.dir.join("Cache-wal"), b"cache-wal").unwrap();
-        fs::create_dir(candidate.dir.join("Sessions")).unwrap();
-        fs::write(candidate.dir.join("Sessions-wal"), b"sessions-wal").unwrap();
-        fs::write(candidate.dir.join("Cookies-shm-wal"), b"index-wal").unwrap();
+        private_write(candidate.dir.join("Cache-wal"), b"cache-wal").unwrap();
+        private_dir(candidate.dir.join("Sessions")).unwrap();
+        private_write(candidate.dir.join("Sessions-wal"), b"sessions-wal").unwrap();
+        private_write(candidate.dir.join("Cookies-shm-wal"), b"index-wal").unwrap();
         let dest = scratch.join("clone");
-        fs::create_dir(&dest).unwrap();
+        private_dir(&dest).unwrap();
         let directory = read_directory(&dest).unwrap();
         let (_, receipt) = candidate.copy_to(&dest, &directory).unwrap();
         for (name, data) in [
@@ -2233,7 +2726,6 @@ mod unit_tests {
         assert_eq!(receipt["skipped_files"], json!([]));
         assert_eq!(receipt["files"], 10);
         drain_directory(&directory).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2250,17 +2742,16 @@ mod unit_tests {
             if kind == "fifo" {
                 fd::mkfifoat(fd::CWD, &journal, Mode::RUSR | Mode::WUSR).unwrap();
             } else {
-                fs::create_dir(&journal).unwrap();
+                private_dir(&journal).unwrap();
             }
             let dest = scratch.join("clone");
-            fs::create_dir(&dest).unwrap();
+            private_dir(&dest).unwrap();
             let directory = read_directory(&dest).unwrap();
             let refused = candidate.copy_to(&dest, &directory).err().map(|e| e.code);
             // A journal is opened without blocking, so what it is decides before anything copies.
             assert_eq!(refused.as_deref(), Some("profile_clone_entry"), "{kind}");
             assert!(!dest.join("Default/Preferences").exists());
             drain_directory(&directory).unwrap();
-            fs::remove_dir_all(scratch).unwrap();
         }
     }
 
@@ -2271,11 +2762,11 @@ mod unit_tests {
         let deeper = candidate.dir.join("nested/deeper");
         // The stores copied ahead of it give the walk time to list it before it leaves.
         for index in 0..400 {
-            fs::write(deeper.join(format!("{index:04}")), vec![b'n'; 64 << 10]).unwrap();
+            private_write(deeper.join(format!("{index:04}")), vec![b'n'; 64 << 10]).unwrap();
         }
-        fs::write(deeper.join("gone"), b"gone").unwrap();
+        private_write(deeper.join("gone"), b"gone").unwrap();
         let dest = scratch.join("clone");
-        fs::create_dir(&dest).unwrap();
+        private_dir(&dest).unwrap();
         let directory = read_directory(&dest).unwrap();
         thread::scope(|scope| {
             let (copied, left) = (dest.join("Default/nested/deeper"), deeper.join("gone"));
@@ -2304,7 +2795,6 @@ mod unit_tests {
             );
         });
         drain_directory(&directory).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2313,11 +2803,11 @@ mod unit_tests {
         let (scratch, _root, candidate) = profile_in_use("renamed");
         let from = read_directory(&candidate.dir).unwrap();
         let out = scratch.join("out");
-        fs::create_dir(&out).unwrap();
+        private_dir(&out).unwrap();
         let to = read_directory(&out).unwrap();
         let store = candidate.dir.join("SampleStore");
         let replacement = vec![b'r'; 96 << 10];
-        fs::write(&store, vec![b'c'; 2 << 20]).unwrap();
+        private_write(&store, vec![b'c'; 2 << 20]).unwrap();
         let began = Instant::now();
         let mut copy = CopyProfile::new(began);
         // A small buffer keeps the first read open long enough for the rename to land in it.
@@ -2331,7 +2821,7 @@ mod unit_tests {
                     thread::sleep(Duration::from_micros(50));
                 }
                 let staged = store.with_extension("new");
-                fs::write(&staged, replacement).unwrap();
+                private_write(&staged, replacement).unwrap();
                 fs::rename(&staged, &store).unwrap();
             });
             copy.store(&from, &to, &[c"SampleStore".to_owned()], "")
@@ -2346,7 +2836,6 @@ mod unit_tests {
         );
         assert!(began.elapsed() >= RESTING_PAUSE);
         drain_directory(&to).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2355,11 +2844,11 @@ mod unit_tests {
         let (scratch, _root, candidate) = profile_in_use("truncated");
         let from = read_directory(&candidate.dir).unwrap();
         let out = scratch.join("out");
-        fs::create_dir(&out).unwrap();
+        private_dir(&out).unwrap();
         let to = read_directory(&out).unwrap();
         let store = candidate.dir.join("SampleStore");
         let size = 2 << 20;
-        fs::write(&store, vec![b'c'; size]).unwrap();
+        private_write(&store, vec![b'c'; size]).unwrap();
         let began = Instant::now();
         let mut copy = CopyProfile::new(began);
         copy.buffer = vec![0; 256];
@@ -2371,7 +2860,7 @@ mod unit_tests {
                 while !fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
                     thread::sleep(Duration::from_micros(50));
                 }
-                fs::write(&store, vec![b'w'; size]).unwrap();
+                private_write(&store, vec![b'w'; size]).unwrap();
             });
             copy.store(&from, &to, &[c"SampleStore".to_owned()], "")
                 .unwrap();
@@ -2382,7 +2871,6 @@ mod unit_tests {
         assert!(copy.unstable.is_empty() && copy.skipped.is_empty());
         assert!(began.elapsed() >= RESTING_PAUSE);
         drain_directory(&to).unwrap();
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2421,18 +2909,8 @@ mod unit_tests {
         if !Path::new(LAUNCHER).exists() {
             return;
         }
-        use std::os::unix::fs::PermissionsExt;
-
         let (scratch, root, _) = profile_in_use("listed");
         let profile = root.join("Default");
-        // The inventory admits only an account's own tree, whatever the umask built it with.
-        for (path, mode) in [
-            (&root, 0o755),
-            (&profile, 0o755),
-            (&profile.join("Preferences"), 0o644),
-        ] {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        }
         fs::remove_file(root.join("SingletonLock")).unwrap();
         let launcher = Path::new(LAUNCHER);
         let candidate = Candidate::new(
@@ -2458,7 +2936,6 @@ mod unit_tests {
             Ok(_) => panic!("an identity that is not at the root selected a profile"),
         };
         assert_eq!(absent, "profile_unavailable");
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -2468,23 +2945,14 @@ mod unit_tests {
         if !Path::new(LAUNCHER).exists() {
             return;
         }
-        use std::os::unix::fs::PermissionsExt;
-
         let (scratch, root, _) = profile_in_use("decoy");
         fs::remove_file(root.join("SingletonLock")).unwrap();
         // A file and a symlink named like a profile are listed ahead of the profile itself.
-        fs::write(root.join("Profile 1"), b"stray").unwrap();
+        private_write(root.join("Profile 1"), b"stray").unwrap();
         std::os::unix::fs::symlink(root.join("Default"), root.join("Profile 2")).unwrap();
         let listed = root.join("Profile 7");
-        fs::create_dir(&listed).unwrap();
-        fs::write(listed.join("Preferences"), b"{}").unwrap();
-        for (path, mode) in [
-            (&root, 0o755),
-            (&listed, 0o755),
-            (&listed.join("Preferences"), 0o644),
-        ] {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        }
+        private_dir(&listed).unwrap();
+        private_write(listed.join("Preferences"), b"{}").unwrap();
         let launcher = Path::new(LAUNCHER);
         let candidate = Candidate::new(
             launcher,
@@ -2508,13 +2976,11 @@ mod unit_tests {
         // What was passed over is left as it stood.
         assert_eq!(fs::read(root.join("Profile 1")).unwrap(), b"stray");
         assert!(root.join("Profile 2").is_symlink());
-        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
     fn exclusive_busy() {
-        let dir = env::temp_dir().join(format!("sp-exclusive-{}", &crate::token().unwrap()[..16]));
-        fs::create_dir(&dir).unwrap();
+        let dir = Scratch::new("exclusive");
         let open = || read_directory(&dir).unwrap();
         let held = exclusive(open(), "exchange_busy").unwrap();
         assert_eq!(
@@ -2527,6 +2993,5 @@ mod unit_tests {
         );
         drop(held);
         drop(exclusive(open(), "exchange_busy").unwrap());
-        fs::remove_dir(&dir).unwrap();
     }
 }

@@ -5,8 +5,10 @@ import ctypes
 from base64 import b64encode
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
+from copy import deepcopy
 from dataclasses import asdict, replace
 import fcntl
+from functools import partial
 import json
 import math
 import os
@@ -27,21 +29,25 @@ from urllib.parse import unquote_to_bytes, urlsplit
 from uuid import uuid4
 
 from contracts.standpoint_l1 import WireError, positive, sha256
-from standpoint import measurement, outcome as readback_evidence
 from standpoint.computer_use import (
     BROWSER_READBACK_TIMEOUT_S, ComputerUse, ComputerUseError, LinuxPerception, PlannerRefused,
-    UnsettledAction, _bound, _program_open_name, native_status,
+    UnsettledAction, _bound, _program_open_name, _proposal_digest, describe_native_frame, native_status,
+    validate_proposal_reply,
     read_browser_store, read_program_exchange,
 )
+from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
+from standpoint.coordinator import Observation, SessionActor, Settlement, _context
+from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable, SnapshotPending, network_enforcement
-from standpoint.planner_adapter import PlannerAdapter
+from standpoint.observation import public_target
+from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry
+from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
 from standpoint.runtime_identity import admit_native_runtime, check_native_runtime, checkout_revision
 from standpoint.session import (
     ENV, TIMEOUT, LinuxProfiles, ROOT, _display_address, _display_paths, _host_socket, _reserve_display,
-    fixture_manifest, json_bytes,
+    digest, fixture_manifest, json_bytes,
     private_directory, program_screen, program_seed_name, require, serve_fixture, stage_program,
 )
-from standpoint.task_profiles import Intent
 from tools import check_pins
 
 
@@ -55,6 +61,20 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 READBACK_TIMEOUT_S = {"browser": BROWSER_READBACK_TIMEOUT_S, "program": 5}
+
+
+def __getattr__(name):
+    # Keep the existing module attributes available to provisioned callers on demand.
+    if name == "measurement":
+        from standpoint import measurement
+        return measurement
+    if name == "readback_evidence":
+        from standpoint import outcome
+        return outcome
+    if name == "PlannerAdapter":
+        from standpoint.planner_adapter import PlannerAdapter
+        return PlannerAdapter
+    raise AttributeError(name)
 
 
 def outcome(error):
@@ -663,12 +683,13 @@ def _stop_process(process, *, owned_viewer=False):
 class _Display:
     """Start an authenticated Xvfb with a run-owned foreground sentinel."""
 
-    def __init__(self, binaries, scratch, cancel, stack, *, check=None):
+    def __init__(self, binaries, scratch, cancel, stack, *, check=None, name=None, managed=True):
         check = cancel.check if check is None else check
         check()
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="standpoint-display-", dir=scratch)))
         auth = work / "Xauthority"
-        name = _private_display()
+        name = _private_display() if name is None else name
+        self.processes = []
         # Native X11 reads the display number from the cookie. Verify the same
         # number on Xvfb's readiness pipe before using the authenticated seat.
         number_requested = name[1:].encode("ascii")
@@ -686,6 +707,8 @@ class _Display:
                 stderr=subprocess.DEVNULL, start_new_session=True, **options,
             )
             stack.callback(_stop_process, process)
+            if not managed:
+                self.processes.append((process, _process_start(process.pid, include_zombie=True)))
             return process
 
         read_fd, write_fd = os.pipe()
@@ -713,6 +736,8 @@ class _Display:
             os.close(read_fd)
         self.name = name
         self.auth = auth
+        if not managed:
+            return
         env = {**VIEWER_ENV, "DISPLAY": self.name, "XAUTHORITY": str(auth), "HOME": str(work)}
         wm = start([binaries["openbox"], "--sm-disable", "--config-file", "/dev/null"], env)
         title = f"standpoint-sentinel-{uuid4().hex}"
@@ -1383,7 +1408,7 @@ def _explicit_surface_identity(row, fixture_lock):
     descriptor = {key: row.get(key) for key in ("text", "profile_class", "entry",
                                                "readback_storage_key", "open_on_start", "seed_files")}
     descriptor["files"] = fixture_lock["files"]
-    return {"definition": descriptor, "sha256": measurement.digest(json_bytes(descriptor))}
+    return {"definition": descriptor, "sha256": digest(json_bytes(descriptor))}
 
 
 def _read_goal(use, request, exchange, viewer, cancel):
@@ -1431,7 +1456,7 @@ def _read_goal(use, request, exchange, viewer, cancel):
         name: b64encode(data).decode("ascii") for name, data in snapshot.files
     }
     sealed = {"output": output, "output_encoding": "json" if kind == "browser" else "base64-files",
-              "output_sha256": measurement.digest(json_bytes(output)),
+              "output_sha256": digest(json_bytes(output)),
               "publication": asdict(snapshot.publication), "frame": asdict(snapshot.frame),
               "goal_publication": asdict(use.goal_capture.publication), "goal_frame": asdict(use.goal_capture.frame)}
     if capture.program is not None:
@@ -1490,6 +1515,8 @@ def _perform(use, request, seeds, viewer, cancel, receipt, row, fixture):
 
 
 def _seal_measurement(runs, receipt, argv, evidence):
+    from standpoint import measurement, outcome as readback_evidence
+
     samples = []
     first = next((paint for paint in receipt["paints"] if paint["witness"]["visible"] is True), None)
     if first is not None:
@@ -1517,11 +1544,13 @@ def _seal_measurement(runs, receipt, argv, evidence):
 
 
 def _pre_start_record(frame, publication, files, source, *, expected, digested=False):
-    seeds = dict(files) if digested else {name: measurement.digest(data) for name, data in files}
-    require(seeds == {name: measurement.digest(data) for name, data in expected.items()},
+    from standpoint.outcome import frame_identity
+
+    seeds = dict(files) if digested else {name: digest(data) for name, data in files}
+    require(seeds == {name: digest(data) for name, data in expected.items()},
             "pre-start seed inventory differs from the admitted fixture")
     return {"storage": None, "seed_sha256": seeds, "leftover_files": [], "source": source,
-            "observed_ns": time.monotonic_ns(), "frame": readback_evidence.frame_identity(asdict(frame)),
+            "observed_ns": time.monotonic_ns(), "frame": frame_identity(asdict(frame)),
             "publication": asdict(publication)}
 
 
@@ -1566,7 +1595,7 @@ def _reset_finish(receipt, processes, resident=None, session=None):
 
 def _full_frame(capture, observed_ns):
     require(len(capture.rgb24) == capture.width * capture.height * 3
-            and measurement.digest(capture.rgb24) == capture.frame.sha256_rgb24,
+            and digest(capture.rgb24) == capture.frame.sha256_rgb24,
             "planner observation does not bind full-frame RGB")
     return {"width": capture.width, "height": capture.height,
             "rgb_sha256": capture.frame.sha256_rgb24, "observed_ns": observed_ns}
@@ -1578,10 +1607,12 @@ def _program_pre_start(snapshot, fixture):
 
 
 def _dispatch_grounding(receipt):
+    from standpoint.outcome import frame_identity
+
     result = []
     for step in [*receipt["setup"], *receipt["steps"]]:
         entry = {"observation_id": step["observation_id"], "dispatch_id": step["dispatch"]["dispatch_id"],
-                 **readback_evidence.frame_identity(step["dispatch"]["frame"])}
+                 **frame_identity(step["dispatch"]["frame"])}
         step["dispatch_grounding"] = entry
         result.append(entry)
     return result
@@ -1678,7 +1709,7 @@ def _viewer_binary():
 
 
 @contextmanager
-def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None):
+def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None):
     """Run this run's private standpoint-host; yield a client pinned to its socket and process."""
     if runtime is None:
         from standpoint._native import Client
@@ -1695,6 +1726,17 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
         evidence.update(work=_resource_path(work), socket_path=str(sock))
     # An assigned measurement run enrolls the host through its existing grants input.
     env = {**ENV, **{key: os.environ[key] for key in ("STANDPOINT_MEAS_GRANTS",) if key in os.environ}}
+    if vm_viewer is not None:
+        prepared, seat, bus, vm_env = vm_viewer
+        pins = prepared.viewer
+        env.update(vm_env)
+        if pins.runtime is not None:
+            # The resident reads this only when starting the matching guest's viewer.
+            with (work / "viewer-runtime.json").open("xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(json_bytes(dict(registration_digest=prepared.record_digest,
+                                             library_dirs=list(map(str, pins.runtime.library_dirs)),
+                                             data_dirs=list(map(str, pins.runtime.data_dirs)))))
 
     with (run_dir / "standpoint-host.log").open("xb") as log:
         command = [binary, "--socket", sock, "--work-dir", work, "--owner-pid", str(os.getpid())]
@@ -1702,6 +1744,10 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
         if display_reservation is not None:
             display, stdin = display_reservation
             command.extend(("--reserved-display", display))
+        if vm_viewer is not None:
+            command.extend(("--viewer", pins.path, "--viewer-sha256", pins.sha256,
+                            "--viewer-origin", pins.origin_record, "--viewer-origin-sha256", pins.origin_sha256,
+                            "--viewer-display", seat.name, "--viewer-xauthority", seat.auth, "--viewer-bus", bus))
         proc = subprocess.Popen(command, env=env, stdin=stdin, stdout=log, stderr=subprocess.STDOUT)
     try:
         if evidence is not None:
@@ -1914,6 +1960,8 @@ def _execute_native(args, request, seed, receipt, cancel, custody_fd, runs_fd, e
     source = EditorRecording()
     source.measurement = None
     if "VP_MEAS_DIR" in os.environ or "VP_MEAS_PIN" in os.environ or "VP_MEAS_RUN" in os.environ:
+        from standpoint import measurement
+
         try:
             source.measurement = measurement.NativeRun(os.environ, receipt, source, args.reset_stratum,
                                                        "Browser" if browser else "Program")
@@ -2017,8 +2065,10 @@ def _execute_native(args, request, seed, receipt, cancel, custody_fd, runs_fd, e
                 stopped = time.monotonic_ns()
                 source.measurement.edges.append(measurement.Sample(stopped, "span", "stage.cleanup", {"dur_ns": stopped-cleanup_start}))
         if rc == OK and not borrowed:
+            from standpoint.outcome import editor_evidence
+
             try:
-                effect = readback_evidence.editor_evidence(receipt)
+                effect = editor_evidence(receipt)
             except OPERATION_ERRORS as exc:
                 receipt["error"] = str(exc)
                 rc = FAILED
@@ -2063,6 +2113,9 @@ _execute_editor = _execute_native
 
 
 def _execute(args, root, profiles, runs, pending, custody_fd, paths, intake, cancel, argv):
+    from standpoint import measurement, outcome as readback_evidence
+    from standpoint.planner_adapter import PlannerAdapter
+
     runs_fd = paths.enter_context(_directory_fd(runs))
     run_id = f"sp-{uuid4().hex}"
     if args.workspace is not None:
@@ -2536,7 +2589,7 @@ def _resident_doctor(directory):
         while path.read_bytes() != expected and time.monotonic() < deadline:
             time.sleep(.02)
         require(path.read_bytes() == expected, "owned input effect missing")
-        report["effect_sha256"] = measurement.digest(expected)
+        report["effect_sha256"] = digest(expected)
         report["stages"][stage] = time.monotonic_ns()
         stage = "refusal"
         try:
@@ -2570,6 +2623,8 @@ def _resident_doctor(directory):
 
 
 def _doctor_planner(args, root, native):
+    from standpoint.planner_adapter import PlannerAdapter
+
     try:
         planner = PlannerAdapter.from_config(args.config, root=root)
     except PlannerRefused as exc:
@@ -2699,7 +2754,9 @@ class _ControlHost:
             host_exchange = self.paths.enter_context(_host_exchange_fd(self.binding))
         self.receipt["network_enforcement"] = network_enforcement()
         if self.profiles.surface is not None:
-            fixture_lock = readback_evidence.fixture_identity(self.profiles, request.task, self.fixture)
+            from standpoint.outcome import fixture_identity
+
+            fixture_lock = fixture_identity(self.profiles, request.task, self.fixture)
             self.receipt["surface"] = _explicit_surface_identity(self.row, fixture_lock)
         observed = (_ObservedPlanner(decision_source, self, self.cancel, self.receipt["planner_calls"])
                     if decision_source is not None else None)
@@ -2763,11 +2820,13 @@ class _ControlHost:
             try:
                 output = _read_goal(self.use, self.request, self.exchange, self, self.cancel)
                 if self.request.profile.kind == "program":
+                    from standpoint.outcome import fixture_identity
+
                     _require_run_paths(self.request.exchange, self.runs_fd, self.run_fd, self.exchange_fd)
-                    fixture = readback_evidence.fixture_identity(self.profiles, self.request.task, self.fixture)
+                    fixture = fixture_identity(self.profiles, self.request.task, self.fixture)
                     self.receipt.update(fixture_manifest=fixture_manifest(self.fixture),
                                         fixture_sha256=fixture["task_fixture_sha256"],
-                                        task_sha256=measurement.digest(self.request.task.encode("utf-8")))
+                                        task_sha256=digest(self.request.task.encode("utf-8")))
                     output = _seal_output(self.request, self.receipt, output, self.run_fd,
                                           self.receipt.setdefault("output_errors", {}))
                 self.receipt["readback"] = output
@@ -3054,6 +3113,8 @@ class _DynamicAllocation:
         self._check_paths()
         self.binding = binding
         self._record("allocation.json", status="open")
+        if browser:
+            self.execute_raster = partial(_execute_edit, client, self.run_id)
         return self.session
 
     def _check_removed(self):
@@ -3124,8 +3185,354 @@ class _DynamicAllocation:
             self.paths.close()
 
 
+class _PreparedVmOpenError(LaunchUnavailable):
+    def __init__(self, code, stage, reason):
+        super().__init__(code)
+        self.error_detail = {"stage": stage, "reason": reason, "executable": "remote-viewer",
+                             "argv_class": "prepared_vm", "exit_status": None}
+
+
+def _guest_region_sha(frame, width, region):
+    x, y, w, h = region
+    with memoryview(frame) as rgb:
+        return digest(b"".join(rgb[(row * width + x) * 3:(row * width + x + w) * 3]
+                               for row in range(y, y + h)))
+
+
+class _PreparedVmAllocation(_DynamicAllocation):
+    """Own the registration, private display and the resident's endpoint selector."""
+
+    def __init__(self, runs, launch, *, selected_release=None):
+        super().__init__(runs, launch, selected_release=selected_release)
+        self.registry = None
+        self.handle = self.client = self.selector = self.seat = self.bus = None
+        self.id = self.vm_binding = None
+        self.vm_cleanup = {}
+        self.rollback_unproved = False
+
+    def _endpoint(self, op, **args):
+        return _native_reply(self.client.endpoint(self.incarnation, dict(op=op, **args)), "invalid VM endpoint reply")
+
+    def open(self):
+        raw = self.launch["revision"]
+        revision = int(raw) if isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]{0,255}", raw) else raw
+        try:
+            self.registry = PreparedVmRegistry()
+            handle = self.handle = self.registry.reserve(self.launch["preparation_id"], revision)
+        except PreparedVmError as error:
+            self.rollback_unproved = error.code == "CLEANUP_UNPROVED"
+            raise _PreparedVmOpenError(error.code, "vm_registration", error.code) from error
+        try:
+            runtime = admit_native_runtime(ROOT, _host_binary(), selected_release=self.selected_release)
+            self._claim()
+            display, reservation = self.paths.enter_context(_reserve_display())
+            self.display_endpoint = f"display:{display[1:]}"
+            binaries = {name: _binary(Path(found)) for name in ("Xvfb", "dbus-daemon")
+                        if (found := shutil.which(name, path=os.defpath))}
+            require(len(binaries) == 2, "private viewer dependencies unavailable")
+            # The endpoint qualification witnesses the viewer as an X11 root child.
+            self.seat = _Display(binaries, self.run, None, self.host, check=self._check_paths, name=display,
+                                  managed=False)
+            home = self.run / "viewer"
+            home.mkdir(mode=0o700)
+            bus_path = home / "bus"
+            require(len(os.fsencode(bus_path)) < 108, "private viewer bus path exceeds AF_UNIX limit")
+            env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home), XDG_CONFIG_HOME=str(home / "config"),
+                       XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
+                       DISPLAY=display, XAUTHORITY=str(self.seat.auth))
+            self.bus = subprocess.Popen([binaries["dbus-daemon"], "--session", "--nofork",
+                                         f"--address=unix:path={bus_path}"],
+                                        env=ENV | env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+            self.host.callback(_stop_process, self.bus)
+            self.bus_birth = _process_start(self.bus.pid, include_zombie=True)
+            deadline = time.monotonic() + 5
+            while not bus_path.is_socket():
+                require(self.bus.poll() is None and time.monotonic() < deadline, "private viewer bus unavailable")
+                time.sleep(.02)
+            self.resources["host"] = host = {}
+            self.client, _, self.incarnation = self.host.enter_context(_owned_host(
+                self.run, runtime=runtime, display_reservation=(display, reservation), evidence=host,
+                vm_viewer=(handle, self.seat, bus_path, env),
+            ))
+            guest = {"preparation_id": handle.preparation_id, "digest": handle.record_digest,
+                     "console": str(handle.console_path), "protocol": handle.console_kind,
+                     "pid": handle.launcher.pid, "birth": handle.launcher.birth, "inode": handle.socket_inode}
+            record = self._endpoint("add_prepared", key=os.urandom(24).hex(), guest=guest)["record"]
+            require(record["guest"] == guest and not record["retired"], "foreign VM endpoint record")
+            self.selector = {key: record[key] for key in ("handle", "revision")}
+            try:
+                self._open_endpoint(record, display)
+            except ValueError as error:
+                # The guest can resize between the native readiness witness and
+                # attachment. Discard that viewer before retrying the same guest.
+                if getattr(error, "code", None) not in {"viewer_geometry_changed", "viewer_generation_changed",
+                                                        "viewer_widget_bounds", "stale_geometry"}:
+                    raise
+                require(self._detach_endpoint(), "VM viewer rollback unproved")
+                self._open_endpoint(record, display)
+            self.receipt["vm_binding"] = self.vm_binding
+            self._check_paths()
+            self._record("allocation.json", status="open")
+            return self
+        except (ImportError, KeyError, TypeError, RuntimeError, *OPERATION_ERRORS) as error:
+            reason = getattr(error, "code", "viewer_startup_unproved")
+            code = "VM_IDENTITY_UNPROVED" if reason == "vm_identity_unproved" else "VIEWER_NOT_READY"
+            raise _PreparedVmOpenError(code, "vm_viewer", reason) from error
+
+    def _open_endpoint(self, record, display):
+        opened = self._endpoint("open", selector=self.selector)
+        require(opened["host"] == self.incarnation and opened["record"] == record
+                and opened["receiver"] == "remote_viewer" and opened["display"] == display
+                and _window_identity(opened["binding"]), "foreign VM endpoint binding")
+        self.id, self.run_id_native = opened["session"], opened["run"]
+        window, handle = opened["binding"], self.handle
+        self.vm_binding = {
+            "preparation_id": handle.preparation_id, "preparation_revision": handle.revision,
+            "registration_digest": handle.record_digest, "endpoint": self.selector,
+            "host": self.incarnation, "session": self.id, "run": self.run_id_native,
+            "viewer": {"sha256": handle.viewer.sha256, **{key: window[key] for key in ("pid", "start_time", "xid")}},
+            "guest": {"pid": handle.launcher.pid, "birth": handle.launcher.birth},
+        }
+        # Release the private readiness credit before exposing an input lease.
+        frame = self.capture()
+        try:
+            metadata = json.loads(frame.metadata)
+            require(metadata["session"] == self.id and metadata["host"] == self.incarnation
+                    and metadata["guest"]["target"] and
+                    all(metadata[key] == window[key] for key in ("pid", "start_time", "xid")),
+                    "foreign VM readiness frame")
+        finally:
+            del frame
+
+    def _detach_endpoint(self):
+        result = self._endpoint("detach", selector=self.selector)
+        return (result.get("detached") is True
+                and self._endpoint("status", selector=self.selector)["live"] is None)
+
+    def status(self):
+        reply = self._endpoint("status", selector=self.selector)
+        record, live = reply["record"], reply["live"]
+        require(reply["host"] == self.incarnation and not record["retired"]
+                and {key: record[key] for key in self.selector} == self.selector
+                and record["guest"]["digest"] == self.handle.record_digest
+                and isinstance(live, dict)
+                and (live["session"], live["run"], live["host"]) == (self.id, self.run_id_native, self.incarnation)
+                and live.get("registration_digest") == self.handle.record_digest
+                and live.get("console_live") is True, "VM endpoint identity is unproved")
+        return json_bytes(live)
+
+    def capture(self):
+        return self.client.endpoint_frame(self.incarnation, self.selector, self.id)
+
+    def _submit(self, body, rejoin):
+        return _native_reply(self.client.endpoint_proposal(
+            self.incarnation, self.selector, self.id, json_bytes(body).decode(), rejoin), "invalid VM terminal")
+
+    def rejoin_proposal(self, body):
+        return self._submit(body, True)
+
+    def execute_decision(self, observed, decision, identity, cancellation):
+        if decision["action"]["kind"] != "guest_click":
+            raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
+        original = observed.metadata
+        action, expected = decision["action"], decision["expectation"]
+        region = expected["region"]
+        box = tuple(region[key] for key in ("x", "y", "w", "h")) if region else ()
+        width, height = original["width"], original["height"]
+        if (expected["kind"] != "changed_region" or not box_in_bounds(box, width, height)
+                or not box_in_bounds((action["x"], action["y"], 1, 1), width, height)):
+            raise ProgramActionRefused("INVALID_GUEST_GESTURE")
+        original["guest_prior_sha256"] = _guest_region_sha(observed.frame, width, box)
+        frame_id = original["frame_id"]
+        body = {"run": self.run_id_native, "proposal_id": identity, "host": self.incarnation, "session": self.id,
+                "frame": frame_id, "target": original["guest"]["target"],
+                "decision": dict(decision, observation=frame_id)}
+        sha = _proposal_digest(json_bytes(body).decode(), "editor")
+        observed.persist_native(body, sha)
+        if cancellation.is_set():
+            raise ProgramActionRefused("CANCELLED")
+        try:
+            reply = self._submit(body, False)
+        except ValueError as error:
+            reason = getattr(error, "code", None)
+            if reason == "vm_identity_unproved":
+                raise ProgramActionRefused("VM_IDENTITY_UNPROVED") from error
+            if reason in {"target_not_issued", "invalid_target", "foreign_endpoint_binding", "guest_region_changed"}:
+                raise ProgramActionRefused("STALE_FRAME") from error
+            raise
+        return Settlement(original["control_epoch"], native_reply=reply, native_body=body)
+
+    def close(self):
+        if self.removed:
+            return True
+        if self.selector is not None and not self.vm_cleanup.get("endpoint_detached") and not self.disposed:
+            try:
+                if self._detach_endpoint():
+                    self.vm_cleanup["endpoint_detached"] = True
+            except OPERATION_ERRORS:
+                pass
+        try:
+            self.host.close()
+        except OPERATION_ERRORS as error:
+            self.receipt["cleanup_error"] = str(error)
+        if self.handle is not None:
+            try:
+                self.vm_cleanup.update(self.registry.release(self.handle))
+                self.handle = None
+            except PreparedVmError as error:
+                self.receipt["cleanup_error"] = error.code
+        try:
+            require(self.handle is None and not self.rollback_unproved, "guest removal unproved")
+            self._check_removed()
+            host = self.resources.get("host", {})
+            if "pid" in host:
+                require(_process_start(host["pid"], include_zombie=True) != host["start_time"],
+                        "resident process removal unproved")
+                require(not any((self.run / "host").glob("e-*")), "viewer bridge removal unproved")
+            if self.vm_binding is not None:
+                viewer = self.vm_binding["viewer"]
+                require(_process_start(viewer["pid"], include_zombie=True) != viewer["start_time"],
+                        "viewer process removal unproved")
+            if self.bus is not None:
+                require(_process_start(self.bus.pid, include_zombie=True) != self.bus_birth
+                        and not (self.run / "viewer/bus").is_socket(), "viewer bus removal unproved")
+            if self.seat is not None:
+                _display_removed(self.seat.name, self.seat.auth)
+                for child, birth in self.seat.processes:
+                    require(_process_start(child.pid, include_zombie=True) != birth, "private display process survives")
+            self.vm_cleanup["owned_objects_absent"] = True
+            self.receipt["vm_cleanup"] = self.vm_cleanup
+            self.receipt.pop("cleanup_error", None)
+            if self.custody:
+                self._check_paths()
+                self.close_recorded = self._record("control-receipt.json", owned_objects_absent=True,
+                                                   status="closed") is not None
+                _release_custody(self.pending, self.run_fd)
+                self.custody = False
+            self.dispose()
+            self.removed = True
+            return True
+        except OPERATION_ERRORS as error:
+            self.receipt["cleanup_error"] = str(error)
+            return False
+
+
+class _PreparedVmActor(SessionActor):
+    def _observe(self, request):
+        try:
+            result = super()._observe(request)
+        except OPERATION_ERRORS as error:
+            reason = getattr(error, "code", "guest_frame_unproved")
+            code = "VM_IDENTITY_UNPROVED" if reason == "vm_identity_unproved" else "VIEWER_NOT_READY"
+            refused = _PreparedVmOpenError(code, "vm_observe", reason)
+            return Outcome(False, code, error_detail=refused.error_detail)
+        if not result.ok:
+            return result
+        observation = self.observation
+        metadata = observation.metadata
+        guest = metadata.get("guest") or {}
+        target = guest.get("target")
+        viewer = self.allocation.vm_binding["viewer"]
+        if (not isinstance(target, str) or re.fullmatch(r"[a-f0-9]{48}", target) is None
+                or any(metadata[key] != viewer[key] for key in ("pid", "start_time", "xid"))):
+            self._retire_observation()
+            refused = _PreparedVmOpenError("VM_IDENTITY_UNPROVED", "vm_observe", "guest_identity_mismatch")
+            return Outcome(False, refused.code, error_detail=refused.error_detail)
+        include = request["args"].get("include")
+        if not self.input_fenced and (include is None or "targets" in include):
+            targets = [public_target(target, "guest", "Guest viewport", (0, 0, metadata["width"], metadata["height"]),
+                                     enabled=True, focused=False, editable=False, source="guest_viewer",
+                                     actions=["guest_click"])]
+            public = result.result
+            public["targets"] = targets
+            public["inventory_sha256"] = digest(json_bytes(targets))
+            public["capabilities"]["actions"] = ["guest_click"]
+            public["limitations"].remove("targets_unavailable")
+        return result
+
+    def _settlement(self, proposal, settled):
+        original = proposal.metadata
+        decision = proposal.supplied.decision
+        frame = original["frame_id"]
+        expected = {"run": self.allocation.run_id_native, "proposal_id": proposal.identity,
+                    "host": original["host"], "session": original["session"], "frame": frame,
+                    "target": original["guest"]["target"], "decision": dict(decision, observation=frame)}
+        require(settled.native_body == expected, "foreign native VM proposal")
+        terminal = validate_proposal_reply(settled.native_reply, expected,
+                                           expected_digest=_proposal_digest(json_bytes(expected).decode(), "editor"))
+        delivered = terminal["status"] == "settled" and terminal["dispatch_count"] == 1
+        delivery = delivery_evidence(terminal, joined=delivered)
+        if not delivered:
+            return self._verification(proposal, delivery)
+        box = [decision["expectation"]["region"][key] for key in ("x", "y", "w", "h")]
+        before, effect = terminal["before"], terminal["effect"]
+        generation = original["guest"]["layout"]["generation"]
+        changed = (before["region"] == effect["region"] == box
+                   and before["generation"] == effect["generation"] == generation
+                   and before["sha256"] == original["guest_prior_sha256"]
+                   and sha256(effect["sha256"]) and effect["sha256"] != before["sha256"])
+        result = self._verification(proposal, delivery, region_changed=changed)
+        try:
+            if not changed or not self._current_authority(original["control_epoch"]):
+                return result
+            frame_after = self.session.capture()
+            after, _, _ = describe_native_frame(frame_after)
+            if (self._follows(after, original, original, original["control_epoch"])
+                    and after["guest"]["layout"] == original["guest"]["layout"]
+                    and _guest_region_sha(frame_after, after["width"], box) == effect["sha256"]
+                    and self._current_authority(original["control_epoch"])):
+                result.update(status="settled", effect={"status": "verified", "kind": "guest-region-readback",
+                              "before_frame": frame, "after_frame": after["frame_id"], "sha256": effect["sha256"]})
+                result["evidence_levels"].append("state_changed")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return result
+
+    def close(self):
+        allocation = self.allocation
+        closed = super().close()
+        if closed.ok and allocation is not None and allocation.vm_cleanup:
+            return replace(closed, result=closed.result | {"vm_cleanup": allocation.vm_cleanup})
+        return closed
+
+
+def _vm_control_contract(coordinator):
+    # Extend the task-free registry shared by MCP and raw control.
+    operations = coordinator.registry._operations
+    listing = operations[LAUNCH_LIST]
+    fields = listing.args["properties"]
+    browser = fields | {"kind": {"const": "browser"}, "include_profiles": {
+        "type": "boolean",
+        "description": "Include account Chrome profile labels and IDs. An explicit absolute root scopes discovery to that root.",
+    }}
+    other = fields | {"kind": {"enum": [kind for kind in fields["kind"]["enum"] if kind != "browser"]}}
+    listing = replace(listing, args=listing.args | {
+        "properties": fields | {"include_profiles": browser["include_profiles"]},
+        "oneOf": [listing.args | {"properties": properties} for properties in (browser, other)],
+    })
+    # Project each raw alternative with the same MCP envelope as the listing.
+    listing.legacy_schema["oneOf"] = [
+        replace(listing, args=branch).legacy_schema for branch in listing.args["oneOf"]
+    ]
+    operations[LAUNCH_LIST] = listing
+    opening = operations[SESSION_OPEN]
+    args = deepcopy(opening.args)
+    vm = next(row for row in args["properties"]["launch"]["oneOf"] if row["properties"]["kind"] == {"const": "vm"})
+    vm["properties"]["revision"] = {"oneOf": [vm["properties"]["revision"], {"type": "integer", "minimum": 1}]}
+    operations[SESSION_OPEN] = replace(opening, args=args)
+    proposal = operations[PROPOSE]
+    args = deepcopy(proposal.args)
+    actions = args["properties"]["decision"]["properties"]["action"]["oneOf"]
+    guest = deepcopy(actions[0])
+    guest["properties"].update(kind={"const": "guest_click"}, x={"type": "integer", "minimum": 0, "maximum": 65535},
+                               y={"type": "integer", "minimum": 0, "maximum": 65535}, element_id={"type": "null"})
+    actions.append(guest)
+    operations[PROPOSE] = replace(proposal, args=args)
+
+
 def _serve_control(args, profiles, home, runs, *, decision_source=None, selected_release=None):
-    from standpoint.control import BoundControl, serve_cli
+    from standpoint.control import serve_cli
     from standpoint.mcp import serve as serve_mcp
 
     serve = serve_mcp if args.command == "mcp" else serve_cli
@@ -3133,9 +3540,15 @@ def _serve_control(args, profiles, home, runs, *, decision_source=None, selected
         from standpoint.coordinator import TransportCoordinator
 
         cancel = _Cancellation()
+        def allocate(launch):
+            if launch["kind"] == "vm":
+                return _PreparedVmAllocation(runs, launch, selected_release=selected_release)
+            return _DynamicAllocation(runs, launch, selected_release=selected_release)
+
         with cancel.signals():
             coordinator = TransportCoordinator(
-                runs, allocate=lambda launch: _DynamicAllocation(runs, launch, selected_release=selected_release))
+                runs, allocate=allocate, vm_actor=_PreparedVmActor, vm_registry=PreparedVmRegistry)
+            _vm_control_contract(coordinator)
             status = OK
             try:
                 serve(coordinator, sys.stdin.buffer, sys.stdout.buffer, cancelled=cancel.is_set)
@@ -3149,6 +3562,8 @@ def _serve_control(args, profiles, home, runs, *, decision_source=None, selected
         if status == OK and cancel.signum is not None:
             return SIGNAL_EXIT[cancel.signum]
         return status
+
+    from standpoint.control import BoundControl
 
     with (tempfile.TemporaryDirectory(prefix="vp-control-", dir=runs) as state,
           ExitStack() as stack):
@@ -3286,6 +3701,8 @@ def main(argv=None):
             serve = serve_mcp if args.command == "mcp" else serve_cli
             with closing(ResidentControl(args.resident_lane)) as control:
                 if "VP_MEAS_DIR" in os.environ or "VP_MEAS_PIN" in os.environ or "VP_MEAS_RUN" in os.environ:
+                    from standpoint import measurement
+
                     try:
                         measurement.enroll_transport(os.environ, control, args.command, arguments)
                     except measurement.HOOK_ERRORS:

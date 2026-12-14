@@ -49,3 +49,45 @@ Use the [viewer setup and endpoint commands](../README.md#viewer-origin-for-vm-c
 - **MCP fails to initialize.** Run the installed `doctor` in the same private environment and check which interpreter or entry point the MCP configuration selects. Planner `disabled` is compatible with task-free MCP. [Install checks](INSTALL_GUIDED.md)
 - **Window never becomes actionable.** Check the private Xvfb display and application discovery. Request fresh targets. Try a fresh Chrome profile and a page you control for browser input, or inspect focus and selection for a Program edit. [Launch and observation](../MAP.md#promises)
 - **Effect missing after submission.** Inspect the terminal and compare the actual field or buffer with the expected change. Preserve the request ID, proposal ID, status and available evidence digest in a redacted report. [Report a problem](../README.md#report-a-problem)
+
+The installed smoke reports contract mismatches per transport profile. An unmapped gesture needs an offered action or a reason in the map's `deferred` list. A `secret-scan` finding reports the relative artifact path and pattern name. Clone cleanup requires the observed clone to disappear after explicit close, EOF or SIGKILL.
+
+<!-- BEGIN TOOL MAP REFUSALS -->
+| Reply or symptom | Retryable | Next action |
+|---|---|---|
+| `-32602` | yes | Refresh tools/list and repair the request fields before submitting. |
+| `REQUEST_ID_CONFLICT` | yes | Look up the original with its exact arguments. Use a fresh ID only for new work. |
+| `HOLD` | yes | Poll the original request within a deadline and inspect the owned session state. |
+| `NO_LEASE` | no | Reestablish session authority on the owning connection. After a human return, resume with known delivery. |
+| `STALE_FRAME` | yes | Observe again and select a current target, visual mark or point inside the frame. |
+| `UNSUPPORTED_CAPABILITY` | no | Inspect current offers and choose a supported action and lane. |
+| `INVALID_BROWSER_QUERY` | yes | Repair the browser query using the live schema. |
+| `INVALID_CURSOR` | yes | Restart enumeration on the original connection with the requested scope. |
+| `profile_account_unavailable` | no | Check the authorized profile root or open a fresh disposable profile. |
+| `profile_busy` | yes | Check the authorized profile state and repeat discovery before cloning. |
+| `profile_unavailable` | no | Verify that the authorized source profile still exists. |
+| `profile_path_unproved` | no | Select an authorized root with a verifiable path. |
+| `profile_replaced` | yes | Refresh the requested root and profile identity before cloning. |
+| `profile_clone_overlap` | no | Separate the authorized source from the runtime storage. |
+| `metadata_limit` | yes | Narrow profile discovery to an authorized root. |
+| `LAUNCH_INVENTORY_UNAVAILABLE` | yes | Check the installed discovery runtime before listing again. |
+| `LAUNCH_NOT_FOUND` | yes | Refresh discovery and select an available executable. |
+| `AMBIGUOUS_EXECUTABLE` | yes | Select the intended executable by listed identity or qualified path. |
+| `EXECUTABLE_REPLACED` | yes | Refresh discovery and verify the replacement before a new launch. |
+| `LAUNCHER_EXITED` | yes | Inspect launch details and select a process that keeps an owned window. |
+| `UNSUPPORTED_HANDOFF` | no | Use a launch route with an owned process and window. |
+| `AMBIGUOUS_WINDOW` | yes | Use an isolated launch that yields a single eligible window. |
+| `WINDOW_UNPROVED` | no | Reestablish the private window identity before requesting action. |
+| `LAUNCH_FAILED` | yes | Inspect startup details and confirm removal of allocated resources before retrying. |
+| `VM_IDENTITY_UNPROVED` | no | Check the prepared revision, native viewer identity and layout binding. |
+| `CANCELLED` | yes | Inspect delivery and use a fresh observation once cancellation and custody are settled. |
+| `REFUSED` | no | Read the terminal reason and correct the cause before requesting new input. |
+| `UNPROVED` | no | Check independent application state and recover any missing effect proof. |
+| `INPUT_UNCERTAIN` | no | Stop input and recover the original terminal before issuing another action. |
+| `UNCERTAIN_OUTCOME` | no | Recover the original result and inspect application state without replaying input. |
+| `CLEANUP_UNPROVED` | yes | Retain custody. Check owned resources and retry close on the owning connection. |
+| `viewer_not_ready` | yes | Check the saved viewer and guest viewport bridge. |
+| `foreign_endpoint_binding` | no | Refresh the saved endpoint and match the live host, run and session. |
+| `retired_session` | no | Select a current owned session before sending a proposal. |
+| `stale_endpoint_revision` | no | Refresh the saved record and use its current revision. |
+<!-- END TOOL MAP REFUSALS -->

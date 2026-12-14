@@ -2,6 +2,21 @@
 
 ## Unreleased · SP1
 
+## 0.0.2 — 2026-12-14
+
+- Added the agentic MCP facade backed by one tool map. It accepts minimal actions with opaque context, returns field-specific diagnostics, uses English risk values and supports one call per action step with a compact observation and successor context when available.
+- Added the visual input lane for owned Program and Browser sessions. It supports `click_at`, `type_visible`, `key_visible`, scroll, drag, double-click, right-click, private clipboard copy and paste, and Unicode text. Visual settlement checks pixel-region changes and uses independent edit or clipboard readback where applicable.
+- Added frame-scoped visual marks and OCR labels. The lab reported mark recall of 100/107, mark precision of 100/111, exact OCR on 78/96 labels and median mark extraction of about 5 ms. Extraction timing covers mark detection.
+- Added prepared VM discovery, supervised launch, observation, `guest_click`, verification and teardown through the main MCP transport. The saved-console endpoint interface remains available.
+- Added one-command `install.sh bootstrap` for a pinned revision and private prefix. It verifies MCP `serverInfo.buildRevision` and tool discovery, checks a saved gedit document and cleanup, and records a `standpoint.bootstrap-receipt/v1`.
+- Hardened private Chrome clones with owner-checked orphan recovery and added release and run artifact secret scanning. The smoke includes explicit close, EOF and SIGKILL cleanup checks.
+- Added deterministic regression coverage by reserving private Xvfb displays across test processes and synchronizing modal settlement. Added installed smoke checks for tool-map parity, native gesture inventory, canvas grounding, Chrome field and gedit save readbacks, and guest input when approved VM assets are supplied.
+
+### Known issues
+
+- The external x86_64 audit reported that `session_open` could return `HOLD` without a reason after roughly 12–14 sessions in one MCP server. A fix is in progress.
+- The lockfile uses `serde_json` 1.0.156. Updates for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are pending.
+
 ## 0.0.1 — 2026-12-14
 
 - Removed the vendored donor tree and legacy bundle packaging. The Linux native release and wheel use a locked Rust workspace. The optional command planner uses a provider-neutral interface.

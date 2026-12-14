@@ -771,7 +771,13 @@ fn endpoint_dispatch(
     use vm_endpoint::Operation::*;
     let owner = flights.endpoints()?;
     let result = match op {
-        Add { key, label, target } => json!({"record":owner.store_mut()?.add(key, label, target)?}),
+        Add { key, label, target } => {
+            json!({"record":owner.store_mut()?.add(key, label, target, None)?})
+        }
+        AddPrepared { key, guest } => {
+            let label = guest.preparation_id.clone();
+            json!({"record":owner.store_mut()?.add(key, label, String::new(), Some(guest))?})
+        }
         List => json!({"records":owner.store()?.list()?}),
         Status { selector } => {
             let record = owner.store()?.select(&selector)?;
@@ -782,6 +788,10 @@ fn endpoint_dispatch(
                         session: live.session.clone(),
                     })?;
                     value["run"] = json!(live.run);
+                    if let Some(guest) = &record.guest {
+                        value["registration_digest"] = json!(guest.digest);
+                        value["console_live"] = json!(live.viewer.console_live(Some(guest)));
+                    }
                     Ok::<_, Fault>(value)
                 })
                 .transpose()?;
@@ -801,15 +811,15 @@ fn endpoint_dispatch(
             }
         }
         Observe { selector, session } => {
+            let record = owner.store()?.select(&selector)?;
+            require(!record.retired, "endpoint_retired")?;
+            let live = owner
+                .binding(&selector)
+                .filter(|live| live.session == session)
+                .ok_or_else(|| Fault::refuse("foreign_endpoint_binding"))?;
             require(
-                !owner.store()?.select(&selector)?.retired,
-                "endpoint_retired",
-            )?;
-            require(
-                owner
-                    .binding(&selector)
-                    .is_some_and(|live| live.session == session),
-                "foreign_endpoint_binding",
+                live.viewer.console_live(record.guest.as_ref()),
+                "vm_identity_unproved",
             )?;
             return Ok(EndpointDispatch::Route(Operation::CaptureGuest { session }));
         }
@@ -818,16 +828,22 @@ fn endpoint_dispatch(
             proposal,
             rejoin,
         } => {
-            require(
-                !owner.store()?.select(&selector)?.retired,
-                "endpoint_retired",
-            )?;
-            require(
-                owner.binding(&selector).is_some_and(|live| {
-                    live.session == proposal.session && live.run == proposal.run
-                }) && proposal.host == state.incarnation,
-                "foreign_endpoint_binding",
-            )?;
+            let record = owner.store()?.select(&selector)?;
+            require(!record.retired, "endpoint_retired")?;
+            let live = owner
+                .binding(&selector)
+                .filter(|live| {
+                    live.session == proposal.session
+                        && live.run == proposal.run
+                        && proposal.host == state.incarnation
+                })
+                .ok_or_else(|| Fault::refuse("foreign_endpoint_binding"))?;
+            if !rejoin {
+                require(
+                    live.viewer.console_live(record.guest.as_ref()),
+                    "vm_identity_unproved",
+                )?;
+            }
             return Ok(EndpointDispatch::Route(if rejoin {
                 Operation::Rejoin { proposal }
             } else {
@@ -837,6 +853,75 @@ fn endpoint_dispatch(
         Open { .. } => return Err(Fault::refuse("invalid_endpoint_operation")),
     };
     Ok(EndpointDispatch::Reply((result, vec![])))
+}
+
+#[cfg(test)]
+#[test]
+fn detached_endpoint_refuses_foreign_binding() {
+    use std::os::unix::fs::DirBuilderExt;
+    use vm_endpoint::Operation::{Observe, Submit};
+
+    let work = std::env::temp_dir().join(format!("sp-endpoint-{}", token().unwrap()));
+    fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+    let mut state = Service::new(&work).unwrap();
+    let mut store = vm_endpoint::Store::new(&work).unwrap();
+    let record = store
+        .add(
+            "a".repeat(48),
+            "guest".into(),
+            "vnc://127.0.0.1:5900".into(),
+            None,
+        )
+        .unwrap();
+    let selector = || vm_endpoint::Selector {
+        handle: record.handle.clone(),
+        revision: record.revision,
+    };
+    let mut flights = Flights {
+        endpoints: Some(EndpointOwner {
+            store: Ok(store),
+            viewer: Err(Fault::refuse("viewer_missing")),
+            display: None,
+            work: work.clone(),
+            opening: false,
+            live: None,
+            custody: None,
+        }),
+        ..Default::default()
+    };
+    let proposal = serde_json::from_value(json!({
+        "run": "run", "proposal_id": "click", "host": state.incarnation,
+        "session": "session", "frame": "frame", "target": "target",
+        "decision": {
+            "schema": "cu.action/v1", "observation": "frame", "confidence": 1,
+            "need_reasoning": null,
+            "action": {"kind": "guest_click", "x": 1, "y": 1, "keysym": null, "text": null,
+                       "ms": null, "element_id": null, "mark_id": null},
+            "expectation": {"kind": "changed_region", "region": {"x": 1, "y": 1, "w": 1, "h": 1}},
+        }
+    }))
+    .unwrap();
+    let failures = [
+        Observe {
+            selector: selector(),
+            session: "session".into(),
+        },
+        Submit {
+            selector: selector(),
+            proposal,
+            rejoin: false,
+        },
+    ]
+    .map(|op| {
+        endpoint_dispatch(&mut state, &mut flights, op, &mut None)
+            .err()
+            .map(|error| error.code)
+    });
+    fs::remove_dir_all(work).unwrap();
+    assert_eq!(
+        failures.each_ref().map(|code| code.as_deref()),
+        [Some("foreign_endpoint_binding"); 2]
+    );
 }
 
 type State = Arc<Mutex<(Service, Flights)>>;
@@ -1542,6 +1627,7 @@ pub fn serve_with_viewer(
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         check_socket(path)?;
         listener.set_nonblocking(true)?;
+        crate::profile::sweep_orphan_clones(work);
         println!(
             "{}",
             json!({"ready":true,"socket":path,"host":incarnation,"pid":std::process::id(),"start_time":crate::x11::start(std::process::id())?,"uid":getuid().as_raw()})
