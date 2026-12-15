@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.7 — 2026-12-15
+
+This fix release prepares the prebuilt Linux `x86_64` assets for publication.
+
+- **PAR1** [Fixture/test] Raw control and MCP return the same top-level `next_action` and `retryable` for every reply code, including aliases and replayed replies. Nested recovery hints are preserved (`4e38a8e`, lab `99515f3`).
+- **CLK1** [Fixture/test] Owned Chrome clicks replace the fixed 450 ms focus wait with a one-second baseline scaled to the host and bounded by the request deadline. Press and release acknowledgements prove delivery. Missing or late effect proof after those acknowledgements returns `UNPROVED`, and unknown delivery still returns `INPUT_UNCERTAIN`. This addresses the false `INPUT_UNCERTAIN` seen in the hosted `x86_64` release stage (`d487887`, lab `880c245`).
+- **Hosted smoke** [Installed CI, reported] The first passing hosted Linux `x86_64` smoke run was reported for `0.0.6`. The run receipt is unavailable in the release record. Hosted staging and asset publication for `0.0.7` are pending.
+
 ## 0.0.6 — 2026-12-15
 
 These fixes target the failures seen on slower, loaded Linux `x86_64` hosts. The evidence below covers source checks and controlled fixtures. Muse's independent verification of this version is pending.

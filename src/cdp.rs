@@ -3,7 +3,7 @@
 use crate::{
     Fault, Result,
     action::{PointerAction, mono_ns},
-    authority::{Gesture, child_deadline},
+    authority::{Gesture, browser_click_focus_deadline, child_deadline},
     require, x11,
 };
 use serde::{Deserialize, Serialize};
@@ -564,6 +564,22 @@ impl Port {
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.rpc(method, params, true)
     }
+
+    fn dispatch_click(&mut self, [x, y]: [i64; 2], attempted: &mut bool) -> Result<()> {
+        let before = self.seq;
+        let result = (|| {
+            for kind in ["mousePressed", "mouseReleased"] {
+                self.call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}),
+                )?;
+            }
+            Ok(())
+        })();
+        *attempted = self.seq != before;
+        result
+    }
+
     fn rpc(&mut self, method: &str, params: Value, target: bool) -> Result<Value> {
         let session = self.session.clone().filter(|_| target);
         self.session_rpc(method, params, session.as_deref())
@@ -2917,19 +2933,28 @@ impl ProfilePort {
             ));
         }
         self.port.transport.live()?;
+        if matches!(input, BrowserInput::Click { .. }) {
+            // Give the press/release exchange its own cap after target revalidation.
+            self.owned_deadline();
+            self.port.dispatch_click(field.point, attempted)?;
+            // Both mouse commands were acknowledged. Missing effect evidence must
+            // not erase known delivery or trigger a second dispatch.
+            let result = if let Some(before) = before.as_ref() {
+                self.editable_click_effect(surface, doc, field, before)
+                    .map(|effect| (effect, None))
+            } else {
+                self.navigation_successor(p, x, w, doc)
+                    .map(|doc| (json!({"kind":"document_changed"}), Some(doc)))
+            };
+            return match result {
+                Err(error) if error.code != "js_dialog_open" => {
+                    Ok((json!({"kind":"unproved","reason":error.code}), None))
+                }
+                result => result,
+            };
+        }
         *attempted = true;
         match input {
-            BrowserInput::Click { .. } => {
-                let [x, y] = field.point;
-                for kind in ["mousePressed", "mouseReleased"] {
-                    self.port.call(
-                        "Input.dispatchMouseEvent",
-                        json!({
-                            "type":kind,"x":x,"y":y,"button":"left","clickCount":1
-                        }),
-                    )?;
-                }
-            }
             _ if insertion.is_some() => {
                 self.port
                     .call("Input.insertText", json!({"text":insertion.unwrap()}))?;
@@ -3006,6 +3031,43 @@ impl ProfilePort {
         }
     }
 
+    fn editable_click_effect(
+        &mut self,
+        (p, x, w): (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        before: &FieldValue,
+    ) -> Result<Value> {
+        let end = browser_click_focus_deadline();
+        // A read already in flight can finish after the evidence window without
+        // invalidating the attachment. Only timely readback can settle the click.
+        self.service_deadline(Duration::from_secs(3));
+        loop {
+            let sample = self.field_value(doc, field);
+            require(Instant::now() < end, "unsettled_browser_input")?;
+            match sample {
+                Ok(after) if after.focused => {
+                    let current = self.check_owned_document(p, x, w, doc);
+                    require(Instant::now() < end, "unsettled_browser_input")?;
+                    current?;
+                    if before.value != after.value {
+                        self.edit = Some(BrowserEdit {
+                            document: doc.clone(),
+                            backend: field.node.backend,
+                            before: before.value.clone(),
+                            after: after.value,
+                        });
+                    }
+                    return Ok(json!({"kind":"focused_control"}));
+                }
+                Ok(_) => {}
+                Err(error) if error.code == "unproved_browser_field" => {}
+                Err(error) => return Err(error),
+            }
+            require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+        }
+    }
+
     fn navigation_successor(
         &mut self,
         p: &crate::profile::Candidate,
@@ -3016,7 +3078,9 @@ impl ProfilePort {
         let end = self.service_deadline(Duration::from_secs(4));
         let mut previous = None;
         loop {
-            match self.owned_document(p, x, w) {
+            let sample = self.owned_document(p, x, w);
+            require(Instant::now() < end, "unsettled_browser_input")?;
+            match sample {
                 Ok(after) => {
                     require(after.same_page(before), "foreign_target")?;
                     if after.root.loader != before.root.loader && after.root.url != "about:blank" {
@@ -4301,6 +4365,29 @@ mod tests {
         json!({"method":"Page.javascriptDialogOpening","sessionId":session,
             "params":{"frameId":frame,"url":"http://localhost/entry","type":"confirm",
                       "hasBrowserHandler":true,"message":"fixture"}})
+    }
+
+    #[test]
+    fn owned_click_requires_a_matching_release_ack() {
+        for session in ["session", "foreign"] {
+            let (mut port, mut peer) = dialog_pipe();
+            for (id, session) in [(1, "session"), (2, session)] {
+                write!(
+                    peer,
+                    "{}\0",
+                    json!({"id":id,"sessionId":session,"result":{}})
+                )
+                .unwrap();
+            }
+            let mut attempted = false;
+            let result = port.dispatch_click([25, 30], &mut attempted);
+            assert!(attempted);
+            if session == "session" {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code, "foreign_or_failed_reply");
+            }
+        }
     }
 
     #[test]

@@ -143,6 +143,13 @@ pub(crate) fn child_deadline(seconds: f64, original: Duration) -> Instant {
     })
 }
 
+pub(crate) fn browser_click_focus_deadline() -> Instant {
+    let now = Instant::now();
+    DEADLINE.get().map_or(now + Duration::from_secs(1), |d| {
+        (now + d.budget.scaled(1.0)).min(d.end())
+    })
+}
+
 fn with_child_deadline<T>(end: Instant, work: impl FnOnce() -> T) -> T {
     let _scope = DEADLINE.get().map(|parent| parent.limit_child(end).enter());
     work()
@@ -9125,6 +9132,88 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
                 std::fs::remove_dir_all(&self.service.work).unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn owned_browser_click_requires_a_timely_effect_after_delivery() {
+        let mut f = BrowserRasterFixture::new();
+        let calibration = crate::budget::Calibration::from_load(
+            None,
+            None,
+            crate::budget::Calibration::process().cpu,
+        );
+        for (delay, expected) in [
+            (1200, "focused_control"),
+            (3000, "unproved"),
+            (0, "unproved"),
+        ] {
+            f.script(&format!(
+                r#"(() => {{
+                   document.querySelector('input')?.remove();
+                   const field = document.createElement('input');
+                   field.setAttribute('aria-label', 'Deferred focus');
+                   document.body.prepend(field);
+                   window.clicks = 0;
+                   field.onmousedown = event => event.preventDefault();
+                   field.onclick = () => {{
+                       window.clicks++;
+                       if ({delay}) setTimeout(() => field.focus(), {delay});
+                   }};
+                }})()"#
+            ));
+            f.recapture();
+            let targets = f.targets();
+            let field = targets
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "Deferred focus")
+                .unwrap();
+            let frame = f.frame["frame_id"].as_str().unwrap();
+            let input = BrowserInput::Click {
+                target: field["id"].as_str().unwrap().into(),
+            };
+            let budget = RequestBudget::start(calibration, Kind::Ordinary);
+            x11::deadline(budget.operation_deadline());
+            let _scope = AuthorityDeadline::new(budget, false).enter();
+            let reply = f
+                .service
+                .request(Operation::BrowserInput {
+                    session: f.session.clone(),
+                    frame: frame.into(),
+                    input,
+                })
+                .unwrap()
+                .0;
+            assert_eq!(reply["effect"]["kind"], expected, "{reply}");
+            assert_eq!(
+                reply["control_epoch"],
+                f.frame["control_epoch"].as_u64().unwrap() + 1
+            );
+            assert_eq!(f.script("window.clicks"), 1);
+            if delay == 3000 {
+                let until = Instant::now() + Duration::from_secs(3);
+                while f.script("document.activeElement?.matches('input')") != true {
+                    assert!(retry_poll(until), "late focus did not occur");
+                }
+            } else {
+                assert_eq!(
+                    f.script("document.activeElement?.matches('input')"),
+                    delay != 0
+                );
+            }
+        }
+
+        f.recapture();
+        let mut click = f.proposal();
+        click["decision"]["action"] = json!(action("click_at", json!({"x":760,"y":440})));
+        click["decision"]["expectation"] =
+            json!({"kind":"changed_region","region":{"x":745,"y":425,"w":30,"h":30}});
+        let result = f.run(&click, false);
+        assert_eq!(result["status"], "unproved", "{result}");
+        assert_eq!(result["dispatch_count"], 1, "{result}");
+        assert_eq!(f.script("window.clicks"), 1);
     }
 
     #[test]

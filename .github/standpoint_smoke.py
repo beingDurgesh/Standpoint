@@ -853,7 +853,7 @@ class Session:
 
         return until(sample, reason)
 
-    def propose(self, seen, kind, expected="SETTLED", region=None, **slots):
+    def propose(self, seen, kind, expected="SETTLED", region=None, *, diagnose_click=False, **slots):
         observation = seen["observation_id"]
         action = dict.fromkeys(("x", "y", "keysym", "ms", "text", "element_id", "mark_id"))
         action.update(kind=kind, **slots)
@@ -863,7 +863,10 @@ class Session:
         reply, _ = self.rpc.call("propose", **self.context, observation_id=observation, decision=decision,
                                  successor_include=[])
         if reply.get("code") != expected or reply["ok"] != (expected == "SETTLED"):
-            raise SmokeError(f"{kind} did not return {expected} (got {reply.get('code')})")
+            reason = f"{kind} did not return {expected} (got {reply.get('code')})"
+            if diagnose_click:
+                reason += " " + json.dumps(browser_click_diagnostic(reply))
+            raise SmokeError(reason)
         if expected != "SETTLED":
             return reply
         result = reply["result"]
@@ -928,6 +931,24 @@ def page(html=PAGE):
             thread.join(timeout=5)
 
 
+def browser_click_diagnostic(reply):
+    def token(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", value) else None
+
+    result = reply.get("result") or {}
+    delivery = result.get("delivery") or {}
+    effect = result.get("effect")
+    count = delivery.get("dispatch_count")
+    return {
+        "delivery": {
+            "status": token(delivery.get("status")),
+            "dispatch_count": count if type(count) is int and count in (0, 1) else None,
+            "reason": token(delivery.get("reason")),
+        },
+        "effect": {"kind": token(effect.get("kind")), "status": token(effect.get("status"))} if effect else None,
+    }
+
+
 def browser_case(rpc, inputs, report):
     with case(report, "browser", "fresh browser click and type reach the independent loopback page") as row:
         with page() as (url, snapshot):
@@ -941,7 +962,7 @@ def browser_case(rpc, inputs, report):
             seen = session.observe(lambda event: any("click" in t["actions"] and t["name"] == "Smoke field"
                                                       for t in event["targets"]))
             target, = [t for t in seen["targets"] if t["name"] == "Smoke field" and "click" in t["actions"]]
-            session.propose(seen, "click", element_id=target["id"])
+            session.propose(seen, "click", element_id=target["id"], diagnose_click=True)
             row["stage"] = "type"
             nonce = token_hex(12)
             focused = session.observe(lambda event: any(t["focused"] and "type" in t["actions"]
