@@ -7,21 +7,26 @@ use crate::{
     vm::endpoint as vm_endpoint,
 };
 use nix::sys::socket::{UnixCredentials, getsockopt, sockopt::PeerCredentials};
-use rustix::process::getuid;
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    process::getuid,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs,
     io::{ErrorKind, Read, Write},
     net::Shutdown,
+    ops::{Deref, DerefMut},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, TryLockError,
+        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -155,7 +160,15 @@ fn wire_io(error: std::io::Error, end: Instant) -> Fault {
     }
     Fault::runtime(error)
 }
-fn read_exact(s: &mut UnixStream, mut buf: &mut [u8], end: Instant) -> Result<()> {
+fn read_exact(s: &mut UnixStream, buf: &mut [u8], end: Instant) -> Result<()> {
+    read_exact_with(s, buf, end, |_| {})
+}
+fn read_exact_with(
+    s: &mut UnixStream,
+    mut buf: &mut [u8],
+    end: Instant,
+    mut received: impl FnMut(&[u8]),
+) -> Result<()> {
     while !buf.is_empty() {
         s.set_read_timeout(Some(remaining(end)?))?;
         let n = match s.read(buf) {
@@ -163,6 +176,7 @@ fn read_exact(s: &mut UnixStream, mut buf: &mut [u8], end: Instant) -> Result<()
             result => result.map_err(|error| wire_io(error, end))?,
         };
         require(n != 0, "truncated_message")?;
+        received(&buf[..n]);
         buf = &mut buf[n..];
     }
     remaining(end).map(drop)
@@ -178,11 +192,15 @@ fn header<T: DeserializeOwned>(s: &mut UnixStream, end: Instant) -> Result<T> {
 }
 fn send(s: &mut UnixStream, msg: &impl Serialize, body: &[u8], end: Instant) -> Result<()> {
     let h = serde_json::to_vec(msg)?;
+    send_header(s, &h, body, end)
+}
+
+fn send_header(s: &mut UnixStream, h: &[u8], body: &[u8], end: Instant) -> Result<()> {
     require(
         h.len() <= HEADER && body.len() <= MAX_BODY,
         "invalid_length",
     )?;
-    for mut buf in [&(h.len() as u32).to_be_bytes()[..], &h, body] {
+    for mut buf in [&(h.len() as u32).to_be_bytes()[..], h, body] {
         while !buf.is_empty() {
             s.set_write_timeout(Some(remaining(end)?))?;
             let n = match s.write(buf) {
@@ -248,6 +266,8 @@ struct Reply<T> {
     body_len: usize,
     result: Option<T>,
     error: Option<Fault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_timing: Option<Value>,
 }
 /// Bytes an ordinary reply header leaves for its result value.
 pub(crate) fn result_room() -> usize {
@@ -257,6 +277,7 @@ pub(crate) fn result_room() -> usize {
         body_len: 0,
         result: None,
         error: None,
+        native_timing: None,
     };
     let frame = serde_json::to_vec(&empty).map_or(HEADER, |h| h.len());
     HEADER.saturating_sub(frame) + "null".len()
@@ -271,18 +292,30 @@ fn reply(
         Ok((v, body)) => (Some(v), None, body),
         Err(e) => (None, Some(e), vec![]),
     };
-    send(
-        s,
-        &Reply {
-            version: 1,
-            request_id: id.into(),
-            body_len: body.len(),
-            result: v,
-            error: e,
-        },
-        &body,
-        end,
-    )
+    let mut envelope = Reply {
+        version: 1,
+        request_id: id.into(),
+        body_len: body.len(),
+        result: v,
+        error: e,
+        native_timing: (!body.is_empty())
+            .then(crate::authority::native_timing)
+            .flatten(),
+    };
+    let mut header = serde_json::to_vec(&envelope)?;
+    if header.len() > HEADER {
+        let frame_timing = envelope.native_timing.take();
+        let result_timing = envelope
+            .result
+            .as_mut()
+            .and_then(Value::as_object_mut)
+            .and_then(|result| result.remove("_native_timing"));
+        // A terminal receipt is persisted and rejoined by exact content.
+        if frame_timing.is_some() || result_timing.is_some() {
+            header = serde_json::to_vec(&envelope)?;
+        }
+    }
+    send_header(s, &header, &body, end)
 }
 fn receive(s: &mut UnixStream, id: &str, end: Instant, capture: Option<&str>) -> Result<Received> {
     let r: Reply<Box<RawValue>> = header(s, end)?;
@@ -303,11 +336,18 @@ fn receive(s: &mut UnixStream, id: &str, end: Instant, capture: Option<&str>) ->
         f.verify(session, r.body_len)?;
         let t = Instant::now();
         let mut bytes = vec![0; r.body_len];
-        read_exact(s, &mut bytes, end)?;
+        let mut digest = Sha256::new();
+        read_exact_with(s, &mut bytes, end, |chunk| digest.update(chunk))?;
         let transfer = frame::ns(t);
-        require(frame::digest(&bytes) == f.sha256, "invalid_frame_digest")?;
+        require(
+            crate::hex(&digest.finalize()) == f.sha256,
+            "invalid_frame_digest",
+        )?;
         let mut result = serde_json::to_value(&f)?;
         result["transfer_ns"] = json!(transfer);
+        if let Some(timing) = r.native_timing {
+            result["_native_timing"] = timing;
+        }
         Ok(Received {
             result,
             frame: Some(f),
@@ -1023,17 +1063,105 @@ fn detached_endpoint_refuses_foreign_binding() {
     );
 }
 
-type State = Arc<Mutex<(Service, Flights)>>;
-type StateGuard<'a> = MutexGuard<'a, (Service, Flights)>;
+type State = Arc<StateCell>;
+type StateData = (Service, Flights);
+
+struct StateCell {
+    data: Mutex<StateData>,
+    wait_lock: Mutex<()>,
+    released: Condvar,
+}
+
+impl StateCell {
+    fn new(service: Service, flights: Flights) -> Self {
+        Self {
+            data: Mutex::new((service, flights)),
+            wait_lock: Mutex::new(()),
+            released: Condvar::new(),
+        }
+    }
+
+    fn guard<'a>(&'a self, data: MutexGuard<'a, StateData>) -> StateGuard<'a> {
+        StateGuard {
+            state: self,
+            data: Some(data),
+        }
+    }
+
+    fn lock(&self) -> LockResult<StateGuard<'_>> {
+        match self.data.lock() {
+            Ok(data) => Ok(self.guard(data)),
+            Err(error) => Err(PoisonError::new(self.guard(error.into_inner()))),
+        }
+    }
+}
+
+struct StateGuard<'a> {
+    state: &'a StateCell,
+    data: Option<MutexGuard<'a, StateData>>,
+}
+
+impl Deref for StateGuard<'_> {
+    type Target = StateData;
+
+    fn deref(&self) -> &StateData {
+        self.data.as_deref().unwrap()
+    }
+}
+
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut StateData {
+        self.data.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.data.take());
+        // The waiter holds this mutex from its failed try_lock until it starts waiting.
+        // No service work holds it, so a timed wait only relocks this short handoff.
+        let _wait = self
+            .state
+            .wait_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.state.released.notify_all();
+    }
+}
 
 fn queued_state(shared: &State, end: Instant) -> Result<StateGuard<'_>> {
-    loop {
-        let left = remaining(end)?;
-        match shared.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::WouldBlock) => thread::sleep(left.min(Duration::from_millis(2))),
-            Err(error) => return Err(Fault::runtime(error)),
+    remaining(end)?;
+    let attempt = match shared.data.try_lock() {
+        Err(TryLockError::WouldBlock) => crate::authority::timed("queue_wait", || {
+            let mut wait = shared.wait_lock.lock().map_err(Fault::runtime)?;
+            loop {
+                let left = remaining(end)?;
+                match shared.data.try_lock() {
+                    Err(TryLockError::WouldBlock) => {
+                        (wait, _) = shared
+                            .released
+                            .wait_timeout(wait, left)
+                            .map_err(Fault::runtime)?;
+                    }
+                    attempt => return Ok::<_, Fault>(attempt),
+                }
+            }
+        })?,
+        attempt => attempt,
+    };
+    match attempt {
+        Ok(data) => {
+            let guard = shared.guard(data);
+            remaining(end)?;
+            Ok(guard)
         }
+        Err(TryLockError::Poisoned(error)) => {
+            // Acquiring a poisoned mutex still takes the lock and must notify on release.
+            Err(Fault::runtime(PoisonError::new(
+                shared.guard(error.into_inner()),
+            )))
+        }
+        Err(TryLockError::WouldBlock) => unreachable!(),
     }
 }
 
@@ -1157,16 +1285,14 @@ fn open_reply(
 }
 
 #[cfg(test)]
-fn handle(s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()> {
+fn handle(
+    s: UnixStream,
+    shared: State,
+    stop: Arc<AtomicBool>,
+    calibration: Calibration,
+) -> Result<()> {
     let began_ns = crate::action::mono_ns();
-    handle_at(
-        s,
-        shared,
-        stop,
-        Instant::now(),
-        began_ns,
-        Calibration::process(),
-    )
+    handle_at(s, shared, stop, Instant::now(), began_ns, calibration)
 }
 
 fn handle_at(
@@ -1180,6 +1306,16 @@ fn handle_at(
     let p = peer(&s, getuid().as_raw())?;
     let intake = RequestBudget::at(began, began_ns, calibration, Kind::Ordinary);
     let req: Request = header(&mut s, intake.operation_deadline())?;
+    let _timing = matches!(
+        req.op.as_str(),
+        "capture"
+            | "open_owned_browser"
+            | "open_program"
+            | "browser_input"
+            | "propose"
+            | "endpoint"
+    )
+    .then(crate::authority::TimingRequest::start);
     let kind = if req.op == "endpoint"
         && let Ok(payload) = serde_json::from_str::<Value>(req.args.get())
         && matches!(payload["command"]["op"].as_str(), Some("detach" | "retire"))
@@ -1707,6 +1843,9 @@ fn handle_queued<'a>(
         info["peer_gid"] = json!(p.gid());
     }
     if let Some(session) = action {
+        if let Ok((info, _)) = &mut result {
+            attach_native_timing(info);
+        }
         return input_reply(
             state,
             &session,
@@ -1737,6 +1876,7 @@ fn handle_queued<'a>(
             owned: info["mode"] == "owned",
             endpoint,
         };
+        attach_native_timing(info);
         let mut expired = false;
         let outcome = open_reply(shared, guard, stop, end, opened, || {
             if let Err(error) = remaining(operation_end) {
@@ -1760,7 +1900,18 @@ fn handle_queued<'a>(
     }
     drop(guard);
     events::attach_completion(&mut result, drain, end);
+    if creates && let Ok((info, _)) = &mut result {
+        attach_native_timing(info);
+    }
     respond(&mut s, result)
+}
+
+fn attach_native_timing(info: &mut Value) {
+    if let Some(info) = info.as_object_mut()
+        && let Some(timing) = crate::authority::native_timing()
+    {
+        info.insert("_native_timing".into(), timing);
+    }
 }
 fn wait_message(s: &UnixStream, stop: &AtomicBool) -> Result<()> {
     let mut marker = [0u8; 1];
@@ -1831,7 +1982,7 @@ pub fn serve_with_viewer(
     if enrollment.is_some() {
         let _ = events::image_digest();
     }
-    let state = Arc::new(Mutex::new((
+    let state = Arc::new(StateCell::new(
         service,
         Flights {
             enrollment,
@@ -1846,7 +1997,7 @@ pub fn serve_with_viewer(
             }),
             ..Default::default()
         },
-    )));
+    ));
     let listener = UnixListener::bind(path)?;
     let m = fs::symlink_metadata(path).map_err(Fault::cleanup)?;
     if !m.file_type().is_socket() || m.uid() != getuid().as_raw() {
@@ -1866,7 +2017,7 @@ pub fn serve_with_viewer(
             "{}",
             json!({"ready":true,"socket":path,"host":incarnation,"pid":std::process::id(),"start_time":crate::x11::start(std::process::id())?,"uid":getuid().as_raw()})
         );
-        accept_connections(&mut workers, &state, &stop, || listener.accept())
+        accept_connections(&mut workers, &state, &stop, &listener)
     })();
     drop(listener);
     finish_connections(result, workers, &state, &stop, &guard)
@@ -1878,8 +2029,12 @@ fn accept_connections(
     workers: &mut Vec<Worker>,
     state: &State,
     stop: &Arc<AtomicBool>,
-    mut accept: impl FnMut() -> std::io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
+    listener: &UnixListener,
 ) -> Result<()> {
+    let mut readiness = [PollFd::new(listener, PollFlags::IN)];
+    let stop_check = Duration::from_millis(2)
+        .try_into()
+        .map_err(Fault::runtime)?;
     while !stop.load(Ordering::Acquire) {
         for i in (0..workers.len()).rev() {
             if workers[i].1.is_finished() {
@@ -1890,7 +2045,7 @@ fn accept_connections(
                     .map_err(|_| Fault::cleanup("connection panicked"))?;
             }
         }
-        match accept() {
+        match listener.accept() {
             Ok((s, _)) if workers.len() < 32 => {
                 let began_ns = crate::action::mono_ns();
                 let began = Instant::now();
@@ -1907,7 +2062,16 @@ fn accept_connections(
             Ok((s, _)) => {
                 let _ = s.shutdown(Shutdown::Both);
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                match poll(&mut readiness, Some(&stop_check)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(_) => require(
+                        readiness[0].revents().contains(PollFlags::IN),
+                        "listener_unavailable",
+                    )?,
+                    Err(e) => return Err(Fault::runtime(e)),
+                }
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -2033,6 +2197,56 @@ mod budget_tests {
     use super::*;
 
     #[test]
+    fn perf3_optional_timing_respects_final_header_limit() {
+        for body in [vec![], vec![0; 8]] {
+            let id = "0".repeat(48);
+            let mut final_result = json!({
+                "record": {"revision": "test"},
+                "run": "test",
+                "measurement_close": "closed",
+                "padding": ""
+            });
+            let padding = result_room()
+                - serde_json::to_vec(&final_result).unwrap().len()
+                - (body.len().to_string().len() - 1);
+            for (size, fits, keeps_timing) in [
+                (0, true, true),
+                (padding, true, false),
+                (padding + 1, false, false),
+            ] {
+                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let end = Instant::now() + Duration::from_secs(2);
+                let _timing = crate::authority::TimingRequest::start();
+                crate::authority::timed("launch", || std::thread::sleep(Duration::from_millis(1)));
+                let mut value = final_result.clone();
+                value["padding"] = json!("x".repeat(size));
+                if body.is_empty() {
+                    // This is the final result after the queued route adds its record and completion.
+                    attach_native_timing(&mut final_result);
+                    value["_native_timing"] = final_result
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("_native_timing")
+                        .unwrap();
+                }
+                let sent = reply(&mut server, &id, Ok((value.clone(), body.clone())), end);
+                if !fits {
+                    assert_eq!(sent.unwrap_err().code, "invalid_length");
+                    continue;
+                }
+                sent.unwrap();
+                let response: Reply<Value> = header(&mut client, end).unwrap();
+                let mut delivered = response.result.unwrap();
+                let transient = delivered.as_object_mut().unwrap().remove("_native_timing");
+                assert_eq!(response.native_timing.or(transient).is_some(), keeps_timing);
+                value.as_object_mut().unwrap().remove("_native_timing");
+                assert_eq!(delivered, value);
+                assert_eq!(response.body_len, body.len());
+            }
+        }
+    }
+
+    #[test]
     fn post_queue_operation_expiry_reaches_the_client() {
         use crate::budget::CpuCapacity;
         use std::os::unix::fs::DirBuilderExt;
@@ -2046,10 +2260,10 @@ mod budget_tests {
         let listener = UnixListener::bind(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         check_socket(&path).unwrap();
-        let shared = Arc::new(Mutex::new((
+        let shared = Arc::new(StateCell::new(
             Service::new(&dir).unwrap(),
             Flights::default(),
-        )));
+        ));
         let calibration = Calibration::from_load(
             None,
             None,
@@ -2088,16 +2302,24 @@ mod budget_tests {
 
     #[test]
     fn identity_reports_frozen_budget_after_delayed_wakeup() {
+        let mut calibration = Calibration::process();
+        // This probe duration loses a bit when decoded by the wire JSON codec.
+        calibration.probe_ms = Some(31.996078999999998);
+        check_identity_calibration(calibration);
+        check_identity_calibration(Calibration::process());
+    }
+
+    fn check_identity_calibration(calibration: Calibration) {
         let dir = std::env::temp_dir().join(token().unwrap());
         fs::create_dir(&dir).unwrap();
-        let state = Arc::new(Mutex::new((
+        let state = Arc::new(StateCell::new(
             Service::new(&dir).unwrap(),
             Flights::default(),
-        )));
+        ));
         let (mut client, server) = UnixStream::pair().unwrap();
         let id = token().unwrap();
         let end = Instant::now() + DEADLINE;
-        let worker = thread::spawn(move || handle(server, state, Arc::default()));
+        let worker = thread::spawn(move || handle(server, state, Arc::default(), calibration));
         let delayed = Instant::now();
         thread::sleep(Duration::from_millis(25));
         send(
@@ -2112,8 +2334,10 @@ mod budget_tests {
         fs::remove_dir(dir).unwrap();
         assert!(delayed.elapsed() >= Duration::from_millis(25));
         let timing = &received.result["request_budget"];
-        assert_eq!(timing["calibration"]["status"], "uncalibrated");
-        assert_eq!(timing["calibration"]["scale"], 2.0);
+        // Compare values decoded by the same JSON codec as the reply.
+        let expected: Value =
+            serde_json::from_slice(&serde_json::to_vec(&calibration).unwrap()).unwrap();
+        assert_eq!(timing["calibration"], expected);
         assert!(timing["elapsed_ns"].as_u64().unwrap() > 0);
     }
 
@@ -2134,10 +2358,10 @@ mod budget_tests {
         use crate::budget::{CpuCapacity, PROBE_VERSION, ProbeRound, SAMPLE_COUNT};
         let dir = std::env::temp_dir().join(token().unwrap());
         fs::create_dir(&dir).unwrap();
-        let state = Arc::new(Mutex::new((
+        let state = Arc::new(StateCell::new(
             Service::new(&dir).unwrap(),
             Flights::default(),
-        )));
+        ));
         let held = state.lock().unwrap();
         let (mut client, server) = UnixStream::pair().unwrap();
         let probe = ProbeRound {

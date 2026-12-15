@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from time import monotonic_ns
 import tomllib
 
 from standpoint.control import OBSERVE, InvalidRequest, decode_message, project_reply_remedy, stdio_lines
@@ -17,6 +18,9 @@ from standpoint.session import json_bytes
 
 
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
+_NATIVE_WORK = {"atspi", "cdp", "dispatch_input", "launch", "observe_capture", "settle_probe"}
+_NATIVE_WAIT = {"poll_wait", "queue_wait", "settle_wait"}
+_NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
 
 
 def serve(control, source, sink, *, identity=None, cancelled=None):
@@ -59,6 +63,7 @@ def _serve(control, source, sink, *, identity, cancelled):
     identity = control.identity if identity is None else identity
     initialized = False
     for line in stdio_lines(source, cancelled):
+        started = monotonic_ns()
         message_id = None
         try:
             if line is None:
@@ -106,20 +111,11 @@ def _serve(control, source, sink, *, identity, cancelled):
                         raise InvalidRequest(-32602, "/name", "type", "tool name")
                     if not isinstance(arguments, dict):
                         raise InvalidRequest(-32602, "/arguments", "type", "object")
-                    reply = control.dispatcher.dispatch_mcp(name, arguments, identity)
-                    image = reply.get("_endpoint_image")
-                    if "_endpoint_image" in reply:
-                        reply = {key: value for key, value in reply.items() if key != "_endpoint_image"}
-                    elif reply["ok"] and reply.get("op") == OBSERVE and reply["result"].get("schema") == OBSERVATION_SCHEMA:
-                        reply, image = _observation_content(reply, control.dispatcher, identity)
-                    reply = project_reply_remedy(reply)
-                    result = {"isError": not reply["ok"],
-                              "content": [{"type": "text", "text": json_bytes(reply).decode()}]}
-                    if image is not None:
-                        result["content"].append(image)
+                    encoded = _tool_reply(message_id, control.dispatcher, name, arguments, identity, started)
                 else:
                     raise InvalidRequest(-32601)
-                encoded = _reply(message_id, result=result)
+                if method != "tools/call":
+                    encoded = _reply(message_id, result=result)
         except InvalidRequest as error:
             code = error.code if type(error.code) is int else -32602
             refusal = {"code": code, "message": "Request refused"}
@@ -134,6 +130,162 @@ def _serve(control, source, sink, *, identity, cancelled):
 
 def _reply(message_id, **body):
     return json_bytes({"jsonrpc": "2.0", "id": message_id, **body})
+
+
+def _tool_reply(message_id, dispatcher, name, arguments, identity, started):
+    admitted = monotonic_ns()
+    reply = dispatcher.dispatch_mcp(name, arguments, identity)
+    dispatched = monotonic_ns()
+    spans = _native_reply_spans(dispatcher, identity, reply)
+    image = reply.get("_endpoint_image")
+    result = reply.get("result")
+    if "_endpoint_image" in reply:
+        reply = {key: value for key, value in reply.items() if key != "_endpoint_image"}
+    elif (reply["ok"] and reply.get("op") == OBSERVE and isinstance(result, dict)
+          and result.get("schema") == OBSERVATION_SCHEMA):
+        reply, image = _observation_content(reply, dispatcher, identity)
+    if name.startswith("endpoint_") and isinstance(result := reply.get("result"), dict):
+        if "_native_timing" in result:
+            result = {key: value for key, value in result.items() if key != "_native_timing"}
+        if isinstance(terminal := result.get("terminal"), dict) and "_native_timing" in terminal:
+            result = result | {"terminal": {key: value for key, value in terminal.items() if key != "_native_timing"}}
+        reply = reply | {"result": result}
+    reply = project_reply_remedy(reply)
+    projected = monotonic_ns()
+    text = json_bytes(json_bytes(reply).decode())
+    prefix = b'{"jsonrpc":"2.0","id":' + json_bytes(message_id) + b',"result":{"isError":'
+    is_error = json_bytes(not reply["ok"])
+    image_content = b"," + json_bytes(image) if image is not None else b""
+    finished = monotonic_ns()
+    timing = _tool_timing(started, admitted, dispatched, projected, finished, spans)
+    timing_text = json_bytes(json_bytes({"timing": timing}).decode())
+    # Both strings enclose JSON objects. Append the escaped timing member inside the reply object.
+    return b"".join((prefix, is_error, b',"content":[{"type":"text","text":', text[:-2], b",",
+                     timing_text[2:], b"}", image_content, b"]}}"))
+
+
+def _native_reply_spans(dispatcher, identity, reply):
+    """Use the binding, frame and native receipt already joined by the dispatcher."""
+    result = reply.get("result")
+    result = result if isinstance(result, dict) else {}
+    spans = list(_native_spans(result))
+    op = reply.get("op")
+    if op not in {"standpoint.session.open", "standpoint.observe", "standpoint.propose"}:
+        return spans
+    observed = result if op == "standpoint.observe" else result.get("observation")
+    observed = observed if isinstance(observed, dict) else {}
+    session_id = result.get("session_id") or observed.get("session_id")
+    actor = getattr(dispatcher, "sessions", {}).get(session_id)
+    if op == "standpoint.session.open" and reply["ok"]:
+        allocation = getattr(actor, "allocation", None)
+        spans.extend(_native_spans(getattr(allocation, "binding", None)))
+    retained = getattr(actor, "observation", None)
+    if retained is not None and observed.get("observation_id") == retained.identity:
+        frame_id = retained.metadata.get("frame_id")
+        frame = observed.get("frame")
+        if isinstance(frame, dict) and frame_id is not None and frame.get("id") == frame_id:
+            spans.extend(_native_spans(retained.metadata))
+    if op == "standpoint.propose" and (references := reply.get("evidence")):
+        spans.extend(_proposal_spans(getattr(dispatcher, "images", None), identity, references[0]))
+    return spans
+
+
+def _native_spans(result):
+    if isinstance(result, dict):
+        for value in (result, result.get("terminal")):
+            if not isinstance(value, dict):
+                continue
+            timing = value.get("_native_timing")
+            if isinstance(timing, dict):
+                yield timing
+            elif isinstance(timing, list):
+                yield from timing
+
+
+def _proposal_spans(images, identity, reference):
+    from standpoint.cli import _directory_fd, _require_same_directory
+    from standpoint.observation import DESCRIPTION_LIMIT
+
+    if images is None or identity != images.owner or not isinstance(reference, dict):
+        return ()
+    sha = reference.get("sha256")
+    if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{64}", sha) is None:
+        return ()
+    name = f"{sha}.json"
+    if reference.get("path") != images.prefix + name:
+        return ()
+    try:
+        with _directory_fd(images.directory) as fd:
+            images._check_directory(fd)
+            data = images._read(fd, name, sha, DESCRIPTION_LIMIT)
+            _require_same_directory(images.directory, fd)
+        return tuple(_native_spans(json.loads(data)))
+    except (OSError, ValueError, RecursionError):
+        return ()
+
+
+def _native_window(record, admitted, dispatched):
+    if isinstance(record, dict):
+        begin, end = record.get("begin_ns"), record.get("end_ns")
+        rows = record.get("stages")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= len(_NATIVE_STAGES):
+            return None
+    elif isinstance(record, (list, tuple)) and len(record) == 3:
+        # A persisted terminal may still carry the original interval representation.
+        name, begin, end = record
+        rows = ((name, begin, end - begin),) if type(begin) is int and type(end) is int else ()
+    else:
+        return None
+    if type(begin) is not int or type(end) is not int or not admitted <= begin < end <= dispatched:
+        return None
+    elapsed = {}
+    previous = begin - 1
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            return None
+        name, first, duration = row
+        if (not isinstance(name, str) or name not in _NATIVE_STAGES or name in elapsed
+                or type(first) is not int or type(duration) is not int
+                or not previous < first < end or not 0 < duration <= end - first):
+            return None
+        elapsed[name] = duration
+        previous = first
+    if elapsed and rows[0][1] == begin and sum(elapsed.values()) == end - begin:
+        return begin, end, elapsed
+    return None
+
+
+def _tool_timing(started, admitted, dispatched, projected, finished, spans):
+    elapsed = {}
+
+    def add(name, duration):
+        if duration:
+            elapsed[name] = elapsed.get(name, 0) + duration
+
+    add("admit", admitted - started)
+    native = [window for record in spans if (window := _native_window(record, admitted, dispatched))]
+    cursor = admitted
+    for begin, end, breakdown in sorted(native, key=lambda window: window[:2]):
+        if begin < cursor:
+            continue
+        add("dispatch", begin - cursor)
+        for name, duration in breakdown.items():
+            add(name, duration)
+        cursor = end
+    add("dispatch", dispatched - cursor)
+    add("project", projected - dispatched)
+    add("serialize", finished - projected)
+    stages = []
+    cumulative = previous = 0
+    for name, duration in elapsed.items():
+        cumulative += duration
+        # Round cumulative endpoints so the displayed stage totals conserve total_ms.
+        rounded = round(cumulative / 1000)
+        if rounded > previous:
+            stages.append({"name": name, "ms": (rounded - previous) / 1000,
+                           "kind": "wait" if name in _NATIVE_WAIT else "work"})
+        previous = rounded
+    return {"total_ms": round((finished - started) / 1000) / 1000, "stages": stages}
 
 
 def _observation_content(reply, dispatcher, identity):

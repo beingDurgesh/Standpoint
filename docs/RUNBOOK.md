@@ -8,51 +8,26 @@ Start the installed entry point with `mcp` and no task argument. Keep the same s
 2. **Open.** Call `standpoint_session_open` with a `launch` object, `pace` and `risk_ceiling`. Use a fresh Chrome profile and `about:blank` for the first browser session, or a discovered editor as a Program `argv` for a disposable buffer. Wait for state `AGENT` and retain the whole returned `context`. Keep context and observations separate for each session. The task-free route echoes `pace` and `risk_ceiling`. [Launch schema](../contracts/launch-v1.schema.json) · [Known limits](../MAP.md#findings)
 3. **Observe.** Expand the latest session `context` into the flat arguments to `standpoint_observe`. Request `include: ["targets", "structure"]` for action selection or add `"image"` for a visual check. Keep `result.observation_id` and choose from the displayed capabilities and targets. Observe again when focus or the document changes. An empty target list on a blank page is expected.
 4. **Propose.** Call `standpoint_propose` with that session context, the current `observation_id` and a `decision` whose `observation` is the same ID. For an owned Chrome field click, use `action.kind: "click"` and the live target ID as `action.element_id`. Set `expectation` to `{"kind":"state_change","region":null}`. Supply the remaining required decision fields and nulls as defined in the schema. After focus settles, observe the focused editable field before typing. For Program input, use an advertised action on a current, focused target. [Decision schema](../contracts/decision-v1.schema.json) · [Program and Browser evidence](../MAP.md#promises)
-5. **Verify.** Call `standpoint_wait_verify` with the context and observation ID used for the proposal plus its returned `proposal_id`. Give the verification operation its own request ID. Check the terminal result, delivery and effect. On `SETTLED`, read the resulting page field or visible buffer independently and use the returned `next_context` for the next observation. If a historical result omits `next_context`, resolve current session ownership before sending new input.
-6. **Close.** Call `standpoint_session_close` with the latest session context and require `result.state: "CLOSED"`. On MCP EOF, check the process exit and, if available, the resident close receipt for `status: "closed"` and `owned_objects_absent: true`. When cleanup is unproved, keep custody and check the owned processes, private display, sockets and profile before reuse. [Session and verification evidence](../MAP.md#promises)
+5. **Verify.** Call `standpoint_wait_verify` with the original context, observation and returned `proposal_id`, or use the facade's `original_request_id` form with the ID of the pending operation. A short `timeout_ms` limits the reply wait. For `HOLD` or pending, poll the original request within a deadline. The server can rejoin an uncertain native result without redispatching input. After `SETTLED`, read the field or buffer independently and use the returned `next_context`. If it is absent from a historical result, recover the current lease before proposing again.
+6. **Close.** Send the latest verified context to `standpoint_session_close`. Use the advertised flat fields, the nested `context` object, or a caller-bound opaque `context` token. Send one form per request on the owning connection. Require `result.state: "CLOSED"`. On EOF, check process exit and any resident receipt for `status: "closed"` and `owned_objects_absent: true`. Retain custody on `CLEANUP_UNPROVED`. [Custody and evidence](../MAP.md#promises)
 
-Use a fresh `request_id` and `dry_run: false` for each new operation. For `ACCEPTED` or pending work, repeat the same tool call with identical arguments and request ID, within a deadline. Use the same rule for a lost proposal reply. A spent observation cannot authorize a different proposal. [Replay and observation binding](../MAP.md#edges)
+Use fresh request IDs for new operations, and replay the identical ID and arguments after a missing reply or `ACCEPTED`. Use a fresh observation for each action. For OCR, request `include: ["ocr"]` on observe. For the ready observation, use `ready_include: ["ocr"]` on open. Set `ocr_languages` on either call when needed. Use returned text and validated line boxes as observation data. Inspect OCR availability on the installed host. [Observation evidence](../MAP.md#promises)
+
+## MCP reply timing
+
+Each `tools/call` result includes an optional `timing` object in its first text item. `total_ms` is elapsed monotonic time from request decoding through encoding the reply content. `stages` lists exclusive elapsed `ms` by `name` in order of first occurrence, with a `kind` of `work` or `wait`. Each stage combines its repeated slices, including polling. The timing member, final envelope assembly, and stdio write and flush follow this interval.
+
+`admit` covers request decoding and transport validation. `dispatch` covers registry and coordinator activity outside the native spans. When the current response joins to native records, stages can identify `launch`, `observe_capture`, `atspi`, `cdp`, `dispatch_input` and `settle_probe`. Explicit waits use `queue_wait`, `poll_wait` or `settle_wait`. Other blocking activity, including OCR and internal subcalls, is included in its enclosing work stage. `project` covers reply projection and `serialize` covers text and any image content.
+
+For `ACCEPTED`, `HOLD` and replayed replies, `total_ms` measures that individual call. Client-side polling and elapsed time from a prior call are outside its interval. Sort stages whose `kind` is `wait` by `ms` to compare observed waits across calls. Preserve the operation, terminal status and requested observation features with each sample. [Reply schema](../contracts/control-v2.schema.json)
 
 ## Refusals and stalled calls
 
-These rows cover the task-free MCP lifecycle. For launch and action failures, read `error_detail.stage` and `error_detail.reason` when supplied. [Registry and action paths](../MAP.md#promises) · [Launch and action implementation](../MAP.md#edges)
+Read `error_detail.stage` and `error_detail.reason` for launch and action failures. Fix invalid queries or cursors on the owning connection. For executable or window identity failures, refresh discovery and select an eligible owned process. Profile refusals require an authorized source root and separate runtime storage. A failed initialization calls for the installed identity and doctor checks. [Install checks](AGENT_INSTALL.md#check-the-wheel-installation-identity)
 
-| Reply or symptom | Meaning and next action |
-|---|---|
-| JSON-RPC `-32602` | Invalid tool or argument shape. Refresh `tools/list` and correct the fields before trying again. |
-| `REQUEST_ID_CONFLICT` | The ID already identifies a different request. Retrieve the original using its exact arguments, or use a fresh ID for a genuinely new operation. |
-| `HOLD` | Work or a live-session check can still be pending. Poll the identical pending call within a deadline. Inspect session state if the deadline expires. |
-| `NO_LEASE` | The request has no matching live session authority. Check the connection, context, epochs and state. Resume requires a recorded human return, with known delivery if fenced. |
-| `STALE_FRAME` | The observation, target or window binding is no longer usable. Observe again and select a current target. |
-| `UNSUPPORTED_CAPABILITY` | The route, action or target lacks the requested capability. Inspect the advertised actions and use a supported combination. For generic browser sessions, a private profile alone does not establish input. |
-| `INVALID_BROWSER_QUERY`, `INVALID_CURSOR` | Repair the browser query using the live tool schema. Restart pagination on the original connection if query or inventory changed. |
-| `profile_account_unavailable`, `profile_busy`, `profile_unavailable`, `profile_path_unproved`, `profile_replaced`, `profile_clone_overlap`, `metadata_limit` | Profile discovery could not bind or enumerate the selected source. Check the authorized root, its availability and its separation from runtime storage. Use a fresh profile if the task needs no source state. |
-| `LAUNCH_INVENTORY_UNAVAILABLE` | Inventory lookup failed. Check the installed runtime and its discovery prerequisites, then list again. |
-| `LAUNCH_NOT_FOUND`, `AMBIGUOUS_EXECUTABLE`, `EXECUTABLE_REPLACED` | Discovery could not identify a usable executable or its identity changed. Refresh discovery and select the intended executable by its listed identity or qualified path. |
-| `LAUNCHER_EXITED`, `UNSUPPORTED_HANDOFF` | The process exited before binding or handed off to an unsupported owner. Check the launch details and use a launch that starts an owned process. |
-| `AMBIGUOUS_WINDOW`, `WINDOW_UNPROVED` | The runtime could not bind a unique eligible window. Check the private display and use a launch that yields a single owned window. |
-| `LAUNCH_FAILED` | Startup, display, profile or launch validation failed. Inspect the launch detail and the installed runtime. Retry after confirming cleanup of any allocation. |
-| `CANCELLED`, `REFUSED` | The action was cancelled or the runtime refused it. Read delivery, effect and the terminal reason before deciding on another action. Use a fresh observation after correcting the cause. |
-| `INPUT_UNCERTAIN`, `UNCERTAIN_OUTCOME` | Delivery or the outcome could not be established. Stop input, retrieve the original result, use `wait_verify` when a proposal ID exists and inspect actual application state. Never assign a new proposal ID to repeat the same input while its delivery remains unknown. |
-| `CLEANUP_UNPROVED` | The owned objects could not be proved absent. Check the session's resources, retry close on the owning connection if available, and keep the failure open until absence is established. |
+A terminal refusal can still report delivery. Check the effect and application readback before retrying. Reuse the original proposal for recovery, and keep the session fenced while delivery remains uncertain. Preserve request and proposal IDs, terminal status and redacted evidence in an issue report. [Report a problem](../README.md#report-a-problem)
 
-## Provisioned VM console
-
-Use the [viewer setup and endpoint commands](../README.md#viewer-origin-for-vm-consoles) to verify the viewer origin, start an owned resident on a private X11 seat and select a saved VNC or SPICE record. The guest viewport bridge must be available. The resident's `endpoint-list` returns the handle and revision used with `endpoint-open` and `endpoint-mcp`. Retain the same add key when retrying the same `endpoint-add`.
-
-- On that MCP connection, call `endpoint_status` and `endpoint_observe`. Use the current run, host, session, frame and target to submit `endpoint_propose` with a `cu.action/v1` guest decision and a new `proposal_id`. The current `guest_key` route accepts a printable ASCII byte.
-- After a lost reply, call `endpoint_rejoin` with the original proposal on the same live binding. If it remains uncertain, stop input and check the guest separately. `viewer_not_ready` calls for checking the viewer and bridge. For `foreign_endpoint_binding`, `retired_session` or `stale_endpoint_revision`, refresh the saved record and live binding before any new input.
-- Close MCP stdin and use `endpoint-detach` and `endpoint-status`. Require `live: null` for the saved record and check guest liveness separately. Installed guest effect and CLI qualification are open in the truth map. [VM evidence](../MAP.md#promises) · [Endpoint binding](../MAP.md#edges)
-
-## Troubleshoot by symptom
-
-- **MCP fails to initialize.** Run the installed `doctor` in the same private environment and check which interpreter or entry point the MCP configuration selects. Planner `disabled` is compatible with task-free MCP. [Install checks](INSTALL_GUIDED.md)
-- **Window never becomes actionable.** Check the private Xvfb display and application discovery. Request fresh targets. Try a fresh Chrome profile and a page you control for browser input, or inspect focus and selection for a Program edit. [Launch and observation](../MAP.md#promises)
-- **Effect missing after submission.** Inspect the terminal and compare the actual field or buffer with the expected change. Preserve the request ID, proposal ID, status and available evidence digest in a redacted report. [Report a problem](../README.md#report-a-problem)
-
-The installed smoke reports contract mismatches per transport profile. An unmapped gesture needs an offered action or a reason in the map's `deferred` list. A `secret-scan` finding reports the relative artifact path and pattern name. Clone cleanup requires the observed clone to disappear after explicit close, EOF or SIGKILL.
-
-After changing the tool map, use `python3 -IB tools/tool_map.py --emit map` and `python3 -IB tools/tool_map.py --emit runbook` to replace the marked blocks. Run `python3 -IB tools/tool_map.py --check` from the repository root to verify the generated bytes, source coordinates and runtime registry.
+The [tool map](../contracts/tool-map.v1.json) owns the following projection. Verify it and the inventory with `python3 -IB tools/tool_map.py --check`. The installed smoke checks transport profiles, native gesture disposition, clone removal and redacted artifact scans.
 
 <!-- BEGIN TOOL MAP REFUSALS -->
 `tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
@@ -97,8 +72,16 @@ After changing the tool map, use `python3 -IB tools/tool_map.py --emit map` and 
 | `stale_endpoint_revision` | no | Refresh the saved record and use its current revision. |
 <!-- END TOOL MAP REFUSALS -->
 
+## Provisioned VM console
+
+A prepared graphical VM uses task-free `standpoint_session_open` and guest raster readback. A saved VNC or SPICE console uses the separate endpoint MCP. Verify the pinned viewer, guest bridge and live binding, then use `endpoint_status`, `endpoint_observe` and `endpoint_propose`. Rejoin a lost reply with the original proposal and binding. Detach and require `live: null`. Verify guest liveness separately. [Viewer setup and detach](../README.md#viewer-origin-for-vm-consoles)
+
+A [prepared serial VM](AGENT_INSTALL.md#open-a-prepared-vm-over-headless-serial) returns `text_screen` and uses nonce-bound input. Ctrl+D at an empty prompt settles `guest-serial-poweroff` only after a clean, reaped launcher exit. On `INPUT_UNCERTAIN`, verify guest liveness before sending further input. Close the owned session in either case. [VM evidence](../MAP.md#promises)
+
 ## Release qualification
 
-Commit the final lab log first. Pin that lab commit in the product's `lab.lock`, then commit the product candidate. After integration, read both heads again and compare `git show HEAD:lab.lock` in the product checkout with the lab's `git rev-parse HEAD`. A later lab log commit requires a new product pin and a fresh candidate.
+Verify the signed release tag or hosted asset attestation, checksums and runtime manifest before accepting installed evidence. The installed handshake and doctor must identify the tested revision. Use the same revision for the hosted report and smoke artifacts. [Install pins](AGENT_INSTALL.md#bootstrap-once)
 
-Use the committed product and lab revisions for the lab runner's `--mode exact-release --scope full`. Check the tool map and package versions, then match the installed smoke report and the `.github/workflows/standpoint.yml` result to the same product commit. Record both revisions, the lock digests and the exact artifact inputs and digests with the qualification results.
+For paired qualification, compare `git show HEAD:lab.lock` in Product with `git rev-parse HEAD` in Lab. Exact-release mode requires equality. Run the Lab runner with `--mode exact-release --scope full` against those immutable revisions. Record both commits, lock digests, case IDs, terminal statuses and exact artifact digests. A later Lab log commit needs the serial integration pin update and a fresh qualification run.
+
+For each issue, record the parent failure or an independently planted contrast, the candidate result and observable effect or refusal, and cleanup. An accepted fixture can substantiate its case and environment. Installed or hosted status requires a receipt for that route and revision. [Open issues](../README.md#support)

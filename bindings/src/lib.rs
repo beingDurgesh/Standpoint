@@ -129,6 +129,31 @@ impl Frame {
     fn visual_marks(&self, raster: &Raster<'_>) -> &VisualMarks {
         self.marks.get_or_init(|| raster.marks())
     }
+
+    fn bounded_mark_labels<'py>(
+        &self,
+        py: Python<'py>,
+        raster: &Raster<'_>,
+        indices: Option<&[usize]>,
+        languages: Option<Vec<String>>,
+        budget: Option<&NativeOcrBudget>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let languages = languages
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let inventory = py
+            .detach(|| {
+                let budget = budget.map_or_else(|| OcrBudget::current(None), |budget| budget.0);
+                raster.label_mark_indices_bounded(
+                    self.visual_marks(raster),
+                    indices,
+                    languages.as_deref(),
+                    budget,
+                )
+            })
+            .map_err(error)?;
+        Ok(pythonize::pythonize(py, &inventory)?)
+    }
 }
 fn crop_box(value: &Bound<'_, PyAny>) -> PyResult<BoxPx> {
     value
@@ -190,20 +215,7 @@ impl Frame {
     ) -> PyResult<Bound<'py, PyAny>> {
         let raster = self.raster()?;
         if include_ocr && (languages.is_some() || budget.is_some()) {
-            let languages = languages
-                .as_ref()
-                .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
-            let inventory = py
-                .detach(|| {
-                    let budget = budget.map_or_else(|| OcrBudget::current(None), |budget| budget.0);
-                    raster.label_marks_bounded(
-                        self.visual_marks(&raster),
-                        languages.as_deref(),
-                        budget,
-                    )
-                })
-                .map_err(error)?;
-            return Ok(pythonize::pythonize(py, &inventory)?);
+            return self.bounded_mark_labels(py, &raster, None, languages, budget);
         }
         let inventory = py.detach(|| -> standpoint_engine::Result<&VisualMarks> {
             let marks = self.visual_marks(&raster);
@@ -217,6 +229,18 @@ impl Frame {
             }
         });
         Ok(pythonize::pythonize(py, inventory.map_err(error)?)?)
+    }
+
+    /// Label original indices of this frame's cached raw inventory.
+    #[pyo3(signature = (indices, *, languages=None, budget=None))]
+    fn _label_marks<'py>(
+        &self,
+        py: Python<'py>,
+        indices: Vec<usize>,
+        languages: Option<Vec<String>>,
+        budget: Option<&NativeOcrBudget>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.bounded_mark_labels(py, &self.raster()?, Some(&indices), languages, budget)
     }
 
     /// Return the retained center of a visual mark issued for this frame.
@@ -257,6 +281,26 @@ impl Frame {
         py.detach(|| {
             let budget = budget.map_or_else(|| OcrBudget::current(None), |budget| budget.0);
             crop.ocr_bounded(languages.as_deref(), budget)
+        })
+        .map_err(error)
+    }
+
+    /// Read sparse text and crop-local line boxes from an explicit (x, y, width, height) crop.
+    #[pyo3(signature = (r#box, *, languages=None, budget=None))]
+    fn ocr_blocks(
+        &self,
+        py: Python<'_>,
+        r#box: &Bound<'_, PyAny>,
+        languages: Option<Vec<String>>,
+        budget: Option<&NativeOcrBudget>,
+    ) -> PyResult<(String, Vec<(String, BoxPx)>)> {
+        let crop = self.raster()?.crop(Some(crop_box(r#box)?)).map_err(error)?;
+        let languages = languages
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
+        py.detach(|| {
+            let budget = budget.map_or_else(|| OcrBudget::current(None), |budget| budget.0);
+            crop.ocr_blocks_bounded(languages.as_deref(), budget)
         })
         .map_err(error)
     }
@@ -570,7 +614,8 @@ impl Session {
 
     fn editor_input(&self, py: Python<'_>, operation: impl Fn() -> Operation) -> PyResult<String> {
         let budget = py.detach(|| RequestBudget::current(Kind::Ordinary));
-        let retry_end = budget.response_deadline(Some(1000)).map_err(error)?;
+        let retry_end =
+            (Instant::now() + std::time::Duration::from_secs(1)).min(budget.ipc_deadline());
         let mut attempt = 0;
         loop {
             let request = operation();
@@ -855,23 +900,23 @@ fn native_request_budget_reuses_start_and_bounds_response_wait() {
             report.get_item("version").unwrap().extract::<u8>().unwrap(),
             1
         );
-        assert_eq!(
-            calibration
-                .get_item("status")
-                .unwrap()
-                .extract::<String>()
-                .unwrap(),
-            "uncalibrated"
-        );
-        assert_eq!(
-            calibration
-                .get_item("scale")
-                .unwrap()
-                .extract::<f64>()
-                .unwrap(),
-            2.0
-        );
-        assert!(calibration.get_item("reference").unwrap().is_none());
+        let status = calibration
+            .get_item("status")
+            .unwrap()
+            .extract::<String>()
+            .unwrap();
+        let scale = calibration
+            .get_item("scale")
+            .unwrap()
+            .extract::<f64>()
+            .unwrap();
+        assert!(matches!(status.as_str(), "calibrated" | "uncalibrated"));
+        assert!((1.0..=2.0).contains(&scale));
+        if status == "uncalibrated" {
+            assert_eq!(scale, 2.0);
+        }
+        assert!(!calibration.get_item("reference").unwrap().is_none());
+        assert!(!calibration.get_item("reference_id").unwrap().is_none());
         let ns = |row: &Bound<'_, PyAny>, key| row.get_item(key).unwrap().extract::<u64>().unwrap();
         let started = ns(&report, "started_ns");
         let zero = budget.call_method1("report", (0,)).unwrap();

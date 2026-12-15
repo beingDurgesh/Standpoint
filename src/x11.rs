@@ -2013,6 +2013,20 @@ pub(crate) mod tests {
     };
 
     static XVFB: Mutex<()> = Mutex::new(());
+    pub(crate) const XMESSAGE: &str = "/usr/bin/xmessage";
+
+    pub(crate) fn require_xmessage(test: &str) -> bool {
+        if Path::new(XMESSAGE).is_file() {
+            return true;
+        }
+        assert!(
+            std::env::var_os("STANDPOINT_REQUIRE_ENV_TESTS").is_none(),
+            "{test}: {XMESSAGE} is required when STANDPOINT_REQUIRE_ENV_TESTS is set"
+        );
+        eprintln!("SKIP {test}: {XMESSAGE} unavailable");
+        false
+    }
+
     thread_local! {
         pub(super) static FAIL_DRAG_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -2341,6 +2355,9 @@ pub(crate) mod tests {
     fn program_foreign_client_pixels_and_receiver() {
         use x11rb::wrapper::ConnectionExt as _;
 
+        if !require_xmessage("program_foreign_client_pixels_and_receiver") {
+            return;
+        }
         let display = TestDisplay::new();
         let x = display.connect();
         let root = root(&x);
@@ -2349,10 +2366,11 @@ pub(crate) mod tests {
         let w = witness_with(&x, target, owner, start(owner).unwrap(), false).unwrap();
         // A foreign X11 client needs its own PID. Its inherited group keeps it
         // outside the Program escape census used by concurrent tests.
-        let mut child = Command::new("/usr/bin/xmessage")
+        let mut child = Command::new(XMESSAGE)
             .env_clear()
             .env("DISPLAY", format!(":{}", display.n))
             .env("XAUTHORITY", display.work.join("auth"))
+            .env("HOME", &display.work)
             .args(["-geometry", "100x100+40+40", "Foreign client"])
             .spawn()
             .unwrap();

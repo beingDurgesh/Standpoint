@@ -2664,6 +2664,8 @@ def _doctor_planner(args, root, native):
 
 
 def _doctor(args, root, runs):
+    from standpoint.control import _host_calibration
+
     check_pins.planner_output_schema(root)
     native, extension = check_native_runtime(root)
     with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch, _owned_host(Path(scratch)):
@@ -2678,6 +2680,7 @@ def _doctor(args, root, runs):
         capabilities["standpoint-viewer"] = True
     print(json.dumps({"pins_checked": ["planner_output_schema", "native_extension", "resident_peer"],
                       "runtime": "available", "extension": extension, "capabilities": capabilities,
+                      "host_calibration": _host_calibration(),
                       "planner": _doctor_planner(args, root, native)}))
     return OK
 

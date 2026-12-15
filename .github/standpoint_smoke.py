@@ -243,6 +243,29 @@ def exact_projection(document, section):
     return document.count(start) == document.count(end) == 1 and section in document
 
 
+def reply_without_timing(reply, label):
+    if "timing" not in reply:
+        return reply
+
+    from jsonschema import Draft202012Validator
+
+    schema = json.loads((ROOT / "contracts/control-v2.schema.json").read_bytes())["$defs"]["Timing"]
+    timing = reply["timing"]
+    reason = f"{label}: invalid timing"
+    require(Draft202012Validator(schema).is_valid(timing), reason)
+    stages = timing["stages"]
+    names = {stage["name"] for stage in stages}
+    require(len(names) == len(stages), f"{reason}: repeated stage")
+    total = timing["total_ms"]
+    durations = [stage["ms"] for stage in stages]
+    require(all(0 <= value <= sys.float_info.max for value in [total, *durations]),
+            f"{reason}: duration must be finite and nonnegative")
+    # Match the PERF3 reply timing test's tolerance for stage conservation.
+    require(abs(sum(map(float, durations)) - float(total)) <= 0.005,
+            f"{reason}: stage sum differs from total_ms")
+    return {key: value for key, value in reply.items() if key != "timing"}
+
+
 def projection_probe(source, installed_app=None):
     import io
 
@@ -287,9 +310,11 @@ def projection_probe(source, installed_app=None):
                                       "request_id": request_id, "dry_run": False}))).encode() + b"\n"), wire)
             reply = json.loads(wire.getvalue().splitlines()[1])
             normalized = json.loads(reply["result"]["content"][0]["text"])
+            observed = reply_without_timing(normalized, "MCP wait_verify")
             for name in (op, *data["operations"][op]["aliases"]):
                 raw = coordinator.dispatch_cli(name, packet | {"op": name}, coordinator.identity)
-                require(raw | (remedy(raw["code"]) or {}) == normalized,
+                expected = reply_without_timing(raw, f"raw {name}") | (remedy(raw["code"]) or {})
+                require(expected == observed,
                         "same-principal raw/MCP wait alias reply differs")
     return errors
 
@@ -1277,6 +1302,18 @@ def check_compact_capabilities(reply, installed_tool_map):
     require(reply["ok"] and isinstance(result, dict), "MCP capabilities request failed")
     require(result.get("async_sessions") is True, "MCP capabilities do not advertise async sessions")
     require("tools" not in result, "compact MCP capabilities includes tools")
+    calibration = result.get("host_calibration")
+    require(isinstance(calibration, dict), "MCP capabilities missing host_calibration")
+    status, reason = calibration.get("status"), calibration.get("reason")
+    scale, probe_ms = calibration.get("scale"), calibration.get("probe_ms")
+    reference = calibration.get("reference_id")
+    valid_probe = type(probe_ms) in (int, float) and 0 < probe_ms < float("inf")
+    valid_reference = isinstance(reference, str) and bool(reference)
+    require(type(scale) in (int, float) and 1.0 <= scale <= 2.0 and (
+        (status == "calibrated" and reason is None and valid_probe and valid_reference)
+        or (status == "uncalibrated" and isinstance(reason, str) and reason and scale == 2.0
+            and (probe_ms is None or valid_probe) and (reference is None or valid_reference))
+    ), "MCP capabilities contain invalid host_calibration")
     installed_digest = digest(installed_tool_map)
     require(result.get("tool_map_sha256") == installed_digest, "installed tool map digest differs")
     installed_version = json.loads(installed_tool_map.read_bytes())["version"]
@@ -1335,6 +1372,20 @@ def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
                 return raw.exchange(dict(verb=op, request=dict(schema="standpoint.control.req/v1", op=op,
                     request_id=request_id, args=args, context={}, dry_run=False)))
 
+            def parity_reply(payload, operation, label):
+                reply = reply_without_timing(payload, label).copy()
+                # The two CLI processes authenticate as separate principals, each bound into its digest.
+                request_digest = reply.pop("effective_request_sha256", None)
+                require(isinstance(request_digest, str) and re.fullmatch(r"[0-9a-f]{64}", request_digest),
+                        f"{label}: invalid effective request digest")
+                if operation == "capabilities":
+                    check_compact_capabilities(payload, installed_tool_map)
+                    result = reply["result"]
+                    calibration = {key: value for key, value in result["host_calibration"].items()
+                                   if key not in {"scale", "probe_ms"}}
+                    reply = reply | {"result": result | {"host_calibration": calibration}}
+                return reply
+
             for operation, op, args in (
                 ("capabilities", "standpoint.capabilities", {}),
                 ("launch_list", "standpoint.launch.list", {"kind": "program", "query": "gedit"}),
@@ -1345,10 +1396,10 @@ def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
             ):
                 request_id = token_hex(12)
                 reply, _ = rpc.call(operation, request_id=request_id, **args)
-                expected = {key: reply[key] for key in ("ok", "op", "code", "result")}
+                expected = parity_reply(reply, operation, f"MCP {operation}")
                 for name in (op, *data["operations"][op]["aliases"]):
                     observed = raw_call(name, args, request_id)
-                    require(all(observed.get(key) == value for key, value in expected.items()),
+                    require(parity_reply(observed, operation, f"raw {name}") == expected,
                             f"raw/MCP reply differs for {name}")
                 if operation == "capabilities":
                     row["actual_readback_digest"] = check_compact_capabilities(reply, installed_tool_map)
@@ -1793,6 +1844,52 @@ def gate_self_test(*case_names):
     scanner = ROOT / "tools/secret_scan.py"
 
     class GateTests(unittest.TestCase):
+        def test_wait_verify_reply_parity(self):
+            with patch.object(sys, "path", [str(ROOT), *sys.path]):
+                self.assertEqual(projection_probe(ROOT), [])
+
+        def test_reply_parity_accepts_different_valid_timings(self):
+            reply = {"ok": True, "op": "standpoint.session.list", "code": "OK", "result": {"sessions": []}}
+            for label, elapsed_ms in (("raw", 2), ("MCP", 1)):
+                stage = {"name": "dispatch", "ms": elapsed_ms, "kind": "work"}
+                timing = {"total_ms": elapsed_ms + 0.004, "stages": [stage]}
+                self.assertEqual(reply_without_timing(reply | {"timing": timing}, label), reply)
+
+        def test_wait_verify_reply_parity_rejects_other_differences(self):
+            with patch.object(sys, "path", [str(ROOT), *sys.path]):
+                from standpoint import mcp
+
+                project = mcp.project_reply_remedy
+                changes = {"ok": True, "op": "standpoint.observe", "code": "OK",
+                           "result": {"status": "settled"}, "next_action": "observe",
+                           "retryable": None, "evidence": ["different"]}
+                for field, value in changes.items():
+                    with (self.subTest(field=field),
+                          patch.object(mcp, "project_reply_remedy",
+                                       side_effect=lambda reply: project(reply) | {field: value}),
+                          self.assertRaisesRegex(SmokeError, "same-principal raw/MCP wait alias reply differs")):
+                        projection_probe(ROOT)
+
+        def test_wait_verify_reply_parity_rejects_malformed_timing(self):
+            with patch.object(sys, "path", [str(ROOT), *sys.path]):
+                from standpoint import mcp
+
+                stage = {"name": "poll_wait", "ms": 1, "kind": "wait"}
+                malformed = (
+                    None,
+                    {"total_ms": -1, "stages": []},
+                    {"total_ms": 1, "stages": stage},
+                    {"total_ms": 1, "stages": [stage | {"ms": -1}]},
+                    {"total_ms": 1, "stages": [stage | {"kind": "work"}]},
+                    {"total_ms": 2, "stages": [stage, stage]},
+                    {"total_ms": 2, "stages": [stage]},
+                )
+                for timing in malformed:
+                    with (self.subTest(timing=timing),
+                          patch.object(mcp, "_tool_timing", return_value=timing),
+                          self.assertRaisesRegex(SmokeError, "invalid timing")):
+                        projection_probe(ROOT)
+
         def test_program_visual_only_still_acquired_a_display(self):
             opened = {"context": {"display_endpoint": "display:145"}, "state": "VISUAL_ONLY",
                       "limitations": ["ax_witness_unavailable"]}
@@ -1944,7 +2041,10 @@ def gate_self_test(*case_names):
                 installed = packed + b"\n"
                 tool_map.write_bytes(installed)
                 expected = sha256(installed).hexdigest()
-                result = dict(async_sessions=True, tool_map_sha256=expected, tool_map_version=version)
+                calibration = dict(status="calibrated", reason=None, scale=1.25, probe_ms=32.0,
+                                   reference_id="fixture")
+                result = dict(async_sessions=True, tool_map_sha256=expected, tool_map_version=version,
+                              host_calibration=calibration)
                 reply = dict(ok=True, result=result)
 
                 self.assertEqual(check_compact_capabilities(reply, tool_map), expected)
@@ -1953,6 +2053,13 @@ def gate_self_test(*case_names):
                     ({"tools": [dict(name="standpoint_capabilities")]}, "includes tools"),
                     ({"tool_map_version": "other"}, "version differs"),
                     ({"async_sessions": 1}, "async sessions"),
+                    ({"host_calibration": None}, "host_calibration"),
+                    ({"host_calibration": dict(calibration, scale=True)}, "host_calibration"),
+                    ({"host_calibration": dict(calibration, scale=2.5)}, "host_calibration"),
+                    ({"host_calibration": dict(calibration, probe_ms=-1)}, "host_calibration"),
+                    ({"host_calibration": dict(calibration, reference_id=None)}, "host_calibration"),
+                    ({"host_calibration": dict(calibration, status="uncalibrated", reason="incomplete")},
+                     "host_calibration"),
                 ):
                     with self.subTest(changed=changed), self.assertRaisesRegex(SmokeError, reason):
                         check_compact_capabilities(reply | {"result": result | changed}, tool_map)

@@ -25,7 +25,7 @@ use custody::Holder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
@@ -51,6 +51,92 @@ struct AuthorityDeadline {
 
 thread_local! {
     static DEADLINE: Cell<Option<AuthorityDeadline>> = const { Cell::new(None) };
+    static TIMING: RefCell<Option<NativeTiming>> = const { RefCell::new(None) };
+}
+
+#[derive(Default, Serialize)]
+struct NativeTiming {
+    begin_ns: u64,
+    end_ns: u64,
+    // One row per stage in first-occurrence order: name, first start, exclusive duration.
+    stages: Vec<(&'static str, u64, u64)>,
+    #[serde(skip)]
+    active: Option<(&'static str, u64)>,
+}
+
+impl NativeTiming {
+    fn pause(&mut self, now: u64) {
+        if let Some((name, start)) = self.active.take()
+            && now > start
+        {
+            if self.stages.is_empty() {
+                self.begin_ns = start;
+            } else if self.end_ns < start {
+                self.record("dispatch", self.end_ns, start);
+            }
+            self.record(name, start, now);
+            self.end_ns = now;
+        }
+    }
+
+    fn record(&mut self, name: &'static str, start: u64, end: u64) {
+        if let Some(row) = self.stages.iter_mut().find(|row| row.0 == name) {
+            row.2 += end - start;
+        } else {
+            self.stages.push((name, start, end - start));
+        }
+    }
+}
+
+pub(crate) struct TimingRequest;
+
+impl TimingRequest {
+    pub(crate) fn start() -> Self {
+        TIMING.replace(Some(NativeTiming::default()));
+        Self
+    }
+}
+
+impl Drop for TimingRequest {
+    fn drop(&mut self) {
+        TIMING.replace(None);
+    }
+}
+
+struct TimingStage(Option<&'static str>);
+
+impl Drop for TimingStage {
+    fn drop(&mut self) {
+        TIMING.with_borrow_mut(|current| {
+            if let Some(timing) = current {
+                let now = crate::action::mono_ns();
+                timing.pause(now);
+                timing.active = self.0.map(|name| (name, now));
+            }
+        });
+    }
+}
+
+pub(crate) fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
+    let _stage = TIMING.with_borrow_mut(|current| {
+        current.as_mut().map(|timing| {
+            let now = crate::action::mono_ns();
+            let parent = timing.active.map(|(name, _)| name);
+            timing.pause(now);
+            timing.active = Some((name, now));
+            TimingStage(parent)
+        })
+    });
+    work()
+}
+
+pub(crate) fn native_timing() -> Option<Value> {
+    TIMING.with_borrow(|current| {
+        current
+            .as_ref()
+            .filter(|timing| !timing.stages.is_empty())
+            .map(|timing| json!(timing))
+    })
 }
 
 struct DeadlineGuard(Option<AuthorityDeadline>);
@@ -178,7 +264,7 @@ fn authority_sleep(duration: Duration) -> Result<()> {
             .is_none_or(|d| Instant::now() + duration <= d.end()),
         CHILD_DEADLINE,
     )?;
-    std::thread::sleep(duration);
+    timed("settle_wait", || std::thread::sleep(duration));
     authority_live()
 }
 
@@ -188,11 +274,22 @@ fn viewer_observe_cap(registration: &crate::vm::Registration) -> Duration {
 }
 
 fn cleanup_failed_open(owned: &mut Owned, x: &X, w: &Witness, error: &Fault) -> Result<Value> {
+    cleanup_failed_open_with(owned, x, w, error, || {})
+}
+
+fn cleanup_failed_open_with(
+    owned: &mut Owned,
+    x: &X,
+    w: &Witness,
+    error: &Fault,
+    release_cdp: impl FnOnce(),
+) -> Result<Value> {
     if error.code == "deadline" || authority_live().is_err() {
         let _scope = DeadlineGuard(DEADLINE.replace(None));
+        release_cdp();
         owned.rollback()
     } else {
-        owned.finish(x, w)
+        owned.finish_with(x, w, release_cdp)
     }
 }
 
@@ -208,7 +305,7 @@ fn deadline_lock<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
                 return Ok(guard);
             }
             Err(TryLockError::WouldBlock) => {
-                if !retry_poll(deadline.end()) {
+                if !retry_named_poll(deadline.end(), "queue_wait") {
                     authority_live()?;
                 }
             }
@@ -1099,7 +1196,7 @@ impl ProgramEdit {
         if startup {
             self.startup_read = false;
         }
-        let mut sample = reader.probe(w, title, modal, mode, budget)?;
+        let mut sample = timed("atspi", || reader.probe(w, title, modal, mode, budget))?;
         // A successful window join can still lack a single-document editable witness.
         if multiple
             && !modal
@@ -1940,6 +2037,9 @@ impl Binding {
         }
         if let Some(browser) = &mut self.owned_browser {
             browser.port.clear_clipboard();
+            if self.uncertain {
+                browser.port.clear_owned_world();
+            }
             browser.publication = None;
             if let Some(visual) = &mut self.visual {
                 visual.publication = None;
@@ -2340,6 +2440,11 @@ impl Binding {
             .collect::<Vec<_>>();
         at.fields = Some(fields);
         let document_id = at.document_id.clone();
+        let handoff = at.document.handoff_eligible()
+            && at.world_revision == b.port.owned_world_revision()
+            && at.popups.is_empty()
+            && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
+                .is_ok_and(|popups| popups.is_empty());
         let mut projection = b.port.tab_projection(&at.document, b.key, b.type_text);
         self.browser_publication(id)?;
         authority_live()?;
@@ -2348,6 +2453,7 @@ impl Binding {
         projection["sequence"] = json!(self.sequence);
         projection["document_id"] = json!(document_id);
         projection["targets"] = json!(targets);
+        projection["handoff"] = json!(handoff);
         Ok(projection)
     }
 
@@ -2397,7 +2503,7 @@ impl Binding {
             .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
         self.grant.take();
         let mut attempted = false;
-        let result = (|| {
+        let result = timed("cdp", || {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
                 .publication
@@ -2495,7 +2601,7 @@ impl Binding {
                        "control_epoch":next,"effect":effect}),
                 vec![],
             ))
-        })();
+        });
         if attempted && result.is_err() {
             self.uncertain = true;
             self.revoke();
@@ -2732,7 +2838,7 @@ impl Binding {
             x11::unobscured(&self.x, &w)?;
             x11::captured(&self.x, &w)
         };
-        let mut pixels = || {
+        let pixels = || {
             if let (Some(p), Some(d), Some(owners)) = (&self.program, &d, &owners) {
                 require(d.revision == p.focus.0, "late_frame")?;
                 if !passive {
@@ -2796,26 +2902,43 @@ impl Binding {
                     }
                     owned_cdp_deadline(&mut b.port)?;
                     let surface = (&b.profile, &self.x, &w);
-                    let before = b
-                        .port
-                        .capture_document(surface, b.current_document.as_ref())?;
-                    let dialog = b.port.check_owned_dialog(surface, &before)?;
-                    let result = x11::capture_browser(&self.x, &w, &mut browser_popups)?;
-                    if let Some(dialog) = dialog {
-                        require(
-                            b.port.check_owned_dialog(surface, &before)?.as_ref() == Some(&dialog),
-                            "stale_browser_target",
-                        )?;
-                        browser_dialog = Some(dialog);
-                    } else {
+                    let (before, dialog) = timed("cdp", || {
+                        let before = b
+                            .port
+                            .capture_document(surface, b.current_document.as_ref())?;
+                        let dialog = b.port.check_owned_dialog(surface, &before)?;
+                        Ok::<_, Fault>((before, dialog))
+                    })?;
+                    let world_revision = b.port.owned_world_revision();
+                    let result = timed("observe_capture", || {
+                        x11::capture_browser(&self.x, &w, &mut browser_popups)
+                    })?;
+                    #[cfg(test)]
+                    if tests::ROTATE_BROWSER_AFTER_PIXELS.replace(false) {
                         b.port
-                            .check_owned_document(surface.0, surface.1, surface.2, &before)?;
+                            .evaluate_browser_fixture("history.pushState(null, '', '/rotated')")?;
                     }
-                    owned_document = Some(before);
+                    timed("cdp", || {
+                        if let Some(dialog) = dialog {
+                            require(
+                                b.port.check_owned_dialog(surface, &before)?.as_ref()
+                                    == Some(&dialog),
+                                "stale_browser_target",
+                            )?;
+                            browser_dialog = Some(dialog);
+                        } else {
+                            b.port
+                                .check_owned_document(surface.0, surface.1, surface.2, &before)?;
+                        }
+                        Ok::<_, Fault>(())
+                    })?;
+                    owned_document = Some((before, world_revision));
                     Ok(result)
                 }
-                Some(_) => x11::capture_browser(&self.x, &w, &mut browser_popups),
-                _ => pixels(),
+                Some(_) => timed("observe_capture", || {
+                    x11::capture_browser(&self.x, &w, &mut browser_popups)
+                }),
+                _ => timed("observe_capture", pixels),
             },
         };
         if d.is_some() {
@@ -2946,7 +3069,9 @@ impl Binding {
             publish_ns: ns(t),
         };
         let metadata = serde_json::to_value(&f)?;
-        if let (Some(b), Some(document)) = (&mut self.owned_browser, owned_document) {
+        if let (Some(b), Some((document, world_revision))) =
+            (&mut self.owned_browser, owned_document)
+        {
             let document_id = b.document_id(&document)?;
             b.publication = Some(BrowserPublication {
                 frame: f.frame_id.clone(),
@@ -2954,6 +3079,7 @@ impl Binding {
                 dialog: browser_dialog,
                 dialog_observed: false,
                 document_id,
+                world_revision,
                 popups: browser_popups,
                 fields: None,
             });
@@ -3223,11 +3349,15 @@ impl Binding {
                         .set(Some("ax_spreadsheet_focus_transition"));
                 } else if let Some(target) = program_target {
                     let view = RasterTargetView::from(target, current)?;
+                    let editable_path = match target {
+                        ProgramTarget::Editable(edit) => Some(edit.object()),
+                        ProgramTarget::Click(_) => None,
+                    };
                     let receiver = reader
                         .raster_access
                         .as_ref()
                         .ok_or_else(|| Fault::refuse("ax_target_changed"))?
-                        .receiver(&self.w, &title, &view, g)?;
+                        .receiver(&self.w, &title, &view, editable_path, g)?;
                     if let Gesture::Chord(keys) = g
                         && let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice()
                     {
@@ -3538,6 +3668,11 @@ impl Binding {
                     &self.w,
                     &at.document,
                 )?;
+            }
+            if raster.is_some()
+                && let Some(browser) = &mut self.owned_browser
+            {
+                browser.port.clear_download_triggered();
             }
             x11::grabbed(&self.x, || {
                 dispatch_grabbed(self.owned_browser.as_ref(), positioned)
@@ -4243,7 +4378,10 @@ impl Service {
                     &mut port,
                     None,
                 ) {
-                    Err(e) => Err((e, owned.rollback())),
+                    Err(e) => {
+                        drop(port.take());
+                        Err((e, owned.rollback()))
+                    }
                     Ok((x, w, mut info)) => {
                         let check = (|| {
                             watch(&x, w.xid)?;
@@ -4257,7 +4395,11 @@ impl Service {
                         match check {
                             Ok(()) => Ok((x, w, info)),
                             Err(e) => {
-                                let cleanup = cleanup_failed_open(&mut owned, &x, &w, &e);
+                                let view_owner = view.owner.take();
+                                let cleanup =
+                                    cleanup_failed_open_with(&mut owned, &x, &w, &e, || {
+                                        drop(view_owner);
+                                    });
                                 Err((e, cleanup))
                             }
                         }
@@ -4345,18 +4487,23 @@ impl Service {
         let id = token()?;
         let mut owned = Owned::new(&self.work, n)?;
         let mut port = None;
-        let outcome = match owned.open_owned_browser(
-            source,
-            &q.initial_url,
-            &screen,
-            &q.executable_identity,
-            &mut port,
-            q.secrets_access.unwrap_or(true),
-            // The session bus a caller named is not passed on for a seeded profile.
-            q.secrets_bus.filter(|_| !seeded),
-            seeded,
-        ) {
-            Err(e) => Err((e, owned.rollback())),
+        let outcome = match timed("launch", || {
+            owned.open_owned_browser(
+                source,
+                &q.initial_url,
+                &screen,
+                &q.executable_identity,
+                &mut port,
+                q.secrets_access.unwrap_or(true),
+                // The session bus a caller named is not passed on for a seeded profile.
+                q.secrets_bus.filter(|_| !seeded),
+                seeded,
+            )
+        }) {
+            Err(e) => {
+                drop(port.take());
+                Err((e, owned.rollback()))
+            }
             Ok((x, w, profile, mut info, mut clone)) => {
                 let check = (|| {
                     watch(&x, w.xid)?;
@@ -4364,7 +4511,7 @@ impl Service {
                     x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?
                         .check()?;
                     let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
-                    port.owned_ready(&profile, &x, &w, &q.initial_url)?;
+                    timed("cdp", || port.owned_ready(&profile, &x, &w, &q.initial_url))?;
                     authority_live()?;
                     Ok(port)
                 })();
@@ -4489,40 +4636,42 @@ impl Service {
         self.admit_owned()?;
         let id = token()?;
         let mut owned = Owned::new(&self.work, n)?;
-        let opened = owned
-            .open_program(
-                seat,
-                &q.launch,
-                q.seeds.as_ref(),
-                q.executable_identity.as_ref(),
-            )
-            .and_then(|opened| {
-                let (x, main, _, group, info) = &opened;
-                let mut dead = WatchedWindows::default();
-                let mut process_root = None;
-                watch(x, main.xid).map_err(|error| {
-                    if q.executable_identity.is_some() && error.code == "stale_target" {
-                        Fault::refuse("window_unproved")
-                    } else {
-                        error
+        let opened = timed("launch", || {
+            owned
+                .open_program(
+                    seat,
+                    &q.launch,
+                    q.seeds.as_ref(),
+                    q.executable_identity.as_ref(),
+                )
+                .and_then(|opened| {
+                    let (x, main, _, group, info) = &opened;
+                    let mut dead = WatchedWindows::default();
+                    let mut process_root = None;
+                    watch(x, main.xid).map_err(|error| {
+                        if q.executable_identity.is_some() && error.code == "stale_target" {
+                            Fault::refuse("window_unproved")
+                        } else {
+                            error
+                        }
+                    })?;
+                    if q.executable_identity.is_some() {
+                        let pid = group.as_raw_pid() as u32;
+                        let birth = x11::start(pid)?;
+                        require(
+                            info["app"]["pid"] == pid
+                                && info["app"]["start_time"] == birth
+                                && x11::descends_from(main.pid, (pid, birth)),
+                            "stale_process",
+                        )?;
+                        process_root = Some((pid, birth));
+                        dead.program = Some(ProgramWindows::start(x, main)?);
+                        dead.enroll(x, main.xid)?;
                     }
-                })?;
-                if q.executable_identity.is_some() {
-                    let pid = group.as_raw_pid() as u32;
-                    let birth = x11::start(pid)?;
-                    require(
-                        info["app"]["pid"] == pid
-                            && info["app"]["start_time"] == birth
-                            && x11::descends_from(main.pid, (pid, birth)),
-                        "stale_process",
-                    )?;
-                    process_root = Some((pid, birth));
-                    dead.program = Some(ProgramWindows::start(x, main)?);
-                    dead.enroll(x, main.xid)?;
-                }
-                authority_live()?;
-                Ok((opened, dead, process_root))
-            });
+                    authority_live()?;
+                    Ok((opened, dead, process_root))
+                })
+        });
         let ((x, main, display, group, mut info), dead, process_root) = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -4802,7 +4951,10 @@ impl Service {
                 let mut owned = Owned::new(&self.work, n)?;
                 let mut port = None;
                 let outcome = match owned.open_fixture(&url, &mut port) {
-                    Err(e) => Err((e, owned.rollback())),
+                    Err(e) => {
+                        drop(port.take());
+                        Err((e, owned.rollback()))
+                    }
                     Ok((x, w, profile, mut info)) => {
                         let check = (|| {
                             watch(&x, w.xid)?;
@@ -5341,21 +5493,29 @@ impl Service {
         }
         let mut b = self.binding(s)?;
         require(b.owned.is_some() == owned, "wrong_custody")?;
-        // Chrome may start exiting when its CDP pipe closes. Keep the pipe until
-        // finish has sampled the live browser and completed ordinary teardown.
+        // Keep CDP through live sampling and window notification. EOF then gives
+        // Chrome a chance to exit before waiting for profile idle and draining the group.
         let owned_browser = b.owned_browser.take();
         b.retire();
+        let fixture = b.fixture.take();
+        let view_owner = b.view.owner.take();
+        let release_cdp = move || {
+            drop(owned_browser);
+            drop(fixture);
+            drop(view_owner);
+        };
         let result = if let Some(mut env) = b.owned.take() {
             let result = if expired && env.is_profile() {
+                release_cdp();
                 env.rollback()
             } else {
-                env.finish(&b.x, &b.w)
+                env.finish_with(&b.x, &b.w, release_cdp)
             };
             result.map_err(|e| (env, e))
         } else {
+            release_cdp();
             Ok(json!({"detached":b.w, "control_epoch":b.control}))
         };
-        drop(owned_browser);
         drop(b);
         self.live.remove(s);
         match result {
@@ -5776,7 +5936,16 @@ impl Job {
                 observation["reason"] = json!(e.code);
             }
         }
-        let reply = answer(observation)?;
+        let mut reply = answer(observation)?;
+        if let Some(timing) = native_timing() {
+            reply["terminal"]["_native_timing"] = timing;
+            if serde_json::to_vec(&reply)?.len() > crate::ipc::result_room() {
+                reply["terminal"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_native_timing");
+            }
+        }
         let terminal = &reply["terminal"];
         if terminal["status"] == "unknown" {
             binding.uncertain = true;
@@ -5792,11 +5961,17 @@ impl Job {
     }
 }
 pub(crate) fn retry_poll(until: Instant) -> bool {
+    retry_named_poll(until, "poll_wait")
+}
+
+fn retry_named_poll(until: Instant, stage: &'static str) -> bool {
     let until = DEADLINE.get().map_or(until, |d| until.min(d.end()));
     let Some(remaining) = until.checked_duration_since(Instant::now()) else {
         return false;
     };
-    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    timed(stage, || {
+        std::thread::sleep(remaining.min(Duration::from_millis(25)))
+    });
     Instant::now() < until
 }
 
@@ -6038,6 +6213,7 @@ struct BrowserPublication {
     dialog: Option<JavaScriptDialog>,
     dialog_observed: bool,
     document_id: String,
+    world_revision: u64,
     popups: Vec<x11::SurfaceRect>,
     fields: Option<Vec<BrowserField>>,
 }
@@ -6394,6 +6570,38 @@ mod raster_ax {
         Err(Fault::refuse(CHANGED))
     }
 
+    async fn verify_editable(
+        bus: &Connection,
+        app: &str,
+        window: &str,
+        path: &str,
+    ) -> Result<(String, Role, StateSet, &'static str)> {
+        require(path != window, CHANGED)?;
+        let raw: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
+        let role = Role::try_from(raw).map_err(Fault::runtime)?;
+        let states: StateSet = call(bus, app, path, ACC, "GetState", &()).await?;
+        require(
+            visible(states)
+                && states.contains(State::Editable)
+                && states.contains(State::Sensitive),
+            CHANGED,
+        )?;
+        let mut cursor = path.to_owned();
+        for _ in 0..24 {
+            if cursor == window {
+                return Ok((path.to_owned(), role, states, "editable"));
+            }
+            let parent = ObjectRefOwned::try_from(property(bus, app, &cursor, "Parent").await?)
+                .map_err(Fault::runtime)?;
+            require(
+                !parent.is_null() && parent.name_as_str() == Some(app),
+                CHANGED,
+            )?;
+            cursor = parent.path_as_str().into();
+        }
+        Err(Fault::refuse(CHANGED))
+    }
+
     impl Access {
         pub(super) fn new(service: &ProgramAccess) -> Result<Self> {
             Ok(Self {
@@ -6410,16 +6618,16 @@ mod raster_ax {
             w: &Witness,
             window_title: &str,
             target: &RasterTargetView,
+            editable_path: Option<&str>,
             gesture: &super::Gesture,
         ) -> Result<Receiver> {
-            let (left, top, width, height) = target.bounds;
             let point = match *gesture {
                 super::Gesture::Click(x, y)
                 | super::Gesture::Pointer(
                     super::PointerAction::DoubleClick((x, y))
                     | super::PointerAction::Drag((x, y), _),
-                ) => (x.into(), y.into()),
-                _ => (left + width / 2, top + height / 2),
+                ) => Some((x.into(), y.into())),
+                _ => None,
             };
             let until = super::child_deadline(1.5, super::PROGRAM_READ_BUDGET);
             let left = until.saturating_duration_since(std::time::Instant::now());
@@ -6466,16 +6674,40 @@ mod raster_ax {
                 let app = app.ok_or_else(|| Fault::refuse(CHANGED))?;
                 atspi::identity(&bus, &id, app, w.pid).await?;
                 let window = Self::window(&bus, app, w, window_title).await?;
-                let (path, role, states, kind) = hit(&bus, app, &window, point).await?;
-                let bounds = call(
+                let (path, role, states, kind) = match (point, editable_path) {
+                    (None, Some(path)) => verify_editable(&bus, app, &window, path).await?,
+                    (point, _) => {
+                        let (left, top, width, height) = target.bounds;
+                        let point = point.unwrap_or((left + width / 2, top + height / 2));
+                        hit(&bus, app, &window, point).await?
+                    }
+                };
+                let coord_type = if kind == "editable" {
+                    CoordType::Screen
+                } else {
+                    CoordType::Window
+                };
+                let (x, y, width, height): (i32, i32, i32, i32) = call(
                     &bus,
                     app,
                     &path,
                     COMPONENT,
                     "GetExtents",
-                    &(CoordType::Window as u32),
+                    &(coord_type as u32),
                 )
                 .await?;
+                let bounds = if kind == "editable" {
+                    (
+                        x.checked_sub(i32::from(w.x))
+                            .ok_or_else(|| Fault::refuse(CHANGED))?,
+                        y.checked_sub(i32::from(w.y))
+                            .ok_or_else(|| Fault::refuse(CHANGED))?,
+                        width,
+                        height,
+                    )
+                } else {
+                    (x, y, width, height)
+                };
                 let view = RasterTargetView {
                     role: kind.into(),
                     name: if kind == "editable" {
@@ -6527,7 +6759,7 @@ mod raster_ax {
                 let role: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
                 if !matches!(
                     Role::try_from(role),
-                    Ok(Role::Frame | Role::Window | Role::Dialog)
+                    Ok(Role::Frame | Role::Window | Role::Dialog | Role::FileChooser)
                 ) {
                     continue;
                 }
@@ -6950,7 +7182,13 @@ fn raster_readback(
         }
         (view, None)
     };
-    let Ok(after) = access.receiver(&b.w, &title, &observed, gesture) else {
+    let Ok(after) = access.receiver(
+        &b.w,
+        &title,
+        &observed,
+        after_edit.map(|(_, edit)| edit.object()),
+        gesture,
+    ) else {
         return false;
     };
     if !issued.same_object(&after) {
@@ -6964,19 +7202,24 @@ fn raster_readback(
             .into_iter()
             .flatten()
             .filter_map(|row| RasterTargetView::control(row).ok())
-            .filter(|view| view.focused);
+            .filter(|view| view.focused)
+            .map(|view| (view, None));
         let focused_edit = snapshot
             .editable
             .as_ref()
             .ok()
             .filter(|edit| edit.focused)
-            .and_then(|edit| RasterTargetView::from(ProgramTarget::Editable(edit), snapshot).ok());
+            .and_then(|edit| {
+                RasterTargetView::from(ProgramTarget::Editable(edit), snapshot)
+                    .ok()
+                    .map(|view| (view, Some(edit.object())))
+            });
         let mut focused = focused_controls.chain(focused_edit);
         return issued.view.focused
             && !after.view.focused
-            && focused.next().is_some_and(|view| {
+            && focused.next().is_some_and(|(view, editable_path)| {
                 access
-                    .receiver(&b.w, &title, &view, gesture)
+                    .receiver(&b.w, &title, &view, editable_path, gesture)
                     .is_ok_and(|receiver| !issued.same_object(&receiver))
             })
             && focused.next().is_none();
@@ -7268,11 +7511,21 @@ impl Visual {
                 .filter(|view| view.frame == p.frame && view.drawable == b.w)
                 .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
             let view = RasterTargetView::from(target, publication.snapshot()?)?;
+            let editable_path = match target {
+                ProgramTarget::Editable(edit) => Some(edit.object()),
+                ProgramTarget::Click(_) => None,
+            };
             let access = edit
                 .raster_access
                 .as_ref()
                 .ok_or_else(|| Fault::refuse("clipboard_receiver_unproved"))?;
-            access.receiver(&b.w, &x11::title(&b.x, b.w.xid)?, &view, &gesture)
+            access.receiver(
+                &b.w,
+                &x11::title(&b.x, b.w.xid)?,
+                &view,
+                editable_path,
+                &gesture,
+            )
         };
         let semantic_edit = if raster.is_none() {
             match gesture {
@@ -7283,7 +7536,9 @@ impl Visual {
         } else {
             None
         };
-        let ack = b.dispatch(&p.frame, &gesture, focus, program_target, raster.as_ref());
+        let ack = timed("dispatch_input", || {
+            b.dispatch(&p.frame, &gesture, focus, program_target, raster.as_ref())
+        });
         let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
         let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
             || (ns(dispatch), crate::action::mono_ns()),
@@ -7332,7 +7587,12 @@ impl Visual {
         let mut candidate: Option<RasterCandidate> = None;
         let allow_caret = b.program.is_some() && matches!(gesture, Gesture::Chord(_));
         let ax_fallback = raster.as_ref().and_then(|proof| proof.ax_fallback.get());
-        let effect = with_child_deadline(until, || -> Result<Option<Frame>> {
+        let download_triggered = |b: &Binding| {
+            b.owned_browser
+                .as_ref()
+                .is_some_and(|browser| browser.port.download_triggered())
+        };
+        let settle = || -> Result<Option<Frame>> {
             let modal = focus.is_some();
             let mut active = false;
             loop {
@@ -7503,6 +7763,10 @@ impl Visual {
                     if let Some(reason) = ax_fallback {
                         record["effect"]["ax_fallback"] = json!(reason);
                     }
+                    if download_triggered(b) {
+                        authority_live()?;
+                        return Ok(None);
+                    }
                     if proof.changed(&rgb, &gesture, None) {
                         let stable_for = if proof.receiver.borrow().is_some() {
                             Duration::from_millis(100)
@@ -7518,15 +7782,19 @@ impl Visual {
                         match stable {
                             Some(sample) => {
                                 let readback = proof.browser_readback.borrow();
-                                if sample.since.elapsed() >= stable_for
+                                let proved = sample.since.elapsed() >= stable_for
                                     && raster_readback(b, &f, proof, &gesture, editable.as_ref())
                                     && readback.as_ref().map_or(Ok(true), |readback| {
                                         b.owned_browser
                                             .as_mut()
                                             .expect("browser readback")
                                             .proves_raster(&b.x, &b.w, &f.frame_id, readback)
-                                    })?
-                                {
+                                    })?;
+                                if download_triggered(b) {
+                                    authority_live()?;
+                                    return Ok(None);
+                                }
+                                if proved {
                                     authority_live()?;
                                     if let (Some(before), Some(after)) =
                                         (&before_document, after_document)
@@ -7630,8 +7898,13 @@ impl Visual {
                         && let Some(access) = &edit.raster_access
                         && let Ok(target) =
                             RasterTargetView::from(ProgramTarget::Editable(after), snapshot)
-                        && let Ok(current) =
-                            access.receiver(&b.w, &x11::title(&b.x, b.w.xid)?, &target, &gesture)
+                        && let Ok(current) = access.receiver(
+                            &b.w,
+                            &x11::title(&b.x, b.w.xid)?,
+                            &target,
+                            Some(after.object()),
+                            &gesture,
+                        )
                         && receiver.same_object(&current)
                         && serde_json::from_value::<RasterEditable>(issued.view(""))?
                             .proves_replacement(&serde_json::from_value(after.view(""))?, text)
@@ -7663,7 +7936,9 @@ impl Visual {
                             let target =
                                 RasterTargetView::from(ProgramTarget::Editable(after), snapshot)
                                     .ok()?;
-                            let receiver = access.receiver(&b.w, &title, &target, &gesture).ok()?;
+                            let receiver = access
+                                .receiver(&b.w, &title, &target, Some(after.object()), &gesture)
+                                .ok()?;
                             if !prior.same_object(&receiver) {
                                 return None;
                             }
@@ -7682,7 +7957,8 @@ impl Visual {
             record["status"] = json!("unproved");
             record["reason"] = json!("region_change_unproved");
             Ok(None)
-        });
+        };
+        let effect = timed("settle_probe", || with_child_deadline(until, settle));
         let effect = match effect {
             Err(error) if error.code == CHILD_DEADLINE => {
                 if raster.is_some() {
@@ -7702,6 +7978,10 @@ impl Visual {
             }
             other => other,
         };
+        if raster.is_some() && matches!(effect, Ok(None)) && download_triggered(b) {
+            record["status"] = json!("unproved");
+            record["reason"] = json!("download_unproved");
+        }
         let effect = if focus.is_some() {
             let receipt = b.finish_activation(effect.as_ref().ok().and_then(Option::as_ref));
             effect.and_then(|frame| {
@@ -7753,7 +8033,7 @@ mod tests {
         cell::{Cell, RefCell},
         thread::LocalKey,
     };
-    use x11::tests::{TestDisplay, window};
+    use x11::tests::{TestDisplay, XMESSAGE, require_xmessage, window};
     use x11rb::wrapper::ConnectionExt as _;
 
     type Interposition = RefCell<Option<Box<dyn FnOnce()>>>;
@@ -7765,6 +8045,7 @@ mod tests {
         pub(super) static AFTER_RASTER_HOVER: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_SETTLE: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_BROWSER_POPUP_RECHECK: Interposition = const { RefCell::new(None) };
+        pub(super) static ROTATE_BROWSER_AFTER_PIXELS: Cell<bool> = const { Cell::new(false) };
         pub(super) static BEFORE_ACTIVATION_RESTORE: Interposition = const { RefCell::new(None) };
         pub(super) static LOSE_WATCH_CONNECTION: Cell<bool> = const { Cell::new(false) };
         pub(super) static FAIL_XTEST_ACK: Cell<bool> = const { Cell::new(false) };
@@ -7776,6 +8057,63 @@ mod tests {
         if let Some(after) = hook.take() {
             after();
         }
+    }
+
+    #[test]
+    fn perf3_native_wait_is_exclusive_to_its_stage() {
+        {
+            let _request = TimingRequest::start();
+            timed("dispatch_input", || {
+                authority_sleep(Duration::from_millis(300)).unwrap();
+            });
+            let timing = native_timing().unwrap();
+            let rows = timing["stages"].as_array().unwrap();
+            let duration = |name| {
+                rows.iter()
+                    .filter(|row| row[0] == name)
+                    .map(|row| row[2].as_u64().unwrap())
+                    .sum::<u64>()
+            };
+            assert!(duration("settle_wait") >= 300_000_000);
+            assert!(duration("dispatch_input") < 100_000_000);
+        }
+        assert!(native_timing().is_none());
+    }
+
+    #[test]
+    fn perf3_long_trace_conserves_exclusive_waits_and_work() {
+        let mut timing = NativeTiming::default();
+        let start = 1_000_000;
+        let mut now = start;
+        for (name, ms) in [("atspi", 30), ("poll_wait", 25)]
+            .into_iter()
+            .cycle()
+            .take(64)
+            .chain([("queue_wait", 2), ("settle_wait", 25)])
+        {
+            timing.active = Some((name, now));
+            now += ms * 1_000_000;
+            timing.pause(now);
+            if name == "atspi" {
+                now += 1_000_000;
+            }
+        }
+        assert_eq!(timing.begin_ns, start);
+        assert_eq!(timing.end_ns, now);
+        assert_eq!(
+            timing.stages,
+            [
+                ("atspi", start, 960_000_000),
+                ("dispatch", start + 30_000_000, 32_000_000),
+                ("poll_wait", start + 31_000_000, 800_000_000),
+                ("queue_wait", now - 27_000_000, 2_000_000),
+                ("settle_wait", now - 25_000_000, 25_000_000),
+            ]
+        );
+        assert_eq!(
+            timing.stages.iter().map(|row| row.2).sum::<u64>(),
+            now - start
+        );
     }
 
     #[test]
@@ -9116,13 +9454,16 @@ Gtk.main()
     fn mw1_select_focused_with_foreign_overlap() {
         use std::{os::unix::process::CommandExt, process::Command};
 
+        if !require_xmessage("mw1_select_focused_with_foreign_overlap") {
+            return;
+        }
         let display = TestDisplay::new();
         let actor = display.connect();
         let mut b = mw1_binding(&display, &actor);
         let (frame, _) = b.capture("s", "h").unwrap();
         let id = frame["frame_id"].as_str().unwrap();
         let first = b.w.clone();
-        let mut foreign = Command::new("/usr/bin/xmessage")
+        let mut foreign = Command::new(XMESSAGE)
             .env_clear()
             .env("DISPLAY", format!(":{}", display.identity().0))
             .env("XAUTHORITY", display.work.join("auth"))
@@ -9559,6 +9900,41 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
 
     #[test]
     #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn browser_close_releases_sibling_cdp_before_group_teardown() {
+        use rustix::process::{Pid, test_kill_process_group};
+
+        let mut fixture = BrowserRasterFixture::new();
+        let pipe_child = {
+            let mut binding = fixture.service.binding(&fixture.session).unwrap();
+            let (port, pid) =
+                environment::tests::hold_cdp_until_eof(binding.owned.as_mut().unwrap());
+            binding.view = ProfileView::own(port);
+            pid
+        };
+        x11::deadline(Instant::now() + Duration::from_secs(8));
+        let began = Instant::now();
+        let (receipt, _) = fixture.service.close(&fixture.session, true, None).unwrap();
+        let elapsed = began.elapsed();
+        assert_eq!(receipt["outcome"], "closed", "{receipt}");
+        assert_eq!(receipt["display_clean"], true, "{receipt}");
+        assert!(
+            receipt["reaped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["pid"] == pipe_child)
+        );
+        let group = Pid::from_raw(i32::try_from(pipe_child).unwrap()).unwrap();
+        assert_eq!(test_kill_process_group(group), Err(rustix::io::Errno::SRCH));
+        eprintln!("CDP close elapsed: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "CDP close took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
     fn owned_browser_cold_click_survives_pointer_entry_relayout() {
         // A scrollbar changes the visual viewport but not the screen origin.
         // On direct press Chrome hits the field on down and the body on up.
@@ -9910,6 +10286,36 @@ for (const type of ["pointerdown", "mousedown", "click"]) {
         assert_eq!(fixture.script("location.pathname"), "/rotated");
         assert_eq!(fixture.script("window.clicks"), 0);
         assert_eq!(fixture.pixels(), before);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn perf5_browser_refuses_rotation_between_capture_brackets() {
+        let mut fixture = BrowserRasterFixture::new();
+        ROTATE_BROWSER_AFTER_PIXELS.set(true);
+        assert_eq!(
+            fixture
+                .service
+                .request(Operation::Capture {
+                    session: fixture.session.clone()
+                })
+                .unwrap_err()
+                .code,
+            "rotated_document"
+        );
+        assert_eq!(fixture.script("location.pathname"), "/rotated");
+        assert_eq!(
+            fixture
+                .service
+                .request(Operation::BrowserObserve {
+                    session: fixture.session.clone(),
+                    frame: fixture.frame["frame_id"].as_str().unwrap().into(),
+                })
+                .unwrap_err()
+                .code,
+            "stale_frame"
+        );
+        assert_eq!(fixture.script("window.clicks"), 0);
     }
 
     #[test]
@@ -11291,9 +11697,10 @@ Gtk.main()
             assert_eq!(terminal["ack"]["native"], "checked_xtest");
             assert_ne!(before["sha256"], terminal["effect"]["after"]["sha256"]);
             assert!(terminal["effect"].get("semantic_readback").is_none());
+            let before = frame();
             assert_eq!(snapshot().0.unwrap()["text"], "s");
 
-            let terminal = run(&frame(), "insert", "type_visible", json!({"text":"o"}));
+            let terminal = run(&before, "insert", "type_visible", json!({"text":"o"}));
             assert_eq!(terminal["status"], "settled", "{terminal}");
             assert_eq!(terminal["dispatch_count"], 1);
             assert_eq!(terminal["effect"]["semantic_readback"], "atspi");
@@ -11553,6 +11960,8 @@ Gtk.main()
 
     #[test]
     fn program_raster_refuses_invalid_or_unowned_input_before_dispatch() {
+        let has_xmessage =
+            require_xmessage("program_raster_refuses_invalid_or_unowned_input_before_dispatch");
         let f = RasterFixture::new();
         let first = f.frame();
         let frame = f.frame();
@@ -11578,13 +11987,15 @@ Gtk.main()
         let owners = f.binding.lock().unwrap().owned.take().unwrap();
         refused(f.click(&frame, "borrowed"), "borrowed_read_only");
         f.binding.lock().unwrap().owned = Some(owners);
-        with_foreign_window(&f._display, &f.actor, |id| {
-            cover_main(&f.actor, id);
-            let reply = f.run(&f.click(&frame, "foreign"), false).unwrap();
-            assert_eq!(reply["terminal"]["status"], "refused");
-            assert_eq!(reply["terminal"]["dispatch_count"], 0);
-            assert!(raster_events(&f.actor).is_empty());
-        });
+        if has_xmessage {
+            with_foreign_window(&f._display, &f.actor, |id| {
+                cover_main(&f.actor, id);
+                let reply = f.run(&f.click(&frame, "foreign"), false).unwrap();
+                assert_eq!(reply["terminal"]["status"], "refused");
+                assert_eq!(reply["terminal"]["dispatch_count"], 0);
+                assert!(raster_events(&f.actor).is_empty());
+            });
+        }
         let frame = f.frame();
         let actor = f.actor.clone();
         let drawable = f.drawable;
@@ -11994,10 +12405,11 @@ Gtk.main()
 
     fn with_foreign_window<T>(display: &TestDisplay, x: &X, test: impl FnOnce(u32) -> T) -> T {
         // Keep this test-owned child in the host group for the escape census.
-        let mut child = std::process::Command::new("/usr/bin/xmessage")
+        let mut child = std::process::Command::new(XMESSAGE)
             .env_clear()
             .env("DISPLAY", format!(":{}", display.identity().0))
             .env("XAUTHORITY", display.work.join("auth"))
+            .env("HOME", &display.work)
             .args([
                 "-geometry",
                 "100x100+350+350",
@@ -12048,6 +12460,7 @@ Gtk.main()
 
     #[test]
     fn program_epochs_track_owned_changes() {
+        let has_xmessage = require_xmessage("program_epochs_track_owned_changes");
         let display = TestDisplay::new();
         let actor = display.connect();
         let mut b = program_fixture(&display, &actor);
@@ -12069,13 +12482,15 @@ Gtk.main()
         synchronize(&mut b);
         let pointer_bumps = b.control - control;
 
-        let control = b.control;
-        with_foreign_window(&display, &actor, |foreign| {
-            set_watch(&b.x, foreign, EventMask::PROPERTY_CHANGE).unwrap();
-            set_parent(&actor, foreign, main).unwrap();
-            synchronize(&mut b);
-        });
-        let foreign_bumps = b.control - control;
+        if has_xmessage {
+            let control = b.control;
+            with_foreign_window(&display, &actor, |foreign| {
+                set_watch(&b.x, foreign, EventMask::PROPERTY_CHANGE).unwrap();
+                set_parent(&actor, foreign, main).unwrap();
+                synchronize(&mut b);
+            });
+            assert_eq!(b.control, control, "foreign transient change");
+        }
 
         let control = b.control;
         set_parent(&actor, main, root).unwrap();
@@ -12084,7 +12499,7 @@ Gtk.main()
         set_parent(&actor, main, root).unwrap();
         synchronize(&mut b);
         let property_bumps = b.control - (control + 1);
-        assert_eq!((pointer_bumps, foreign_bumps, property_bumps), (0, 0, 0));
+        assert_eq!((pointer_bumps, property_bumps), (0, 0));
         actor
             .delete_property(main, AtomEnum::WM_TRANSIENT_FOR.into())
             .unwrap()
@@ -12150,20 +12565,26 @@ Gtk.main()
                 .unwrap();
         };
         let child = window(&actor, main, 40, WindowClass::INPUT_OUTPUT);
-        with_foreign_window(&display, &actor, |foreign| {
-            let frame = capture();
-            grab(foreign);
-            ungrab();
-            check(&frame, "keyboard-grab");
-
-            focus_window(&actor, child);
-            for (id, outside) in [("child-to-foreign", foreign), ("child-to-root", root)] {
+        if has_xmessage {
+            with_foreign_window(&display, &actor, |foreign| {
                 let frame = capture();
-                focus_window(&actor, outside);
+                grab(foreign);
+                ungrab();
+                check(&frame, "keyboard-grab");
+
                 focus_window(&actor, child);
-                check(&frame, id);
-            }
-        });
+                let frame = capture();
+                focus_window(&actor, foreign);
+                focus_window(&actor, child);
+                check(&frame, "child-to-foreign");
+            });
+        }
+        focus_window(&actor, child);
+        let frame = capture();
+        focus_window(&actor, root);
+        focus_window(&actor, child);
+        check(&frame, "child-to-root");
+
         grab(main);
         let frame = capture();
         ungrab();
@@ -12182,6 +12603,9 @@ Gtk.main()
 
     #[test]
     fn program_ordinary_capture_retains_refusal() {
+        if !require_xmessage("program_ordinary_capture_retains_refusal") {
+            return;
+        }
         let display = TestDisplay::new();
         let actor = display.connect();
         let b = Arc::new(Mutex::new(program_fixture(&display, &actor)));
@@ -12278,6 +12702,7 @@ Gtk.main()
 
     #[test]
     fn program_modal_explicit_open_and_dismiss() {
+        let has_xmessage = require_xmessage("program_modal_explicit_open_and_dismiss");
         for pre_map in [false, true] {
             let display = TestDisplay::new();
             let actor = display.connect();
@@ -12451,14 +12876,16 @@ Gtk.main()
                 frame["control_epoch"].as_u64().unwrap() + 1
             );
 
-            let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
-            let covered = with_foreign_window(&display, &actor, |cover| {
-                cover_main(&actor, cover);
-                ordinary(&ledger, &b, &frame, "covered-after-dismiss")
-            });
-            assert_eq!(covered["status"], "refused", "{covered}");
-            assert_eq!(covered["reason"], "drawable_obscured", "{covered}");
-            assert_eq!(covered["dispatch_count"], 0, "{covered}");
+            if has_xmessage {
+                let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
+                let covered = with_foreign_window(&display, &actor, |cover| {
+                    cover_main(&actor, cover);
+                    ordinary(&ledger, &b, &frame, "covered-after-dismiss")
+                });
+                assert_eq!(covered["status"], "refused", "{covered}");
+                assert_eq!(covered["reason"], "drawable_obscured", "{covered}");
+                assert_eq!(covered["dispatch_count"], 0, "{covered}");
+            }
 
             let frame = b.lock().unwrap().capture("s", "h").unwrap().0;
             let display_custody = b.lock().unwrap().program.as_ref().unwrap().display.clone();

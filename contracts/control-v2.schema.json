@@ -476,6 +476,31 @@
         "ax_readiness": {"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility"}
       }
     },
+    "Timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_ms", "stages"],
+      "properties": {
+        "total_ms": {"type": "number", "minimum": 0},
+        "stages": {
+          "type": "array",
+          "description": "Exclusive elapsed times by stage, in order of first occurrence. Repeated slices may be combined.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "ms", "kind"],
+            "properties": {
+              "name": {"type": "string", "enum": ["admit", "dispatch", "launch", "observe_capture", "atspi", "cdp", "dispatch_input", "settle_probe", "poll_wait", "queue_wait", "settle_wait", "project", "serialize"]},
+              "ms": {"type": "number", "minimum": 0},
+              "kind": {"enum": ["work", "wait"]}
+            },
+            "if": {"properties": {"name": {"enum": ["poll_wait", "queue_wait", "settle_wait"]}}},
+            "then": {"properties": {"kind": {"const": "wait"}}},
+            "else": {"properties": {"kind": {"const": "work"}}}
+          }
+        }
+      }
+    },
     "Reply": {
       "type": "object",
       "additionalProperties": false,
@@ -499,6 +524,7 @@
         "context": {"$ref": "#/$defs/OpaqueContext"},
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
+        "timing": {"$ref": "#/$defs/Timing"},
         "result": {
           "type": "object",
           "properties": {"observation": {"$ref": "#/$defs/AccessibilityResult"}}

@@ -86,7 +86,7 @@ pub fn require(ok: bool, code: &str) -> Result<()> {
 }
 
 pub mod budget {
-    //! LOAD-compatible measurements and monotonic service budgets for resident requests.
+    //! Host-load measurements and monotonic service budgets for resident requests.
     use super::{Fault, Result, action::mono_ns, require};
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
@@ -95,19 +95,42 @@ pub mod budget {
         io::{Read, Write},
         os::unix::{fs::MetadataExt, net::UnixStream},
         path::Path,
-        sync::{Mutex, OnceLock, RwLock},
+        sync::OnceLock,
         thread,
         time::{Duration, Instant},
     };
 
-    pub const PROBE_VERSION: &str = "standpoint.lab.load/v1";
+    pub const PROBE_VERSION: &str = "standpoint.host.load/v2";
     pub const SAMPLE_COUNT: usize = 16;
     pub const MAX_TIMEOUT_MS: u32 = 30_000;
     const WAKEUP: Duration = Duration::from_millis(1);
-    const PROBE_LIMIT: Duration = Duration::from_secs(1);
-    const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-    // Populate from a qualified LOAD reference report with matching probe definitions.
-    const LOAD_REFERENCE: Option<ProbeRound> = None;
+    const PROBE_LIMIT: Duration = Duration::from_millis(150);
+
+    // GB10 CPUs 16–19 under the campaign timing lock, 24 rounds of 16 samples each.
+    // Use the median across rounds for each metric. SHA-256 timing depends on optimization.
+    #[cfg(not(debug_assertions))]
+    const LOAD_REFERENCE: Option<ProbeRound> = Some(ProbeRound {
+        version: PROBE_VERSION,
+        sample_count: SAMPLE_COUNT,
+        raster_hash_p50_ns: Some(23_076.0), // min–max 23_048–23_144 ns
+        wakeup_p50_ns: Some(54_030.75),     // 53_087–55_270.5 ns
+        wakeup_p90_ns: Some(56_462.5),      // 53_862–274_904 ns
+        rtt_p50_ns: Some(9_848.0),          // 8_216–13_448 ns
+    });
+    #[cfg(not(debug_assertions))]
+    const LOAD_REFERENCE_ID: &str = "gb10-16-19-v2-release"; // 17.65 ms per round (17.44–18.86)
+
+    #[cfg(debug_assertions)]
+    const LOAD_REFERENCE: Option<ProbeRound> = Some(ProbeRound {
+        version: PROBE_VERSION,
+        sample_count: SAMPLE_COUNT,
+        raster_hash_p50_ns: Some(435_399.5), // min–max 432_555–437_115.5 ns
+        wakeup_p50_ns: Some(53_860.5),       // 53_136.5–54_832.5 ns
+        wakeup_p90_ns: Some(55_473.0),       // 54_520–102_073 ns
+        rtt_p50_ns: Some(10_648.0),          // 7_256–127_457 ns
+    });
+    #[cfg(debug_assertions)]
+    const LOAD_REFERENCE_ID: &str = "gb10-16-19-v2-debug"; // 24.23 ms per round (24.03–26.91)
 
     #[derive(Debug, Clone, Copy, Serialize)]
     pub struct ProbeRound {
@@ -272,7 +295,8 @@ pub mod budget {
 
     fn sample_probes(sleep: impl Fn(Duration), limit: Duration) -> Result<ProbeRound> {
         let end = Instant::now() + limit;
-        let raster: Vec<u8> = (0..=u8::MAX).cycle().take(1024 * 768 * 3).collect();
+        let tile: [u8; 256] = std::array::from_fn(|value| value as u8);
+        let raster = tile.repeat(128 * 128 * 3 / tile.len());
         let (mut client, mut echo) = UnixStream::pair()?;
         echo.set_write_timeout(Some(limit))?;
         echo.set_read_timeout(Some(limit))?;
@@ -291,7 +315,7 @@ pub mod budget {
                     hashes.iter_mut().zip(&mut wakeups).zip(&mut rtts)
                 {
                     let start = mono_ns();
-                    std::hint::black_box(super::hex(&Sha256::digest(&raster)));
+                    std::hint::black_box(Sha256::digest(&raster));
                     *hash_ns = mono_ns() - start;
                     let start = mono_ns();
                     sleep(WAKEUP);
@@ -323,6 +347,8 @@ pub mod budget {
         pub probe_version: &'static str,
         pub status: &'static str,
         pub reason: Option<&'static str>,
+        pub probe_ms: Option<f64>,
+        pub reference_id: Option<&'static str>,
         scale: f64,
         pub cpu: CpuCapacity,
         pub reference: Option<ProbeRound>,
@@ -362,6 +388,8 @@ pub mod budget {
                     "uncalibrated"
                 },
                 reason,
+                probe_ms: None,
+                reference_id: None,
                 scale: valid.map_or(2.0, |(reference, actual)| {
                     actual
                         .into_iter()
@@ -376,36 +404,23 @@ pub mod budget {
             }
         }
 
-        /// Copy the process snapshot. Refreshes can affect only subsequent admissions.
+        /// Reuse the process's first measurement for every subsequent admission.
         pub fn process() -> Self {
-            static SNAPSHOT: OnceLock<RwLock<Calibration>> = OnceLock::new();
-            static REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
-            let snapshot = SNAPSHOT.get_or_init(|| RwLock::new(Self::measure()));
-            if let Ok(mut next) = REFRESH.try_lock() {
-                let now = Instant::now();
-                if next.is_some_and(|next| now >= next) {
-                    let cpu = CpuCapacity::read();
-                    let observed = if LOAD_REFERENCE.is_some() {
-                        sample_probes(thread::sleep, PROBE_LIMIT).ok()
-                    } else {
-                        snapshot.read().unwrap_or_else(|e| e.into_inner()).observed
-                    };
-                    *snapshot.write().unwrap_or_else(|e| e.into_inner()) =
-                        Self::from_load(LOAD_REFERENCE, observed, cpu);
-                    *next = Some(Instant::now() + REFRESH_INTERVAL);
-                } else if next.is_none() {
-                    *next = Some(now + REFRESH_INTERVAL);
-                }
-            }
-            *snapshot.read().unwrap_or_else(|e| e.into_inner())
+            static SNAPSHOT: OnceLock<Calibration> = OnceLock::new();
+            *SNAPSHOT.get_or_init(Self::measure)
         }
 
         fn measure() -> Self {
-            Self::from_load(
-                LOAD_REFERENCE,
-                sample_probes(thread::sleep, PROBE_LIMIT).ok(),
-                CpuCapacity::read(),
-            )
+            let cpu = CpuCapacity::read();
+            if LOAD_REFERENCE.and_then(ProbeRound::positive).is_none() {
+                return Self::from_load(LOAD_REFERENCE, None, cpu);
+            }
+            let start = Instant::now();
+            let observed = sample_probes(thread::sleep, PROBE_LIMIT).ok();
+            let mut calibration = Self::from_load(LOAD_REFERENCE, observed, cpu);
+            calibration.probe_ms = Some(start.elapsed().as_secs_f64() * 1_000.0);
+            calibration.reference_id = Some(LOAD_REFERENCE_ID);
+            calibration
         }
     }
 
@@ -679,6 +694,52 @@ pub mod budget {
         }
 
         #[test]
+        #[ignore = "reference measurement requires the locked GB10 timing CPUs"]
+        fn record_load_reference() {
+            const ROUNDS: usize = 24;
+            let mut metrics = [[0.0; ROUNDS]; 5];
+            for i in 0..ROUNDS {
+                let start = Instant::now();
+                let round = sample_probes(thread::sleep, PROBE_LIMIT).unwrap();
+                for (column, value) in metrics.iter_mut().zip(round.positive().unwrap()) {
+                    column[i] = value;
+                }
+                metrics[4][i] = start.elapsed().as_secs_f64() * 1_000.0;
+            }
+            println!("{ROUNDS} rounds, {SAMPLE_COUNT} samples per round");
+            for (name, mut values) in [
+                "raster_hash_p50_ns",
+                "wakeup_p50_ns",
+                "wakeup_p90_ns",
+                "rtt_p50_ns",
+                "probe_ms",
+            ]
+            .into_iter()
+            .zip(metrics)
+            {
+                values.sort_by(f64::total_cmp);
+                let middle = ROUNDS / 2;
+                println!(
+                    "{name}: p50={}, min={}, p90={}, max={}",
+                    (values[middle - 1] + values[middle]) / 2.0,
+                    values[0],
+                    values[(ROUNDS * 9).div_ceil(10) - 1],
+                    values[ROUNDS - 1]
+                );
+            }
+        }
+
+        #[test]
+        fn process_load_reference_is_complete() {
+            assert!(
+                Calibration::process()
+                    .reference
+                    .and_then(ProbeRound::positive)
+                    .is_some()
+            );
+        }
+
+        #[test]
         fn load_reference_requires_matching_positive_complete_probes() {
             let reference = summarize([[100; SAMPLE_COUNT]; 3]);
             let mut observed = [[100; SAMPLE_COUNT]; 3];
@@ -703,6 +764,10 @@ pub mod budget {
                     ..reference
                 }),
                 Some(ProbeRound {
+                    raster_hash_p50_ns: Some(f64::NAN),
+                    ..reference
+                }),
+                Some(ProbeRound {
                     sample_count: 15,
                     ..reference
                 }),
@@ -720,10 +785,9 @@ pub mod budget {
                 Calibration::from_load(Some(reference), Some(slow), cpu).scale,
                 2.0,
             );
-            assert_eq!(
-                Calibration::from_load(Some(reference), None, cpu).reason,
-                Some("incomplete_load_probe"),
-            );
+            let failed = Calibration::from_load(Some(reference), None, cpu);
+            assert_eq!((failed.status, failed.scale), ("uncalibrated", 2.0));
+            assert_eq!(failed.reason, Some("incomplete_load_probe"));
         }
 
         #[test]
@@ -2071,6 +2135,7 @@ def test_program_readback_paint_deadline():
             request = ns(task="save", profile=ns(kind="program"))
             receipt = {"steps": [{"effect": "saved"}], "refusals": []}
             with patch.dict(cli.READBACK_TIMEOUT_S, program=timeout), \
+                    patch.dict(sys.modules, {"standpoint._native": None}), \
                     patch.object(cli.time, "monotonic", side_effect=lambda: readback_now), \
                     patch.object(cli, "read_program_exchange", side_effect=read_program):
                 if path == "bound":
@@ -2082,7 +2147,8 @@ def test_program_readback_paint_deadline():
                         output = cli._perform(use, request, None, view, cancel, receipt, {}, {})
 
             [timing] = view._timing["required"]
-            deadline = min(int((started + timeout) * 1_000_000_000), timing["registered_ns"] + 1_000_000_000)
+            deadline = min(int((started + timeout * 2.0) * 1_000_000_000),
+                           timing["registered_ns"] + 1_000_000_000)
             if cancel.deadline is not None:
                 deadline = min(deadline, int(cancel.deadline * 1_000_000_000))
             # Sampled before the saved capture arrived, other pixels do not settle the frame.

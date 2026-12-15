@@ -159,6 +159,10 @@ pub(crate) struct Editable {
 }
 
 impl Editable {
+    pub(crate) fn object(&self) -> &str {
+        &self.object
+    }
+
     pub(crate) fn element_id(frame: &str) -> String {
         format!("edit-{frame}")
     }
@@ -645,11 +649,10 @@ async fn program_window(
     for window in &windows {
         let path = window.path_as_str();
         let role: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
-        if !matches!(
-            Role::try_from(role),
-            Ok(Role::Frame | Role::Window | Role::Dialog)
-        ) {
-            continue;
+        match Role::try_from(role) {
+            Ok(Role::Frame | Role::Window | Role::Dialog) => (),
+            Ok(Role::FileChooser) if modal => (),
+            _ => continue,
         }
         let states: StateSet = call(bus, app, path, ACC, "GetState", &()).await?;
         if !showing(states) || states.contains(State::Defunct) {

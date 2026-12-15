@@ -179,6 +179,15 @@
         }
       ]
     },
+    "OcrBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "box"],
+      "properties": {
+        "text": {"type": "string", "minLength": 1},
+        "box": {"$ref": "control-v2.schema.json#/$defs/Box"}
+      }
+    },
     "Ocr": {
       "oneOf": [
         {
@@ -188,7 +197,7 @@
           "properties": {
             "status": {"const": "available"},
             "text": {"type": "string"},
-            "blocks": {"type": "array", "maxItems": 0}
+            "blocks": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/OcrBlock"}}
           }
         },
         {

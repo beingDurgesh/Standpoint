@@ -411,15 +411,26 @@ struct Port {
     tabs: Option<OwnedTabs>,
     dialog_serial: u64,
     dialog: Option<JavaScriptDialog>,
+    download_triggered: bool,
+    owned_world: Option<OwnedWorld>,
+    world_revision: u64,
     // A renderer reply can arrive after the dialog is handled. Only the exact
     // interrupted request and its flattened session can be consumed later.
     interrupted: HashMap<u64, String>,
+}
+
+struct OwnedWorld {
+    session: String,
+    target: String,
+    root: Document,
+    context: i64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct JavaScriptDialog {
     serial: u64,
     generation: u64,
+    frame: String,
     kind: String,
     url: String,
     default_prompt: Option<String>,
@@ -496,6 +507,9 @@ impl Port {
             tabs: None,
             dialog_serial: 0,
             dialog: None,
+            download_triggered: false,
+            owned_world: None,
+            world_revision: 0,
             interrupted: HashMap::new(),
         }
     }
@@ -548,6 +562,7 @@ impl Port {
     }
     fn bind_target(&mut self, target: &str, root_only: bool) -> Result<()> {
         self.dialog = None;
+        self.clear_owned_world();
         self.session = Some(self.attach_page(target)?);
         let res = self.call("Target.getTargetInfo", json!({}))?;
         require(
@@ -563,6 +578,48 @@ impl Port {
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.rpc(method, params, true)
+    }
+
+    fn clear_owned_world(&mut self) {
+        self.owned_world = None;
+        self.world_revision += 1;
+    }
+
+    // The setup is reusable only on this live attachment. Document trees,
+    // visibility, fields and pixels are still read by their normal brackets.
+    fn owned_world(&mut self, target: &str, root: &Document, single_frame: bool) -> Result<i64> {
+        let session = self
+            .session
+            .as_deref()
+            .ok_or_else(|| Fault::refuse("stale_target"))?;
+        if single_frame
+            && let Some(world) = &self.owned_world
+            && world.session == session
+            && world.target == target
+            && world.root == *root
+        {
+            return Ok(world.context);
+        }
+        let session = session.to_owned();
+        self.owned_world = None;
+        let revision = self.world_revision;
+        let context = self.call(
+            "Page.createIsolatedWorld",
+            json!({"frameId":root.frame,"worldName":"Standpoint owned document"}),
+        )?["executionContextId"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        require(self.generation == root.generation, "rotated_document")?;
+        if single_frame && self.world_revision == revision {
+            self.owned_world = Some(OwnedWorld {
+                session,
+                target: target.to_owned(),
+                root: root.clone(),
+                context,
+            });
+        }
+        Ok(context)
     }
 
     fn dispatch_click(&mut self, [x, y]: [i64; 2], attempted: &mut bool) -> Result<()> {
@@ -612,13 +669,14 @@ impl Port {
         if !self.owned
             || self.session.is_none()
             || res["sessionId"].as_str() != self.session.as_deref()
-            || self.root_frame.is_none()
-            || params["frameId"].as_str() != self.root_frame.as_deref()
         {
             return Ok(None);
         }
         match event {
             "Page.javascriptDialogOpening" => {
+                let Some(frame) = params["frameId"].as_str().filter(|id| !id.is_empty()) else {
+                    return Ok(None);
+                };
                 let kind = field(params, "/type")?;
                 require(
                     matches!(kind, "alert" | "confirm" | "prompt" | "beforeunload")
@@ -632,6 +690,7 @@ impl Port {
                 let dialog = JavaScriptDialog {
                     serial: self.dialog_serial,
                     generation: self.generation,
+                    frame: frame.to_owned(),
                     kind: kind.to_owned(),
                     url: field(params, "/url")?.to_owned(),
                     default_prompt: if kind == "prompt" {
@@ -648,7 +707,16 @@ impl Port {
                 self.dialog = Some(dialog);
                 Ok(None)
             }
-            "Page.javascriptDialogClosed" => Ok(self.dialog.take()),
+            "Page.javascriptDialogClosed" => {
+                if self.dialog.as_ref().is_some_and(|dialog| {
+                    params
+                        .get("frameId")
+                        .is_none_or(|frame| frame.as_str() == Some(&dialog.frame))
+                }) {
+                    return Ok(self.dialog.take());
+                }
+                Ok(None)
+            }
             _ => Ok(None),
         }
     }
@@ -683,10 +751,13 @@ impl Port {
             let mut res: Value = serde_json::from_str(&s)?;
             if res.get("id").is_none() {
                 let event = field(&res, "/method")?;
-                if res.get("sessionId").is_none()
-                    && let Some(tabs) = &mut self.tabs
-                {
-                    tabs.event(event, &res["params"]);
+                if res.get("sessionId").is_none() {
+                    if self.owned && event == "Browser.downloadWillBegin" {
+                        self.download_triggered = true;
+                    }
+                    if let Some(tabs) = &mut self.tabs {
+                        tabs.event(event, &res["params"]);
+                    }
                 }
                 if event == "Target.detachedFromTarget" {
                     let id = res["params"]["sessionId"].as_str();
@@ -702,9 +773,32 @@ impl Port {
                             self.root_frame = None;
                             self.generation += 1;
                             self.dialog = None;
+                            self.clear_owned_world();
                         }
                     }
                     continue;
+                }
+                if self.owned
+                    && self.session.is_some()
+                    && res["sessionId"].as_str() == self.session.as_deref()
+                {
+                    match event {
+                        "Page.frameNavigated"
+                        | "Page.navigatedWithinDocument"
+                        | "Page.frameAttached"
+                        | "Page.frameDetached"
+                        | "Page.frameStartedLoading"
+                        | "Page.javascriptDialogOpening"
+                        | "Runtime.executionContextsCleared" => self.clear_owned_world(),
+                        "Runtime.executionContextDestroyed"
+                            if self.owned_world.as_ref().is_none_or(|world| {
+                                res["params"]["executionContextId"].as_i64() == Some(world.context)
+                            }) =>
+                        {
+                            self.clear_owned_world()
+                        }
+                        _ => {}
+                    }
                 }
                 if res["sessionId"].as_str() == self.session.as_deref()
                     && matches!(
@@ -722,7 +816,8 @@ impl Port {
                         } else {
                             "/params/frameId"
                         };
-                        if field(&res, path)? != root {
+                        let frame = field(&res, path)?;
+                        if frame != root && self.dialog.as_ref().is_none_or(|d| d.frame != frame) {
                             continue;
                         }
                     }
@@ -790,6 +885,21 @@ impl Port {
                 }
                 if detach_confirmed {
                     return Ok(json!({}));
+                }
+                if self.owned
+                    && session.is_some()
+                    && session == self.session.as_deref()
+                    && error["code"] == -32000
+                    && matches!(
+                        error["message"].as_str(),
+                        Some(
+                            "Cannot find context with specified id"
+                                | "Execution context was destroyed."
+                        )
+                    )
+                {
+                    self.clear_owned_world();
+                    return Err(Fault::refuse("rotated_document"));
                 }
                 let unexposed = method == "Browser.getBrowserCommandLine"
                     && error["code"] == -32000
@@ -1037,15 +1147,80 @@ pub(crate) struct OwnedDocument {
     world: i64,
     visibility: u64,
     pub(crate) tab_selected: bool,
+    history_entry: Option<i64>,
+    history_back: Option<i64>,
+    history_forward: Option<i64>,
 }
 
 impl OwnedDocument {
+    pub(crate) fn handoff_eligible(&self) -> bool {
+        self.world > 0 && self.tab_selected && self.frames["frameTree"].get("childFrames").is_none()
+    }
+
     fn same_page(&self, other: &Self) -> bool {
         self.window == other.window
             && self.context == other.context
             && self.target == other.target
             && self.root.frame == other.root.frame
     }
+}
+
+fn navigation_history(
+    history: &Value,
+    current_url: &str,
+) -> Result<(Option<i64>, Option<i64>, Option<i64>)> {
+    let entries = history["entries"]
+        .as_array()
+        .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+    if entries.is_empty() {
+        require(
+            matches!(history["currentIndex"].as_i64(), Some(-1 | 0)),
+            "invalid_cdp_reply",
+        )?;
+        return Ok((None, None, None));
+    }
+    let index = history["currentIndex"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| index < entries.len())
+        .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+    fn entry(row: &Value) -> Result<(i64, &str)> {
+        let id = row["id"]
+            .as_i64()
+            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        Ok((id, field(row, "/url")?))
+    }
+    let (current_id, url) = entry(&entries[index])?;
+    require(url == current_url, "rotated_document")?;
+    let neighbor = |index: Option<usize>| -> Result<Option<i64>> {
+        let Some(row) = index.and_then(|index| entries.get(index)) else {
+            return Ok(None);
+        };
+        let (id, url) = entry(row)?;
+        Ok((id != current_id && browser_url(url).is_ok()).then_some(id))
+    };
+    Ok((
+        Some(current_id),
+        neighbor(index.checked_sub(1))?,
+        neighbor(index.checked_add(1))?,
+    ))
+}
+
+fn frame_url_matches(frame: &Value, url: &str) -> bool {
+    frame["url"]
+        .as_str()
+        .and_then(|base| url.strip_prefix(base))
+        .is_some_and(|fragment| {
+            fragment.is_empty() || frame["urlFragment"].as_str() == Some(fragment)
+        })
+}
+
+fn frame_matches(node: &Value, id: &str, url: &str) -> bool {
+    let frame = &node["frame"];
+    (frame["id"].as_str() == Some(id) && frame_url_matches(frame, url))
+        || node["childFrames"]
+            .as_array()
+            .is_some_and(|children| children.iter().any(|child| frame_matches(child, id, url)))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1458,6 +1633,8 @@ pub(crate) struct ProfilePort {
     context: Option<String>,
     need_path: bool,
     owned_target: Option<String>,
+    owned_domains_ready: bool,
+    pending_doc: Option<(OwnedDocument, Option<u64>)>,
     clipboard: Option<(OwnedDocument, u64, String)>,
     edit: Option<BrowserEdit>,
     tab_view: Vec<Value>,
@@ -1520,6 +1697,8 @@ impl ProfilePort {
             context: None,
             need_path: false,
             owned_target: None,
+            owned_domains_ready: false,
+            pending_doc: None,
             clipboard: None,
             edit: None,
             tab_view: Vec::new(),
@@ -1527,6 +1706,13 @@ impl ProfilePort {
     }
     pub(crate) fn invalidate(&mut self) {
         self.port.valid = false;
+        self.clear_owned_world();
+    }
+    pub(crate) fn clear_owned_world(&mut self) {
+        self.port.clear_owned_world();
+    }
+    pub(crate) fn owned_world_revision(&self) -> u64 {
+        self.port.world_revision
     }
     pub(crate) fn connect(p: &crate::profile::Candidate, w: &x11::Witness) -> Result<Self> {
         p.portable()?;
@@ -1599,6 +1785,28 @@ impl ProfilePort {
     }
 
     fn visible(&mut self, target: &str) -> Result<bool> {
+        if self.owned_target.as_deref() == Some(target)
+            && self.owned_domains_ready
+            && self.port.session.is_some()
+        {
+            let (frames, root) = self.owned_root()?;
+            let world = self.port.owned_world(
+                target,
+                &root,
+                frames["frameTree"].get("childFrames").is_none(),
+            )?;
+            let evaluation = self.port.call(
+                "Runtime.evaluate",
+                json!({"contextId":world,"expression":"document.visibilityState",
+                       "returnByValue":true,"throwOnSideEffect":true}),
+            )?;
+            require(self.port.generation == root.generation, "rotated_document")?;
+            return match field(&evaluation, "/result/value")? {
+                "visible" => Ok(true),
+                "hidden" => Ok(false),
+                _ => Err(Fault::refuse("window_profile_unproved")),
+            };
+        }
         let session = self.port.attach_page(target)?;
         let mut call = |method, params| self.port.session_rpc(method, params, Some(&session));
         let result = (|| {
@@ -1797,23 +2005,39 @@ impl ProfilePort {
         let end = self.service_deadline(Duration::from_secs(3));
         self.port.owned = true;
         require(self.command_line(p)?, "window_profile_unproved")?;
+        // Both normal and modal startup require this browser-level acknowledgement.
+        self.port.rpc(
+            "Browser.setDownloadBehavior",
+            json!({"behavior":"deny","eventsEnabled":true}),
+            false,
+        )?;
         loop {
-            match self.owned_document(p, x, w) {
+            let ready = match self.owned_document(p, x, w) {
                 Ok(doc) if (doc.root.url == "about:blank") == (url == "about:blank") => {
-                    self.port
-                        .rpc("Target.setDiscoverTargets", json!({"discover":true}), false)?;
-                    // Discovery reports both existing and new targets. Begin recording
-                    // births after the discovery acknowledgement and pin the launch page.
-                    self.port.tabs = Some(OwnedTabs::new(&doc.context, doc.window, &doc.target));
-                    return Ok(());
+                    Some((doc, None))
                 }
-                Ok(_) => {}
+                Err(e) if e.code == "js_dialog_open" => self
+                    .sample_pending_dialog((p, x, w), url)?
+                    .map(|(doc, serial)| (doc, Some(serial))),
                 Err(e)
-                    if matches!(
+                    if !matches!(
                         e.code.as_str(),
                         "rotated_document" | "unsupported_browser_url"
-                    ) => {}
-                Err(e) => return Err(e),
+                    ) =>
+                {
+                    return Err(e);
+                }
+                _ => None,
+            };
+            if let Some((doc, serial)) = ready {
+                self.port
+                    .rpc("Target.setDiscoverTargets", json!({"discover":true}), false)?;
+                // Begin recording births after the discovery acknowledgement and pin the launch page.
+                self.port.tabs = Some(OwnedTabs::new(&doc.context, doc.window, &doc.target));
+                self.context = Some(doc.context.clone());
+                self.logical = Some(doc.window);
+                self.pending_doc = Some((doc, serial));
+                return Ok(());
             }
             require(crate::authority::retry_poll(end), "wrong_document")?;
         }
@@ -1829,23 +2053,112 @@ impl ProfilePort {
         self.service_deadline(Duration::from_secs(2));
     }
 
+    pub(crate) fn clear_download_triggered(&mut self) {
+        self.port.download_triggered = false;
+    }
+
+    pub(crate) fn download_triggered(&self) -> bool {
+        self.port.download_triggered
+    }
+
+    fn sample_pending_dialog(
+        &mut self,
+        (p, x, w): (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        requested_url: &str,
+    ) -> Result<Option<(OwnedDocument, u64)>> {
+        p.recheck()?;
+        p.confirm(x, w, true)?;
+        let contexts = self.default_contexts()?;
+        let context = field(&contexts, "/defaultBrowserContextId")?;
+        let (window, page) = self.sample(x, w, context)?;
+        self.pending_dialog_document(window, &page, context, requested_url)
+    }
+
+    fn pending_dialog_document(
+        &self,
+        window: i64,
+        page: &Value,
+        context: &str,
+        requested_url: &str,
+    ) -> Result<Option<(OwnedDocument, u64)>> {
+        let Some(dialog) = &self.port.dialog else {
+            return Ok(None);
+        };
+        let target = field(page, "/targetId")?;
+        let page_url = field(page, "/url")?;
+        if browser_url(page_url).is_err()
+            || (page_url == "about:blank") != (requested_url == "about:blank")
+        {
+            return Ok(None);
+        }
+        require(
+            self.port.session.is_some()
+                && self.owned_target.as_deref() == Some(target)
+                && dialog.generation == self.port.generation,
+            "stale_browser_target",
+        )?;
+        if let Some(root) = &self.port.root_frame {
+            require(
+                dialog.frame == *root && dialog.url == page_url,
+                "stale_browser_target",
+            )?;
+        } else {
+            browser_url(&dialog.url)?;
+            require(
+                dialog.url == page_url || browser_origin(&dialog.url) == browser_origin(page_url),
+                "stale_browser_target",
+            )?;
+        }
+        let (url, fragment) = page_url
+            .split_once('#')
+            .map_or((page_url, String::new()), |(base, frag)| {
+                (base, format!("#{frag}"))
+            });
+        let frame = self.port.root_frame.clone().unwrap_or_default();
+        // The renderer is paused. Retain the sampled page and this dialog's serial
+        // without claiming a child tree or a live isolated world.
+        let doc = OwnedDocument {
+            target: target.to_owned(),
+            window,
+            context: context.to_owned(),
+            frames: json!({"frameTree":{"frame":{"id":frame,"url":url,"urlFragment":fragment}}}),
+            root: Document {
+                generation: dialog.generation,
+                frame,
+                loader: String::new(),
+                url: url.to_owned(),
+            },
+            world: 0,
+            visibility: 0,
+            tab_selected: true,
+            history_entry: None,
+            history_back: None,
+            history_forward: None,
+        };
+        Ok(Some((doc, dialog.serial)))
+    }
+
     fn dialog_for(&self, doc: &OwnedDocument) -> Result<Option<&JavaScriptDialog>> {
         require(self.port.valid, "attachment_lost")?;
         let Some(dialog) = &self.port.dialog else {
             return Ok(None);
         };
-        let fragment = doc.frames["frameTree"]["frame"]["urlFragment"]
-            .as_str()
-            .unwrap_or_default();
-        let url_matches = dialog.url == doc.root.url
-            || (!fragment.is_empty() && dialog.url == format!("{}{fragment}", doc.root.url));
+        let root_frame = (!doc.root.frame.is_empty()).then_some(doc.root.frame.as_str());
+        let frame_proved = if doc.world == 0 {
+            self.pending_doc
+                .as_ref()
+                .is_some_and(|(pending, serial)| pending == doc && *serial == Some(dialog.serial))
+        } else {
+            frame_matches(&doc.frames["frameTree"], &dialog.frame, &dialog.url)
+        };
         require(
-            self.owned_target.as_ref() == Some(&doc.target)
+            self.port.session.is_some()
+                && self.owned_target.as_ref() == Some(&doc.target)
                 && dialog.generation == doc.root.generation
                 && self.port.generation == doc.root.generation
-                && self.port.root_frame.as_ref() == Some(&doc.root.frame)
+                && self.port.root_frame.as_deref() == root_frame
                 && doc.tab_selected
-                && url_matches,
+                && frame_proved,
             "stale_browser_target",
         )?;
         Ok(Some(dialog))
@@ -1869,7 +2182,21 @@ impl ProfilePort {
                 result => return result,
             }
         }
+        if let Some((pending, Some(serial))) = &self.pending_doc
+            && self
+                .port
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.serial != *serial)
+        {
+            let url = pending.root.url.clone();
+            self.pending_doc = self
+                .sample_pending_dialog(surface, &url)?
+                .map(|(doc, serial)| (doc, Some(serial)));
+        }
         previous
+            .filter(|doc| doc.world != 0)
+            .or_else(|| self.pending_doc.as_ref().map(|(doc, _)| doc))
             .cloned()
             .ok_or_else(|| Fault::refuse("stale_browser_target"))
     }
@@ -1897,7 +2224,9 @@ impl ProfilePort {
                 && info["type"] == "page"
                 && info["targetId"] == doc.target
                 && info["browserContextId"] == doc.context
-                && info["url"] == expected.url,
+                && info["url"]
+                    .as_str()
+                    .is_some_and(|url| frame_url_matches(&doc.frames["frameTree"]["frame"], url)),
             "stale_browser_target",
         )?;
         Ok(Some(expected))
@@ -1945,6 +2274,14 @@ impl ProfilePort {
         require(&current? == document, "rotated_document")
     }
 
+    fn owned_root(&mut self) -> Result<(Value, Document)> {
+        let frames = self.port.call("Page.getFrameTree", json!({}))?;
+        self.port.root_frame = None;
+        let root = self.port.document_from(&frames, false)?;
+        self.port.root_frame = Some(root.frame.clone());
+        Ok((frames, root))
+    }
+
     /// Keep a page attachment so navigation events contribute to the document identity.
     pub(crate) fn owned_document(
         &mut self,
@@ -1976,6 +2313,8 @@ impl ProfilePort {
         let target = field(&page, "/targetId")?;
         if self.owned_target.as_deref() != Some(target) || self.port.session.is_none() {
             self.owned_target = None;
+            self.owned_domains_ready = false;
+            self.port.clear_owned_world();
             if let Some(session) = self.port.session.take() {
                 self.port.root_frame = None;
                 self.port.dialog = None;
@@ -1985,15 +2324,23 @@ impl ProfilePort {
                     false,
                 )?;
             }
-            self.port.bind_target(target, false)?;
-            self.owned_target = Some(target.to_owned());
+            let bound = self.port.bind_target(target, false);
+            if bound.is_ok()
+                || (matches!(&bound, Err(e) if e.code == "js_dialog_open")
+                    && self.port.session.is_some()
+                    && self.port.dialog.is_some())
+            {
+                self.owned_target = Some(target.to_owned());
+            }
+            bound?;
+        }
+        if !self.owned_domains_ready {
             self.port.call("DOM.enable", json!({}))?;
             self.port.call("Accessibility.enable", json!({}))?;
+            self.port.call("Runtime.enable", json!({}))?;
+            self.owned_domains_ready = true;
         }
-        let frames = self.port.call("Page.getFrameTree", json!({}))?;
-        self.port.root_frame = None;
-        let root = self.port.document_from(&frames, false)?;
-        self.port.root_frame = Some(root.frame.clone());
+        let (frames, root) = self.owned_root()?;
         browser_url(&root.url)?;
         // CDP may keep a fragment separate from the frame URL.
         let frame_url = format!(
@@ -2007,13 +2354,11 @@ impl ProfilePort {
             page["url"] == root.url || page["url"] == frame_url,
             "rotated_document",
         )?;
-        let world = self.port.call(
-            "Page.createIsolatedWorld",
-            json!({"frameId": root.frame, "worldName":"Standpoint owned document"}),
-        )?["executionContextId"]
-            .as_i64()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
+        let world = self.port.owned_world(
+            target,
+            &root,
+            frames["frameTree"].get("childFrames").is_none(),
+        )?;
         let status = self.port.call(
             "Runtime.evaluate",
             json!({
@@ -2039,9 +2384,16 @@ impl ProfilePort {
             "Emulation.setFocusEmulationEnabled",
             json!({"enabled":true}),
         )?;
+        let (history_entry, history_back, history_forward) = if self.port.tabs.is_some() {
+            let history = self.port.call("Page.getNavigationHistory", json!({}))?;
+            navigation_history(&history, &frame_url)?
+        } else {
+            (None, None, None)
+        };
         require(self.port.generation == root.generation, "rotated_document")?;
         self.context = Some(context.to_owned());
         self.logical = Some(window);
+        self.pending_doc = None;
         let tab_selected = self.port.tabs.as_ref().is_none_or(|tabs| {
             tabs.targets
                 .iter()
@@ -2056,6 +2408,9 @@ impl ProfilePort {
             world,
             visibility,
             tab_selected,
+            history_entry,
+            history_back,
+            history_forward,
         })
     }
 
@@ -2070,6 +2425,14 @@ impl ProfilePort {
                 shortcuts.push("ctrl+tab");
                 if doc.tab_selected {
                     shortcuts.push("ctrl+w");
+                }
+            }
+            if doc.tab_selected {
+                if doc.history_back.is_some() {
+                    shortcuts.push("alt+left");
+                }
+                if doc.history_forward.is_some() {
+                    shortcuts.push("alt+right");
                 }
             }
         }
@@ -2100,6 +2463,7 @@ impl ProfilePort {
         let before: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
         let mut next = None;
         let mut navigation = None;
+        let mut history = None;
         match input {
             BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("ctrl+t") => {
                 require(before.len() < MAX_OWNED_TABS, "unsupported_capability")?;
@@ -2141,6 +2505,23 @@ impl ProfilePort {
                     .rpc("Target.activateTarget", json!({"targetId":id}), false)?;
                 next = Some(id);
             }
+            BrowserInput::TabKey { keysym, .. }
+                if keysym.eq_ignore_ascii_case("alt+left")
+                    || keysym.eq_ignore_ascii_case("alt+right") =>
+            {
+                let (operation, entry) = if keysym.eq_ignore_ascii_case("alt+left") {
+                    ("back", doc.history_back)
+                } else {
+                    ("forward", doc.history_forward)
+                };
+                let entry_id = entry
+                    .filter(|_| doc.tab_selected)
+                    .ok_or_else(|| Fault::refuse("unsupported_capability"))?;
+                *attempted = true;
+                self.port
+                    .call("Page.navigateToHistoryEntry", json!({"entryId":entry_id}))?;
+                history = Some((operation, entry_id));
+            }
             BrowserInput::TabUrl { url, .. } => {
                 let origin = browser_origin(url);
                 require(
@@ -2181,13 +2562,19 @@ impl ProfilePort {
                     let added = ids.difference(&before).count();
                     let removed = before.difference(&ids).count();
                     let active = Some(&after.target) == next.as_ref();
-                    let effect = if let Some((loader, url)) = &navigation {
-                        let frame = &after.frames["frameTree"]["frame"];
-                        let actual = format!(
-                            "{}{}",
-                            after.root.url,
-                            frame["urlFragment"].as_str().unwrap_or("")
-                        );
+                    let frame = &after.frames["frameTree"]["frame"];
+                    let actual = format!(
+                        "{}{}",
+                        after.root.url,
+                        frame["urlFragment"].as_str().unwrap_or("")
+                    );
+                    let effect = if let Some((operation, entry_id)) = history {
+                        (ids == before
+                            && after.tab_selected
+                            && after.same_page(doc)
+                            && after.history_entry == Some(entry_id))
+                        .then_some(operation)
+                    } else if let Some((loader, url)) = &navigation {
                         (ids == before
                             && after.same_page(doc)
                             && &after.root.loader == loader
@@ -2216,8 +2603,8 @@ impl ProfilePort {
                         }
                         let mut proof = json!({"kind":"tab_changed","operation":operation,
                                               "before_count":before.len(),"after_count":ids.len()});
-                        if let Some((_, url)) = navigation {
-                            proof["url_sha256"] = json!(crate::frame::digest(url.as_bytes()));
+                        if navigation.is_some() || history.is_some() {
+                            proof["url_sha256"] = json!(crate::frame::digest(actual.as_bytes()));
                         }
                         return Ok((proof, after));
                     }
@@ -4582,6 +4969,54 @@ mod tests {
     }
 
     #[test]
+    fn issue_28_navigation_history_binds_current_and_filters_neighbors() {
+        let url = "https://example.test/page#entry";
+        let mut history = json!({"currentIndex":1,"entries":[
+            {"id":10,"url":"about:blank"},
+            {"id":11,"url":url},
+            {"id":12,"url":url},
+        ]});
+        assert_eq!(
+            navigation_history(&history, url).unwrap(),
+            (Some(11), Some(10), Some(12))
+        );
+        history["entries"][0]["url"] = json!("chrome://settings/");
+        history["entries"][2]["url"] = json!("file:///example");
+        assert_eq!(
+            navigation_history(&history, url).unwrap(),
+            (Some(11), None, None)
+        );
+        history["entries"][2] = history["entries"][1].clone();
+        assert_eq!(
+            navigation_history(&history, url).unwrap(),
+            (Some(11), None, None)
+        );
+        assert_eq!(
+            navigation_history(&history, "https://example.test/page")
+                .unwrap_err()
+                .code,
+            "rotated_document"
+        );
+        for index in [json!(-1), json!(3), json!("1"), Value::Null] {
+            history["currentIndex"] = index;
+            assert_eq!(
+                navigation_history(&history, url).unwrap_err().code,
+                "invalid_cdp_reply"
+            );
+        }
+        history["currentIndex"] = json!(1);
+        history["entries"][0]["id"] = json!("10");
+        assert_eq!(
+            navigation_history(&history, url).unwrap_err().code,
+            "invalid_cdp_reply"
+        );
+        for index in [-1, 0] {
+            let empty = json!({"currentIndex":index,"entries":[]});
+            assert_eq!(navigation_history(&empty, url).unwrap(), (None, None, None));
+        }
+    }
+
+    #[test]
     fn owned_click_rejects_mismatched_pointer_before_press() {
         let sample = json!({"clientX":399,"clientY":79,"screenX":409,"screenY":242});
         check_click_point(&sample, [399, 79], [409, 242]).unwrap();
@@ -4665,11 +5100,7 @@ mod tests {
 
     #[test]
     fn owned_dialog_foreign_or_stale_events_cannot_authorize_handling() {
-        for (session, frame) in [
-            ("foreign", Some("root")),
-            ("session", Some("retired")),
-            ("session", None),
-        ] {
+        for (session, frame) in [("foreign", Some("root")), ("session", None)] {
             let (mut port, mut peer) = dialog_pipe();
             let mut open = dialog_opening(session, frame.unwrap_or_default());
             if frame.is_none() {
@@ -4686,6 +5117,124 @@ mod tests {
             );
             assert_eq!(port.seq, 1, "handling must not dispatch");
         }
+
+        let (mut port, mut peer) = dialog_pipe();
+        let open = dialog_opening("session", "retired");
+        write!(peer, "{open}\0").unwrap();
+        assert_eq!(
+            port.call("DOM.getDocument", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        let mut profile = ProfilePort::new(port, false);
+        profile.owned_target = Some("target".into());
+        assert_eq!(
+            profile
+                .dialog_for(&dialog_document("root"))
+                .err()
+                .unwrap()
+                .code,
+            "stale_browser_target"
+        );
+        assert_eq!(profile.port.seq, 1, "handling must not dispatch");
+    }
+
+    fn dialog_document(frame: &str) -> OwnedDocument {
+        OwnedDocument {
+            target: "target".into(),
+            window: 1,
+            context: "ctx".into(),
+            root: Document {
+                generation: 0,
+                frame: frame.into(),
+                loader: "loader".into(),
+                url: "http://localhost/entry".into(),
+            },
+            frames: json!({"frameTree":{
+                "frame":{"id":frame,"url":"http://localhost/entry","urlFragment":"#root"},
+                "childFrames":[{"frame":{
+                    "id":"iframe","url":"http://localhost/frame","urlFragment":"#child"
+                }}]
+            }}),
+            world: 1,
+            visibility: 0,
+            tab_selected: true,
+            history_entry: None,
+            history_back: None,
+            history_forward: None,
+        }
+    }
+
+    #[test]
+    fn owned_iframe_dialog_matches_child_frame_and_closes_without_frame_id() {
+        let (mut port, mut peer) = dialog_pipe();
+        let mut open = dialog_opening("session", "iframe");
+        open["params"]["url"] = json!("http://localhost/frame#child");
+        let ack = json!({"id":2,"sessionId":"session","result":{}});
+        let wrong_close = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
+            "params":{"frameId":"root","result":false}});
+        let close = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
+            "params":{"result":true}});
+        write!(peer, "{open}\0{ack}\0{wrong_close}\0{close}\0").unwrap();
+        assert_eq!(
+            port.call("DOM.getDocument", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        let mut profile = ProfilePort::new(port, false);
+        profile.owned_target = Some("target".into());
+        let mut doc = dialog_document("root");
+        assert_eq!(profile.dialog_for(&doc).unwrap().unwrap().kind(), "confirm");
+        let root = &doc.frames["frameTree"]["frame"];
+        assert!(frame_url_matches(root, "http://localhost/entry#root"));
+        assert!(!frame_url_matches(root, "http://localhost/frame#child"));
+        doc.frames["frameTree"]["childFrames"][0]["frame"]["urlFragment"] = json!("#other");
+        assert_eq!(
+            profile.dialog_for(&doc).err().unwrap().code,
+            "stale_browser_target"
+        );
+        profile
+            .port
+            .call("Page.handleJavaScriptDialog", json!({"accept":true}))
+            .unwrap();
+        assert!(profile.port.dialog.is_none());
+    }
+
+    #[test]
+    fn owned_preexisting_dialog_before_frame_tree_matches_pending_doc() {
+        let (mut port, mut peer) = test_pipe();
+        port.owned = true;
+        port.session = Some("session".into());
+        let open = dialog_opening("session", "pre-root");
+        write!(peer, "{open}\0").unwrap();
+        assert_eq!(
+            port.call("Page.enable", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        let mut profile = ProfilePort::new(port, false);
+        profile.owned_target = Some("target".into());
+        let mut page = json!({"targetId":"target","url":"http://localhost/entry"});
+        let (doc, serial) = profile
+            .pending_dialog_document(1, &page, "ctx", "http://localhost/entry")
+            .unwrap()
+            .unwrap();
+        assert!(doc.root.frame.is_empty());
+        assert_eq!(doc.world, 0);
+        profile.pending_doc = Some((doc.clone(), Some(serial)));
+        assert_eq!(profile.dialog_for(&doc).unwrap().unwrap().kind(), "confirm");
+
+        page["url"] = json!("http://other.example/entry");
+        assert_eq!(
+            profile
+                .pending_dialog_document(1, &page, "ctx", "http://localhost/entry")
+                .err()
+                .unwrap()
+                .code,
+            "stale_browser_target"
+        );
+        profile.port.dialog.as_mut().unwrap().serial += 1;
+        assert_eq!(
+            profile.dialog_for(&doc).err().unwrap().code,
+            "stale_browser_target"
+        );
     }
 
     #[test]
@@ -4872,6 +5421,61 @@ mod tests {
         port.session = Some("session".into());
         port.root_frame = Some("root".into());
         (port, peer)
+    }
+
+    #[test]
+    fn perf5_owned_world_reuses_setup_and_discards_lost_contexts() {
+        let (mut port, mut peer) = test_pipe();
+        port.owned = true;
+        port.session = Some("session".into());
+        let mut root = Document {
+            generation: 0,
+            frame: "root".into(),
+            loader: "loader".into(),
+            url: "http://localhost/entry".into(),
+        };
+        let world_reply = |id, context| {
+            json!({"id":id,"sessionId":"session",
+                                                "result":{"executionContextId":context}})
+        };
+        let invalidate = |session| {
+            json!({"method":"Runtime.executionContextDestroyed","sessionId":session,
+                                         "params":{"executionContextId":11}})
+        };
+        let empty = |id| json!({"id":id,"sessionId":"session","result":{}});
+        let frame_event = json!({"method":"Page.frameNavigated","sessionId":"session",
+                                 "params":{"frame":{"id":"root"}}});
+        for reply in [
+            world_reply(1, 11),
+            invalidate("foreign"),
+            empty(2),
+            invalidate("session"),
+            empty(3),
+            world_reply(4, 12),
+            frame_event,
+            empty(5),
+            world_reply(6, 13),
+            world_reply(7, 13),
+            world_reply(8, 13),
+            world_reply(9, 14),
+        ] {
+            write!(peer, "{reply}\0").unwrap();
+        }
+        assert_eq!(port.owned_world("target", &root, true).unwrap(), 11);
+        assert_eq!(port.owned_world("target", &root, true).unwrap(), 11);
+        assert_eq!(port.seq, 1, "stable samples create one isolated world");
+        port.call("Runtime.evaluate", json!({})).unwrap();
+        assert_eq!(port.owned_world("target", &root, true).unwrap(), 11);
+        port.call("Runtime.evaluate", json!({})).unwrap();
+        assert_eq!(port.owned_world("target", &root, true).unwrap(), 12);
+        port.call("Page.getFrameTree", json!({})).unwrap();
+        root.generation = port.generation;
+        assert_eq!(port.owned_world("target", &root, true).unwrap(), 13);
+        assert_eq!(port.owned_world("target", &root, false).unwrap(), 13);
+        assert_eq!(port.owned_world("target", &root, false).unwrap(), 13);
+        root.loader = "new loader".into();
+        assert_eq!(port.owned_world("target", &root, true).unwrap(), 14);
+        assert_eq!(port.seq, 9);
     }
 
     #[test]

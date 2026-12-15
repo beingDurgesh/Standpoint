@@ -1,6 +1,6 @@
 # Working on Standpoint
 
-If you are an AI agent asked to install and use Standpoint, follow [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) to install it, connect your MCP client and verify a saved document.
+Use the [standalone guide](docs/AGENT_INSTALL.md) to install Standpoint, connect an MCP client and verify a saved document.
 
 ## Contributing
 
@@ -21,4 +21,4 @@ Use private Xvfb displays, private homes and browser profiles, and owned scratch
 
 ## Verify the change
 
-Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Use the installed smoke procedure in [README.md](README.md#smoke-test) for the public entry points. Keep qualification fixtures and private oracle material in the lab. Obtain approval before pushing or tagging.
+Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check projections with `python3 -IB tools/tool_map.py --check`. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.

@@ -1994,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "standpoint-bindings"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "libc",
  "png",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "standpoint-engine"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "atspi-common",
  "flate2",

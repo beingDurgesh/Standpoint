@@ -1,6 +1,6 @@
 # Install and use Standpoint as an AI agent
 
-When the user asks you to install and use Standpoint, run the commands, register the server in your MCP client, and verify an application effect through that client. Use a private workspace, home and displays. Use an owned scratch file for the editor test and a fresh profile for browser work. Access to the user's real browser profile requires their explicit consent.
+Install in a private prefix, connect your MCP client and verify an application effect through that client. Use an owned scratch file, private server environment and fresh browser profile. Access to an account profile requires explicit consent.
 
 ## Check the host and clone the source
 
@@ -36,57 +36,36 @@ test -d "$WHEELHOUSE"
 
 git clone -- "$SOURCE" "$R"
 git -C "$R" checkout --detach "$REVISION"
-git -C "$R" rev-parse HEAD
-git -C "$R" status --porcelain --untracked-files=all
+REV=$(git -C "$R" rev-parse HEAD)
+test -z "$(git -C "$R" status --porcelain --untracked-files=all)"
 cd "$R"
 cargo metadata --offline --locked --no-deps --format-version 1 |
   jq -er '.packages[].edition'
 ```
 
-Expect `Linux aarch64` or `Linux x86_64`, CPython 3.12 or newer, pip for that interpreter, a `Python.h` path and version lines for Rust, Cargo and the C compiler. Each required executable lookup prints a path. Report missing Chrome as a browser prerequisite. The AT-SPI query should return a tuple containing a `unix:` address from the private D-Bus session. Expect the selected Git commit ID, empty status output, and `2024` for the workspace crates. Use a Rust toolchain that supports their edition and locked dependencies.
-
-Report the specific missing executable, Python headers, AT-SPI service, architecture or permission if a check fails. Use the approved package source and obtain the user's explicit authorization before using sudo. For a source archive, obtain matching Git metadata from the approved clone before building. The release builder verifies its inputs against the selected commit. [Packaging and runtime evidence](../MAP.md#promises)
+Source builds need supported CPython headers, the locked Rust workspace and its Cargo cache. The private AT-SPI query should return a `unix:` address. Report a missing prerequisite by name. [Runtime evidence](../MAP.md#promises)
 
 ## Bootstrap once
 
-- Linux `aarch64`. Run `sha256sum --check --strict SHA256SUMS` in the asset directory and `git verify-tag "$TAG"` with the maintainer's trusted signing key in the checkout. Confirm the asset digests with the release owner.
-- Linux `x86_64` on Ubuntu 24.04 with CPython 3.12. Run `gh attestation verify SHA256SUMS-x86_64 --repo oguirado/Standpoint --signer-workflow oguirado/Standpoint/.github/workflows/release-x86_64.yml --source-digest "$REV"` and `sha256sum --check --strict SHA256SUMS-x86_64` in the asset directory.
+For a [published release](https://github.com/oguirado/Standpoint/releases), verify the assets before bootstrapping.
 
-Get the matching assets from the [release for the selected tag](https://github.com/oguirado/Standpoint/releases). `TAG` is that tag and `REV` is its full Git commit. The native installer pins the interpreter binary and the offline NumPy and Pillow wheels in the runtime manifest. Use an interpreter and wheelhouse that match those pins. If the host's Python build differs, use the source route with the host's interpreter.
+- `aarch64` uses `git verify-tag "$TAG"` with the maintainer's trusted key and `sha256sum --check --strict SHA256SUMS` in the asset directory.
+- `x86_64` on Ubuntu 24.04 with CPython 3.12 uses `gh attestation verify SHA256SUMS-x86_64 --repo oguirado/Standpoint --signer-workflow oguirado/Standpoint/.github/workflows/release-x86_64.yml --source-digest "$REV"` and `sha256sum --check --strict SHA256SUMS-x86_64`. A patched Ubuntu system CPython can use the prebuilt assets when its dpkg checksum, mode, ABI and pinned dependency wheels match. Check `provenance.interpreter: distro_patch` and both interpreter digests.
 
-To fetch the prebuilt release during bootstrap, set `MANIFEST_SHA256` and `INSTALLER_SHA256` from the verified checksums. On `aarch64` their entries are `runtime-manifest.json` and `standpoint-install`. On `x86_64` the entries are `runtime-manifest-x86_64.json` and `standpoint-install-x86_64`. Bootstrap checks the manifest and downloads the host's matching wheel and native files. If the host's manifest is missing from the release, bootstrap builds from a clean checkout at `REV`.
-
-```bash
-PIP_FIND_LINKS="$WHEELHOUSE" "$R/install/linux/install.sh" bootstrap \
-  --revision "$REV" --prefix "$WORK/native" --json --python "$PYTHON" \
-  --release-tag "$TAG" --manifest-sha256 "$MANIFEST_SHA256" \
-  --installer-sha256 "$INSTALLER_SHA256" > "$WORK/bootstrap.json"
-```
-
-Run bootstrap from a clean Git checkout to build from its committed files using the local Cargo cache and approved offline wheelhouse. Bootstrap verifies the installer and installed generation, checks the requested revision against doctor and the installed MCP handshake, and verifies a gedit save and cleanup.
+Set `TAG` to the verified release tag and `REV` to its full commit. Verify that the checked-out or extracted installer source matches `REV`. Set `MANIFEST_SHA256` and `INSTALLER_SHA256` from trusted verified checksums for `runtime-manifest.json` and `standpoint-install`, or their published `-x86_64` names. Match the offline wheels and Python to the manifest. Set `RELEASE` to the local asset directory. When staging the x86_64 release, use the local names `runtime-manifest.json`, `standpoint-install` and `standpoint-viewer` and preserve verified modes.
 
 ```bash
 PREFIX="$WORK/native"
 PIP_FIND_LINKS="$WHEELHOUSE" "$R/install/linux/install.sh" bootstrap \
-  --revision "$(git -C "$R" rev-parse HEAD)" --prefix "$PREFIX" --json \
-  --python "$PYTHON" > "$WORK/bootstrap.json"
+  --revision "$REV" --prefix "$PREFIX" --json --python "$PYTHON" \
+  --release "$RELEASE" --manifest-sha256 "$MANIFEST_SHA256" \
+  --installer-sha256 "$INSTALLER_SHA256" > "$WORK/bootstrap.json"
 jq -e '.schema == "standpoint.bootstrap-receipt/v1" and .cleanup.owned_objects_absent' "$WORK/bootstrap.json"
 ```
 
-The receipt contains the exact revision and generation, the installer, manifest and host hashes, the doctor result with the extension hash, and the saved-file and cleanup hashes. Register its `client` entry in your own MCP client. Keep the receipt and its private client directories for reuse until the installation drifts. Use a short absolute prefix so the private run directory leaves room for Unix socket paths.
+For remote asset selection, replace `--release "$RELEASE"` with `--release-tag "$TAG"`. HTTP 404 for the manifest allows an unpinned tag to fall back to source from a clean checkout at `REV`. A present manifest requires both pins. For an offline source build, omit the release selector and both digest options and use a clean checkout at `REV` with the Cargo cache and approved wheelhouse. Use a fresh private prefix to select a different generation.
 
-For a Git archive, run its installer with a supplied native release for the same commit and host architecture. Set `EXPORT` to the extracted source tree. With `--release`, stage the wheel and the native files in `RELEASE` as `runtime-manifest.json`, `standpoint-install` and `standpoint-viewer`, even when the published names carry the `-x86_64` suffix. Restore the file modes from the verified manifest and use the matching offline wheelhouse and Python interpreter. A source build requires a checkout with Git metadata.
-
-```bash
-PIP_FIND_LINKS="$WHEELHOUSE" "$EXPORT/install/linux/install.sh" bootstrap \
-  --revision "$REV" --prefix "$WORK/native-export" --json --python "$PYTHON" \
-  --release "$RELEASE" --installer-sha256 "$INSTALLER_SHA256" \
-  --manifest-sha256 "$MANIFEST_SHA256" > "$WORK/bootstrap-export.json"
-```
-
-Bootstrap verifies an existing active generation against the requested release. Use a fresh private prefix to select a different generation.
-
-If bootstrap fails, check stderr for the failing stage. A digest mismatch produces no receipt and leaves the active generation in place. A missing, malformed or different `initialize.result.serverInfo.buildRevision` fails before the probe opens a session and produces no receipt. If the disposable probe fails after a valid install, a subsequent bootstrap can check the same installed release again.
+The receipt binds the release, generation, manifest and installer, doctor and MCP revision, saved bytes and cleanup. Register its `client` entry. If bootstrap fails, check the failing stage. Pin or handshake failure produces no receipt. A failed probe after installation can be retried against the same verified generation.
 
 ## Native install
 
@@ -107,9 +86,7 @@ Use a fresh private prefix. Expect install and verify to report the same revisio
 
 ## Locked offline wheel install
 
-Use this route as an alternative to native bootstrap. Build from the same clean checkout and approved offline dependencies.
-
-Use the clean checkout and a local Cargo cache for the locked dependencies. The release build uses an offline wheelhouse with compatible NumPy and Pillow wheels for your interpreter and architecture.
+Build from the clean checkout with the Cargo cache and an offline NumPy and Pillow wheelhouse matching the interpreter and architecture.
 
 ```bash
 cd "$R"
@@ -123,7 +100,7 @@ printf '%s  %s\n' "$MANIFEST_SHA256" "$MANIFEST" | sha256sum --check --strict
 test "$(jq -er '.revision' "$MANIFEST")" = "$(git -C "$R" rev-parse HEAD)"
 ```
 
-Expect a JSON record with `manifest`, `manifest_sha256` and `installer_sha256`, then an `OK` checksum and a successful revision comparison. For a supplied release, obtain the expected digests from its release owner. Keep its file modes. If the build fails offline, identify the missing locked Cargo dependency or compatible wheel. Retry into a new release directory.
+Use the recorded build pins. For supplied assets use the verified release pins above.
 
 Save the verified manifest alongside the private venv so the installed runtime can check the extension and resident.
 
@@ -153,7 +130,7 @@ SP=("$PIP_PYTHON" -IB -m standpoint)
 HOST_BIN="$PIP_APP/bin/standpoint-host"
 ```
 
-Expect an `OK` wheel checksum and `No broken requirements found.` If venv creation fails, check the selected Python's venv and bundled pip support. For a digest, ABI or architecture mismatch, obtain a matching release and use a fresh prefix.
+Require an `OK` wheel checksum and `No broken requirements found.`
 
 ## Check the wheel installation identity
 
@@ -173,7 +150,7 @@ jq -e --arg revision "$(git -C "$R" rev-parse HEAD)" \
   '.runtime == "available" and .extension.revision == $revision' "$WORK/doctor.json"
 ```
 
-Expect help to list `mcp`, tasks to print task IDs with profile and text, and the doctor check to print `true`. Planner `disabled` is expected with no planner configured. On failure, match the installed interpreter and command to the manifest ABI, generation and revision before registering the server.
+Require the doctor check to print `true`. Task-free MCP works with the planner `disabled`. On failure, check the selected entry point, interpreter, ABI and manifest.
 
 ## Connect your MCP client
 
@@ -198,32 +175,7 @@ For a manual wheel install, use this template. Set `command` to the absolute ven
 }
 ```
 
-Pass the server environment explicitly so the client can keep its own home and settings.
-
-For Claude Code, register it in the local configuration of the project your session uses. Expect `claude mcp list` to report `Connected`.
-
-```bash
-claude mcp add --scope local --transport stdio standpoint \
-  --env HOME="<absolute-path-to-private-home>" \
-  --env XDG_CONFIG_HOME="<absolute-path-to-private-config>" \
-  --env XDG_RUNTIME_DIR="<absolute-path-to-private-runtime>" \
-  --env STANDPOINT_DISPLAY_RANGE="<first-display>-<last-display>" \
-  -- "<absolute-path-to-installed-standpoint>" mcp --runs "<absolute-path-to-private-runs>"
-claude mcp list
-```
-
-For Codex, register it from your Codex client environment. Expect `codex mcp list` to list `standpoint` as enabled.
-
-```bash
-codex mcp add standpoint --env HOME="<absolute-path-to-private-home>" \
-  --env XDG_CONFIG_HOME="<absolute-path-to-private-config>" \
-  --env XDG_RUNTIME_DIR="<absolute-path-to-private-runtime>" \
-  --env STANDPOINT_DISPLAY_RANGE="<first-display>-<last-display>" \
-  -- "<absolute-path-to-installed-standpoint>" mcp --runs "<absolute-path-to-private-runs>"
-codex mcp list
-```
-
-Load the updated configuration in your client and call `initialize` and `tools/list`. For a bootstrap registration, compare `initialize.result.serverInfo.buildRevision` independently with the requested Git revision, the receipt's `revision`, and the installed `doctor` result's `extension.revision`. Compare the application name and version in `serverInfo.name` and `serverInfo.version` with the receipt. Expect `standpoint_launch_list`, `standpoint_session_open`, `standpoint_observe`, `standpoint_propose`, `standpoint_wait_verify` and `standpoint_session_close`. If your client needs a reload, use its supported reload or a fresh client session. To diagnose a handshake failure, run the same installed command and environment over stdio, sending one JSON-RPC object per line.
+Register the command and environment in the client's local stdio configuration. Call `initialize` and `tools/list`. Compare `serverInfo.buildRevision` with the requested Git revision, receipt and `doctor` result. Require launch, open, observe, propose, verify and close tools. For handshake diagnosis, send these lines directly to the configured command.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
@@ -277,9 +229,7 @@ print(sha256(actual).hexdigest())
 PY
 ```
 
-Expect the SHA-256 digest of the saved bytes. gedit may append a single newline. If discovery or launch fails, report the missing program, private display or D-Bus/AT-SPI prerequisite and the returned code. If an observation goes stale, acquire a fresh one. If delivery is uncertain, recover the original result and check the file before sending further input. If cleanup is `CLEANUP_UNPROVED`, report it and verify removal before reusing the display or session resources. See the [runbook](RUNBOOK.md#refusals-and-stalled-calls).
-
-Report the installed revision and route, MCP discovery, type/save and close statuses, the independent file digest, and any unresolved failure with its stage and code.
+Report the revision, install route, type/save and close statuses, saved-file SHA-256 and any unresolved failure. [Recovery and cleanup](RUNBOOK.md#refusals-and-stalled-calls)
 
 ## Open an owned browser session
 
@@ -317,13 +267,4 @@ At an empty prompt, Ctrl+D requests poweroff. A clean, reaped launcher yields `S
 
 ## Run the broader installed smoke
 
-Bubblewrap must be able to create private user and network namespaces for the repository harness, which uses private displays, a fresh browser profile and a loopback page.
-
-```bash
-cd "$R"
-command -v bwrap
-"$PYTHON" -IB .github/standpoint_smoke.py \
-  --expect-rev "$(git rev-parse HEAD)" --wheelhouse "$WHEELHOUSE" --skip-vm
-```
-
-Expect a path to Bubblewrap, passing installation, MCP discovery, browser and gedit cases, a passing stale-proposal refusal and verified cleanup. The VM case is skipped with this invocation. Report the first failing case, stage and reason if a namespace, package or installed behavior check fails. [Smoke procedure](../README.md#smoke-test) · [Evidence map](../MAP.md#promises)
+Follow the [installed smoke procedure](../README.md#smoke-test) for Browser and Program parity, stale-input refusal and teardown. It uses Bubblewrap and the offline wheelhouse. Use [release qualification](RUNBOOK.md#release-qualification) to record the exact revision and artifact evidence.

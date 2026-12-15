@@ -229,11 +229,26 @@ def _ocr_failure(error):
 
 def _ocr(frame, meta, text, options):
     try:
+        blocks = []
         if text is None:
-            text = frame.ocr((0, 0, meta["width"], meta["height"]), **options)
+            area = (0, 0, meta["width"], meta["height"])
+            read_blocks = getattr(frame, "ocr_blocks", None)
+            if callable(read_blocks):
+                text, raw_blocks = read_blocks(area, **options)
+                require(isinstance(raw_blocks, (list, tuple)) and len(raw_blocks) <= 256, "invalid OCR blocks")
+                for entry in raw_blocks:
+                    require(isinstance(entry, (list, tuple)) and len(entry) == 2, "invalid OCR block")
+                    block_text, bounds = entry
+                    require(isinstance(block_text, str) and block_text
+                            and len(block_text.encode("utf-8")) <= DESCRIPTION_LIMIT
+                            and isinstance(bounds, (list, tuple)) and len(bounds) == 4
+                            and _frame_box(bounds, meta), "invalid OCR block")
+                    blocks.append({"text": block_text, "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True))})
+            else:
+                text = frame.ocr(area, **options)
         require(isinstance(text, str) and len(text.encode("utf-8")) <= DESCRIPTION_LIMIT, "invalid OCR output")
-        return {"status": "available", "text": text, "blocks": []}, None
-    except (OSError, ValueError) as error:
+        return {"status": "available", "text": text, "blocks": blocks}, None
+    except (OSError, TypeError, ValueError) as error:
         reason = _ocr_failure(error)
         return {"status": "unavailable" if reason in _OCR_UNAVAILABLE else "failed"}, reason
 
@@ -246,20 +261,52 @@ def _box_iou(a, b):
     return intersection / (a["w"] * a["h"] + b["w"] * b["h"] - intersection) if intersection else 0
 
 
-def _visual_targets(frame, meta, options):
+def _visual_inventory(inventory, meta):
+    require(inventory["source"] == "visual" and inventory["coordinate_space"] == "frame"
+            and inventory["frame_id"] == meta["frame_id"] and inventory["rgb_sha256"] == meta["sha256"]
+            and (inventory["width"], inventory["height"]) == (meta["width"], meta["height"]),
+            "foreign visual inventory")
+    geometry = []
+    seen = set()
+    for mark in inventory["marks"]:
+        identity, bounds = mark["id"], mark["box"]
+        require(isinstance(identity, str) and identity and identity not in seen and _frame_box(bounds, meta),
+                "invalid visual mark")
+        seen.add(identity)
+        geometry.append((identity, tuple(bounds)))
+    limits = {key: inventory[key] for key in ("inventory_version", "limit", "scan_complete", "truncated", "omitted")}
+    return geometry, limits
+
+
+def _uncovered_mark_indices(geometry, semantic_boxes):
+    indices = []
+    for index, (_, bounds) in enumerate(geometry):
+        box = dict(zip(("x", "y", "w", "h"), bounds, strict=True))
+        if not any(_box_iou(box, semantic) >= 0.5 for semantic in semantic_boxes):
+            indices.append(index)
+    return indices
+
+
+def _visual_targets(frame, meta, options, semantic_boxes=(), *, count_covered=False):
     try:
-        inventory = frame.marks(include_ocr=True, **options)
-        require(inventory["source"] == "visual" and inventory["coordinate_space"] == "frame"
-                and inventory["frame_id"] == meta["frame_id"] and inventory["rgb_sha256"] == meta["sha256"]
-                and (inventory["width"], inventory["height"]) == (meta["width"], meta["height"]),
-                "foreign visual inventory")
+        label = getattr(frame, "_label_marks", None)
+        if callable(label):
+            geometry, limits = _visual_inventory(frame.marks(), meta)
+            indices = _uncovered_mark_indices(geometry, semantic_boxes)
+            inventory = (label(indices, **options) if len(indices) < len(geometry)
+                         else frame.marks(include_ocr=True, **options))
+            require(_visual_inventory(inventory, meta) == (geometry, limits), "visual inventory changed")
+        else:
+            inventory = frame.marks(include_ocr=True, **options)
+            geometry, limits = _visual_inventory(inventory, meta)
+            indices = _uncovered_mark_indices(geometry, semantic_boxes)
+        if count_covered:
+            # Program counts marks covered by actionable semantics as omitted.
+            limits["omitted"] += len(geometry) - len(indices)
         targets = []
-        seen = set()
-        for mark in inventory["marks"]:
-            identity, bounds = mark["id"], mark["box"]
-            require(isinstance(identity, str) and identity and identity not in seen and _frame_box(bounds, meta),
-                    "invalid visual mark")
-            seen.add(identity)
+        for index in indices:
+            identity, bounds = geometry[index]
+            mark = inventory["marks"][index]
             label = mark.get("label") or {}
             name = label["text"] if label.get("trusted") is False else ""
             target = public_target(identity, "region", name, bounds, enabled=True, focused=False,
@@ -267,10 +314,8 @@ def _visual_targets(frame, meta, options):
             if reason := mark.get("label_reason"):
                 target["label_reason"] = reason
             targets.append(target)
-        limits = {key: inventory[key] for key in ("inventory_version", "limit", "scan_complete",
-                                                  "truncated", "omitted")}
         ocr = inventory.get("ocr") or {}
-        reasons = {t.get("label_reason") for t in targets} | {ocr.get("code"), ocr.get("reason")}
+        reasons = {mark.get("label_reason") for mark in inventory["marks"]} | {ocr.get("code"), ocr.get("reason")}
         if ocr.get("status") == "unavailable" or reasons & _OCR_UNAVAILABLE:
             reasons.add("ocr_unavailable")
         return targets, limits, reasons & _OCR_LIMITATIONS
@@ -326,15 +371,11 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None)):
         if budget := getattr(frame, "ocr_budget", None):
             ocr_options["budget"] = budget(ocr_expires_ns)
-    visual, mark_limits, label_limitations = (_visual_targets(frame, meta, ocr_options)
-                                              if label_marks else ([], None, ()))
+    semantic_boxes = [target["box"] for target in targets if target["actions"]] if label_marks else ()
+    visual, mark_limits, label_limitations = (
+        _visual_targets(frame, meta, ocr_options, semantic_boxes, count_covered=kind == "program")
+        if label_marks else ([], None, ()))
     mark_count = len(visual)
-    if visual:
-        semantic_boxes = [target["box"] for target in targets if target["actions"]]
-        visual = [mark for mark in visual if not any(_box_iou(mark["box"], box) >= 0.5 for box in semantic_boxes)]
-    if kind != "program":
-        # Browser limits describe the visual inventory after CDP deduplication.
-        mark_count = len(visual)
     image_reason = None
     if "image" in include:
         image_reason = "requested"
@@ -359,7 +400,15 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         limitations.append("structure_omitted")
     elif source == "none":
         limitations.append("structure_unavailable")
-    inventory = [*targets, *visual] if compact else list(targets) if "targets" in include else []
+    compact_targets = targets
+    if visual:
+        visual_boxes = [mark["box"] for mark in visual]
+        compact_targets = [
+            target for target in targets
+            if target["source"] != "atspi" or target["actions"] or target["editable"]
+            or not any(_box_iou(target["box"], box) >= 0.5 for box in visual_boxes)
+        ]
+    inventory = [*compact_targets, *visual] if compact else list(targets) if "targets" in include else []
     omitted = 0
     if compact:
         inventory.sort(key=lambda row: _target_order(row, calculator))

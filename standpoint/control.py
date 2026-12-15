@@ -72,13 +72,35 @@ class Outcome:
     expires_ns: int | None = None
 
 
-def _request_scale():
-    # Source-only callers and older bindings use the ordinary unscaled budget.
+def _host_calibration():
+    fallback = dict(status="uncalibrated", reason="incomplete_native_calibration", scale=2.0,
+                    probe_ms=None, reference_id=None)
     try:
         from standpoint._native import RequestBudget
     except ImportError:
-        return 1.0
-    return RequestBudget().report()["calibration"]["scale"]
+        return fallback | {"reason": "native_binding_unavailable"}
+    report = RequestBudget().report()
+    if not isinstance(report, dict):
+        return fallback
+    calibration = report.get("calibration")
+    if not isinstance(calibration, dict):
+        return fallback
+    status, reason = calibration.get("status"), calibration.get("reason")
+    probe_ms, reference_id = calibration.get("probe_ms"), calibration.get("reference_id")
+    valid_probe = type(probe_ms) in (int, float) and 0 < probe_ms < float("inf")
+    valid_reference = isinstance(reference_id, str) and bool(reference_id)
+    if status == "uncalibrated" and isinstance(reason, str) and reason:
+        return fallback | dict(reason=reason, probe_ms=probe_ms if valid_probe else None,
+                               reference_id=reference_id if valid_reference else None)
+    scale = calibration.get("scale")
+    if (status == "calibrated" and reason is None and type(scale) in (int, float) and 1.0 <= scale <= 2.0
+            and valid_probe and valid_reference):
+        return dict(status=status, reason=reason, scale=scale, probe_ms=probe_ms, reference_id=reference_id)
+    return fallback
+
+
+def _request_scale():
+    return _host_calibration()["scale"]
 
 
 def _wait_slice(milliseconds):
@@ -344,7 +366,13 @@ class Dispatcher:
         def resolve(token, action, principal):
             nonlocal resolved
             with self._contexts_lock:
-                resolved = self._contexts.get(token)
+                entry = self._contexts.get(token)
+                if action is None:
+                    # The normal close path checks the session lease and owns teardown.
+                    if entry is None or entry.identity != principal:
+                        raise self._invalid_context()
+                    return entry.binding
+                resolved = entry
                 check_token(resolved, principal)
             if self._facade_live is None:
                 raise self._invalid_context()

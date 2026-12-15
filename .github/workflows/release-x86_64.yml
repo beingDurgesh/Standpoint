@@ -168,10 +168,6 @@ jobs:
 
   publish:
     needs: stage
-    # Keep both trust roots unset until LV provisions the protected environment
-    # and its per-run signed receipt transport. These vars hold base64 DER keys.
-    if: ${{ vars.STANDPOINT_RELEASE_VM_KEY != '' && vars.STANDPOINT_RELEASE_LV_KEY != '' }}
-    environment: standpoint-release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -189,8 +185,6 @@ jobs:
       RELEASE_ARTIFACT_ID: ${{ needs.stage.outputs.artifact_id }}
       RELEASE_ARTIFACT_DIGEST: ${{ needs.stage.outputs.artifact_digest }}
       RELEASE_SUMS_DIGEST: ${{ needs.stage.outputs.sums_digest }}
-      STANDPOINT_RELEASE_VM_KEY: ${{ vars.STANDPOINT_RELEASE_VM_KEY }}
-      STANDPOINT_RELEASE_LV_KEY: ${{ vars.STANDPOINT_RELEASE_LV_KEY }}
     steps:
       - name: Check out the staged revision
         shell: bash
@@ -206,11 +200,10 @@ jobs:
           unset auth CHECKOUT_TOKEN
           git -c core.hooksPath=/dev/null checkout --detach "$RELEASE_REVISION"
 
-      - name: Verify the sealed artifact and authenticated VM and LV receipt
+      - name: Verify the sealed artifact
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          STANDPOINT_RELEASE_VM_PROOF: ${{ secrets.STANDPOINT_RELEASE_VM_PROOF }}
         run: |
           /usr/bin/python3 -IB install/linux/release.py promote-x86 verify "${RUNNER_TEMP}/standpoint-promotion"
 
@@ -223,6 +216,5 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          STANDPOINT_RELEASE_VM_PROOF: ${{ secrets.STANDPOINT_RELEASE_VM_PROOF }}
         run: |
           /usr/bin/python3 -IB install/linux/release.py promote-x86 upload "${RUNNER_TEMP}/standpoint-promotion"

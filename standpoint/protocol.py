@@ -404,7 +404,8 @@ class _Operation:
         fields = self.context["properties"]
         properties = {key: value for key, value in legacy["properties"].items() if key not in fields}
         required = [key for key in legacy["required"] if key not in fields]
-        return legacy | {"properties": properties | {"context": self.context}, "required": [*required, "context"]}
+        context = {"oneOf": [self.context, _MINIMAL["properties"]["context"]]}
+        return legacy | {"properties": properties | {"context": context}, "required": [*required, "context"]}
 
     @cached_property
     def input_schema(self):
@@ -535,7 +536,13 @@ class OperationRegistry:
             if params.keys() & spec.context["properties"].keys():
                 raise InvalidRequest(-32602, "/context", "mixed_forms", "nested or flat session binding")
             validate(params, spec.nested_schema)
-            params = {key: value for key, value in params.items() if key != "context"} | params["context"]
+            context_arg = params["context"]
+            if isinstance(context_arg, str):
+                if resolve_context is None:
+                    raise InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
+                binding = resolve_context(context_arg, None, identity)
+                context_arg = {key: binding[key] for key in spec.context["properties"] if key in binding}
+            params = {key: value for key, value in params.items() if key != "context"} | context_arg
         if spec.minimal is not None and isinstance(params, dict) and {"action", "context"} & params.keys():
             if (params.keys() - {"request_id", "dry_run", "context", "action"}) & spec.legacy_schema["properties"].keys():
                 raise InvalidRequest(-32602, "/context", "mixed_forms", "opaque context with a minimal action")

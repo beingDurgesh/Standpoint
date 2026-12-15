@@ -52,7 +52,7 @@ _HISTORY_KEYS = frozenset({"ctrl+y", "ctrl+z"})
 _NATIVE_KEYSYMS = {name.lower(): name for name in (
     "Ctrl", "Shift", "Home", "End", "Left", "Right", "Up", "Down",
     "BackSpace", "Delete", "Return", "Tab", "Escape", "a", "o", "s", "y", "z", *_CALCULATOR_KEYS,
-)}
+)} | {"enter": "Return"}
 BROWSER_READBACK_TIMEOUT_S = 75
 # A launched Program can still restack its main window while it starts. Its first
 # publication is resampled on these native codes until this bound.

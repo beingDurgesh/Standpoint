@@ -113,14 +113,25 @@ fn singleton_idle(root: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
+use fd::openat2;
+#[cfg(test)]
+use unit_tests::openat2;
+
 fn open_directory(path: &Path, flags: OFlags) -> rustix::io::Result<File> {
-    fd::openat2(
-        fd::CWD,
-        path,
-        flags | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )
+    let open = |flags| {
+        openat2(
+            fd::CWD,
+            path,
+            flags | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+    };
+    match open(flags) {
+        Err(Errno::PERM) if flags.contains(OFlags::NOATIME) => open(flags - OFlags::NOATIME),
+        result => result,
+    }
     .map(File::from)
 }
 
@@ -170,7 +181,12 @@ fn open_source(parent: &File, name: &CStr, kind: OFlags) -> rustix::io::Result<F
 }
 
 fn open_source_with(parent: &File, name: &CStr, flags: OFlags) -> rustix::io::Result<File> {
-    fd::openat2(parent, name, flags, Mode::empty(), DESCEND).map(File::from)
+    let open = |flags| openat2(parent, name, flags, Mode::empty(), DESCEND);
+    match open(flags) {
+        Err(Errno::PERM) if flags.contains(OFlags::NOATIME) => open(flags - OFlags::NOATIME),
+        result => result,
+    }
+    .map(File::from)
 }
 
 pub(crate) struct SourceIdentity {
@@ -208,7 +224,7 @@ impl CopyAccess {
         let actual = fd::fcntl_getfl(handle).map_err(startup_io)?;
         require(
             actual & OFlags::ACCMODE == OFlags::RDONLY
-                && actual.contains(OFlags::NOATIME | OFlags::NOFOLLOW)
+                && actual.contains(OFlags::NOFOLLOW)
                 && fcntl_getfd(handle)
                     .map_err(startup_io)?
                     .contains(FdFlags::CLOEXEC),
@@ -335,6 +351,10 @@ struct CopyProfile {
     unstable: Vec<String>,
     access: CopyAccess,
     #[cfg(test)]
+    clone_error: Option<Errno>,
+    #[cfg(test)]
+    sendfile_error: Option<Errno>,
+    #[cfg(test)]
     before_store_metadata: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
     after_store_read: Option<Box<dyn FnMut()>>,
@@ -368,6 +388,10 @@ impl CopyProfile {
             skipped: Vec::new(),
             unstable: Vec::new(),
             access: CopyAccess::default(),
+            #[cfg(test)]
+            clone_error: None,
+            #[cfg(test)]
+            sendfile_error: None,
             #[cfg(test)]
             before_store_metadata: None,
             #[cfg(test)]
@@ -449,6 +473,9 @@ impl CopyProfile {
         let clone = || fd::ioctl_ficlone(&*dest, &*source);
         #[cfg(test)]
         let clone = || {
+            if let Some(error) = self.clone_error {
+                return Err(error);
+            }
             if !opaque && self.after_first_chunk.is_some() {
                 Err(Errno::OPNOTSUPP)
             } else {
@@ -459,14 +486,23 @@ impl CopyProfile {
         let mut injected_short_read = false;
         let reflink = match clone() {
             Ok(()) => true,
-            Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::XDEV | Errno::INVAL | Errno::NOSYS)
-                if opaque =>
-            {
+            Err(
+                Errno::OPNOTSUPP
+                | Errno::NOTTY
+                | Errno::XDEV
+                | Errno::INVAL
+                | Errno::NOSYS
+                | Errno::PERM,
+            ) if opaque => {
                 let mut offset = 0;
                 while offset < before.len() {
                     self.check_time()?;
                     let chunk = (before.len() - offset).min(256 * 1024) as usize;
-                    match fd::sendfile(&*dest, &*source, Some(&mut offset), chunk) {
+                    let sendfile = |offset| fd::sendfile(&*dest, &*source, Some(offset), chunk);
+                    #[cfg(test)]
+                    let sendfile =
+                        |offset| self.sendfile_error.map_or_else(|| sendfile(offset), Err);
+                    match sendfile(&mut offset) {
                         Ok(0) => {
                             truncated = true;
                             break;
@@ -477,7 +513,8 @@ impl CopyProfile {
                             | Errno::NOTTY
                             | Errno::XDEV
                             | Errno::INVAL
-                            | Errno::NOSYS,
+                            | Errno::NOSYS
+                            | Errno::PERM,
                         ) => {
                             return Ok(None);
                         }
@@ -486,7 +523,14 @@ impl CopyProfile {
                 }
                 false
             }
-            Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::XDEV | Errno::INVAL | Errno::NOSYS) => {
+            Err(
+                Errno::OPNOTSUPP
+                | Errno::NOTTY
+                | Errno::XDEV
+                | Errno::INVAL
+                | Errno::NOSYS
+                | Errno::PERM,
+            ) => {
                 if self.buffer.is_empty() {
                     self.buffer.resize(256 * 1024, 0);
                 }
@@ -2561,7 +2605,7 @@ pub struct Open {
 mod unit_tests {
     use super::*;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         ops::Deref,
         os::unix::fs::DirBuilderExt,
         rc::Rc,
@@ -2575,6 +2619,49 @@ mod unit_tests {
     /// profile being copied: a writer waiting for a processor is a browser that stands still,
     /// which is no fault of the copy.
     static CHANGING: Mutex<()> = Mutex::new(());
+
+    struct OpenFault {
+        errno: Errno,
+        attempts: Vec<(OFlags, ResolveFlags)>,
+    }
+
+    thread_local! {
+        static OPEN_FAULT: RefCell<Option<OpenFault>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn openat2(
+        dir: impl AsFd,
+        path: impl rustix::path::Arg,
+        flags: OFlags,
+        mode: Mode,
+        resolve: ResolveFlags,
+    ) -> rustix::io::Result<std::os::fd::OwnedFd> {
+        OPEN_FAULT.with_borrow_mut(|fault| {
+            if let Some(fault) = fault {
+                fault.attempts.push((flags, resolve));
+                if flags.contains(OFlags::NOATIME) {
+                    return Err(fault.errno);
+                }
+            }
+            fd::openat2(dir, path, flags, mode, resolve)
+        })
+    }
+
+    fn with_open_fault<T>(
+        errno: Errno,
+        open: impl FnOnce() -> T,
+    ) -> (T, Vec<(OFlags, ResolveFlags)>) {
+        assert!(
+            OPEN_FAULT
+                .replace(Some(OpenFault {
+                    errno,
+                    attempts: Vec::new(),
+                }))
+                .is_none()
+        );
+        let result = open();
+        (result, OPEN_FAULT.take().unwrap().attempts)
+    }
 
     fn changing() -> MutexGuard<'static, ()> {
         CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
@@ -3039,6 +3126,205 @@ mod unit_tests {
         assert!(!dest.join("Default/Cache").exists());
         assert!(!dest.join("SingletonLock").exists());
         drain_directory(&directory).unwrap();
+    }
+
+    #[test]
+    fn issue_12_opaque_profile_copy_preserves_source() {
+        let (scratch, root, candidate) = profile_in_use("opaque-copy");
+        let dest = scratch.join("clone");
+        private_dir(&dest).unwrap();
+        let directory = read_directory(&dest).unwrap();
+        let (clone, receipt, _) = candidate
+            .copy_owned_to(&dest, &directory, Instant::now() + OWNED_CLONE_LIMIT)
+            .unwrap();
+        assert_eq!(fs::read(dest.join("Local State")).unwrap(), b"state");
+        let mut copied = 0;
+        let mut skipped = 0;
+        for (name, expected) in [
+            ("Cookies", &b"cookies"[..]),
+            ("Cookies-wal", &b"wal"[..]),
+            ("Login Data", &b"logins"[..]),
+            ("Login Data-journal", &b"journal"[..]),
+        ] {
+            assert_eq!(fs::read(root.join("Default").join(name)).unwrap(), expected);
+            match fs::read(clone.dir.join(name)) {
+                Ok(bytes) => {
+                    assert_eq!(bytes, expected);
+                    copied += 1;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => skipped += 1,
+                Err(error) => panic!("{name}: {error}"),
+            }
+        }
+        assert_eq!(
+            fs::read(root.join("Default/Cookies-shm")).unwrap(),
+            b"index"
+        );
+        assert!(!clone.dir.join("Cookies-shm").exists());
+        skipped += 1;
+        let access = &receipt["source_access"];
+        assert_eq!(access["credential_entries_copied"], copied);
+        assert_eq!(access["credential_entries_skipped"], skipped);
+        assert_eq!(access["write_attempts"], 0);
+        assert_eq!(access["create_attempts"], 0);
+        eprintln!("credential_entries_copied={copied} credential_entries_skipped={skipped}");
+        drain_directory(&directory).unwrap();
+    }
+
+    fn assert_noatime_retry(
+        file: &File,
+        attempts: Vec<(OFlags, ResolveFlags)>,
+        flags: OFlags,
+        resolve: ResolveFlags,
+    ) {
+        assert_eq!(
+            attempts,
+            [(flags, resolve), (flags - OFlags::NOATIME, resolve)]
+        );
+        assert!(!fd::fcntl_getfl(file).unwrap().contains(OFlags::NOATIME));
+        CopyAccess::default().witness(file).unwrap();
+    }
+
+    fn assert_access_denied(fault: Fault) {
+        assert_eq!(
+            serde_json::from_str::<Value>(&fault.detail).unwrap(),
+            json!({"kind": "permission_denied", "errno": Errno::ACCESS.raw_os_error()})
+        );
+    }
+
+    #[test]
+    fn issue_12_directory_noatime_eperm_retries() {
+        let scratch = Scratch::new("directory-noatime");
+        let (file, attempts) = with_open_fault(Errno::PERM, || read_directory(&scratch));
+        assert_noatime_retry(
+            &file.expect("directory open should retry after EPERM"),
+            attempts,
+            SOURCE_FLAGS | OFlags::DIRECTORY,
+            ResolveFlags::NO_SYMLINKS,
+        );
+    }
+
+    #[test]
+    fn issue_12_entry_noatime_eperm_retries() {
+        let scratch = Scratch::new("entry-noatime");
+        private_write(scratch.join("Preferences"), b"{}").unwrap();
+        let dir = read_directory(&scratch).unwrap();
+        let mut access = CopyAccess::default();
+        let (file, attempts) = with_open_fault(Errno::PERM, || {
+            access.open(&dir, c"Preferences", OFlags::empty())
+        });
+        assert_noatime_retry(
+            &file.expect("entry open should retry after EPERM").unwrap(),
+            attempts,
+            SOURCE_FLAGS,
+            DESCEND,
+        );
+    }
+
+    #[test]
+    fn issue_12_noatime_eacces_refuses_both_opens() {
+        let scratch = Scratch::new("noatime-refusal");
+        private_write(scratch.join("Preferences"), b"{}").unwrap();
+        let dir = read_directory(&scratch).unwrap();
+        let (directory, attempts) = with_open_fault(Errno::ACCESS, || read_directory(&scratch));
+        assert_eq!(
+            attempts,
+            [(SOURCE_FLAGS | OFlags::DIRECTORY, ResolveFlags::NO_SYMLINKS)]
+        );
+        assert_access_denied(directory.unwrap_err());
+
+        let (entry, attempts) = with_open_fault(Errno::ACCESS, || {
+            CopyAccess::default().open(&dir, c"Preferences", OFlags::empty())
+        });
+        assert_eq!(attempts, [(SOURCE_FLAGS, DESCEND)]);
+        assert_access_denied(entry.unwrap_err());
+    }
+
+    fn transfer_fixture() -> (Scratch, File, File) {
+        let scratch = Scratch::new("transfer");
+        let source = scratch.join("source");
+        let dest = scratch.join("dest");
+        private_dir(&source).unwrap();
+        private_dir(&dest).unwrap();
+        private_write(source.join("Cookies"), b"opaque fixture").unwrap();
+        private_write(source.join("Preferences"), b"{}").unwrap();
+        let from = read_directory(&source).unwrap();
+        let to = read_directory(&dest).unwrap();
+        (scratch, from, to)
+    }
+
+    #[test]
+    fn issue_12_ficlone_eperm_copies_nonopaque_with_buffer() {
+        let (scratch, from, to) = transfer_fixture();
+        let mut copy = CopyProfile::new(Instant::now());
+        copy.clone_error = Some(Errno::PERM);
+        copy.store(&from, &to, &[c"Preferences".into()], "")
+            .expect("non-opaque FICLONE EPERM should fall back to buffered copy");
+        assert_eq!(fs::read(scratch.join("dest/Preferences")).unwrap(), b"{}");
+        assert_eq!(&copy.buffer[..2], b"{}");
+    }
+
+    #[test]
+    fn issue_12_ficlone_eperm_copies_opaque_with_sendfile() {
+        let (scratch, from, to) = transfer_fixture();
+        let mut copy = CopyProfile::new(Instant::now());
+        copy.clone_error = Some(Errno::PERM);
+        copy.store(&from, &to, &[c"Cookies".into()], "")
+            .expect("opaque FICLONE EPERM should fall back to sendfile");
+        assert_eq!(
+            fs::read(scratch.join("dest/Cookies")).unwrap(),
+            b"opaque fixture"
+        );
+        assert_eq!(copy.access.receipt()["credential_entries_copied"], 1);
+        assert_eq!(copy.buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn issue_12_sendfile_eperm_skips_only_opaque() {
+        // EOPNOTSUPP also takes the parent into sendfile, isolating its EPERM handling.
+        for clone_error in [Errno::OPNOTSUPP, Errno::PERM] {
+            let (scratch, from, to) = transfer_fixture();
+            let mut copy = CopyProfile::new(Instant::now());
+            copy.clone_error = Some(clone_error);
+            copy.sendfile_error = Some(Errno::PERM);
+            copy.store(&from, &to, &[c"Cookies".into()], "")
+                .expect("opaque sendfile EPERM should skip the entry");
+            assert_eq!(
+                fs::read(scratch.join("dest/Cookies")).unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(scratch.join("source/Cookies")).unwrap(),
+                b"opaque fixture"
+            );
+            assert_eq!(copy.access.receipt()["credential_entries_skipped"], 1);
+            assert_eq!(copy.access.receipt()["credential_entries_copied"], 0);
+            assert_eq!(copy.buffer.capacity(), 0);
+            copy.store(&from, &to, &[c"Preferences".into()], "")
+                .unwrap();
+            assert_eq!(fs::read(scratch.join("dest/Preferences")).unwrap(), b"{}");
+        }
+    }
+
+    #[test]
+    fn issue_12_transfer_eacces_refuses_without_fallback() {
+        for (name, clone_error, sendfile_error) in [
+            (c"Preferences", Errno::ACCESS, Errno::PERM),
+            (c"Cookies", Errno::ACCESS, Errno::PERM),
+            (c"Cookies", Errno::OPNOTSUPP, Errno::ACCESS),
+        ] {
+            let (scratch, from, to) = transfer_fixture();
+            let mut copy = CopyProfile::new(Instant::now());
+            copy.clone_error = Some(clone_error);
+            copy.sendfile_error = Some(sendfile_error);
+            assert_access_denied(copy.store(&from, &to, &[name.into()], "").unwrap_err());
+            let dest = scratch
+                .join("dest")
+                .join(OsStr::from_bytes(name.to_bytes()));
+            assert_eq!(fs::metadata(dest).unwrap().len(), 0);
+            assert_eq!(copy.access.receipt()["credential_entries_skipped"], 0);
+            assert_eq!(copy.buffer.capacity(), 0);
+        }
     }
 
     #[test]

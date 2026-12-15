@@ -47,8 +47,10 @@ def program_window(session, binding, meta, status=None, *, project=None):
 
 _WINDOW_KEY_REFUSALS = {
     "stale_window": "STALE_WINDOW",
+    "stale_process": "STALE_WINDOW",
     "stale_frame": "STALE_FRAME",
     "stale_focus": "STALE_FRAME",
+    "focus_mismatch": "STALE_FRAME",
     "stale_geometry": "STALE_FRAME",
     "invalid_grant": "STALE_FRAME",
     "stale_target": "STALE_FRAME",
@@ -58,6 +60,7 @@ _WINDOW_KEY_REFUSALS = {
     "modal_blocks_window": "UNSUPPORTED_CAPABILITY",
     "occluded": "UNSUPPORTED_CAPABILITY",
     "drawable_obscured": "UNSUPPORTED_CAPABILITY",
+    "drawable_clipped": "UNSUPPORTED_CAPABILITY",
     "foreign_drawable": "UNSUPPORTED_CAPABILITY",
     "window_limit": "UNSUPPORTED_CAPABILITY",
     "unsupported_key": "UNSUPPORTED_CAPABILITY",
@@ -629,7 +632,7 @@ def program_reply(reply, action):
     # the original terminal for settlement, including the distinction from a proved effect.
     from standpoint.observation import RASTER_ACTIONS
     if (action["kind"] in RASTER_ACTIONS and terminal["status"] == "unproved"
-            and terminal.get("reason") == "region_change_unproved"):
+            and terminal.get("reason") in {"region_change_unproved", "download_unproved"}):
         return dict(reply, terminal=dict(terminal, status="settled"))
     return reply
 

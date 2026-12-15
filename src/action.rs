@@ -117,6 +117,7 @@ const KEYSYMS: &[(&str, u32)] = &[
     ("backspace", 0xff08),
     ("delete", 0xffff),
     ("return", 0xff0d),
+    ("enter", 0xff0d),
     ("tab", 0xff09),
     ("escape", 0xff1b),
     ("a", 0x61),
@@ -147,7 +148,6 @@ const KEYSYMS: &[(&str, u32)] = &[
 const VISUAL_KEYSYMS: &[(&str, u32)] = &[
     ("alt", 0xffe9),
     ("multiply", 0x2a),
-    ("enter", 0xff0d),
     ("pageup", 0xff55),
     ("page_up", 0xff55),
     ("prior", 0xff55),
@@ -845,10 +845,27 @@ mod tests {
     }
 
     #[test]
+    fn issue_32_semantic_enter_uses_return_keysym() {
+        for (key, expected) in [
+            ("Enter", &[0xff0d][..]),
+            ("Ctrl+Enter", &[0xffe3, 0xff0d][..]),
+        ] {
+            let mut p = proposal(
+                "key",
+                json!({"keysym":key}),
+                json!({"kind":"state_change","region":null}),
+            );
+            p.normalize_visual().unwrap();
+            assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
+        }
+    }
+
+    #[test]
     fn dmok_visual_keyboard_vocabulary() {
         for (key, expected) in [
             ("multiply", &[0x2a][..]),
             ("Enter", &[0xff0d][..]),
+            ("Ctrl+Enter", &[0xffe3, 0xff0d][..]),
             ("KP_Multiply", &[0xffaa][..]),
             ("KP_1", &[0xffb1][..]),
             ("PageDown", &[0xff56][..]),

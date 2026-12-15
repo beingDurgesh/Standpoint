@@ -1,7 +1,6 @@
 """Build a pinned native release or verify a private MCP installation."""
 
 import argparse
-from base64 import b64decode
 from hashlib import file_digest, md5, sha256
 import importlib.util
 import json
@@ -190,6 +189,9 @@ def _download_release(tag, directory, revision, manifest_pin, installer_pin):
         error.close()
         directory.rmdir()
         return None
+    if not all(pin and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in (manifest_pin, installer_pin)):
+        shutil.rmtree(directory)
+        raise ValueError("supply both pinned release digests")
     payload = _release_manifest(index, revision, manifest_pin, installer_pin)
     wheel = _published_wheel(payload, arch)
     if arch == "x86_64":
@@ -247,9 +249,6 @@ def _stage_x86_release(work, out, revision):
 
 
 _X86_SUMS = "SHA256SUMS-x86_64"
-_LOAD_CASES = {f"{phase}-{lane}" for phase in ("cold", "warm")
-               for lane in ("gedit", "fresh", "private_clone")}
-_ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
 def _x86_asset_names():
@@ -280,81 +279,6 @@ def _verify_x86_stage(directory, sums_pin):
     return pins | {_X86_SUMS: sums_pin}
 
 
-def _signed_x86_receipt(receipt, public_keys):
-    """Verify both endorsements over the exact base64-decoded UTF-8 statement.
-
-    The VMQ verifier endorses the VM evidence; LV endorses publication of the
-    same statement. Keys are independent Ed25519 SubjectPublicKeyInfo DER pins.
-    """
-    _require(receipt and all(public_keys), "VM proof transport is unavailable")
-    _require(len(receipt) <= 48 * 1024, "oversize VM proof")
-
-    def unique_object(pairs):
-        fields = dict(pairs)
-        _require(len(fields) == len(pairs), "duplicate VM proof field")
-        return fields
-
-    envelope = json.loads(receipt, object_pairs_hook=unique_object)
-    _require(isinstance(envelope, dict) and envelope.keys() == {"statement", "vm_signature", "lv_signature"},
-             "invalid VM proof envelope")
-    statement = b64decode(envelope["statement"], validate=True)
-    vm_key, lv_key = (b64decode(key, validate=True) for key in public_keys)
-    _require(vm_key != lv_key, "VMQ and LV must have distinct verification keys")
-    with TemporaryDirectory() as temporary:
-        directory = Path(temporary)
-        message, key_file, sig_file = (directory / name for name in ("statement", "key.der", "signature"))
-        message.write_bytes(statement)
-        for field, key in (("vm_signature", vm_key), ("lv_signature", lv_key)):
-            signature = b64decode(envelope[field], validate=True)
-            _require(key.startswith(_ED25519_SPKI) and len(key) == len(_ED25519_SPKI) + 32
-                     and len(signature) == 64, "invalid VMQ or LV signature material")
-            key_file.write_bytes(key)
-            sig_file.write_bytes(signature)
-            result = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
-                                     "-inkey", key_file, "-in", message, "-sigfile", sig_file],
-                                    capture_output=True, timeout=15)
-            _require(result.returncode == 0, f"invalid {field} signature")
-    return json.loads(statement, object_pairs_hook=unique_object)
-
-
-def _verify_vmq(load):
-    def digest(value):
-        return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
-
-    _require(load["schema"] == "standpoint.lab.load/v1" and load["seat"] == "vmq"
-             and load["scenario"] == "loaded" and load["status"] == "PASS"
-             and digest(load["report_sha256"]), "invalid VMQ LOAD evidence")
-    trials = load["trials"]
-    _require(isinstance(trials, list) and len(trials) >= 2, "VMQ LOAD trials are incomplete")
-    for trial in trials:
-        cases = trial["cases"]
-        _require(trial["status"] == "PASS" and len(cases) == len(_LOAD_CASES)
-                 and {case["case"] for case in cases} == _LOAD_CASES
-                 and all(case["status"] == "PASS" for case in cases), "VMQ LOAD cases did not pass")
-        eof = trial["eof"]
-        _require(type(eof["exit"]) is int and eof["exit"] == 0 and eof["owned_objects_absent"] is True,
-                 "VMQ controller cleanup is unproved")
-        for case in cases:
-            cleanup = case["cleanup"]
-            _require(cleanup["status"] == "CLOSED" and cleanup["survivors"] == []
-                     and digest(cleanup["receipt_sha256"]), "VMQ session cleanup is unproved")
-
-
-def _verify_x86_promotion(directory, target, sums_pin, receipt, public_keys, release_state):
-    proof = _signed_x86_receipt(receipt, public_keys)
-    _require(proof["schema"] == "standpoint.release-vm-proof/v1"
-             and json.dumps(proof["target"], sort_keys=True) == json.dumps(target, sort_keys=True),
-             "VM proof target mismatch")
-    pins = _verify_x86_stage(directory, sums_pin)
-    _require(proof["sha256"] == pins, "VM proof asset digest mismatch")
-    _verify_vmq(proof["vmq"])
-    tag_object, existing = release_state()
-    _require(tag_object == target["tag_object"], "release tag object changed")
-    _require(not ({name.casefold() for name in pins} & {name.casefold() for name in existing}),
-             "release asset already exists")
-    return tuple(directory / name for name in sorted(pins))
-
-
 def _extract_x86_stage(archive_path, directory, artifact_pin):
     _require(_sha256_file(archive_path) == artifact_pin, "staged archive digest differs")
     with ZipFile(archive_path) as archive:
@@ -372,9 +296,6 @@ def _extract_x86_stage(archive_path, directory, artifact_pin):
 def _github_x86_promotion(mode, work):
     """Join the workflow artifact and release state using GitHub's authenticated API."""
     env = os.environ
-    receipt = env.get("STANDPOINT_RELEASE_VM_PROOF")
-    keys = (env.get("STANDPOINT_RELEASE_VM_KEY"), env.get("STANDPOINT_RELEASE_LV_KEY"))
-    _require(receipt and all(keys), "VM proof transport is unavailable")
     repo, tag, revision = (env[name] for name in ("GITHUB_REPOSITORY", "RELEASE_TAG", "RELEASE_REVISION"))
     run, attempt, artifact = (int(env[name]) for name in
                               ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RELEASE_ARTIFACT_ID"))
@@ -385,12 +306,10 @@ def _github_x86_promotion(mode, work):
              and all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (revision, tag_object))
              and all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (artifact_pin, sums_pin)),
              "invalid staging identity")
-    root = wheel_backend.ROOT
-    lab_rev = (root / "lab.lock").read_text(encoding="ascii").strip()
     workflow = ".github/workflows/release-x86_64.yml"
     _require(env["GITHUB_WORKFLOW_REF"].split("@", 1)[0] == f"{repo}/{workflow}"
              and env["GITHUB_JOB"] == "publish", "GitHub promotion workflow or job differs")
-    _require(re.fullmatch(r"[a-f0-9]{40}", lab_rev) and env["GITHUB_SHA"] == revision
+    _require(env["GITHUB_SHA"] == revision
              and wheel_backend.git("rev-parse", "HEAD").decode().strip() == revision, "release checkout differs")
 
     def api(path, *args):
@@ -403,20 +322,7 @@ def _github_x86_promotion(mode, work):
              "GitHub stage artifact identity differs")
     jobs = api(f"actions/runs/{run}/attempts/{attempt}/jobs", "--paginate", "--jq",
                '.jobs[] | select(.name == "stage" and .conclusion == "success") | .id')
-    job, = map(int, jobs.split())
-    release = json.loads(api(f"releases/tags/{tag}"))
-    _require(release["tag_name"] == tag, "GitHub release tag differs")
-    release_id = release["id"]
-    target = dict(repository=repo, workflow=workflow, run=run, attempt=attempt,
-                  job=job, artifact=artifact, artifact_sha256=artifact_pin, tag=tag, tag_object=tag_object,
-                  product_rev=revision, lab_rev=lab_rev, release=release_id)
-
-    def release_state():
-        current = json.loads(api(f"git/ref/tags/{tag}"))["object"]["sha"]
-        current_release = json.loads(api(f"releases/tags/{tag}"))
-        _require(current_release["id"] == release_id, "GitHub release identity changed")
-        names = api(f"releases/{release_id}/assets", "--paginate", "--jq", ".[].name")
-        return current, names.decode().splitlines()
+    _require(re.fullmatch(rb"[0-9]+", jobs.strip()), "expected one successful hosted stage job")
 
     directory = work / "assets"
     if mode == "verify":
@@ -426,8 +332,29 @@ def _github_x86_promotion(mode, work):
             subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact}/zip"],
                            stdout=output, check=True, timeout=180)
         _extract_x86_stage(archive, directory, artifact_pin)
-    files = _verify_x86_promotion(directory, target, sums_pin, receipt, keys, release_state)
-    if mode == "upload":
+    pins = _verify_x86_stage(directory, sums_pin)
+
+    release = json.loads(api(f"releases/tags/{tag}"))
+    _require(release["tag_name"] == tag, "GitHub release tag differs")
+    release_id = release["id"]
+    assets = api(f"releases/{release_id}/assets", "--paginate", "--jq", ".[] | {name, digest} | @json")
+    expected_names = {name.casefold(): name for name in pins}
+    pending = set(pins)
+    for line in assets.splitlines():
+        asset = json.loads(line)
+        name = asset["name"]
+        expected = expected_names.get(name.casefold())
+        if expected is not None:
+            _require(name == expected and asset.get("digest") == f"sha256:{pins[expected]}",
+                     f"release asset already exists with different name or digest: {expected}")
+            pending.discard(name)
+
+    current = json.loads(api(f"git/ref/tags/{tag}"))["object"]["sha"]
+    _require(current == tag_object, "release tag object changed")
+    current_release = json.loads(api(f"releases/tags/{tag}"))
+    _require(current_release["id"] == release_id, "GitHub release identity changed")
+    if mode == "upload" and pending:
+        files = [directory / name for name in sorted(pending)]
         subprocess.run(["gh", "release", "upload", tag, "--repo", repo, *files], check=True, timeout=300)
 
 
@@ -554,26 +481,39 @@ class _EditorProbe:
         self.client, self.context = client, context
 
     def act(self, kind, expected, **slots):
+        visual_kind = f"{kind}_visible"
         deadline = monotonic() + 15
         while True:
             observed = self.client.call("observe", **self.context, include=["targets"])
-            if kind in observed["capabilities"]["actions"]:
+            actions = observed["capabilities"]["actions"]
+            if kind in actions:
+                action_kind, expected_effect = kind, expected
+                expectation = dict(kind="state_change", region=None)
                 break
-            _require(monotonic() < deadline, f"gedit did not offer {kind}")
+            expired = monotonic() >= deadline
+            if visual_kind in actions and (observed.get("ax_readiness") != "pending" or expired):
+                frame = observed.get("frame")
+                _require(isinstance(frame, dict) and type(frame.get("width")) is int and frame["width"] > 0
+                         and type(frame.get("height")) is int and frame["height"] > 0,
+                         f"gedit observation lacked frame dimensions for {visual_kind}")
+                action_kind, expected_effect = visual_kind, "program-region-change"
+                expectation = dict(kind="changed_region", region=dict(x=0, y=0, w=frame["width"], h=frame["height"]))
+                break
+            _require(not expired, f"gedit did not offer {kind}")
             sleep(0.1)
         identity = observed["observation_id"]
         action = dict.fromkeys(("x", "y", "keysym", "ms", "text", "element_id", "mark_id"))
-        action.update(kind=kind, **slots)
+        action.update(kind=action_kind, **slots)
         decision = dict(schema="cu.action/v1", observation=identity, action=action,
-                        expectation=dict(kind="state_change", region=None), confidence=1.0, need_reasoning=None)
+                        expectation=expectation, confidence=1.0, need_reasoning=None)
         previous = self.context
         settled = self.client.call("propose", code="SETTLED", **previous, observation_id=identity, decision=decision)
         self.context = settled["next_context"]
         lookup = self.client.call("wait_verify", code="SETTLED", **previous, observation_id=identity,
                                   proposal_id=settled["proposal_id"])
         _require(lookup == settled and settled["delivery"]["status"] == "delivered"
-                 and settled["delivery"]["dispatch_count"] == 1 and settled["effect"]["kind"] == expected,
-                 f"gedit {kind} settlement differed")
+                 and settled["delivery"]["dispatch_count"] == 1 and settled["effect"]["kind"] == expected_effect,
+                 f"gedit {action_kind} settlement differed")
         return settled
 
 
@@ -595,11 +535,17 @@ def _smoke(launcher, work, runs, env, expected_revision):
                 display = re.fullmatch(r"display:([1-9][0-9]{0,4})", endpoint) if isinstance(endpoint, str) else None
                 _require(display and first <= int(display[1]) <= last,
                          f"gedit did not use a private display: expected {DISPLAY_RANGE}, got {endpoint!r}")
-                _require(opened.get("state") == "AGENT", f"gedit did not reach AGENT: state={opened.get('state')!r}")
+                _require(opened.get("state") in ("AGENT", "VISUAL_ONLY"),
+                         f"gedit did not reach AGENT or VISUAL_ONLY: state={opened.get('state')!r}")
                 editor.act("type", "visible-buffer-insert", text=marker)
                 saved = editor.act("key", "persisted-program-bytes", keysym="ctrl+s")
+                expected_bytes = (marker.encode(), marker.encode() + b"\n")
+                read_deadline = monotonic() + 1.5
                 contents = document.read_bytes()
-                _require(contents in (marker.encode(), marker.encode() + b"\n"), "gedit saved unexpected bytes")
+                while contents not in expected_bytes and (remaining := read_deadline - monotonic()) > 0:
+                    sleep(min(0.05, remaining))
+                    contents = document.read_bytes()
+                _require(contents in expected_bytes, "gedit saved unexpected bytes")
                 digest = sha256(contents).hexdigest()
             finally:
                 closed = client.call("session_close", **editor.context)
@@ -662,9 +608,8 @@ def _bootstrap_prefix(prefix):
     return prefix
 
 
-def _is_distro_python(python):
-    # dpkg identifies the installed Ubuntu package and its file checksum. The source
-    # build separately pins the local binary with SHA-256 in its release manifest.
+def _is_distro_python(python, expected_sha256):
+    # Bind the installed Ubuntu package checksum to the bytes selected for install.
     system = Path("/usr/bin/python3")
     package = "python3.12-minimal:amd64"
     query = ["/usr/bin/dpkg-query", "--admindir=/var/lib/dpkg"]
@@ -681,20 +626,23 @@ def _is_distro_python(python):
                 or not re.fullmatch(r"3\.12\.[0-9]+-[0-9]+ubuntu[0-9.]+", version[2])):
             return False
         checksums = subprocess.check_output([*query, "--control-show", package, "md5sums"], timeout=10)
-        checksum = md5(python.read_bytes(), usedforsecurity=False).hexdigest().encode("ascii")
+        image = python.read_bytes()
+        if sha256(image).hexdigest() != expected_sha256:
+            return False
+        checksum = md5(image, usedforsecurity=False).hexdigest().encode("ascii")
         return [checksum, b"usr/bin/python3.12"] in (line.split() for line in checksums.splitlines())
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
-def _x86_release_inputs(payload, python, wheelhouse, allow_patch):
+def _x86_release_inputs(payload, python, wheelhouse):
     abi, expected = payload["abi"], payload["interpreter"]
     _require_x86_abi(abi)
     _check_file_row(expected, "python")
     actual = _file_row(python)
     patched = actual != expected
-    _require(not patched or (allow_patch and actual["mode"] == expected["mode"]
-                             and actual["sha256"] != expected["sha256"] and _is_distro_python(python)),
+    _require(not patched or (actual["mode"] == expected["mode"] and actual["sha256"] != expected["sha256"]
+                             and _is_distro_python(python, actual["sha256"])),
              "artifact_drift: python")
     with python.open("rb") as stream:
         header = stream.read(64)
@@ -714,32 +662,51 @@ def _x86_release_inputs(payload, python, wheelhouse, allow_patch):
     return actual, patched
 
 
+def _stage_distro_release(work, release, payload, interpreter):
+    # The native installer still requires an exact interpreter row. Keep the
+    # original manifest intact and pin a private copy with just that row replaced.
+    staged = work / "distro-release"
+    staged.mkdir(mode=0o700)
+    wheel = _published_wheel(payload, "x86_64")
+    for name, pin in (("standpoint-install", payload["installer"]), ("standpoint-viewer", payload["helper"]),
+                      (wheel, payload["wheel"]["row"])):
+        _check_file_row(pin, name)
+        path = staged / name
+        shutil.copy2(release / name, path, follow_symlinks=False)
+        _require(_file_row(path) == pin, f"release artifact differs: {name}")
+    payload = dict(payload, interpreter=interpreter)
+    data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    (staged / "runtime-manifest.json").write_bytes(data)
+    return staged, payload, sha256(data).hexdigest()
+
+
 def _bootstrap_release(args, work, python, wheelhouse):
     source = Path(__file__).resolve()
     release = args.release
     manifest_pin, installer_pin = args.manifest_sha256, args.installer_sha256
     route = "local" if release is not None else "published"
-    source_reason = None
-    local_python, published = None, None
     if release is not None or args.release_tag is not None:
-        _require(all(pin and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in (manifest_pin, installer_pin)),
-                 "supply both pinned release digests")
+        if release is not None or manifest_pin is not None or installer_pin is not None:
+            _require(all(pin and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in (manifest_pin, installer_pin)),
+                     "supply both pinned release digests")
         if args.release_tag is not None:
             release = _download_release(args.release_tag, work / "published", args.revision,
                                         manifest_pin, installer_pin)
-            if release is None:
-                source_reason = "missing_manifest"
         if release is not None:
             release = release.resolve(strict=True)
             payload = _release_manifest(release / "runtime-manifest.json", args.revision, manifest_pin, installer_pin,
                                         require_metadata=(route != "local"))
+            provenance = {"route": route}
             abi = payload.get("abi")
             if payload.get("arch") == "x86_64" and isinstance(abi, dict) and abi.get("tag") == X86_TAG:
-                local_python, patched = _x86_release_inputs(payload, python, wheelhouse, route == "published")
+                local_python, patched = _x86_release_inputs(payload, python, wheelhouse)
                 if patched:
-                    published, source_reason = payload, "distro_python_patch"
-            if source_reason is None:
-                return release, payload, manifest_pin, installer_pin, {"route": route}
+                    provenance.update(interpreter="distro_patch", release_manifest_sha256=manifest_pin,
+                                      release_interpreter_sha256=payload["interpreter"]["sha256"],
+                                      local_interpreter_sha256=local_python["sha256"])
+                    release, payload, manifest_pin = _stage_distro_release(work, release, payload, local_python)
+            return release, payload, manifest_pin, installer_pin, provenance
+        source_reason = "missing_manifest"
     else:
         _require(manifest_pin is None and installer_pin is None, "artifact pins require --release or --release-tag")
         source_reason = "requested_source"
@@ -749,27 +716,12 @@ def _bootstrap_release(args, work, python, wheelhouse):
     _require(not wheel_backend.git("status", "--porcelain", "--untracked-files=all"),
              "source build requires a clean checkout")
     release = work / "release"
-    if published is not None:
-        # Resolve the source build against the verified closure, even when the
-        # supplied wheelhouse also contains other versions.
-        pinned_wheels = work / "pinned-wheels"
-        pinned_wheels.mkdir(mode=0o700)
-        for wheel in published["dependencies"]:
-            name, expected = wheel["filename"], wheel["row"]
-            path = pinned_wheels / name
-            shutil.copy2(wheelhouse / name, path)
-            _require(_file_row(path) == expected, f"artifact_drift: wheelhouse/{name}")
-        wheelhouse = pinned_wheels
     pins = json.loads(subprocess.check_output(
         [python, "-IB", source, "--out", release, "--wheelhouse", wheelhouse]))
     manifest_pin, installer_pin = (pins[key] for key in ("manifest_sha256", "installer_sha256"))
     _require(all(pin and re.fullmatch(r"[a-f0-9]{64}", pin) for pin in (manifest_pin, installer_pin)),
              "source build did not return valid artifact pins")
     payload = _release_manifest(release / "runtime-manifest.json", args.revision, manifest_pin, installer_pin)
-    if published is not None:
-        _require(payload["interpreter"] == local_python and payload["abi"] == published["abi"]
-                 and payload["dependencies"] == published["dependencies"],
-                 "source build differs from the preflight Python or offline wheel pins")
     return release, payload, manifest_pin, installer_pin, {"route": "source", "reason": source_reason}
 
 

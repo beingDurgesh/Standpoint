@@ -3956,9 +3956,15 @@ impl Owned {
         })
     }
 
-    pub(crate) fn finish(&mut self, x: &X, w: &Witness) -> Result<Value> {
+    pub(crate) fn finish_with(
+        &mut self,
+        x: &X,
+        w: &Witness,
+        after_notify: impl FnOnce(),
+    ) -> Result<Value> {
         self.sample_source_access();
         let Some(profile) = &self.profile else {
+            after_notify();
             return if self.program.is_some() {
                 self.close_instance()
             } else {
@@ -3970,6 +3976,7 @@ impl Owned {
         } else {
             Ok(false)
         };
+        after_notify();
         self.notified =
             matches!(notification, Ok(true)) && wait_idle(profile, Duration::from_secs(3));
         match (notification, self.rollback()) {
@@ -4208,6 +4215,69 @@ pub(crate) mod tests {
         let dir = root.join(format!("sp-program-{}", &token().unwrap()[..16]));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
+    }
+
+    pub(crate) fn hold_cdp_until_eof(owned: &mut Owned) -> (crate::cdp::ProfilePort, u32) {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap '' TERM; printf 'ready\\n'; read -r line <&3; exit 0",
+            ])
+            .stdout(Stdio::piped());
+        let port = crate::cdp::ProfilePort::pipe(&mut command).unwrap();
+        let (pid, _) = owned.launch(&mut command).unwrap();
+        drop(command);
+        let child = &mut owned.children.last_mut().unwrap().child;
+        let ready = child_first_line(child, 16).unwrap();
+        assert_eq!(
+            ready.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "ready\n"
+        );
+        (port, pid)
+    }
+
+    #[test]
+    fn group_kills_and_reaps_child_that_ignores_cdp_eof() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let _serial = serial();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap '' TERM; printf 'ready\\n'; read -r line <&3; printf 'eof\\n'; exec sleep 30",
+            ])
+            .process_group(0)
+            .stdout(Stdio::piped());
+        let port = crate::cdp::ProfilePort::pipe(&mut command).unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        drop(port);
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "eof\n");
+
+        let pgid = Pid::from_child(&child);
+        let mut group = Group {
+            child,
+            pgid,
+            since: None,
+            reaped: false,
+        };
+        let began = Instant::now();
+        group.close().unwrap();
+        assert!((Duration::from_secs(2)..Duration::from_secs(4)).contains(&began.elapsed()));
+        assert!(group.reaped);
+        assert_eq!(
+            group.child.wait().unwrap().signal(),
+            Some(Signal::KILL.as_raw())
+        );
+        assert_eq!(test_kill_process_group(pgid), Err(Errno::SRCH));
     }
 
     #[test]
