@@ -13,6 +13,8 @@ Start the installed entry point with `mcp` and no task argument. Keep the same s
 
 Use fresh request IDs for new operations, and replay the identical ID and arguments after a missing reply or `ACCEPTED`. Use a fresh observation for each action. For OCR, request `include: ["ocr"]` on observe. For the ready observation, use `ready_include: ["ocr"]` on open. Set `ocr_languages` on either call when needed. Use returned text and validated line boxes as observation data. Inspect OCR availability on the installed host. [Observation evidence](../MAP.md#promises)
 
+Compact observations choose visual marks before labeling them. Retained marks that need Tesseract use one bounded batch with an isolated page per crop. Label limitations cover the retained inventory. A request for full-frame OCR reads the frame separately.
+
 ## MCP reply timing
 
 Each `tools/call` result includes an optional `timing` object in its first text item. `total_ms` is elapsed monotonic time from request decoding through encoding the reply content. `stages` lists exclusive elapsed `ms` by `name` in order of first occurrence, with a `kind` of `work` or `wait`. Each stage combines its repeated slices, including polling. The timing member, final envelope assembly, and stdio write and flush follow this interval.

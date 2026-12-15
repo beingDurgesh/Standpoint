@@ -119,6 +119,25 @@ impl MarkLabel {
     }
 }
 
+impl VisualMark {
+    fn set_label(&mut self, result: Result<Option<MarkLabel>>) {
+        match result {
+            Ok(label) => {
+                self.label_reason = label.is_none().then(|| "ocr_no_text".into());
+                self.label = label;
+            }
+            Err(fault) => {
+                self.label = None;
+                self.label_reason = Some(if fault.code == OCR_UNAVAILABLE {
+                    fault.detail
+                } else {
+                    fault.code
+                });
+            }
+        }
+    }
+}
+
 impl VisualMarks {
     pub fn entries(&self) -> &[VisualMark] {
         &self.marks
@@ -459,6 +478,15 @@ struct Ocr {
     traineddata: Vec<FileIdentity>,
 }
 
+enum OcrMode<'a> {
+    Text,
+    Blocks,
+    Labels {
+        segmentation: &'a str,
+        whitelist: Option<&'a str>,
+    },
+}
+
 fn ocr_unavailable(fault: Fault, reason: &str) -> Fault {
     if fault.code == reason {
         Fault {
@@ -782,6 +810,15 @@ impl<'a> Raster<'a> {
         if let Some(languages) = languages {
             Ocr::validate_languages(languages)?;
         }
+        if marks.marks.is_empty() || indices == Some(&[]) {
+            let mut result = marks.clone();
+            result.ocr = None;
+            for mark in &mut result.marks {
+                mark.label = None;
+                mark.label_reason = None;
+            }
+            return Ok(result);
+        }
         let deadline = budget.deadline(6.0 * budget.scale);
         let ocr = remaining(deadline).and_then(|_| Ocr::resolve(languages));
         Ok(self.label_marks_resolved(marks, indices, ocr, budget, deadline))
@@ -797,44 +834,56 @@ impl<'a> Raster<'a> {
     ) -> VisualMarks {
         let mut result = marks.clone();
         result.ocr = Some(Ocr::status(ocr.as_ref()));
-        let mut selected = Vec::new();
+        let mut attempted = 0;
+        let mut pages = Vec::new();
+        let mut pending = Vec::new();
         for (index, mark) in result.marks.iter_mut().enumerate() {
-            if index >= LABEL_LIMIT {
-                mark.label = None;
+            mark.label = None;
+            mark.label_reason = None;
+            if indices.is_some_and(|indices| indices.binary_search(&index).is_err()) {
+                continue;
+            }
+            if attempted == LABEL_LIMIT {
                 mark.label_reason = Some("ocr_label_limit".into());
-            } else if indices.is_none_or(|indices| indices.binary_search(&index).is_ok()) {
-                selected.push(mark);
-            } else {
-                mark.label = None;
-                mark.label_reason = None;
+                continue;
+            }
+            attempted += 1;
+            let prepared = remaining(deadline)
+                .and_then(|_| self.mark_label_page(mark.area))
+                .and_then(|page| {
+                    ocr.as_ref().map_err(Clone::clone)?;
+                    remaining(deadline)?;
+                    Ok(page)
+                });
+            match prepared {
+                Ok(page) if page.glyph.is_some() => {
+                    mark.set_label(Ok(page.glyph.and_then(MarkLabel::from_ocr)));
+                }
+                Ok(page) => {
+                    pages.push(page);
+                    pending.push(mark);
+                }
+                Err(fault) => mark.set_label(Err(fault)),
             }
         }
-        let chunk = selected.len().div_ceil(budget.workers).max(1);
-        let label_timeout = Duration::from_secs_f64((1.5 * budget.scale).max(2.5));
-        thread::scope(|scope| {
-            for marks in selected.chunks_mut(chunk) {
-                let ocr = &ocr;
-                scope.spawn(move || {
-                    for mark in marks {
-                        let deadline = deadline.min(Instant::now() + label_timeout);
-                        match self.mark_label(mark.area, ocr.as_ref(), deadline, budget.workers) {
-                            Ok(label) => {
-                                mark.label_reason = label.is_none().then(|| "ocr_no_text".into());
-                                mark.label = label;
-                            }
-                            Err(fault) => {
-                                mark.label = None;
-                                mark.label_reason = Some(if fault.code == OCR_UNAVAILABLE {
-                                    fault.detail
-                                } else {
-                                    fault.code
-                                });
-                            }
-                        }
+        if !pending.is_empty() {
+            let labels = ocr
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|ocr| ocr.labels(deadline, budget.workers, &pages));
+            match labels {
+                Ok(labels) => {
+                    for (mark, label) in pending.into_iter().zip(labels) {
+                        mark.set_label(Ok(label));
                     }
-                });
+                }
+                Err(fault) => {
+                    for mark in pending {
+                        mark.set_label(Err(fault.clone()));
+                    }
+                }
             }
-        });
+        }
         result
     }
 
@@ -908,14 +957,7 @@ impl<'a> Raster<'a> {
         })
     }
 
-    fn mark_label(
-        &self,
-        (x, y, w, h): BoxPx,
-        ocr: std::result::Result<&Ocr, &Fault>,
-        deadline: Instant,
-        workers: usize,
-    ) -> Result<Option<MarkLabel>> {
-        remaining(deadline)?;
+    fn mark_label_page(&self, (x, y, w, h): BoxPx) -> Result<LabelPage> {
         let dx = (h / 12).clamp(4, 8).min(w.saturating_sub(2) / 2);
         let dy = (h / 7).clamp(4, 10).min(h.saturating_sub(2) / 2);
         let area = (
@@ -924,9 +966,7 @@ impl<'a> Raster<'a> {
             w - 2 * dx,
             h - 2 * dy,
         );
-        let page = self.crop(Some(area))?.label_page()?;
-        let ocr = ocr.map_err(Clone::clone)?;
-        ocr.label(deadline, workers, &page)
+        self.crop(Some(area))?.label_page()
     }
 
     pub fn crop(&self, area: Option<BoxPx>) -> Result<Crop<'a>> {
@@ -1006,7 +1046,7 @@ impl Crop<'_> {
         }
         let deadline = budget.deadline(5.0 * budget.scale);
         remaining(deadline)?;
-        Ocr::resolve(languages)?.read(deadline, budget.workers, "6", None, None, |out| {
+        Ocr::resolve(languages)?.read(deadline, budget.workers, OcrMode::Text, |out| {
             self.encode(out, Some(deadline))
         })
     }
@@ -1022,14 +1062,10 @@ impl Crop<'_> {
         }
         let deadline = budget.deadline(5.0 * budget.scale);
         remaining(deadline)?;
-        let tsv = Ocr::resolve(languages)?.read(
-            deadline,
-            budget.workers,
-            "11",
-            Some("tsv"),
-            None,
-            |out| self.encode(out, Some(deadline)),
-        )?;
+        let tsv =
+            Ocr::resolve(languages)?.read(deadline, budget.workers, OcrMode::Blocks, |out| {
+                self.encode(out, Some(deadline))
+            })?;
         let blocks = parse_ocr_blocks(&tsv, self.width, self.height)?;
         remaining(deadline)?;
         Ok(blocks)
@@ -1126,7 +1162,7 @@ struct LabelPage {
     segmentation: &'static str,
     glyph: Option<&'static str>,
     whitelist: Option<&'static str>,
-    ink_size: (usize, usize),
+    ink_height: usize,
     ink_bands: usize,
 }
 
@@ -1183,8 +1219,6 @@ impl LabelPage {
             "6"
         } else if w <= h {
             "10"
-        } else if w <= 2 * h {
-            "8"
         } else {
             "7"
         };
@@ -1235,16 +1269,50 @@ impl LabelPage {
             segmentation,
             glyph,
             whitelist,
-            ink_size: (w, h),
+            ink_height: h,
             ink_bands: line_bands,
         })
     }
+}
 
-    fn encode(&self, mut out: impl Write) -> Result<()> {
-        write!(out, "P5\n{} {}\n255\n", self.width, self.height)?;
-        out.write_all(&self.pixels)?;
-        Ok(())
+fn encode_label_pages(pages: &[LabelPage], mut out: impl Write, deadline: Instant) -> Result<()> {
+    // Baseline little-endian TIFF, one uncompressed grayscale strip per page.
+    // Separate page directories keep the recognizer from reading across crop edges.
+    const TAGS: u16 = 10;
+    const DIRECTORY_BYTES: u32 = 2 + 12 * TAGS as u32 + 4;
+    out.write_all(b"II\x2a\0\x08\0\0\0")?;
+    let mut offset = 8;
+    for (index, page) in pages.iter().enumerate() {
+        remaining(deadline)?;
+        let strip = offset + DIRECTORY_BYTES;
+        let length = page.pixels.len() as u32;
+        let padding = length % 2;
+        let next = strip + length + padding;
+        out.write_all(&TAGS.to_le_bytes())?;
+        for (tag, kind, value) in [
+            (256_u16, 4_u16, page.width as u32), // ImageWidth
+            (257, 4, page.height as u32),        // ImageLength
+            (258, 3, 8),                         // BitsPerSample
+            (259, 3, 1),                         // Compression (none)
+            (262, 3, 1),                         // PhotometricInterpretation (black is zero)
+            (273, 4, strip),                     // StripOffsets
+            (277, 3, 1),                         // SamplesPerPixel
+            (278, 4, page.height as u32),        // RowsPerStrip
+            (279, 4, length),                    // StripByteCounts
+            (284, 3, 1),                         // PlanarConfiguration (chunky)
+        ] {
+            out.write_all(&tag.to_le_bytes())?;
+            out.write_all(&kind.to_le_bytes())?;
+            out.write_all(&1_u32.to_le_bytes())?;
+            out.write_all(&value.to_le_bytes())?;
+        }
+        let next_directory = if index + 1 == pages.len() { 0 } else { next };
+        out.write_all(&next_directory.to_le_bytes())?;
+        out.write_all(&page.pixels)?;
+        out.write_all(&[0][..padding as usize])?;
+        offset = next;
     }
+    Ok(())
 }
 
 // A detached solid down-arrow is an affordance, not a trailing text glyph.
@@ -1394,51 +1462,61 @@ fn cubic_samples(length: usize, scale: usize) -> Vec<[(usize, f32); 4]> {
         .collect()
 }
 
-#[derive(Debug, Default)]
-struct RecognizedLabel {
-    text: String,
-    confidence: f32,
-}
+const OCR_TSV_HEADER: &str =
+    "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
 
-fn read_label_pages(tsv: &str, count: usize) -> Result<Vec<RecognizedLabel>> {
+fn read_label_pages(tsv: &str, extents: &[(usize, usize)]) -> Result<Vec<String>> {
     let mut rows = tsv.lines();
     let invalid = "ocr_invalid_pages";
-    require(
-        rows.next()
-            .is_some_and(|row| row.starts_with("level\tpage_num\t")),
-        invalid,
-    )?;
-    let mut text = Vec::<RecognizedLabel>::with_capacity(count);
+    require(rows.next() == Some(OCR_TSV_HEADER), invalid)?;
+    let mut text = Vec::<String>::with_capacity(extents.len());
     for row in rows {
         let mut fields = row.splitn(12, '\t');
         let level = fields.next().unwrap_or_default();
-        let page = fields.next().and_then(|field| field.parse::<usize>().ok());
-        if level == "1" {
-            require(page == Some(text.len() + 1) && text.len() < count, invalid)?;
-            text.push(RecognizedLabel::default());
-        } else {
-            require(page == Some(text.len()) && !text.is_empty(), invalid)?;
-            if level == "5" {
-                let confidence: f32 = fields
-                    .nth(8)
-                    .and_then(|field| field.parse().ok())
-                    .filter(|value: &f32| (0.0..=100.0).contains(value))
-                    .ok_or_else(|| Fault::refuse(invalid))?;
-                let word = fields.next().ok_or_else(|| Fault::refuse(invalid))?;
-                let label = text.last_mut().unwrap();
-                if !word.is_empty() && label.text.len() < 4 * LABEL_CHAR_LIMIT {
-                    if label.text.is_empty() {
-                        label.confidence = confidence;
-                    } else {
-                        label.confidence = label.confidence.min(confidence);
-                        label.text.push(' ');
-                    }
-                    label.text.push_str(word);
+        let page = fields
+            .next()
+            .and_then(|field| field.parse::<usize>().ok())
+            .filter(|&page| page > 0 && page <= extents.len())
+            .ok_or_else(|| Fault::refuse(invalid))?;
+        require(page == text.len() + usize::from(level == "1"), invalid)?;
+        if matches!(level, "1" | "5") {
+            let mut geometry = fields.by_ref().skip(4);
+            let [Some(x), Some(y), Some(w), Some(h)] = std::array::from_fn(|_| {
+                geometry
+                    .next()
+                    .and_then(|field| field.parse::<usize>().ok())
+            }) else {
+                return Err(Fault::refuse(invalid));
+            };
+            let (width, height) = extents[page - 1];
+            if level == "1" {
+                require((x, y, w, h) == (0, 0, width, height), invalid)?;
+                text.push(String::new());
+                continue;
+            }
+            require(
+                w > 0
+                    && h > 0
+                    && x.checked_add(w).is_some_and(|end| end <= width)
+                    && y.checked_add(h).is_some_and(|end| end <= height),
+                invalid,
+            )?;
+            let confidence = fields.next().and_then(|field| field.parse::<f32>().ok());
+            require(
+                confidence.is_some_and(|value| (0.0..=100.0).contains(&value)),
+                invalid,
+            )?;
+            let word = fields.next().ok_or_else(|| Fault::refuse(invalid))?;
+            let label = &mut text[page - 1];
+            if !word.is_empty() && label.len() < 4 * LABEL_CHAR_LIMIT {
+                if !label.is_empty() {
+                    label.push(' ');
                 }
+                label.push_str(word);
             }
         }
     }
-    require(text.len() == count, invalid)?;
+    require(text.len() == extents.len(), invalid)?;
     Ok(text)
 }
 
@@ -1448,9 +1526,8 @@ fn parse_ocr_blocks(
     height: usize,
 ) -> Result<(String, Vec<(String, BoxPx)>)> {
     const OCR_BLOCK_LIMIT: usize = 256;
-    const HEADER: &str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
     let mut rows = tsv.lines();
-    require(rows.next() == Some(HEADER), "ocr_invalid_pages")?;
+    require(rows.next() == Some(OCR_TSV_HEADER), "ocr_invalid_pages")?;
 
     let mut lines: Vec<([usize; 3], String, [usize; 4])> = Vec::new();
     for row in rows {
@@ -1539,59 +1616,62 @@ impl Ocr {
         Ok(())
     }
 
-    fn label(
+    fn labels(
         &self,
         deadline: Instant,
         workers: usize,
-        page: &LabelPage,
-    ) -> Result<Option<MarkLabel>> {
-        remaining(deadline)?;
-        if let Some(glyph) = page.glyph {
-            return Ok(MarkLabel::from_ocr(glyph));
-        }
-        let (w, h) = page.ink_size;
-        let recognize = |mode| -> Result<RecognizedLabel> {
-            let text = self.read(
-                deadline,
-                workers,
-                mode,
-                Some("tsv"),
-                page.whitelist,
-                |out| page.encode(out),
-            )?;
-            let mut label = read_label_pages(&text, 1)?.pop().unwrap();
-            // Small one-band glyphs can be misread as two disconnected bars.
-            if h <= 12 && label.text == "=" && page.ink_bands != 2 {
-                label = RecognizedLabel::default();
-            }
-            Ok(label)
+        pages: &[LabelPage],
+    ) -> Result<Vec<Option<MarkLabel>>> {
+        let first = &pages[0];
+        // The CLI uses one segmentation mode for the batch. Reserve block mode for multiline crops.
+        let segmentation = if pages
+            .iter()
+            .all(|page| page.segmentation == first.segmentation)
+        {
+            first.segmentation
+        } else if pages.iter().all(|page| page.segmentation != "6") {
+            "7"
+        } else {
+            "6"
         };
-        let mut label = recognize(page.segmentation)?;
-        if page.segmentation != "6" && label.confidence < 85.0 {
-            let alternate = recognize(match page.segmentation {
-                "8" => "7",
-                "10" if h >= 10 && w <= h => "6",
-                _ => "13",
-            })?;
-            if alternate.confidence > label.confidence
-                || (w <= h
-                    && alternate.text.chars().count() == 1
-                    && label.text.chars().count() > 1
-                    && alternate.confidence >= 60.0)
-            {
-                label = alternate;
-            }
-        }
-        Ok(MarkLabel::from_ocr(&label.text))
+        let whitelist = first
+            .whitelist
+            .filter(|_| pages.iter().all(|page| page.whitelist == first.whitelist));
+        let tsv = self.read(
+            deadline,
+            workers,
+            OcrMode::Labels {
+                segmentation,
+                whitelist,
+            },
+            |out| encode_label_pages(pages, out, deadline),
+        )?;
+        let extents: Vec<_> = pages.iter().map(|page| (page.width, page.height)).collect();
+        let labels = read_label_pages(&tsv, &extents)?;
+        remaining(deadline)?;
+        Ok(labels
+            .into_iter()
+            .zip(pages)
+            .map(|(text, page)| {
+                // Small one-band glyphs can be misread as two disconnected bars.
+                if (page.ink_height <= 12 && text == "=" && page.ink_bands != 2)
+                    || page
+                        .whitelist
+                        .is_some_and(|allowed| !text.chars().all(|c| allowed.contains(c)))
+                {
+                    None
+                } else {
+                    MarkLabel::from_ocr(&text)
+                }
+            })
+            .collect())
     }
 
     fn read(
         &self,
         deadline: Instant,
         workers: usize,
-        segmentation: &str,
-        config: Option<&str>,
-        whitelist: Option<&str>,
+        mode: OcrMode<'_>,
         encode: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<String> {
         remaining(deadline)?;
@@ -1602,6 +1682,14 @@ impl Ocr {
         encode(&mut input)?;
         input.rewind()?;
         remaining(deadline)?;
+        let (segmentation, config, whitelist) = match mode {
+            OcrMode::Text => ("6", None, None),
+            OcrMode::Blocks => ("11", Some("tsv"), None),
+            OcrMode::Labels {
+                segmentation,
+                whitelist,
+            } => (segmentation, Some("tsv"), whitelist),
+        };
         let mut command = self.binary.command();
         command
             .env_clear()
@@ -1624,7 +1712,14 @@ impl Ocr {
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let text = OCR_WORKERS.run(&mut command, deadline, workers, || self.check_traineddata())?;
+        let text = OCR_WORKERS.run(&mut command, deadline, workers, || {
+            if matches!(mode, OcrMode::Labels { .. }) {
+                // Resolution validated the model files. Recheck their identity once before accepting this batch.
+                Ok(())
+            } else {
+                self.check_traineddata()
+            }
+        })?;
         self.check_traineddata()?;
         remaining(deadline)?;
         Ok(text)
@@ -1943,7 +2038,6 @@ mod tests {
         for (index, (before, after)) in marks.entries().iter().zip(labeled.entries()).enumerate() {
             assert_eq!((&after.id, after.area), (&before.id, before.area));
             let reason = match index {
-                LABEL_LIMIT.. => Some("ocr_label_limit"),
                 index if selected.contains(&index) => Some("ocr_timeout"),
                 _ => None,
             };
@@ -1952,15 +2046,20 @@ mod tests {
         let empty = raster
             .label_mark_indices_bounded(&marks, Some(&[]), Some(&["eng"]), expired)
             .unwrap();
-        assert_eq!(empty.ocr.as_ref().unwrap()["code"], "ocr_timeout");
+        assert!(empty.ocr.is_none());
+        assert!(empty.marks.iter().all(|mark| mark.label_reason.is_none()));
+        let selected: Vec<_> = (1..=LABEL_LIMIT + 1).collect();
+        let limited = raster
+            .label_mark_indices_bounded(&marks, Some(&selected), Some(&["eng"]), expired)
+            .unwrap();
+        assert!(limited.marks[0].label_reason.is_none());
         assert_eq!(
-            empty.marks[LABEL_LIMIT].label_reason.as_deref(),
-            Some("ocr_label_limit")
+            limited.marks[LABEL_LIMIT].label_reason.as_deref(),
+            Some("ocr_timeout")
         );
-        assert!(
-            empty.marks[..LABEL_LIMIT]
-                .iter()
-                .all(|mark| mark.label_reason.is_none())
+        assert_eq!(
+            limited.marks[LABEL_LIMIT + 1].label_reason.as_deref(),
+            Some("ocr_label_limit")
         );
         for indices in [&[1, 0][..], &[0, 0], &[marks.entries().len()]] {
             assert_eq!(
@@ -2072,21 +2171,78 @@ mod tests {
         let page1 = "1\t1\t0\t0\t0\t0\t0\t0\t40\t44\t-1\t";
         let page2 = "1\t2\t0\t0\t0\t0\t0\t0\t40\t44\t-1\t";
         let word2 = "5\t2\t1\t1\t1\t1\t2\t2\t20\t20\t96\tSave";
-        let tsv = format!("level\tpage_num\ttext\n{page1}\n{page2}\n{word2}");
-        let labels = read_label_pages(&tsv, 2).unwrap();
-        assert!(labels[0].text.is_empty());
-        let label = MarkLabel::from_ocr(&labels[1].text).unwrap();
+        let extents = [(40, 44), (40, 44)];
+        let tsv = format!("{OCR_TSV_HEADER}\n{page1}\n{page2}\n{word2}");
+        let labels = read_label_pages(&tsv, &extents).unwrap();
+        assert!(labels[0].is_empty());
+        let label = MarkLabel::from_ocr(&labels[1]).unwrap();
         assert_eq!(label.text, "Save");
         assert!(!label.trusted);
+        let crossing = "5\t1\t1\t1\t1\t1\t35\t2\t20\t20\t96\tSave";
         for broken in [
-            format!("level\tpage_num\ttext\n{page2}\n{page1}\n{word2}"),
-            format!("level\tpage_num\ttext\n{page1}\n{word2}"),
-            format!("level\tpage_num\ttext\n{page1}"),
+            format!("{OCR_TSV_HEADER}\n{page2}\n{page1}\n{word2}"),
+            format!("{OCR_TSV_HEADER}\n{page1}\n{word2}"),
+            format!("{OCR_TSV_HEADER}\n{page1}"),
+            format!("{OCR_TSV_HEADER}\n{page1}\n{crossing}\n{page2}"),
+            format!(
+                "{OCR_TSV_HEADER}\n{page1}\n{page2}\n{}",
+                word2.replacen("\t2\t", "\t1\t", 1)
+            ),
         ] {
             assert_eq!(
-                read_label_pages(&broken, 2).unwrap_err().code,
+                read_label_pages(&broken, &extents).unwrap_err().code,
                 "ocr_invalid_pages"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires system Tesseract and English traineddata"]
+    fn visual_mark_ocr_labels_adjacent_crops_independently() {
+        use font8x8::{BASIC_FONTS, UnicodeFonts};
+
+        let (crop_width, height) = (144, 48);
+        let width = 2 * crop_width;
+        let mut rgb = vec![255; width * height * 3];
+        let words = ["ALPHA", "ERASE"];
+        for (crop, word) in words.iter().enumerate() {
+            for (letter, ch) in word.chars().enumerate() {
+                for (y, row) in BASIC_FONTS.get(ch).unwrap().into_iter().enumerate() {
+                    for x in 0..8 {
+                        if row & (1 << x) != 0 {
+                            let left = crop * crop_width + 12 + letter * 24 + x * 3;
+                            for y in 12 + y * 3..15 + y * 3 {
+                                let start = (y * width + left) * 3;
+                                rgb[start..start + 9].fill(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let frame = mark_frame(width as u16, height as u16, &rgb);
+        let raster = Raster::new(&frame, &rgb).unwrap();
+        let mut marks = raster.marks();
+        marks.marks = (0..words.len())
+            .map(|index| VisualMark {
+                id: index.to_string(),
+                area: (index * crop_width, 0, crop_width, height),
+                label: None,
+                label_reason: None,
+            })
+            .collect();
+        let batch = raster.label_marks_with_languages(&marks, &["eng"]).unwrap();
+        for (index, word) in words.into_iter().enumerate() {
+            let single = raster
+                .label_mark_indices_bounded(
+                    &marks,
+                    Some(&[index]),
+                    Some(&["eng"]),
+                    OcrBudget::current(None),
+                )
+                .unwrap();
+            assert_eq!(batch.marks[index].label, MarkLabel::from_ocr(word));
+            assert_eq!(batch.marks[index], single.marks[index]);
         }
     }
 

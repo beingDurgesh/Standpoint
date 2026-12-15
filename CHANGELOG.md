@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.12 — 2026-12-15
+
+- **PERF8** [Fixture/test] Compact observations select visual marks before OCR and send the retained crops to one bounded Tesseract process with an isolated page per crop. Retained boxes and labels were byte-identical on the canvas and GNOME Mines fixtures. Byte parity beyond these fixtures remains unverified. Timings are p50/p90 [MEASURED] on GB10 CPUs 16–19 with 20 samples per case. Fixes [#41](https://github.com/oguirado/Standpoint/issues/41).
+
+  | Metric | Before | After |
+  |---|---:|---:|
+  | Canvas OCR wall | 2068/2186 ms | 169/179 ms |
+  | Canvas OCR CPU | 3840/4004 ms | 168/179 ms |
+  | Canvas PERF3 `dispatch` | 2253/2379 ms | 357/370 ms |
+  | GNOME Mines OCR wall | 115/128 ms | 52/65 ms |
+  | GNOME Mines `dispatch` | 262/290 ms | 190/202 ms |
+
 ## 0.0.11 — 2026-12-15
 
 - **PERF6** [Fixture/test] Before this change, Program AT-SPI probes opened a bus connection per probe and scoped observations repeated the editable read. Probes now reuse an authenticated connection and scoped observations reuse the same-frame read. Fixtures verify reauthentication and refusal after identity drift (`90314d4`). GB10 and advisory ProDesk sample counts and before/after p50/p90 timings for gedit observe, type, save and total remain unmeasured. Timing verdict on both hosts for every metric is AUSENTE.

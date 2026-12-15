@@ -231,7 +231,7 @@ impl Frame {
         Ok(pythonize::pythonize(py, inventory.map_err(error)?)?)
     }
 
-    /// Label original indices of this frame's cached raw inventory.
+    /// Label selected indices of the cached inventory in one bounded OCR batch.
     #[pyo3(signature = (indices, *, languages=None, budget=None))]
     fn _label_marks<'py>(
         &self,

@@ -287,42 +287,46 @@ def _uncovered_mark_indices(geometry, semantic_boxes):
     return indices
 
 
-def _visual_targets(frame, meta, options, semantic_boxes=(), *, count_covered=False):
+def _visual_targets(frame, meta, semantic_boxes):
+    try:
+        geometry, limits = _visual_inventory(frame.marks(), meta)
+    except (AttributeError, OSError, ValueError, KeyError, TypeError):
+        return [], None, ()
+    targets = [public_target(identity, "region", "", bounds, enabled=True, focused=False,
+                             editable=False, source="visual", actions=["click_at"])
+               for identity, bounds in (geometry[index] for index in _uncovered_mark_indices(geometry, semantic_boxes))]
+    return targets, limits, geometry
+
+
+def _label_retained_marks(frame, meta, rows, geometry, limits, options):
+    selected = {row["id"]: row for row in rows if row["source"] == "visual"}
+    if not selected:
+        return set()
+    indices = [index for index, (identity, _) in enumerate(geometry) if identity in selected]
     try:
         label = getattr(frame, "_label_marks", None)
-        if callable(label):
-            geometry, limits = _visual_inventory(frame.marks(), meta)
-            indices = _uncovered_mark_indices(geometry, semantic_boxes)
-            inventory = (label(indices, **options) if len(indices) < len(geometry)
-                         else frame.marks(include_ocr=True, **options))
-            require(_visual_inventory(inventory, meta) == (geometry, limits), "visual inventory changed")
-        else:
-            inventory = frame.marks(include_ocr=True, **options)
-            geometry, limits = _visual_inventory(inventory, meta)
-            indices = _uncovered_mark_indices(geometry, semantic_boxes)
-        if count_covered:
-            # Program counts marks covered by actionable semantics as omitted.
-            limits["omitted"] += len(geometry) - len(indices)
-        targets = []
+        inventory = (label(indices, **options) if callable(label)
+                     else frame.marks(include_ocr=True, **options))
+        require(_visual_inventory(inventory, meta) == (geometry, limits), "visual inventory changed")
+        updates = []
         for index in indices:
-            identity, bounds = geometry[index]
             mark = inventory["marks"][index]
             label = mark.get("label") or {}
             name = label["text"] if label.get("trusted") is False else ""
-            target = public_target(identity, "region", name, bounds, enabled=True, focused=False,
-                                   editable=False, source="visual", actions=["click_at"])
-            if reason := mark.get("label_reason"):
-                target["label_reason"] = reason
-            targets.append(target)
+            updates.append((selected[mark["id"]], name, mark.get("label_reason")))
         ocr = inventory.get("ocr") or {}
-        reasons = {mark.get("label_reason") for mark in inventory["marks"]} | {ocr.get("code"), ocr.get("reason")}
+        reasons = {reason for _, _, reason in updates} | {ocr.get("code"), ocr.get("reason")}
         if ocr.get("status") == "unavailable" or reasons & _OCR_UNAVAILABLE:
             reasons.add("ocr_unavailable")
-        return targets, limits, reasons & _OCR_LIMITATIONS
+        for row, name, reason in updates:
+            row["name"] = name
+            if reason:
+                row["label_reason"] = reason
+        return reasons & _OCR_LIMITATIONS
     except (AttributeError, OSError, ValueError, KeyError, TypeError) as error:
         reason = _ocr_failure(error)
         reasons = {"ocr_unavailable", reason} if reason in _OCR_UNAVAILABLE else {reason}
-        return [], None, reasons & _OCR_LIMITATIONS
+        return reasons & _OCR_LIMITATIONS
 
 
 def _target_order(row, calculator):
@@ -372,9 +376,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         if budget := getattr(frame, "ocr_budget", None):
             ocr_options["budget"] = budget(ocr_expires_ns)
     semantic_boxes = [target["box"] for target in targets if target["actions"]] if label_marks else ()
-    visual, mark_limits, label_limitations = (
-        _visual_targets(frame, meta, ocr_options, semantic_boxes, count_covered=kind == "program")
-        if label_marks else ([], None, ()))
+    visual, raw_limits, geometry = (_visual_targets(frame, meta, semantic_boxes) if label_marks else ([], None, ()))
+    mark_limits = raw_limits.copy() if raw_limits is not None else None
+    if mark_limits is not None and kind == "program":
+        mark_limits["omitted"] += len(geometry) - len(visual)
     mark_count = len(visual)
     image_reason = None
     if "image" in include:
@@ -391,10 +396,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         limitations.append("image_" + image["status"])
     if ocr["status"] != "available" and (not compact or "ocr" in include):
         limitations.append("ocr_" + ocr["status"])
-    ocr_reasons = set(label_limitations or ())
-    if reason in _OCR_LIMITATIONS:
-        ocr_reasons.add(reason)
-    limitations.extend(sorted(ocr_reasons.difference(limitations)))
+    ocr_limit_index = len(limitations)
     structure = {"source": "none"}
     if "structure" not in include:
         limitations.append("structure_omitted")
@@ -421,6 +423,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             inventory = inventory[:limit]
             if mark_limits is not None:
                 mark_limits["limit"] = min(mark_limits["limit"], limit)
+    ocr_reasons = _label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options) if visual else set()
+    if reason in _OCR_LIMITATIONS:
+        ocr_reasons.add(reason)
+    limitations[ocr_limit_index:ocr_limit_index] = sorted(ocr_reasons.difference(limitations))
     if mark_limits is not None:
         retained_marks = sum(row["source"] == "visual" for row in inventory)
         mark_limits["omitted"] += mark_count - retained_marks
