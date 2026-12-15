@@ -73,7 +73,8 @@
         "limit": {"type": "integer", "minimum": 0},
         "scan_complete": {"type": "boolean"},
         "truncated": {"type": "boolean"},
-        "omitted": {"type": "integer", "minimum": 0}
+        "omitted": {"type": "integer", "minimum": 0},
+        "labels": {"const": "on_request"}
       }
     },
     "SerialSurface": {

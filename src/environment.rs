@@ -6,6 +6,7 @@ use crate::{
     x11::{self, Witness, X},
 };
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions, getpgid, getpgrp, getuid,
     kill_process_group, pidfd_open, test_kill_process_group, waitid, waitpgid,
@@ -13,7 +14,7 @@ use rustix::process::{
 use rustix::{fs as fd, io::Errno};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::{
@@ -304,6 +305,7 @@ impl InstalledPath {
 enum InterpreterKind {
     Python3,
     PosixSh,
+    Perl,
 }
 
 impl InterpreterKind {
@@ -311,6 +313,7 @@ impl InterpreterKind {
         match self {
             Self::Python3 => "python3",
             Self::PosixSh => "posix_sh",
+            Self::Perl => "perl",
         }
     }
 
@@ -323,6 +326,7 @@ impl InterpreterKind {
                     })
             }
             Self::PosixSh => matches!(name, "sh" | "dash" | "bash"),
+            Self::Perl => name == "perl",
         }
     }
 }
@@ -459,10 +463,12 @@ struct LauncherIdentity {
 }
 
 struct LauncherFiles {
-    spec: &'static AuditedLauncher,
+    spec: Option<&'static AuditedLauncher>,
     script: fs::File,
+    interpreter_path: PathBuf,
     interpreter: Executable,
-    companion: Executable,
+    companion: Option<Executable>,
+    target_entry: Option<PathBuf>,
 }
 
 struct ProgramExecutable {
@@ -471,10 +477,26 @@ struct ProgramExecutable {
 }
 
 impl ProgramExecutable {
+    fn command(&self) -> Command {
+        let mut command = self.launch_image().command();
+        if let Some(entry) = self
+            .launcher
+            .as_ref()
+            .and_then(|files| files.target_entry.as_ref())
+        {
+            command.arg0(entry);
+        }
+        command
+    }
+
     fn launch_image(&self) -> &Executable {
         match &self.launcher {
-            Some(files) if matches!(files.spec.mode, LauncherMode::Direct { .. }) => {
-                &files.companion
+            Some(files)
+                if files
+                    .spec
+                    .is_some_and(|spec| matches!(spec.mode, LauncherMode::Direct { .. })) =>
+            {
+                files.companion.as_ref().unwrap()
             }
             _ => &self.owner,
         }
@@ -521,16 +543,110 @@ impl ProgramExecutable {
         Ok(Self {
             owner,
             launcher: Some(LauncherFiles {
-                spec,
+                spec: Some(spec),
                 script,
+                interpreter_path: spec.interpreter().to_owned(),
                 interpreter,
-                companion,
+                companion: Some(companion),
+                target_entry: None,
+            }),
+        })
+    }
+
+    fn game_wrapper(image: FileIdentity, script: fs::File, roots: &[&Path]) -> Result<Self> {
+        let unaudited = || launch_policy_detail("unaudited_wrapper");
+        // The entire script must be a fixed exec with argument forwarding.
+        // Dispatch the pinned ELF directly, so no script code runs.
+        const MAX_SCRIPT_BYTES: u64 = 4096;
+        require(image.bytes <= MAX_SCRIPT_BYTES, LAUNCH_POLICY).map_err(|_| unaudited())?;
+        let mut bytes = vec![0; image.bytes as usize];
+        script
+            .read_exact_at(&mut bytes, 0)
+            .map_err(|e| system_io(e, REPLACED))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| unaudited())?;
+        let (interpreter, body) = text
+            .strip_prefix("#!")
+            .and_then(|text| text.split_once('\n'))
+            .ok_or_else(unaudited)?;
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        let (kind, target) = match interpreter {
+            "/bin/sh" | "/usr/bin/sh" | "/bin/bash" | "/usr/bin/bash" => {
+                let word = body
+                    .strip_prefix("exec ")
+                    .and_then(|b| b.strip_suffix(" \"$@\""));
+                let path = word.map(|w| {
+                    w.strip_prefix('"')
+                        .and_then(|p| p.strip_suffix('"'))
+                        .or_else(|| w.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
+                        .unwrap_or(w)
+                });
+                (InterpreterKind::PosixSh, path)
+            }
+            "/usr/bin/perl" => (
+                InterpreterKind::Perl,
+                body.strip_prefix("exec '")
+                    .and_then(|b| b.strip_suffix("', @ARGV;")),
+            ),
+            _ => return Err(unaudited()),
+        };
+        let target = target
+            .filter(|t| t.starts_with('/') && t.split('/').skip(1).all(program_name))
+            .ok_or_else(unaudited)?;
+        let target_entry = Path::new(target);
+        require(
+            roots.iter().any(|root| target_entry.starts_with(root)),
+            LAUNCH_POLICY,
+        )
+        .map_err(|_| launch_policy_detail("unaudited_target_outside_program_roots"))?;
+        let (path, root) = program_path(target, roots, None).map_err(|e| {
+            if e.rc == 2 && e.code != LAUNCH_POLICY {
+                launch_policy_detail("unaudited_wrapper_target")
+            } else {
+                e
+            }
+        })?;
+        let mut owner = Executable::open(&path, &root, LAUNCH_POLICY).map_err(|e| {
+            if e.rc == 2 {
+                launch_policy_detail("unaudited_wrapper_target")
+            } else {
+                e
+            }
+        })?;
+        let interpreter_path = Path::new(interpreter);
+        let interpreter = Executable::open(interpreter_path, Path::new(SYSTEM_BIN), LAUNCH_POLICY)?;
+        let name = interpreter.image.path.file_name().and_then(|n| n.to_str());
+        require(name.is_some_and(|n| kind.accepts(n)), LAUNCH_POLICY)
+            .map_err(|_| launch_policy_detail("unexpected_launcher_interpreter"))?;
+        image.executable(LAUNCH_POLICY)?;
+        let mut target_pin = LauncherFile::executable(&owner)?;
+        if target_pin.sha256.is_none() {
+            let row = crate::native::file_row(&mut owner.file.try_clone()?)?;
+            target_pin.check(&owner.file)?;
+            target_pin.sha256 = Some(row.sha256);
+        }
+        owner.image.launcher = Some(Box::new(LauncherIdentity {
+            script: LauncherFile::read(image, &script)?,
+            interpreter: LauncherFile::executable(&interpreter)?,
+            companion: target_pin.clone(),
+            owner: target_pin,
+            interpreter_kind: kind.name().into(),
+            bus_name: None,
+        }));
+        Ok(Self {
+            owner,
+            launcher: Some(LauncherFiles {
+                spec: None,
+                script,
+                interpreter_path: interpreter_path.to_owned(),
+                interpreter,
+                companion: None,
+                target_entry: Some(target_entry.to_owned()),
             }),
         })
     }
 
     fn check(&self, exe: &str) -> Result<()> {
-        let spec = self.launcher.as_ref().map(|files| files.spec);
+        let spec = self.launcher.as_ref().and_then(|files| files.spec);
         let (path, _) = program_path(exe, &program_roots(), spec.map(|spec| spec.script))
             .map_err(|_| Fault::refuse(REPLACED))?;
         if let Some((files, proof)) = self
@@ -540,14 +656,19 @@ impl ProgramExecutable {
         {
             require(path == proof.script.image.path, REPLACED)?;
             let interpreter = files
-                .spec
-                .interpreter()
+                .interpreter_path
                 .canonicalize()
                 .map_err(|e| system_io(e, REPLACED))?;
             require(interpreter == proof.interpreter.image.path, REPLACED)?;
             proof.script.check(&files.script)?;
             proof.interpreter.check(&files.interpreter.file)?;
-            proof.companion.check(&files.companion.file)?;
+            if let Some(companion) = &files.companion {
+                proof.companion.check(&companion.file)?;
+            }
+            if let Some(target) = &files.target_entry {
+                let target = target.canonicalize().map_err(|e| system_io(e, REPLACED))?;
+                require(target == self.owner.image.path, REPLACED)?;
+            }
             proof.owner.check(&self.owner.file)?;
         } else {
             require(path == self.owner.image.path, REPLACED)?;
@@ -663,6 +784,9 @@ fn program_executable(argv: &[String]) -> Result<ProgramExecutable> {
     let (image, file) = FileIdentity::open(&path, &root, LAUNCH_POLICY)?;
     let mut header = [0; 2];
     if file.read_at(&mut header, 0)? == header.len() && &header == b"#!" {
+        if root == Path::new(SYSTEM_GAMES) {
+            return ProgramExecutable::game_wrapper(image, file, &roots);
+        }
         return Err(launch_policy_detail("unaudited_wrapper"));
     }
     let owner = Executable::from_file(image, file, LAUNCH_POLICY)?;
@@ -742,6 +866,44 @@ fn present(path: &Path) -> std::io::Result<bool> {
     Ok(crate::profile::optional_meta(path)?.is_some())
 }
 
+fn pin_path(path: &Path) -> Result<fs::File> {
+    Ok(fd::open(
+        path,
+        fd::OFlags::PATH | fd::OFlags::NOFOLLOW | fd::OFlags::CLOEXEC,
+        fd::Mode::empty(),
+    )
+    .map(fs::File::from)?)
+}
+
+// Readiness only wakes the caller. The caller still has to prove exit, reap, or absence.
+fn wait_for_exit_wake(handles: &[OwnedFd], until: Instant, fallback: Duration) {
+    let mut fds: Vec<_> = handles
+        .iter()
+        .map(|fd| PollFd::new(fd, PollFlags::IN))
+        .collect();
+    while !fds.is_empty() {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let Ok(timeout) = remaining.try_into() else {
+            break;
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return,
+            Ok(_) if fds.iter().any(|fd| fd.revents().contains(PollFlags::IN)) => return,
+            Err(Errno::INTR) => continue,
+            _ => break,
+        }
+    }
+    thread::sleep(fallback.min(until.saturating_duration_since(Instant::now())));
+}
+
+fn recorded_pidfd(pid: Pid, birth: u64) -> Option<OwnedFd> {
+    let handle = pidfd_open(pid, PidfdFlags::empty()).ok()?;
+    (x11::start(pid.as_raw_pid() as u32).ok() == Some(birth)).then_some(handle)
+}
+
 fn reap_profile_crashpad(root: &Path) -> Result<()> {
     let mut database = OsString::from("--database=");
     database.push(root.join("Crash Reports"));
@@ -755,6 +917,11 @@ fn reap_profile_crashpad(root: &Path) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         }
+        let birth = match x11::start(pid.as_raw_pid() as u32) {
+            Ok(birth) => birth,
+            Err(e) if e.code == "stale_process" => continue,
+            Err(e) => return Err(e),
+        };
         let handle = match pidfd_open(pid, PidfdFlags::empty()) {
             Ok(handle) => handle,
             Err(Errno::SRCH) => continue,
@@ -770,13 +937,25 @@ fn reap_profile_crashpad(root: &Path) -> Result<()> {
         if !args.is_empty() && !args.split(|&b| b == 0).any(|a| a == database.as_bytes()) {
             continue;
         }
+        match x11::start(pid.as_raw_pid() as u32) {
+            Ok(current) if current == birth => (),
+            Ok(_) => continue,
+            Err(e) if e.code == "stale_process" => continue,
+            Err(e) => return Err(e),
+        }
         loop {
             match waitid(
                 WaitId::PidFd(handle.as_fd()),
                 WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
             ) {
                 Ok(Some(_)) | Err(Errno::CHILD | Errno::SRCH) => break,
-                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+                Ok(None) if Instant::now() < until => {
+                    wait_for_exit_wake(
+                        std::slice::from_ref(&handle),
+                        until,
+                        Duration::from_millis(5),
+                    );
+                }
                 Ok(None) => return Err(Fault::cleanup("profile crash handler still running")),
                 Err(e) => return Err(e.into()),
             }
@@ -1140,30 +1319,62 @@ impl Group {
         }
     }
 
+    fn wait_exit(
+        &self,
+        handle: Option<&OwnedFd>,
+        until: Instant,
+        interval: Duration,
+    ) -> Result<bool> {
+        loop {
+            if self.exited()? {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+            wait_for_exit_wake(
+                handle.map(std::slice::from_ref).unwrap_or_default(),
+                until,
+                interval,
+            );
+        }
+    }
+
     fn close(&mut self) -> Result<()> {
         if !self.reaped {
             // The unreaped direct child pins the process group ID through the last signal.
             require(
                 self.pgid.as_raw_pid() > 1
+                    && Pid::from_child(&self.child) == self.pgid
                     && getpgid(Some(self.pgid)).map_err(Fault::cleanup)? == self.pgid,
                 "invalid_child_group",
             )?;
+            if let Some(birth) = self.since {
+                require(
+                    x11::start(self.child.id()).ok() == Some(birth),
+                    "stale_process",
+                )?;
+            }
+            self.status()?;
+            let handle = pidfd_open(self.pgid, PidfdFlags::empty()).ok();
             let signal = |sig| match kill_process_group(self.pgid, sig) {
                 Ok(()) | Err(Errno::SRCH) => Ok(()),
                 Err(e) => Err(Fault::cleanup(e)),
             };
             signal(Signal::TERM)?;
-            let until = Instant::now() + Duration::from_secs(2);
-            while !self.exited()? && Instant::now() < until {
-                thread::sleep(Duration::from_millis(10));
-            }
+            self.wait_exit(
+                handle.as_ref(),
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(10),
+            )?;
+            // Descendants can outlive a leader that exited during TERM grace.
             signal(Signal::KILL)?;
-            let until = Instant::now() + Duration::from_secs(2);
-            while !self.exited()? {
-                if Instant::now() >= until {
-                    return Err(Fault::cleanup("child termination unproved"));
-                }
-                thread::sleep(Duration::from_millis(5));
+            if !self.wait_exit(
+                handle.as_ref(),
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(5),
+            )? {
+                return Err(Fault::cleanup("child termination unproved"));
             }
             self.child.wait().map_err(Fault::cleanup)?;
             self.reaped = true;
@@ -1180,7 +1391,21 @@ impl Group {
             }
             match test_kill_process_group(self.pgid) {
                 Err(Errno::SRCH) => return Ok(()),
-                Ok(()) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+                Ok(()) if Instant::now() < until => {
+                    let handles: Vec<_> = host_children()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|&pid| in_profile_group(pid, self.pgid))
+                        .filter_map(|pid| {
+                            let birth = x11::start(pid.as_raw_pid() as u32).ok()?;
+                            let handle = recorded_pidfd(pid, birth)?;
+                            in_profile_group(pid, self.pgid).then_some(handle)
+                        })
+                        .collect();
+                    // Group disappearance and adoption are independent of any one pidfd.
+                    let interval = Duration::from_millis(5);
+                    wait_for_exit_wake(&handles, until.min(Instant::now() + interval), interval);
+                }
                 _ => return Err(Fault::cleanup("child group disappearance unproved")),
             }
         }
@@ -2459,7 +2684,7 @@ pub struct Owned {
     dir: PathBuf,
     display: u16,
     children: Vec<Group>,
-    resources: Vec<(PathBuf, u64, u64)>,
+    resources: Vec<(PathBuf, fs::File)>,
     reaped: Vec<Value>,
     profile_lease: Option<fs::File>,
     profile_child: Option<Pid>,
@@ -2543,8 +2768,8 @@ impl Owned {
     }
 
     fn remember(&mut self, path: PathBuf) -> Result<()> {
-        let m = fs::symlink_metadata(&path)?;
-        self.resources.push((path, m.dev(), m.ino()));
+        let entry = pin_path(&path)?;
+        self.resources.push((path, entry));
         Ok(())
     }
     fn launch(&mut self, cmd: &mut Command) -> Result<(u32, u64)> {
@@ -2635,7 +2860,9 @@ impl Owned {
         // Xvfb's displayfd announces listener readiness. Only the authenticated
         // connection and its peer PID establish custody of the socket.
         let connect = || {
-            let before = fs::symlink_metadata(&socket)?;
+            // Hold the inode so an unlinked Xvfb socket cannot be mistaken for an inode reuse.
+            let pinned = pin_path(&socket)?;
+            let before = pinned.metadata()?;
             let x = x11::connect(n, &secret, Some(server_pid))?;
             let after = fs::symlink_metadata(&socket)?;
             require(
@@ -2644,7 +2871,7 @@ impl Owned {
                     && (before.dev(), before.ino()) == (after.dev(), after.ino()),
                 "display_peer_mismatch",
             )?;
-            Ok((x, after))
+            Ok((x, pinned))
         };
         let (x, socket_info) = connect().map_err(|error| {
             self.children[0]
@@ -2652,8 +2879,7 @@ impl Owned {
                 .err()
                 .unwrap_or(error)
         })?;
-        self.resources
-            .push((socket, socket_info.dev(), socket_info.ino()));
+        self.resources.push((socket, socket_info));
         if present(&lock)? {
             let f = fs::OpenOptions::new()
                 .read(true)
@@ -2667,7 +2893,7 @@ impl Owned {
                 "invalid_display_lock",
             )?;
             let mut bytes = vec![];
-            f.take(33).read_to_end(&mut bytes)?;
+            (&f).take(33).read_to_end(&mut bytes)?;
             let entry = fs::symlink_metadata(&lock)?;
             require(
                 bytes.len() <= 32
@@ -2675,7 +2901,7 @@ impl Owned {
                     && (entry.dev(), entry.ino()) == (m.dev(), m.ino()),
                 "invalid_display_lock",
             )?;
-            self.resources.push((lock, m.dev(), m.ino()));
+            self.resources.push((lock, f));
         }
         binary
             .image
@@ -2883,7 +3109,7 @@ impl Owned {
                 let mut cmd = match &binary {
                     Some(binary) => {
                         binary.check(&argv[0])?;
-                        binary.launch_image().command()
+                        binary.command()
                     }
                     None => Command::new(&argv[0]),
                 };
@@ -2893,7 +3119,8 @@ impl Owned {
                 let mode = binary
                     .as_ref()
                     .and_then(|b| b.launcher.as_ref())
-                    .map(|files| files.spec.mode);
+                    .and_then(|files| files.spec)
+                    .map(|spec| spec.mode);
                 match mode {
                     Some(LauncherMode::PrivateBus(name)) => {
                         // Keep the server as our direct child and the client in the owned group.
@@ -2941,7 +3168,14 @@ impl Owned {
             let bus = self.dir.join("bus");
             private_bus_owner(&bus, *bus_pid, name, (pid, start), deadline)?;
             binary.check(&argv[0])?;
-            let mut client = binary.launcher.as_ref().unwrap().companion.command();
+            let mut client = binary
+                .launcher
+                .as_ref()
+                .unwrap()
+                .companion
+                .as_ref()
+                .unwrap()
+                .command();
             private_env(&mut client, &self.dir, &display, &auth)
                 .current_dir(seeded_cwd.unwrap_or(&self.dir))
                 .env("DBUS_SESSION_BUS_ADDRESS", address)
@@ -2982,7 +3216,7 @@ impl Owned {
                             && (w.executable != binary.owner.image.path
                                 || launcher
                                     .spec
-                                    .window_class
+                                    .and_then(|spec| spec.window_class)
                                     .is_some_and(|class| w.class.split('\0').next() != Some(class))
                                 || launch_ancestry(w.pid, w.start_time, (pid, start), group)
                                     .is_none())
@@ -3251,7 +3485,14 @@ impl Owned {
                 Ok(()) => break,
                 // A terminal's PTY child may exit on hangup after its server does.
                 Err(_) if p.audited_launcher && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
+                    let handles: Vec<_> = p
+                        .escaped
+                        .iter()
+                        .filter_map(|&(pid, birth)| recorded_pidfd(Pid::from_raw(pid)?, birth))
+                        .collect();
+                    // The census must also run when adoption or group membership changes.
+                    let interval = Duration::from_millis(25);
+                    wait_for_exit_wake(&handles, deadline.min(Instant::now() + interval), interval);
                 }
                 Err(error) => return Err(error),
             }
@@ -4068,7 +4309,7 @@ impl Owned {
                     false
                 }
             };
-        self.resources.retain(|(path, dev, ino)| {
+        self.resources.retain(|(path, entry)| {
             let (dir, name) = match path.strip_prefix(&self.dir) {
                 Ok(name) if self.profile_cloned => {
                     if !staging_proved {
@@ -4078,14 +4319,17 @@ impl Owned {
                 }
                 _ => (fd::CWD, path.as_path()),
             };
-            let result = match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(m) if (m.st_dev, m.st_ino) == (*dev, *ino) => {
-                    fd::unlinkat(dir, name, fd::AtFlags::empty()).map_err(Fault::cleanup)
+            let result = (|| {
+                let pinned = fd::fstat(entry).map_err(Fault::cleanup)?;
+                match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(m) if (m.st_dev, m.st_ino) == (pinned.st_dev, pinned.st_ino) => {
+                        fd::unlinkat(dir, name, fd::AtFlags::empty()).map_err(Fault::cleanup)
+                    }
+                    Ok(_) => Err(Fault::cleanup("owned path replaced")),
+                    Err(Errno::NOENT) => Ok(()),
+                    Err(e) => Err(Fault::cleanup(e)),
                 }
-                Ok(_) => Err(Fault::cleanup("owned path replaced")),
-                Err(Errno::NOENT) => Ok(()),
-                Err(e) => Err(Fault::cleanup(e)),
-            };
+            })();
             if let Err(e) = result {
                 first.get_or_insert(e);
                 true
@@ -4144,7 +4388,7 @@ impl Owned {
                 && self
                     .resources
                     .iter()
-                    .all(|(path, _, _)| !path.starts_with(&self.dir))
+                    .all(|(path, _)| !path.starts_with(&self.dir))
             {
                 match remove_private_directory(&self.dir, &self.directory) {
                     Ok(()) => {
@@ -4194,24 +4438,23 @@ pub(crate) mod tests {
     use super::*;
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::{
-        fs::{DirBuilderExt, PermissionsExt, symlink},
+        fs::{DirBuilderExt, PermissionsExt},
         net::{SocketAddr, UnixListener},
     };
 
     // Tests that census or spawn share the host's child table.
     static SERIAL: Mutex<()> = Mutex::new(());
-    const FIXTURE_READY: Duration =
+    pub(super) const FIXTURE_READY: Duration =
         Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 3 });
-    const STARTUP_ASSERT_LIMIT: Duration =
-        Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn work() -> PathBuf {
+
+    pub(super) fn work() -> PathBuf {
         work_at(&std::env::temp_dir().canonicalize().unwrap())
     }
 
-    fn work_at(root: &Path) -> PathBuf {
+    pub(super) fn work_at(root: &Path) -> PathBuf {
         let dir = root.join(format!("sp-program-{}", &token().unwrap()[..16]));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
@@ -4238,78 +4481,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn group_kills_and_reaps_child_that_ignores_cdp_eof() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let _serial = serial();
-        let mut command = Command::new("/bin/sh");
-        command
-            .args([
-                "-c",
-                "trap '' TERM; printf 'ready\\n'; read -r line <&3; printf 'eof\\n'; exec sleep 30",
-            ])
-            .process_group(0)
-            .stdout(Stdio::piped());
-        let port = crate::cdp::ProfilePort::pipe(&mut command).unwrap();
-        let mut child = command.spawn().unwrap();
-        drop(command);
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        assert_eq!(line, "ready\n");
-        drop(port);
-        line.clear();
-        output.read_line(&mut line).unwrap();
-        assert_eq!(line, "eof\n");
-
-        let pgid = Pid::from_child(&child);
-        let mut group = Group {
-            child,
-            pgid,
-            since: None,
-            reaped: false,
-        };
-        let began = Instant::now();
-        group.close().unwrap();
-        assert!((Duration::from_secs(2)..Duration::from_secs(4)).contains(&began.elapsed()));
-        assert!(group.reaped);
-        assert_eq!(
-            group.child.wait().unwrap().signal(),
-            Some(Signal::KILL.as_raw())
-        );
-        assert_eq!(test_kill_process_group(pgid), Err(Errno::SRCH));
-    }
-
-    #[test]
-    fn natp_bus_rejects_long_raw_path_before_spawn() {
-        let _serial = serial();
-        // The socket needs an exact byte count even when TMPDIR resolves to a long root.
-        let work = work_at(Path::new("/tmp"));
-        let width = UNIX_SOCKET_PATH_BYTES
-            .checked_sub(work.as_os_str().len() + "/e-0123456789abcdef/bus".len() + 1)
-            .expect("short socket fixture root");
-        let parent = work.join("%".repeat(width));
-        fs::create_dir(&parent).unwrap();
-        let mut owned = Owned::new(&parent, 145).unwrap();
-        let socket = owned.dir.join("bus");
-        assert_eq!(socket.as_os_str().len(), UNIX_SOCKET_PATH_BYTES);
-        let result = owned.bus(
-            ":145",
-            &work.join("auth"),
-            true,
-            Instant::now() + FIXTURE_READY,
-        );
-        let spawned = !owned.children.is_empty();
-        let configured = owned.dir.join("session-bus.conf").exists();
-        owned.rollback().unwrap();
-        fs::remove_dir_all(&work).unwrap();
-        let fault = result.unwrap_err();
-        assert_eq!(fault.code, "bus_socket_path_too_long");
-        assert!(!spawned && !configured && !socket.exists());
-        assert!(!fault.detail.contains(work.to_str().unwrap()));
-    }
-
-    #[test]
     fn natp_setgid_parent_is_refused_without_leaving_staging() {
         let work = work();
         fs::set_permissions(&work, fs::Permissions::from_mode(0o2770)).unwrap();
@@ -4325,61 +4496,7 @@ pub(crate) mod tests {
         assert!(empty);
     }
 
-    #[test]
-    fn natp_fontconfig_copies_only_verified_entries() {
-        let source = work();
-        let target = work();
-        let cache = source.join(".cache/fontconfig");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&cache)
-            .unwrap();
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(cache.join("clean.cache-12"))
-            .unwrap()
-            .write_all(b"fixture cache")
-            .unwrap();
-        fs::write(source.join("foreign-cache"), b"foreign").unwrap();
-        symlink(source.join("foreign-cache"), cache.join("linked.cache-12")).unwrap();
-        let oversized = fs::File::create(cache.join("large.cache-12")).unwrap();
-        oversized.set_len(16 * 1024 * 1024 + 1).unwrap();
-        let target_dir = crate::profile::read_directory(&target).unwrap();
-        let seeded = target.join(".cache/fontconfig");
-        seed_fontconfig_cache(&source, &target_dir, Instant::now()).unwrap();
-        assert!(!seeded.exists());
-        seed_fontconfig_cache(&source, &target_dir, Instant::now() + FIXTURE_READY).unwrap();
-        assert_eq!(
-            fs::read(seeded.join("clean.cache-12")).unwrap(),
-            b"fixture cache"
-        );
-        assert_eq!(fs::read_dir(&seeded).unwrap().count(), 1);
-
-        // A link in either directory chain cannot redirect a read or a write.
-        fs::rename(source.join(".cache"), source.join("cache-original")).unwrap();
-        symlink(source.join("cache-original"), source.join(".cache")).unwrap();
-        fs::remove_dir_all(&seeded).unwrap();
-        assert!(
-            seed_fontconfig_cache(&source, &target_dir, Instant::now() + FIXTURE_READY).is_err()
-        );
-        assert!(!seeded.exists());
-        fs::remove_file(source.join(".cache")).unwrap();
-        fs::rename(source.join("cache-original"), source.join(".cache")).unwrap();
-        fs::create_dir(target.join("foreign-dir")).unwrap();
-        symlink(target.join("foreign-dir"), &seeded).unwrap();
-        assert!(
-            seed_fontconfig_cache(&source, &target_dir, Instant::now() + FIXTURE_READY).is_err()
-        );
-        assert_eq!(fs::read_dir(target.join("foreign-dir")).unwrap().count(), 0);
-        assert_eq!(fs::read(source.join("foreign-cache")).unwrap(), b"foreign");
-        fs::remove_dir_all(source).unwrap();
-        fs::remove_dir_all(target).unwrap();
-    }
-
-    fn natp_display() -> (u16, UnixListener) {
+    pub(super) fn natp_display() -> (u16, UnixListener) {
         (140..150)
             .find_map(|n| {
                 let address =
@@ -4430,23 +4547,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn natp_browser_stage_redacts_os_cause() {
-        let fault = startup_io(Errno::ACCESS);
-        let staged = browser_open_stage(fault, "profile_clone", None);
-        let detail: Value = serde_json::from_str(&staged.detail).unwrap();
-        assert_eq!(
-            detail["cause"],
-            json!({"kind":"permission_denied","errno":Errno::ACCESS.raw_os_error()})
-        );
-        let fault = Fault::runtime("fixture error at /some/private/path");
-        let staged = browser_open_stage(fault, "browser_launch", Some(37));
-        assert_eq!(
-            serde_json::from_str::<Value>(&staged.detail).unwrap(),
-            json!({"stage":"browser_launch","reason":"runtime","exit_status":37})
-        );
-    }
-
-    #[test]
     fn natp_expired_parent_prevents_display_bus_and_proxy_spawns() {
         let _serial = serial();
         let (display, _reservation) = natp_display();
@@ -4476,99 +4576,7 @@ pub(crate) mod tests {
         assert!(!spawned && !staged && !custody && !staging_exists);
     }
 
-    #[test]
-    #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
-    fn natp_cold_browser_open_and_rollback() {
-        use x11rb::wrapper::ConnectionExt as _;
-
-        let _serial = serial();
-        rustix::process::set_child_subreaper(Some(Pid::INIT)).unwrap();
-        let (display, _reservation) = natp_display();
-        let work = work();
-        let image = crate::profile::browser_identity("google-chrome").unwrap();
-        let mut owned = Owned::new(&work, display).unwrap();
-        let cold_home = work.join("cold-home");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&cold_home)
-            .unwrap();
-        assert!(!owned.dir.join(".cache/fontconfig").exists());
-        let deadline = RequestBudget::current(Kind::OwnedOpen).operation_deadline();
-        x11::deadline(deadline);
-        let mut observer = None;
-        let opened = owned
-            .open_owned_browser_until(
-                None,
-                "about:blank",
-                "640x480x24",
-                &image,
-                &mut observer,
-                false,
-                None,
-                false,
-                ProfileStartup {
-                    deadline,
-                    seed_home: Some(cold_home),
-                },
-            )
-            .and_then(|(x, witness, profile, _, _)| {
-                observer
-                    .as_mut()
-                    .unwrap()
-                    .owned_ready(&profile, &x, &witness, "about:blank")?;
-                let mut foreign_profile = Owned::new(&work, display)?;
-                let other = foreign_profile.fresh_browser_profile()?;
-                let foreign = other.startup_seal(&x, &witness);
-                foreign_profile.rollback()?;
-                require(
-                    foreign.is_err_and(|e| e.code == "window_profile_unproved"),
-                    "foreign window accepted",
-                )?;
-
-                // Preserve the launch nonce only in the modern X11 title property.
-                let name = x11::title(&x, witness.xid)?;
-                let net = x.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
-                let utf8 = x.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
-                x.delete_property(witness.xid, AtomEnum::WM_NAME.into())?
-                    .check()?;
-                x.change_property8(PropMode::REPLACE, witness.xid, net, utf8, b"wrong nonce")?
-                    .check()?;
-                require(
-                    profile
-                        .startup_seal(&x, &witness)
-                        .is_err_and(|e| e.code == "window_profile_unproved"),
-                    "window with a mismatched nonce accepted",
-                )?;
-                x.change_property8(PropMode::REPLACE, witness.xid, net, utf8, name.as_bytes())?
-                    .check()?;
-                profile.startup_seal(&x, &witness)?;
-                Ok(())
-            });
-        drop(observer);
-        let chrome_tmp = owned.profile_tmp.as_ref().map(|(path, _)| path.clone());
-        let pids: Vec<_> = owned
-            .children
-            .iter()
-            .map(|group| group.child.id())
-            .collect();
-        let copied_seed_marker = owned.dir.join(".cache/fontconfig/clean.cache-12").exists();
-        let removed = owned.rollback();
-        opened.unwrap();
-        assert!(!copied_seed_marker);
-        assert_eq!(removed.unwrap()["outcome"], "closed");
-        assert!(!owned.has_custody(true));
-        assert!(!owned.dir.exists() && !chrome_tmp.unwrap().exists());
-        assert!(
-            !x11::xsocket(display).exists()
-                && !Path::new(&format!("/tmp/.X{display}-lock")).exists()
-        );
-        assert!(
-            pids.into_iter()
-                .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
-        );
-        fs::remove_dir_all(work).unwrap();
-    }
-
+    // The installed issue_16 guard invokes this ID on the plain Product checkout.
     #[test]
     #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
     fn natp_browser_exit_timeout_and_unproved_cleanup() {
@@ -4632,120 +4640,6 @@ pub(crate) mod tests {
         fs::remove_dir_all(work).unwrap();
     }
 
-    #[test]
-    #[ignore = "requires installed Google Chrome for fresh profile preparation"]
-    fn cix_failed_open_drains_unwitnessed_singletons() {
-        let _serial = serial();
-        let work = work();
-        let (display, _reservation) = natp_display();
-        let mut owned = Owned::new(&work, display).unwrap();
-        owned.owned_browser = true;
-        let profile = owned.fresh_browser_profile().unwrap();
-        owned.profile_lease = Some(profile.lease().unwrap());
-        owned.profile = Some(profile.clone());
-        let (pid, _) = owned
-            .launch(&mut Command::new("/bin/sleep").arg("30"))
-            .unwrap();
-        owned.profile_child = Some(Pid::from_raw(pid as i32).unwrap());
-        // Model a browser killed just after publishing its lock, before the startup poll.
-        let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
-        std::os::unix::fs::symlink(
-            format!("{}-{pid}", hostname.trim_end()),
-            profile.root.join("SingletonLock"),
-        )
-        .unwrap();
-        fs::write(profile.dir.join("Login Data"), b"disposable fixture store").unwrap();
-        let marker = owned.dir.join(".standpoint-clone-owner.json");
-        assert!(marker.is_file());
-        owned.children.last_mut().unwrap().child.kill().unwrap();
-        let removed = owned.rollback();
-        let absent = !owned.dir.exists() && !marker.exists() && !profile.root.exists();
-        let has_custody = owned.has_custody(true);
-        fs::remove_dir_all(work).unwrap();
-        assert_eq!(removed.unwrap()["outcome"], "closed");
-        assert!(absent && !has_custody);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
-    }
-
-    #[test]
-    fn chrome_trust_rejects_group_writable_binary() {
-        let dir = work();
-        let path = dir.join("chrome");
-        fs::write(&path, b"fixture").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let clean = fs::metadata(&path).unwrap();
-        assert!(FileIdentity::trusted(&clean, clean.uid()));
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
-        let writable = fs::metadata(&path).unwrap();
-        let failure = FileIdentity::check_trust(
-            FileIdentity::trusted(&writable, clean.uid()),
-            &path,
-            &writable,
-            "wrong_owner_or_mode",
-        )
-        .unwrap_err();
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(
-            failure.detail,
-            format!(
-                "wrong_owner_or_mode: {} uid={} mode=0775",
-                path.display(),
-                clean.uid()
-            )
-        );
-    }
-
-    fn check_display_child(command: &str, budget: Duration) -> Result<()> {
-        let _guard = serial();
-        let child = Command::new("/bin/sh")
-            .args(["-c", command])
-            .process_group(0)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut group = Group {
-            pgid: Pid::from_child(&child),
-            child,
-            since: None,
-            reaped: false,
-        };
-        let result = group.wait_display(145, Instant::now() + budget);
-        group.close().unwrap();
-        result
-    }
-
-    #[test]
-    fn display_readiness_reports_exit_status() {
-        let fault = check_display_child("exit 37", Duration::from_secs(2)).unwrap_err();
-        assert_eq!(fault.code, "display_not_ready");
-        assert_eq!(fault.detail, "display :145: Xvfb exited with status 37");
-    }
-
-    #[test]
-    fn display_readiness_reports_elapsed_timeout() {
-        let fault = check_display_child("exec sleep 30", Duration::from_millis(40)).unwrap_err();
-        assert_eq!(fault.code, "display_not_ready");
-        let elapsed = fault
-            .detail
-            .strip_prefix("display :145: Xvfb readiness timed out after ")
-            .and_then(|value| value.strip_suffix(" ms"))
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
-        assert!(elapsed >= 40);
-    }
-
-    #[test]
-    fn display_readiness_uses_displayfd_and_refuses_a_mismatched_number() {
-        let budget = Duration::from_secs(2);
-        check_display_child("printf '145\n'; exec sleep 30", budget).unwrap();
-        let fault = check_display_child("printf '146\n'; exec sleep 30", budget).unwrap_err();
-        assert_eq!(
-            fault.detail,
-            "display :145: Xvfb reported an invalid display number"
-        );
-    }
-
     pub(crate) fn custody(work: &Path) -> Display {
         DisplayCustody::new(Owned::new(work, 200).unwrap(), "1024x768x24".into())
     }
@@ -4759,815 +4653,70 @@ pub(crate) mod tests {
         custody
     }
 
-    mod program_startup {
-        use super::*;
-        use crate::atspi::{ProgramAccess, ProgramReader, ProgramSnapshot};
-        use atspi_common::{Role, State, StateSet};
-        use zbus::{Connection, zvariant::ObjectPath};
-
-        const ROOT: &str = "/org/a11y/atspi/accessible/root";
-        const WINDOW: &str = "/test/window";
-        const ENTRY: &str = "/test/entry";
-        const BUTTON: &str = "/test/button";
-        const BUDGET: Duration = Duration::from_millis(200);
-        type Children = Vec<(String, ObjectPath<'static>)>;
-
-        struct Registry {
-            app: String,
-            hidden_reads: Mutex<usize>,
-        }
-
-        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
-        impl Registry {
-            fn get_children(&self) -> Children {
-                if delay(&self.hidden_reads) {
-                    return vec![];
-                }
-                vec![(self.app.clone(), ROOT.try_into().unwrap())]
-            }
-        }
-
-        fn delay(reads: &Mutex<usize>) -> bool {
-            let mut reads = reads.lock().unwrap();
-            let pending = *reads != 0;
-            *reads = reads.saturating_sub(1);
-            pending
-        }
-
-        struct Node {
-            role: Role,
-            name: &'static str,
-            children: &'static [&'static str],
-            hidden_reads: Mutex<usize>,
-            unfocused_reads: Mutex<usize>,
-            text: bool,
-        }
-
-        impl Node {
-            fn new(role: Role, name: &'static str, children: &'static [&'static str]) -> Self {
-                Self {
-                    role,
-                    name,
-                    children,
-                    hidden_reads: Mutex::new(0),
-                    unfocused_reads: Mutex::new(0),
-                    text: false,
-                }
-            }
-        }
-
-        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
-        impl Node {
-            fn get_children(&self, #[zbus(connection)] bus: &Connection) -> Children {
-                if delay(&self.hidden_reads) {
-                    return vec![];
-                }
-                self.children
-                    .iter()
-                    .map(|&path| {
-                        (
-                            bus.unique_name().unwrap().to_string(),
-                            path.try_into().unwrap(),
-                        )
-                    })
-                    .collect()
-            }
-
-            fn get_role(&self) -> u32 {
-                self.role as u32
-            }
-
-            fn get_state(&self) -> StateSet {
-                let mut states =
-                    State::Showing | State::Visible | State::Enabled | State::Sensitive;
-                if self.role == Role::Entry {
-                    states |= State::Editable | State::Focusable;
-                    if !delay(&self.unfocused_reads) {
-                        states |= State::Focused;
-                    }
-                }
-                StateSet::new(states)
-            }
-
-            fn get_interfaces(&self) -> Vec<&str> {
-                if self.text {
-                    vec!["org.a11y.atspi.Text"]
-                } else {
-                    vec![]
-                }
-            }
-
-            #[zbus(property)]
-            fn name(&self) -> &str {
-                self.name
-            }
-        }
-
-        struct Component(i32, i32, i32, i32);
-
-        #[zbus::interface(name = "org.a11y.atspi.Component")]
-        impl Component {
-            fn get_extents(&self, _coordinates: u32) -> (i32, i32, i32, i32) {
-                (self.0, self.1, self.2, self.3)
-            }
-        }
-
-        struct Text;
-
-        #[zbus::interface(name = "org.a11y.atspi.Text")]
-        impl Text {
-            #[zbus(property)]
-            fn character_count(&self) -> i32 {
-                5
-            }
-
-            #[zbus(property)]
-            fn caret_offset(&self) -> i32 {
-                0
-            }
-
-            fn get_range_extents(
-                &self,
-                _start: i32,
-                _end: i32,
-                _coord: u32,
-            ) -> (i32, i32, i32, i32) {
-                (10, 10, 30, 20)
-            }
-
-            fn get_text(&self, _start: i32, _end: i32) -> &str {
-                "hello"
-            }
-
-            fn get_n_selections(&self) -> i32 {
-                0
-            }
-        }
-
-        fn with_tree<T>(
-            registration_reads: usize,
-            window_reads: usize,
-            unfocused_reads: usize,
-            text: bool,
-            read: impl FnOnce(ProgramAccess, Witness, Witness) -> T,
-        ) -> T {
-            let _serial = serial();
-            let work = work();
-            let mut env = Owned::new(&work, 200).unwrap();
-            let (address, _) = env
-                .bus(
-                    ":140",
-                    &work.join("unused-auth"),
-                    true,
-                    Instant::now() + FIXTURE_READY,
-                )
-                .unwrap();
-            let bus = env.children.last().unwrap();
-            let bus = (bus.child.id(), bus.since.unwrap());
-            let pid = std::process::id();
-            let birth = x11::start(pid).unwrap();
-            let exe = Path::new("/proc/self/exe");
-            let access = ProgramAccess {
-                socket: env.dir.join("bus"),
-                bus,
-                registry: (pid, birth),
-                image: FileIdentity::new(exe.read_link().unwrap(), &fs::metadata(exe).unwrap()),
-            };
-            let owned = Witness {
-                xid: 1,
-                pid,
-                start_time: birth,
-                executable: exe.read_link().unwrap(),
-                class: String::new(),
-                parent: 0,
-                x: 0,
-                y: 0,
-                width: 120,
-                height: 120,
-                depth: 24,
-                visual: 0,
-            };
-            let unregistered = Witness {
-                pid: bus.0,
-                start_time: bus.1,
-                executable: PathBuf::from("dbus-daemon"),
-                ..owned.clone()
-            };
-            let result = thread::scope(|scope| {
-                let (ready, start) = mpsc::sync_channel(0);
-                let (release, hold) = tokio::sync::oneshot::channel();
-                scope.spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap()
-                        .block_on(async {
-                            let mut root = Node::new(Role::Application, "", &[WINDOW]);
-                            root.hidden_reads = Mutex::new(window_reads);
-                            let mut entry = Node::new(Role::Entry, "", &[]);
-                            entry.unfocused_reads = Mutex::new(unfocused_reads);
-                            entry.text = text;
-                            let app = zbus::connection::Builder::address(address.as_str())
-                                .unwrap()
-                                .serve_at(ROOT, root)
-                                .unwrap()
-                                .serve_at(WINDOW, Node::new(Role::Frame, "owned", &[ENTRY, BUTTON]))
-                                .unwrap()
-                                .serve_at(WINDOW, Component(0, 0, 120, 120))
-                                .unwrap()
-                                .serve_at(ENTRY, entry)
-                                .unwrap()
-                                .serve_at(ENTRY, Component(10, 10, 50, 20))
-                                .unwrap()
-                                .serve_at(ENTRY, Text)
-                                .unwrap()
-                                .serve_at(BUTTON, Node::new(Role::Button, "Primary", &[]))
-                                .unwrap()
-                                .serve_at(BUTTON, Component(10, 40, 50, 20))
-                                .unwrap()
-                                .build()
-                                .await
-                                .unwrap();
-                            let registry = zbus::connection::Builder::address(address.as_str())
-                                .unwrap()
-                                .name("org.a11y.atspi.Registry")
-                                .unwrap()
-                                .serve_at(
-                                    ROOT,
-                                    Registry {
-                                        app: app.unique_name().unwrap().to_string(),
-                                        hidden_reads: Mutex::new(registration_reads),
-                                    },
-                                )
-                                .unwrap()
-                                .build()
-                                .await
-                                .unwrap();
-                            ready.send(()).unwrap();
-                            let _ = hold.await;
-                            drop((app, registry));
-                        });
-                });
-                start
-                    .recv_timeout(FIXTURE_READY)
-                    .expect("accessibility fixture readiness");
-                let result = read(access, owned, unregistered);
-                release.send(()).unwrap();
-                result
-            });
-            env.rollback().unwrap();
-            fs::remove_dir_all(&work).unwrap();
-            result
-        }
-
-        #[test]
-        fn program_registration_timeout_ignores_foreign_application() {
-            let (error, later) = with_tree(0, 0, 0, true, |access, _, unregistered| {
-                let mut reader = ProgramReader::with_startup_budget(access, BUDGET).unwrap();
-                (
-                    reader.read(&unregistered, "owned", false, None),
-                    reader.read(&unregistered, "owned", false, None),
-                )
-            });
-            let error = error.err().expect("foreign application was adopted");
-            assert_eq!((error.rc, error.code.as_str()), (2, "ax_app_unregistered"));
-            let waited_ms = error
-                .detail
-                .strip_prefix("ax_app_unregistered (waited_ms=")
-                .and_then(|ms| ms.strip_suffix(')'))
-                .and_then(|ms| ms.parse::<u128>().ok())
-                .expect("timed refusal");
-            assert!(
-                (BUDGET.as_millis()..STARTUP_ASSERT_LIMIT.as_millis()).contains(&waited_ms),
-                "{error}"
-            );
-            let later = later
-                .err()
-                .expect("foreign application was adopted on repeat");
-            assert_eq!((later.rc, later.code.as_str()), (2, "ax_app_unregistered"));
-            assert_eq!(later.detail, later.code, "startup budget was used again");
-        }
-
-        #[test]
-        fn program_startup_waits_for_registration_window_and_focus() {
-            let snapshot = with_tree(1, 1, 1, true, |access, owned, _| {
-                ProgramReader::new(access)
-                    .unwrap()
-                    .read(&owned, "owned", false, None)
-            })
-            .unwrap();
-            let edit = snapshot.editable.unwrap();
-            assert!(edit.focused);
-            assert_eq!(edit.view("frame")["text"], "hello");
-            assert_primary(&snapshot.targets);
-        }
-
-        #[test]
-        fn program_zero_startup_budget_reads_ready_tree() {
-            let snapshot = with_tree(0, 0, 0, true, |access, owned, _| {
-                ProgramReader::with_startup_budget(access, Duration::ZERO)
-                    .unwrap()
-                    .read(&owned, "owned", false, None)
-            })
-            .unwrap();
-            assert!(snapshot.editable.unwrap().focused);
-            assert_primary(&snapshot.targets);
-        }
-
-        #[test]
-        fn program_startup_timeout_preserves_verified_targets() {
-            for text in [true, false] {
-                let (elapsed, snapshot) = with_tree(0, 0, usize::MAX, text, |access, owned, _| {
-                    let mut reader = ProgramReader::with_startup_budget(access, BUDGET).unwrap();
-                    let began = Instant::now();
-                    let result = reader.read(&owned, "owned", false, None);
-                    (began.elapsed(), result)
-                });
-                assert!(
-                    (BUDGET..STARTUP_ASSERT_LIMIT).contains(&elapsed),
-                    "{elapsed:?}"
-                );
-                let ProgramSnapshot { editable, targets } = snapshot.unwrap();
-                if text {
-                    let edit = editable.unwrap();
-                    assert!(!edit.focused);
-                    assert_eq!(edit.view("frame")["text"], "hello");
-                } else {
-                    assert_eq!(editable.err().as_deref(), Some("ax_editable_unavailable"));
-                }
-                assert_primary(&targets);
-            }
-        }
-
-        fn assert_primary(targets: &[crate::atspi::ClickTarget]) {
-            assert_eq!(targets.len(), 1);
-            assert_eq!(targets[0].point().unwrap(), (35, 50));
-        }
-    }
-
     #[test]
-    fn program_registry_waits_for_the_pinned_name_owner() {
-        let _serial = serial();
-        let work = work();
-        let mut env = Owned::new(&work, 200).unwrap();
-        let (address, _) = env
-            .bus(
-                ":140",
-                &work.join("unused-auth"),
-                true,
-                Instant::now() + FIXTURE_READY,
-            )
-            .unwrap();
-        let bus = env.children.last().unwrap();
-        let bus = (bus.child.id(), bus.since.unwrap());
-        let pid = std::process::id();
-        let exe = Path::new("/proc/self/exe");
-        let mut access = crate::atspi::ProgramAccess {
-            socket: env.dir.join("bus"),
-            bus,
-            registry: (pid, x11::start(pid).unwrap()),
-            image: FileIdentity::new(exe.read_link().unwrap(), &fs::metadata(exe).unwrap()),
-        };
-        let (ready, foreign, exited) = thread::scope(|scope| {
-            let (connected, start) = mpsc::sync_channel(0);
-            let (release, hold) = tokio::sync::oneshot::channel();
-            let owner = scope.spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let bus = zbus::connection::Builder::address(address.as_str())
-                            .unwrap()
-                            .build()
-                            .await
-                            .unwrap();
-                        connected.send(()).unwrap();
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        bus.request_name("org.a11y.atspi.Registry").await.unwrap();
-                        hold.await.unwrap();
-                    });
-            });
-            start
-                .recv_timeout(FIXTURE_READY)
-                .expect("registry fixture readiness");
-            let ready = access.wait_ready();
-            let image = Executable::system("sleep", "unproved").unwrap();
-            let mut child = image.command().arg("30").spawn().unwrap();
-            access.registry = (child.id(), x11::start(child.id()).unwrap());
-            access.image = image.image;
-            let foreign = access.wait_ready();
-            release.send(()).unwrap();
-            owner.join().unwrap();
-            child.kill().unwrap();
-            child.wait().unwrap();
-            let exited = access.wait_ready();
-            (ready, foreign, exited)
-        });
-        env.rollback().unwrap();
-        fs::remove_dir_all(&work).unwrap();
-        ready.unwrap();
-        assert_eq!(foreign.unwrap_err().code, "ax_registry_unavailable");
-        assert_eq!(exited.unwrap_err().code, "ax_registry_unavailable");
-    }
-
-    #[test]
-    fn program_ready_refreshes_geometry_and_refuses_vanished_window() {
-        use x11rb::wrapper::ConnectionExt as _;
-
-        let display = x11::tests::TestDisplay::new();
-        let x = display.connect();
-        let xid = x11::tests::window(&x, x11::root(&x), 0, WindowClass::INPUT_OUTPUT);
-        let pid = std::process::id();
-        let selected = x11::witness_with(&x, xid, pid, x11::start(pid).unwrap(), false).unwrap();
-        x.configure_window(xid, &ConfigureWindowAux::new().x(10).width(240))
-            .unwrap()
-            .check()
-            .unwrap();
-        x.change_property8(
-            PropMode::REPLACE,
-            xid,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            b"ready\0Ready\0",
-        )
-        .unwrap()
-        .check()
-        .unwrap();
-        let (ready, _) = ready_program_window(&x, &selected, true).unwrap();
-        assert_eq!(
-            (ready.xid, ready.pid, ready.start_time),
-            (selected.xid, selected.pid, selected.start_time)
-        );
-        assert_eq!(
-            (ready.x, ready.width, ready.class.as_str()),
-            (10, 240, "ready\0Ready\0")
-        );
-        x.unmap_window(xid).unwrap().check().unwrap();
-        assert_eq!(
-            ready_program_window(&x, &selected, true).unwrap_err().code,
-            "window_unproved"
-        );
-        x.destroy_window(xid).unwrap().check().unwrap();
-        assert_eq!(
-            ready_program_window(&x, &selected, true).unwrap_err().code,
-            "window_unproved"
-        );
-    }
-
-    #[test]
-    fn program_qualified_argv_refuses_invalid_arguments() {
-        for argv in [
-            vec![],
-            vec!["".into()],
-            vec![".".into()],
-            vec!["..".into()],
-            vec!["../bin/gedit".into()],
-            vec!["bin/gedit".into()],
-            vec!["gedit".into(), "a\0b".into()],
-            vec!["gedit".into(); 129],
-            vec!["gedit".into(), "é".repeat(4093)],
-        ] {
-            assert_eq!(program_argv(&argv).unwrap_err().code, "invalid_arguments");
-        }
-        assert_eq!(
-            program_argv(&["gedit".into(), "é".repeat(4092), "".into()]).unwrap(),
-            "gedit"
-        );
-    }
-
-    #[test]
-    fn program_root_refuses_writable_directory_and_symlink() {
-        let dir = work();
-        let games = dir.join("games");
-        fs::create_dir(&games).unwrap();
-        fs::set_permissions(&games, fs::Permissions::from_mode(0o755)).unwrap();
-        let owner = fs::metadata(&games).unwrap().uid();
-        assert!(trusted_program_directory(&games, owner));
-        let alias = dir.join("alias");
-        std::os::unix::fs::symlink(&games, &alias).unwrap();
-        assert!(!trusted_program_directory(&alias, owner));
-        fs::set_permissions(&games, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(!trusted_program_directory(&games, owner));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn program_resolution_refuses_ambiguous_names_and_accepts_root_aliases() {
-        let dir = work();
-        let first = dir.join("first");
-        let second = dir.join("second");
-        let games = dir.join("games");
-        fs::create_dir(&first).unwrap();
-        fs::create_dir(&second).unwrap();
-        fs::create_dir(&games).unwrap();
-        let file = first.join("editor");
-        let game = games.join("editor");
-        for exe in [&file, &second.join("editor"), &game] {
-            fs::write(exe, "test").unwrap();
-            fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        assert_eq!(
-            program_path("editor", &[&first, &second], None)
-                .unwrap_err()
-                .code,
-            "ambiguous_executable"
-        );
-        assert_eq!(
-            program_path("editor", &[&first, &games], None)
-                .unwrap_err()
-                .code,
-            "ambiguous_executable"
-        );
-        let alias = dir.join("alias");
-        std::os::unix::fs::symlink(&first, &alias).unwrap();
-        assert_eq!(
-            program_path("editor", &[&first, &alias], None).unwrap().0,
-            file
-        );
-        assert_eq!(
-            program_path("missing", &[&first], None).unwrap_err().code,
-            "program_not_found"
-        );
-        let outside = games.join("outside");
-        std::os::unix::fs::symlink(second.join("editor"), &outside).unwrap();
-        assert_eq!(
-            program_path("outside", &[&first, &games], None)
-                .unwrap_err()
-                .detail,
-            "unaudited_target_outside_program_roots"
-        );
-        assert_eq!(
-            program_path(
-                second.join("editor").to_str().unwrap(),
-                &[&first, &games],
-                None
-            )
-            .unwrap_err()
-            .code,
-            "unsupported_launch_policy"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn audited_launchers_resolve_to_their_window_images() {
-        for (launcher, installed, owner) in [
-            (
-                "gnome-terminal",
-                "/usr/bin/gnome-terminal",
-                "gnome-terminal-server",
-            ),
-            ("libreoffice", "/usr/bin/libreoffice", "soffice.bin"),
-            ("soffice", "/usr/bin/soffice", "soffice.bin"),
-        ] {
-            if Path::new(installed).is_file() {
-                let identity = resolve_program(&[launcher.into()]).unwrap();
-                assert_eq!(identity.path.file_name().unwrap(), owner);
-                assert_eq!(resolve_program(&[installed.into()]).unwrap(), identity);
-            }
-        }
-    }
-
-    #[test]
-    fn audited_launcher_refuses_changed_script_bytes() {
+    fn game1_fixed_game_wrappers_pin_the_elf_and_refuse_other_targets() {
         let dir = work();
         let path = dir.join("launcher");
-        fs::write(&path, "#!/bin/sh\nexec image\n").unwrap();
-        let file = fs::File::open(&path).unwrap();
-        let pin = LauncherFile::read(
-            FileIdentity::new(path.clone(), &file.metadata().unwrap()),
-            &file,
-        )
-        .unwrap();
-        fs::write(&path, "#!/bin/sh\nexec other\n").unwrap();
-        assert_eq!(pin.check(&file).unwrap_err().code, REPLACED);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn audited_launcher_refuses_invalid_window_image() {
-        static INVALID_OWNER: AuditedLauncher = AuditedLauncher {
-            owner: AUDITED_LAUNCHERS[0].script,
-            ..AUDITED_LAUNCHERS[0]
+        let audit = |bytes: &str| {
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let file = fs::File::open(&path).unwrap();
+            let image = FileIdentity::new(path.clone(), &file.metadata().unwrap());
+            ProgramExecutable::game_wrapper(image, file, &program_roots())
         };
-        let spec = &AUDITED_LAUNCHERS[0];
-        let script = spec.script.path();
-        if !script.is_file() {
-            return;
-        }
-        let binary = ProgramExecutable::audited(spec, &script).unwrap();
-        let error = ProgramExecutable::audited(&INVALID_OWNER, &script)
-            .err()
-            .unwrap();
-        assert_eq!(error.code, LAUNCH_POLICY);
-
-        let pid = std::process::id();
-        let birth = x11::start(pid).unwrap();
-        let exe = Path::new("/proc/self/exe");
-        let own = FileIdentity::new(exe.read_link().unwrap(), &fs::metadata(exe).unwrap());
-        own.witness(pid, birth, "unsupported_handoff").unwrap();
-        let error = binary
-            .owner
-            .image
-            .witness(pid, birth, "unsupported_handoff")
-            .unwrap_err();
-        assert_eq!(error.code, "unsupported_handoff");
-    }
-
-    #[test]
-    fn audited_launcher_refuses_unexpected_interpreter() {
-        static WRONG_SHEBANG: AuditedLauncher = AuditedLauncher {
-            shebang: AUDITED_LAUNCHERS[1].shebang,
-            ..AUDITED_LAUNCHERS[0]
-        };
-        static WRONG_KIND: AuditedLauncher = AuditedLauncher {
-            interpreter_kind: InterpreterKind::PosixSh,
-            ..AUDITED_LAUNCHERS[0]
-        };
-        let script = AUDITED_LAUNCHERS[0].script.path();
-        if !script.is_file() {
-            return;
-        }
-        for spec in [&WRONG_SHEBANG, &WRONG_KIND] {
-            let error = ProgramExecutable::audited(spec, &script).err().unwrap();
-            assert_eq!(error.code, LAUNCH_POLICY);
-            assert_eq!(error.detail, "unexpected_launcher_interpreter");
-        }
-    }
-
-    #[test]
-    fn unaudited_program_wrapper_explains_its_refusal() {
-        if Path::new("/usr/bin/zless").is_file() {
-            let error = resolve_program(&["zless".into()]).unwrap_err();
-            assert_eq!(error.code, "unsupported_launch_policy");
-            assert!(error.detail.contains("unaudited_wrapper"), "{error}");
-        }
-    }
-
-    #[test]
-    fn program_resident_refuses_substituted_image() {
-        let argv = vec!["/usr/bin/true".into()];
-        let mut identity = resolve_program(&argv).unwrap();
-        assert_eq!(pin_program(&argv, &identity).unwrap().owner.image, identity);
-        identity.ino ^= 1;
-        assert_eq!(
-            pin_program(&argv, &identity).err().unwrap().code,
-            "executable_replaced"
-        );
-    }
-
-    #[test]
-    fn dependency_witness_refuses_a_substituted_image_or_process() {
-        let pid = std::process::id();
-        let start = x11::start(pid).unwrap();
-        let exe = Path::new("/proc/self/exe");
-        let mut image = FileIdentity::new(
-            exe.read_link().unwrap(),
-            fs::metadata(exe).as_ref().unwrap(),
-        );
-        image.witness(pid, start, "unproved").unwrap();
-        assert_eq!(
-            image.witness(pid, start ^ 1, "unproved").unwrap_err().code,
-            "unproved"
-        );
-        image.ino ^= 1;
-        assert_eq!(
-            image.witness(pid, start, "unproved").unwrap_err().code,
-            "unproved"
-        );
-    }
-
-    #[test]
-    fn exchange_listed_order_excl() {
-        let work = work();
-        let source = work.join("seeds");
-        fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
-        let mut list = vec![];
-        for (name, text) in [("b.txt", "second\n"), ("a.txt", "first")] {
-            fs::write(source.join(name), text).unwrap();
-            list.push(json!({"name":name,"length":text.len(),"sha256":digest(text.as_bytes())}));
-        }
-        let manifest = serde_json::to_vec(&list).unwrap();
-        fs::write(source.join(MANIFEST), &manifest).unwrap();
-        let m = fs::metadata(&source).unwrap();
-        let mut seeds = SeedRef {
-            path: source.clone(),
-            dev: m.dev(),
-            ino: m.ino(),
-            manifest_sha256: digest(&manifest),
-        };
-        let path = work.join("exchange");
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        let exchange = crate::profile::read_directory(&path).unwrap();
-        assert_eq!(stage_seeds(&seeds, &exchange).unwrap(), ["b.txt", "a.txt"]);
-        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "first");
-        assert_eq!(
-            fs::metadata(path.join("b.txt")).unwrap().mode() & 0o777,
-            0o600
-        );
-        assert!(!path.join(MANIFEST).exists());
-        // Members are created exclusively, never overwritten.
-        let refused = |seeds: &SeedRef| stage_seeds(seeds, &exchange).unwrap_err().code;
-        assert_eq!(refused(&seeds), "staging_exists");
-        // An unlisted member or another manifest digest refuses before any write.
-        fs::write(source.join("c.txt"), "x").unwrap();
-        assert_eq!(refused(&seeds), "seed_mismatch");
-        fs::remove_file(source.join("c.txt")).unwrap();
-        seeds.manifest_sha256 = digest(b"other");
-        assert_eq!(refused(&seeds), "seed_mismatch");
-        // A relative or missing source refuses as a seed mismatch, never as a profile path.
-        seeds.path = PathBuf::from("seeds");
-        assert_eq!(refused(&seeds), "seed_mismatch");
-        seeds.path = work.join("absent");
-        assert_eq!(refused(&seeds), "seed_mismatch");
-        // A FIFO in place of the manifest refuses without blocking on an absent writer.
-        seeds.path = source.clone();
-        fs::remove_file(source.join(MANIFEST)).unwrap();
-        fd::mkfifoat(fd::CWD, source.join(MANIFEST), fd::Mode::RUSR).unwrap();
-        assert_eq!(refused(&seeds), "seed_mismatch");
-        // Count, name, uniqueness and size limits refuse before any member is read; the
-        // boundaries pass validation and stop at the inventory check.
-        fs::remove_file(source.join(MANIFEST)).unwrap();
-        let seed = |name: String, length: u64| json!({"name":name,"length":length,"sha256":""});
-        let many = |n: u64, length| (0..n).map(|i| seed(format!("s{i}.txt"), length)).collect();
-        let one = |name: &str, length| vec![seed(name.into(), length)];
-        for (list, code) in [
-            (vec![], "invalid_seed"),
-            (many(65, 1), "invalid_seed"),
-            (many(64, 1), "seed_mismatch"),
-            (vec![seed("a.txt".into(), 1); 2], "invalid_seed"),
-            (one("../a.txt", 1), "invalid_seed"),
-            (one(".txt", 1), "invalid_seed"),
-            (one("a.md", 1), "invalid_seed"),
-            (one("a.txt", (1 << 20) + 1), "invalid_seed"),
-            (one("a.txt", 1 << 20), "seed_mismatch"),
-            (many(17, 1 << 20), "invalid_seed"),
-            (many(16, 1 << 20), "seed_mismatch"),
+        for (script, interpreter) in [
+            ("#!/bin/sh\nexec /usr/bin/true \"$@\"\n", "posix_sh"),
+            ("#!/usr/bin/perl\nexec '/usr/bin/true', @ARGV;\n", "perl"),
         ] {
-            let manifest = serde_json::to_vec(&list).unwrap();
-            fs::write(source.join(MANIFEST), &manifest).unwrap();
-            seeds.manifest_sha256 = digest(&manifest);
-            assert_eq!(refused(&seeds), code, "{list:?}");
+            let admitted = audit(script).unwrap();
+            let pin = admitted.owner.image.launcher.as_ref().unwrap();
+            let expected = fs::read("/usr/bin/true").unwrap();
+            assert_eq!(
+                pin.script.sha256.as_deref(),
+                Some(digest(script.as_bytes()).as_str())
+            );
+            assert_eq!(
+                pin.owner.sha256.as_deref(),
+                Some(digest(&expected).as_str())
+            );
+            assert_eq!(pin.interpreter_kind, interpreter);
+            assert_eq!(
+                admitted.launch_image().image.path,
+                Path::new("/usr/bin/true")
+            );
+            assert!(admitted.command().status().unwrap().success());
         }
-        fs::remove_dir_all(&work).unwrap();
-    }
-
-    #[test]
-    fn program_child_pid_and_ambiguous_window() {
-        let _serial = serial();
-        let mut leader = Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & wait"])
-            .process_group(0)
-            .spawn()
+        let alias = audit("#!/bin/sh\nexec /bin/bash \"$@\"\n").unwrap();
+        let output = alias
+            .command()
+            .args(["-c", "printf %s \"$0\""])
+            .output()
             .unwrap();
-        let group = Pid::from_child(&leader);
-        LAUNCHED.lock().unwrap().insert(group.as_raw_pid());
-        let children = format!("/proc/{0}/task/{0}/children", leader.id());
-        let until = Instant::now() + Duration::from_secs(5);
-        let child = loop {
-            if let Some(pid) = fs::read_to_string(&children)
-                .unwrap()
-                .split_whitespace()
-                .next()
-            {
-                break pid.parse().unwrap();
-            }
-            assert!(Instant::now() < until);
-            thread::sleep(Duration::from_millis(5));
-        };
-        // A window-owning child proves membership; a process outside the group never does.
-        assert!(member(child, group) && member(leader.id(), group));
-        assert!(!member(std::process::id(), group));
-        kill_process_group(group, Signal::KILL).unwrap();
-        leader.wait().unwrap();
-        LAUNCHED.lock().unwrap().remove(&group.as_raw_pid());
-        let window = |xid| Witness {
-            xid,
-            pid: child,
-            start_time: 70,
-            executable: "/usr/bin/x".into(),
-            class: String::new(),
-            parent: 1,
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-            depth: 24,
-            visual: 33,
-        };
-        let tied = || vec![window(5), window(6)];
-        assert_eq!(select_main(vec![], None).unwrap(), None);
-        assert_eq!(select_main(vec![window(5)], None).unwrap(), Some(window(5)));
-        assert_eq!(select_main(tied(), Some(6)).unwrap(), Some(window(6)));
-        assert_eq!(
-            select_main(tied(), None).unwrap_err().code,
-            "ambiguous_window"
-        );
-        assert_eq!(
-            select_main(tied(), Some(9)).unwrap_err().code,
-            "ambiguous_window"
-        );
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"/bin/bash");
+        let outside = dir.join("untrusted-target");
+        fs::copy("/usr/bin/true", &outside).unwrap();
+        for (script, detail) in [
+            (
+                format!("#!/bin/sh\nexec {} \"$@\"\n", outside.display()),
+                "unaudited_target_outside_program_roots",
+            ),
+            (
+                "#!/bin/sh\nprintf side-effect\nexec /usr/bin/true \"$@\"\n".into(),
+                "unaudited_wrapper",
+            ),
+            (
+                "#!/bin/sh\nexec /usr/bin/zless \"$@\"\n".into(),
+                "unaudited_wrapper_target",
+            ),
+        ] {
+            let error = audit(&script).err().unwrap();
+            assert_eq!(
+                (error.code.as_str(), error.detail.as_str()),
+                (LAUNCH_POLICY, detail)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5614,36 +4763,6 @@ pub(crate) mod tests {
         );
         c.server.rollback().unwrap();
         drop(c);
-        fs::remove_dir_all(&work).unwrap();
-    }
-
-    #[test]
-    fn program_human_blocks_sibling() {
-        let work = work();
-        let d = custody(&work);
-        let revision = || d.lock().unwrap().revision;
-        let initial = revision();
-        d.lock().unwrap().take("lease-a").unwrap();
-        let held = revision();
-        assert!(held > initial);
-        // Sibling AI input, activation and joins all wait for the display's HUMAN lease.
-        let idle = || d.lock().unwrap().idle();
-        assert_eq!(idle().unwrap_err().code, "custody_unavailable");
-        let taken = d.lock().unwrap().take("lease-b");
-        assert_eq!(taken.unwrap_err().code, "custody_unavailable");
-        let join = d.lock().unwrap().admit(&work.join("b"), None);
-        assert_eq!(join.unwrap_err().code, "custody_unavailable");
-        d.lock().unwrap().give("lease-b");
-        assert_eq!(d.lock().unwrap().input.as_deref(), Some("lease-a"));
-        assert_eq!(revision(), held);
-        assert!(idle().is_err());
-        d.lock().unwrap().give("lease-a");
-        idle().unwrap();
-        let returned = revision();
-        assert!(returned > held);
-        d.lock().unwrap().admit(&work.join("b"), None).unwrap();
-        assert!(revision() > returned);
-        d.lock().unwrap().server.rollback().unwrap();
         fs::remove_dir_all(&work).unwrap();
     }
 
@@ -5700,6 +4819,152 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn perf12_close_rejects_stale_child_identity_and_wrong_group() {
+        let _serial = serial();
+        let work = work();
+        let mut env = Owned::new(&work, 200).unwrap();
+        let (pid, birth) = env.launch(Command::new("/bin/sleep").arg("30")).unwrap();
+        let (sibling, sibling_birth) = env.launch(Command::new("/bin/sleep").arg("30")).unwrap();
+        let group = &mut env.children[0];
+        let pgid = group.pgid;
+        group.since = Some(birth.wrapping_add(1));
+        let stale = group.close();
+        let after_stale = x11::start(pid).ok();
+        if stale.is_err() {
+            group.since = Some(birth);
+            group.pgid = Pid::from_raw(sibling as i32).unwrap();
+            let wrong_group = group.close();
+            group.pgid = pgid;
+            assert!(wrong_group.is_err());
+            assert_eq!(x11::start(sibling).ok(), Some(sibling_birth));
+        }
+        env.rollback().unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        assert!(stale.is_err());
+        assert_eq!(after_stale, Some(birth));
+    }
+
+    #[test]
+    fn perf12_close_escalates_and_reaps_the_owned_child() {
+        let _serial = serial();
+        let work = work();
+        let mut env = Owned::new(&work, 200).unwrap();
+        let (pid, birth) = env
+            .launch(
+                Command::new("/bin/sh")
+                    .args(["-c", "trap '' TERM; echo ready; exec /bin/sleep 30"])
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap();
+        let group = &mut env.children[0];
+        let ready = child_first_line(&mut group.child, 16).unwrap();
+        assert_eq!(
+            ready.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "ready\n"
+        );
+        let start = Instant::now();
+        let closed = env.rollback().unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert_eq!(closed["reaped"], json!([{"pid":pid,"start_time":birth}]));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!env.has_custody(true));
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn perf12_close_wait_wakes_between_checks_without_reaping() {
+        let _serial = serial();
+        let work = work();
+        let mut env = Owned::new(&work, 200).unwrap();
+        let pidfds = pidfd_open(
+            Pid::from_raw(std::process::id() as i32).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .is_ok();
+        let mut trials = 0;
+        for use_pidfd in [true, false] {
+            if use_pidfd && !pidfds {
+                continue;
+            }
+            let (pid, birth) = env
+                .launch(
+                    Command::new("/bin/sh")
+                        .args(["-c", "read line; exit 0"])
+                        .stdin(Stdio::piped()),
+                )
+                .unwrap();
+            let group = env.children.last_mut().unwrap();
+            let handle = use_pidfd.then(|| recorded_pidfd(group.pgid, birth).unwrap());
+            let mut input = group.child.stdin.take().unwrap();
+            let let_exit = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                writeln!(input, "exit").unwrap();
+            });
+            let tick = Duration::from_secs(1);
+            let began = Instant::now();
+            assert!(
+                group
+                    .wait_exit(handle.as_ref(), began + tick * 2, tick)
+                    .unwrap()
+            );
+            assert_eq!(began.elapsed() < tick, use_pidfd);
+            let_exit.join().unwrap();
+            // Readiness and WNOWAIT must leave the child's identity pinned until group drain.
+            assert_eq!(x11::start(pid).unwrap(), birth);
+            assert_eq!(group.exit_code().unwrap(), Some(0));
+            trials += 1;
+        }
+        let closed = env.rollback().unwrap();
+        assert_eq!(closed["reaped"].as_array().unwrap().len(), trials);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn perf12_close_retains_custody_for_unreaped_group_member() {
+        let _serial = serial();
+        let work = work();
+        let mut env = Owned::new(&work, 200).unwrap();
+        let (pid, _) = env.launch(Command::new("/bin/sleep").arg("30")).unwrap();
+        // The helper remains outside the group and keeps its exited child unreaped until EOF.
+        let mut parent = Command::new("/usr/bin/python3")
+            .env_clear()
+            .args([
+                "-IBc",
+                r#"
+import os, sys
+child = os.fork()
+if child == 0:
+    os.setpgid(0, int(sys.argv[1]))
+    os._exit(0)
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+print(child, flush=True)
+sys.stdin.read()
+os.waitpid(child, 0)
+"#,
+                &pid.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child = child_first_line(&mut parent, 32)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let child: u32 = child.trim().parse().unwrap();
+        let birth = x11::start(child).unwrap();
+        let pending = env.rollback();
+        let still_owned = env.has_custody(true) && env.dir.exists();
+        let still_unreaped = x11::start(child).ok() == Some(birth);
+        assert!(parent.wait().unwrap().success());
+        env.rollback().unwrap();
+        assert!(!env.has_custody(true));
+        fs::remove_dir_all(&work).unwrap();
+        assert_eq!(pending.unwrap_err().code, "cleanup_unproved");
+        assert!(still_owned && still_unreaped);
+    }
+
+    #[test]
     fn program_escape_unproved() {
         let _serial = serial();
         let detached = || {
@@ -5719,10 +4984,9 @@ pub(crate) mod tests {
         let mut child = detached();
         let id = (child.id() as i32, x11::start(child.id()).unwrap());
         let pending = env.rollback();
-        assert_eq!(pending.unwrap_err().code, "cleanup_unproved");
-        assert_eq!(env.program.as_ref().unwrap().escaped, [id]);
-        // Staging stays while the escapee may still use it.
-        assert!(env.has_custody(true) && env.dir.exists());
+        let live_after_rollback = x11::start(child.id()).ok();
+        let escaped = env.program.as_ref().unwrap().escaped.clone();
+        let retained = env.has_custody(true) && env.dir.exists();
         child.kill().unwrap();
         let stat = format!("/proc/{}/stat", id.0);
         let until = Instant::now() + Duration::from_secs(5);
@@ -5737,502 +5001,9 @@ pub(crate) mod tests {
         earlier.kill().unwrap();
         earlier.wait().unwrap();
         fs::remove_dir_all(&work).unwrap();
-    }
-
-    #[test]
-    fn secrets_route_accepts_one_unix_session_socket() {
-        for address in [
-            "unix:path=/run/user/7/bus",
-            "unix:path=/run/user/7/bus,guid=0123456789abcdef0123456789abcdef",
-            "unix:path=/run/session-bus",
-        ] {
-            assert!(session_bus(address), "{address}");
-        }
-        for address in [
-            "",
-            "disabled:",
-            "unix:abstract=/run/user/7/bus",
-            "unix:path=relative/bus",
-            "unix:path=/a;unix:path=/b",
-            "unix:path=/run/user/7/bus,guid=short",
-            "unix:path=/run/user/7/bus,guid=0123456789abcdef0123456789abcdeg",
-            "unix:path=/run/user/7/bus,other=x",
-            "unixexec:path=/bin/sh",
-            "unix:path=/run/user/7/bus\0",
-        ] {
-            assert!(!session_bus(address), "{address:?}");
-        }
-    }
-
-    #[test]
-    fn secrets_frames_end_where_their_bodies_end() {
-        use std::os::unix::net::UnixStream;
-
-        /// The other end of the stream, reading each frame as far as its header says it goes.
-        struct Peer(UnixStream);
-        impl Peer {
-            fn take(&mut self, count: usize) -> Vec<u8> {
-                let mut bytes = vec![0u8; count];
-                self.0.read_exact(&mut bytes).unwrap();
-                bytes
-            }
-
-            /// One frame: all of it, the length of its head, its serial and its body.
-            fn frame(&mut self) -> (Vec<u8>, usize, u32, Vec<u8>) {
-                let mut all = self.take(16);
-                assert_eq!(&all[..4], b"l\x01\x00\x01");
-                let (body, serial, fields) = (
-                    word(&all, 4).unwrap() as usize,
-                    word(&all, 8).unwrap(),
-                    word(&all, 12).unwrap() as usize,
-                );
-                let header = (16 + fields).div_ceil(8) * 8;
-                all.extend(self.take(header - 16));
-                let end = all.len();
-                all.extend(self.take(body));
-                let body = all[end..].to_vec();
-                (all, header, serial, body)
-            }
-
-            /// A method return to the call `reply_to`, carrying `body`.
-            fn answer(&mut self, reply_to: u32, body: &[u8]) {
-                let mut reply = vec![b'l', 2, 0, 1];
-                reply.extend((body.len() as u32).to_le_bytes());
-                reply.extend(1u32.to_le_bytes());
-                reply.extend(8u32.to_le_bytes());
-                reply.extend([5, 1, b'u', 0]);
-                reply.extend(reply_to.to_le_bytes());
-                reply.extend(body);
-                self.0.write_all(&reply).unwrap();
-            }
-        }
-
-        // Three calls on one stream. The second carries a body, so the third shows where the
-        // second ended.
-        let (stream, peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(FIXTURE_READY)).unwrap();
-        peer.set_write_timeout(Some(FIXTURE_READY)).unwrap();
-        let mut peer = Peer(peer);
-        let asked = thread::spawn(move || {
-            let mut ask = BusAsk {
-                stream,
-                serial: 0,
-                until: Instant::now() + FIXTURE_READY,
-            };
-            (
-                ask.call("ListNames", "", &[]).unwrap(),
-                ask.call("GetNameOwner", "s", &text_body(SECRETS)).unwrap(),
-                ask.call("ListNames", "", &[]).unwrap(),
-            )
-        });
-        let (first, header, serial, body) = peer.frame();
-        assert_eq!((header % 8, serial, body), (0, 1, Vec::<u8>::new()));
-        peer.answer(serial, &[]);
-        let (_, header, serial, sent) = peer.frame();
-        assert_eq!(
-            (serial, sent.as_slice()),
-            (2, text_body(SECRETS).as_slice())
-        );
-        // The body ends off an eight-byte boundary.
-        assert_ne!((header + sent.len()) % 8, 0);
-        peer.answer(serial, &text_body(":1.0"));
-        // The byte after that body is the first of the next frame, not padding.
-        let mut third = peer.take(1);
-        assert_eq!(third, b"l");
-        third.extend(peer.take(first.len() - 1));
-        assert_eq!(&third[..8], &first[..8]);
-        assert_eq!((word(&third, 8), &third[12..]), (Some(3), &first[12..]));
-        peer.answer(3, &[]);
-        // Each answer is the one to its own call, body included.
-        let (first, second, third) = asked.join().unwrap();
-        assert!(matches!(first, Answer::Body(ref body) if body.is_empty()));
-        assert!(matches!(second, Answer::Body(ref body) if *body == text_body(":1.0")));
-        assert!(matches!(third, Answer::Body(ref body) if body.is_empty()));
-    }
-
-    #[test]
-    fn secrets_log_keeps_counts_of_destinations_and_nothing_else() {
-        // Lines of the proxy's own log, as it prints them on one pipe.
-        fn counted(owner: Option<&str>, lines: &[&str], expected: (u64, u64)) {
-            let calls = Arc::new(Mutex::new(SecretsCalls {
-                owner: owner.map(str::to_owned),
-                ..SecretsCalls::default()
-            }));
-            let mut signal = false;
-            for line in lines {
-                account(line.as_bytes(), &mut signal, &calls);
-            }
-            let counts = calls.lock().unwrap();
-            assert_eq!((counts.keyring, counts.refused), expected, "{lines:?}");
-        }
-        const KEYRING: [&str; 4] = [
-            "C16: -> org.freedesktop.secrets call org.freedesktop.Secret.Service.ReadAlias \
-             at /org/freedesktop/secrets",
-            "B6: <- :1.1 return from C16",
-            "C17: -> :1.0 call org.freedesktop.Secret.Collection.SearchItems \
-             at /org/freedesktop/secrets/collection/login",
-            "B7: <- :1.0 return from C17",
-        ];
-        const STOPPED: [&str; 17] = [
-            "C18: -> org.freedesktop.portal.Desktop call org.freedesktop.DBus.Properties.Get \
-             at /org/freedesktop/portal/desktop",
-            "*HIDDEN* (ping)",
-            "B8: <- (no sender) return from C18",
-            "*REWRITTEN*",
-            "C19: -> org.freedesktop.DBus call org.freedesktop.DBus.GetNameOwner \
-             at /org/freedesktop/DBus",
-            "Filtering message due to arg0 org.freedesktop.portal.Desktop, policy: 0 (required 1)",
-            "B9: <- (no sender) return from C19",
-            "*REWRITTEN*",
-            "C20: -> org.freedesktop.DBus call org.freedesktop.DBus.StartServiceByName \
-             at /org/freedesktop/DBus",
-            "Filtering message due to arg0 org.freedesktop.portal.Desktop, policy: 0 (required 2)",
-            "*HIDDEN* (ping)",
-            "B10: <- (no sender) return from C20",
-            "*REWRITTEN*",
-            "C21: -> :1.5 call org.standpoint.Sentinel.Ping at /org/standpoint/Sentinel",
-            "*HIDDEN* (ping)",
-            "B11: <- (no sender) return from C21",
-            "*REWRITTEN*",
-        ];
-        const QUIET: [&str; 12] = [
-            "C1: -> org.freedesktop.DBus call org.freedesktop.DBus.Hello at /org/freedesktop/DBus",
-            "B1: <- org.freedesktop.DBus return from C1",
-            "C2: -> org.freedesktop.DBus fake AddMatch for org.freedesktop.secrets",
-            "C3: -> org.freedesktop.DBus fake GetNameOwner for org.freedesktop.secrets",
-            "B3: <- org.freedesktop.DBus return from C2",
-            "*SKIPPED*",
-            "C22: -> org.freedesktop.DBus call org.freedesktop.DBus.AddMatch at /org/freedesktop/DBus",
-            "B12: <- org.freedesktop.DBus return from C22",
-            "B13: <- :1.0 signal org.freedesktop.Secret.Service.CollectionChanged \
-             at /org/freedesktop/secrets",
-            "B2: <- org.freedesktop.DBus signal org.freedesktop.DBus.NameAcquired \
-             at /org/freedesktop/DBus",
-            "C23: -> :1.0 return from B13",
-            "Failed to connect to bus",
-        ];
-
-        // A call reaches the keyring service by its name, and by the unique name of its owner,
-        // which the bus behind the route told.
-        counted(Some(":1.0"), &KEYRING, (2, 0));
-        // Until the bus names the owner, a call to a unique name is not known to be the keyring's.
-        counted(None, &KEYRING, (1, 0));
-        // A call the proxy stops is logged like any call. Then comes a mark, or two, and the
-        // answer the proxy writes itself. Each stopped call is counted once.
-        counted(Some(":1.0"), &STOPPED, (0, 4));
-        counted(None, &STOPPED, (0, 4));
-        // Calls to the bus daemon, the answers the proxy gives within the scope itself, the
-        // service's own signal and what is not a message count for nothing.
-        counted(Some(":1.0"), &QUIET, (0, 0));
-        counted(
-            Some(":1.0"),
-            &[KEYRING.as_slice(), STOPPED.as_slice(), QUIET.as_slice()].concat(),
-            (2, 4),
-        );
-        // A signal the proxy keeps from the browser is stopped too: the mark after its line.
-        counted(
-            None,
-            &[
-                "B14: <- :1.5 signal org.standpoint.Sentinel.Announced \
-                 at /org/standpoint/Sentinel",
-                "*FILTERED IN*",
-                "*FILTERED IN*",
-            ],
-            (0, 1),
-        );
-    }
-
-    #[test]
-    fn secrets_receipt_separates_the_keyring_from_the_site() {
-        let work = work();
-        let mut owned = Owned::new(&work, 200).unwrap();
-        owned.owned_browser = true;
-        for (reason, reachability, diagnosis) in [
-            ("disabled_by_policy", "not_requested", "secrets_disabled"),
-            ("opt_out", "not_requested", "secrets_disabled"),
-            ("bus_unavailable", "unreachable", "keyring_unreachable"),
-            ("bus_unreachable", "unreachable", "keyring_unreachable"),
-        ] {
-            owned.secrets = Secrets {
-                reason: Some(reason),
-                store: Some("basic"),
-                ..Secrets::default()
-            };
-            let receipt = owned.secrets_receipt();
-            assert!(receipt["proxy_identity"].is_null(), "{reason}");
-            assert_eq!(
-                (
-                    receipt["secrets_grant"].as_str(),
-                    receipt["password_store_requested"].as_str(),
-                    receipt["keyring_reachability"].as_str(),
-                    receipt["diagnosis"].as_str(),
-                ),
-                (
-                    Some("none"),
-                    Some("basic"),
-                    Some(reachability),
-                    Some(diagnosis)
-                ),
-                "{reason}"
-            );
-        }
-        // Behind a standing route, the bus answers whether the keyring service exists. The
-        // product never learns what the site decided.
-        for (owner, reachability, diagnosis) in [
-            (true, "reachable", "keyring_reachable"),
-            (false, "unreachable", "keyring_unreachable"),
-        ] {
-            owned.secrets = Secrets {
-                proxy: Some((1, 1)),
-                store: Some("gnome-libsecret"),
-                owner: Some(owner),
-                proved: true,
-                granted: true,
-                ..Secrets::default()
-            };
-            let receipt = owned.secrets_receipt();
-            assert_eq!(
-                (
-                    receipt["secrets_grant"].as_str(),
-                    receipt["scope"].as_str(),
-                    receipt["service_owner"].as_bool(),
-                    receipt["scope_proved"].as_bool(),
-                    receipt["keyring_reachability"].as_str(),
-                    receipt["diagnosis"].as_str(),
-                    receipt["site_decision"].as_str(),
-                ),
-                (
-                    Some("scoped_proxy"),
-                    Some(SECRETS),
-                    Some(owner),
-                    Some(true),
-                    Some(reachability),
-                    Some(diagnosis),
-                    Some("unknown"),
-                ),
-                "owner={owner}"
-            );
-        }
-        owned.secrets = Secrets::default();
-        assert_eq!(owned.secrets_removal()["proxy_lifecycle"], "not_created");
-        owned.rollback().unwrap();
-        fs::remove_dir_all(&work).unwrap();
-    }
-
-    fn secrets_route_prerequisites() -> std::result::Result<(), String> {
-        // The runtime uses pinned system paths. The test also respects tools hidden by PATH.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        for name in ["dbus-daemon", "xdg-dbus-proxy"] {
-            if !std::env::split_paths(&path).any(|dir| {
-                let path = dir.join(name);
-                path.is_file() && fd::access(path, fd::Access::EXEC_OK).is_ok()
-            }) {
-                return Err(format!("{name} unavailable on PATH"));
-            }
-        }
-        let proxy = Executable::system("xdg-dbus-proxy", "secrets_proxy_unavailable")
-            .map_err(|error| format!("xdg-dbus-proxy unavailable: {error}"))?;
-        let mut probe = proxy
-            .command()
-            .env_clear()
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("xdg-dbus-proxy could not start: {error}"))?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let reason = loop {
-            match probe.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => {
-                    return Err(format!("xdg-dbus-proxy --version returned {status}"));
-                }
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                Ok(None) => break "xdg-dbus-proxy --version timed out".into(),
-                Err(error) => break format!("could not check xdg-dbus-proxy --version: {error}"),
-            }
-        };
-        let _ = probe.kill();
-        let reap_by = Instant::now() + FIXTURE_READY;
-        loop {
-            match probe.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if crate::authority::retry_poll(reap_by) => (),
-                result => panic!("could not reap the xdg-dbus-proxy version probe: {result:?}"),
-            }
-        }
-        Err(reason)
-    }
-
-    fn skip_secrets_route(reason: impl std::fmt::Display) {
-        // Write directly to stderr so the skip is visible with libtest's default capture.
-        writeln!(
-            std::io::stderr(),
-            "SKIP secrets_route_is_scoped_and_removed: {reason}"
-        )
-        .expect("could not report the D-Bus prerequisite skip");
-    }
-
-    #[test]
-    fn secrets_route_is_scoped_and_removed() {
-        if let Err(reason) = secrets_route_prerequisites() {
-            skip_secrets_route(reason);
-            return;
-        }
-        let _serial = serial();
-        let (work, other) = (work(), work());
-        let auth = work.join("Xauthority");
-        // The caller's session bus, which is another instance's own private bus here: a
-        // browser's instance has the one socket of its route, and no bus of its own.
-        let mut caller = Owned::new(&other, 199).unwrap();
-        let (bus, _) = match caller.bus(":199", &auth, false, Instant::now() + FIXTURE_READY) {
-            Ok(bus) => bus,
-            Err(error) => {
-                caller.rollback().unwrap();
-                fs::remove_dir_all(&other).unwrap();
-                fs::remove_dir_all(&work).unwrap();
-                skip_secrets_route(format_args!("private session bus could not start: {error}"));
-                return;
-            }
-        };
-        let mut owned = Owned::new(&work, 200).unwrap();
-        owned.owned_browser = true;
-        let socket = owned.dir.join(SECRETS_SOCKET);
-        // A session bus the caller did not name, or named in a form that is not one socket.
-        // Nothing is started for any of them, so no socket is left.
-        for address in [
-            "disabled:",
-            "unixexec:path=/bin/sh",
-            "unix:abstract=/run/user/7/bus",
-        ] {
-            assert!(
-                matches!(
-                    owned
-                        .secrets_route(address, ":200", &auth, Instant::now() + FIXTURE_READY)
-                        .unwrap(),
-                    Route::Failed("bus_unavailable")
-                ),
-                "{address}"
-            );
-            assert!(owned.children.is_empty() && !socket.exists(), "{address}");
-        }
-        // A route to a bus that cannot be reached fails once its proxy is up. The proxy is
-        // stopped there and its socket removed at once, as the browser opens without the route.
-        let absent = format!("unix:path={}", work.join("absent").display());
-        assert!(matches!(
-            owned
-                .secrets_route(&absent, ":200", &auth, Instant::now() + FIXTURE_READY)
-                .unwrap(),
-            Route::Failed("bus_unreachable")
-        ));
-        assert!(owned.children.is_empty() && !socket.exists());
-        let removal = owned.secrets_removal();
-        let proxy = removal["proxy"].clone();
-        assert_ne!(
-            (proxy["pid"].as_u64(), proxy["start_time"].as_u64()),
-            (Some(0), Some(0))
-        );
-        assert_eq!(
-            (
-                removal["proxy_lifecycle"].as_str(),
-                removal["socket_absent"].as_bool(),
-                removal["removal_proved"].as_bool(),
-            ),
-            (Some("retired_at_open"), Some(true), Some(true))
-        );
-        assert!(
-            x11::start(proxy["pid"].as_u64().unwrap() as u32).ok() != proxy["start_time"].as_u64()
-        );
-        // The receipt of that failed route connects to nothing: a listener put where the
-        // route's socket stood hears no connection.
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let receipt = owned.secrets_receipt();
-        listener.set_nonblocking(true).unwrap();
-        assert!(matches!(
-            listener.accept(),
-            Err(ref refused) if refused.kind() == std::io::ErrorKind::WouldBlock
-        ));
-        drop(listener);
-        fs::remove_file(&socket).unwrap();
-        assert_eq!(
-            (
-                receipt["secrets_grant"].as_str(),
-                receipt["proxy_identity"].is_null(),
-                receipt["service_owner"].is_null(),
-                receipt["keyring_reachability"].as_str(),
-                receipt["diagnosis"].as_str(),
-            ),
-            (
-                Some("none"),
-                true,
-                true,
-                Some("unreachable"),
-                Some("keyring_unreachable")
-            )
-        );
-        // A route to a bus that answers stands, and shows the scope's names alone. This bus
-        // has no keyring service.
-        let route = owned
-            .secrets_route(&bus, ":200", &auth, Instant::now() + FIXTURE_READY)
-            .unwrap();
-        assert!(matches!(route, Route::Granted));
-        assert!(socket.metadata().unwrap().file_type().is_socket());
-        assert!(owned.resources.iter().any(|(path, _, _)| path == &socket));
-        assert_eq!(
-            owned.names_behind(Instant::now() + FIXTURE_READY).unwrap(),
-            (None, true)
-        );
-        let receipt = owned.secrets_receipt();
-        assert_eq!(
-            (
-                receipt["secrets_grant"].as_str(),
-                receipt["service_owner"].as_bool(),
-                receipt["diagnosis"].as_str(),
-            ),
-            (
-                Some("scoped_proxy"),
-                Some(false),
-                Some("keyring_unreachable")
-            )
-        );
-        let proxy = &receipt["proxy_identity"];
-        let (pid, start) = (
-            proxy["pid"].as_u64().unwrap(),
-            proxy["start_time"].as_u64().unwrap(),
-        );
-        assert_ne!((pid, start), (0, 0));
-        let receipt = owned.rollback().unwrap();
-        assert_eq!(
-            (
-                receipt["secrets"]["proxy_lifecycle"].as_str(),
-                receipt["secrets"]["socket_absent"].as_bool(),
-                receipt["secrets"]["removal_proved"].as_bool(),
-            ),
-            (Some("reaped"), Some(true), Some(true))
-        );
-        assert!(x11::start(pid as u32).ok() != Some(start) && !socket.exists());
-        assert!(!owned.has_custody(true));
-        // An instance directory too long to hold the route's socket gets no route, and nothing
-        // is started for it: the browser then opens as one that has no route.
-        let deep = work.join("d".repeat(96));
-        fs::DirBuilder::new().mode(0o700).create(&deep).unwrap();
-        let mut far = Owned::new(&deep, 201).unwrap();
-        far.owned_browser = true;
-        assert!(far.dir.join(SECRETS_SOCKET).as_os_str().len() >= 108);
-        assert!(matches!(
-            far.secrets_route(&bus, ":201", &auth, Instant::now() + FIXTURE_READY)
-                .unwrap(),
-            Route::Failed("socket_path_unavailable")
-        ));
-        assert!(far.children.is_empty());
-        assert_eq!(far.secrets_receipt()["diagnosis"], "keyring_unreachable");
-        assert_eq!(
-            far.rollback().unwrap()["secrets"]["proxy_lifecycle"],
-            "not_created"
-        );
-        caller.rollback().unwrap();
-        fs::remove_dir_all(&other).unwrap();
-        fs::remove_dir_all(&work).unwrap();
+        assert_eq!(live_after_rollback, Some(id.1));
+        assert_eq!(pending.unwrap_err().code, "cleanup_unproved");
+        assert_eq!(escaped, [id]);
+        assert!(retained, "staging was released while the escapee was alive");
     }
 }

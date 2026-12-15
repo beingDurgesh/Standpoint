@@ -370,13 +370,15 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             source = "atspi"
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
-    label_marks = raster and compact
+    scan_marks = raster and compact
+    labels_on_request = source in {"cdp", "atspi"} and bool(targets) and not {"labels", "ocr"} & include
+    label_marks = scan_marks and not labels_on_request
     ocr_options = {} if ocr_languages is None else {"languages": ocr_languages}
     if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None)):
         if budget := getattr(frame, "ocr_budget", None):
             ocr_options["budget"] = budget(ocr_expires_ns)
-    semantic_boxes = [target["box"] for target in targets if target["actions"]] if label_marks else ()
-    visual, raw_limits, geometry = (_visual_targets(frame, meta, semantic_boxes) if label_marks else ([], None, ()))
+    semantic_boxes = [target["box"] for target in targets if target["actions"]] if scan_marks else ()
+    visual, raw_limits, geometry = (_visual_targets(frame, meta, semantic_boxes) if scan_marks else ([], None, ()))
     mark_limits = raw_limits.copy() if raw_limits is not None else None
     if mark_limits is not None and kind == "program":
         mark_limits["omitted"] += len(geometry) - len(visual)
@@ -423,14 +425,18 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             inventory = inventory[:limit]
             if mark_limits is not None:
                 mark_limits["limit"] = min(mark_limits["limit"], limit)
-    ocr_reasons = _label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options) if visual else set()
+    ocr_reasons = (_label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options)
+                   if label_marks and visual else set())
+    if mark_limits is not None:
+        retained_marks = sum(row["source"] == "visual" for row in inventory)
+        if labels_on_request and retained_marks:
+            mark_limits["labels"] = "on_request"
+            ocr_reasons.add("mark_labels_on_request")
+        mark_limits["omitted"] += mark_count - retained_marks
+        mark_limits["truncated"] |= not mark_limits["scan_complete"] or mark_limits["omitted"] > 0
     if reason in _OCR_LIMITATIONS:
         ocr_reasons.add(reason)
     limitations[ocr_limit_index:ocr_limit_index] = sorted(ocr_reasons.difference(limitations))
-    if mark_limits is not None:
-        retained_marks = sum(row["source"] == "visual" for row in inventory)
-        mark_limits["omitted"] += mark_count - retained_marks
-        mark_limits["truncated"] |= not mark_limits["scan_complete"] or mark_limits["omitted"] > 0
     if retained_targets is not None:
         retained_targets.extend(inventory)
     if compact and "targets" not in include:

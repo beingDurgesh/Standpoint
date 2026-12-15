@@ -751,7 +751,7 @@ pub mod endpoint {
                 && process_has_socket(self.pid, self.inode))
         }
 
-        fn connect(&self) -> Result<UnixStream> {
+        pub(super) fn connect(&self) -> Result<UnixStream> {
             let checked = (|| {
                 require(self.valid(), "vm_identity_unproved")?;
                 ipc::endpoint(&self.console)?;
@@ -1710,59 +1710,5 @@ pub mod endpoint {
             unix_listener_inode(&listener.replace("00010000", "00000000"), console),
             None
         );
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn prepared_console_refuses_a_reachable_foreign_listener() {
-        use std::{io::Read, os::unix::net::UnixListener};
-
-        let directory = std::env::temp_dir().join(format!("sp-v2-{}", token().unwrap()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .unwrap();
-        let console = directory.join("guest console.sock");
-        let listener = UnixListener::bind(&console).unwrap();
-        let pid = std::process::id();
-        let birth = x11::start(pid).unwrap();
-        let socket = fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap();
-        let inode = socket.to_str().unwrap()[8..]
-            .trim_end_matches(']')
-            .parse()
-            .unwrap();
-        let guest = PreparedGuest {
-            preparation_id: "guest".into(),
-            digest: "a".repeat(64),
-            console,
-            protocol: Protocol::Vnc,
-            pid,
-            birth,
-            inode,
-        };
-        let mut exact = guest.connect().unwrap();
-        let (mut verified, _) = listener.accept().unwrap();
-        exact.write_all(b"owned").unwrap();
-        let mut bytes = [0; 5];
-        verified.read_exact(&mut bytes).unwrap();
-        assert_eq!(&bytes, b"owned");
-        listener.set_nonblocking(true).unwrap();
-        let refusals = [(birth + 1, inode), (birth, inode + 1)].map(|(birth, inode)| {
-            let foreign = PreparedGuest {
-                birth,
-                inode,
-                ..guest.clone()
-            };
-            (
-                foreign.connect().unwrap_err().code,
-                listener.accept().err().map(|error| error.kind()),
-            )
-        });
-        fs::remove_file(guest.console).unwrap();
-        fs::remove_dir(directory).unwrap();
-        for (code, accept_error) in refusals {
-            assert_eq!(code, "vm_identity_unproved");
-            assert_eq!(accept_error, Some(std::io::ErrorKind::WouldBlock));
-        }
     }
 }

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "standpoint.timing/v1",
+  "title": "Standpoint MCP reply timing",
+  "description": "Reported elapsed milliseconds for one call. The sum of stages is at most total_ms. The difference is unattributed time. Each stage name has a fixed kind. The stage inventory and semantics are frozen in v1. Adding a stage requires v2.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["total_ms", "stages"],
+  "properties": {
+    "total_ms": {"type": "number", "minimum": 0},
+    "stages": {
+      "type": "array",
+      "description": "Exclusive, non-overlapping slices in order of first occurrence. Repeated slices of each stage are combined into one entry.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "ms", "kind"],
+        "properties": {
+          "name": {"type": "string", "enum": ["admit", "dispatch", "launch", "observe_capture", "atspi", "cdp", "dispatch_input", "settle_probe", "poll_wait", "queue_wait", "settle_wait", "project", "serialize"]},
+          "ms": {"type": "number", "minimum": 0},
+          "kind": {"enum": ["work", "wait"]}
+        },
+        "if": {"properties": {"name": {"enum": ["poll_wait", "queue_wait", "settle_wait"]}}},
+        "then": {"properties": {"kind": {"const": "wait"}}},
+        "else": {"properties": {"kind": {"const": "work"}}}
+      }
+    }
+  }
+}

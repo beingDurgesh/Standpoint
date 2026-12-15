@@ -229,7 +229,9 @@ class _FacadeRegistry(OperationRegistry):
             normalized = self._normalize(WAIT_VERIFY, envelope, identity, mcp=True)
         else:
             normalized = super().from_raw(verb, envelope, identity)
-        request = _TimedRequest(normalized)
+        request_type = (_FacadeRequest if normalized["op"] == OBSERVE and "labels" in normalized["args"].get("include", ())
+                        else _TimedRequest)
+        request = request_type(normalized)
         request.started = started
         return request
 
@@ -246,7 +248,8 @@ class _FacadeRegistry(OperationRegistry):
             return request
         if not (isinstance(params, dict) and op == PROPOSE and {"context", "action"} & params.keys()):
             normalized = super().from_mcp(tool, params, identity, resolve_context=resolve_context)
-            request_type = _FacadeRequest if op == OBSERVE and "include" not in normalized["args"] else _TimedRequest
+            include = normalized["args"].get("include")
+            request_type = _FacadeRequest if op == OBSERVE and (include is None or "labels" in include) else _TimedRequest
             request = request_type(normalized)
             request.started = started
             return request
@@ -2584,7 +2587,8 @@ class TransportCoordinator(Dispatcher):
         targets = [row for row in observed["targets"] if row["source"] != "visual"]
         inventory_sha = digest(json_bytes(targets))
         observed = observed | {"capabilities": caps, "targets": targets, "inventory_sha256": inventory_sha}
-        observed.pop("visual_marks", None)
+        if (observed.pop("visual_marks", None) or {}).get("labels") == "on_request":
+            observed["limitations"] = [reason for reason in observed["limitations"] if reason != "mark_labels_on_request"]
         if "inventory_sha256" in observed.get("structure", {}):
             observed["structure"] = observed["structure"] | {"inventory_sha256": inventory_sha}
         return observed

@@ -70,6 +70,7 @@ SOURCE_FILES = {
     "contracts/planner-adapter-v1.schema.json",
     "contracts/standpoint_l1.py",
     "contracts/task-profiles-l5.json",
+    "contracts/timing-v1.schema.json",
     "contracts/tool-map.v1.json",
     "contracts/tool-map.v1.schema.json",
     "install/linux/wheel_backend.py",

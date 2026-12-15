@@ -210,13 +210,14 @@ enum Transport {
     Pipe {
         reader: BufReader<Timed<UnixStream>>,
         writer: Timed<UnixStream>,
+        record: Vec<u8>,
     },
 }
 impl Transport {
     fn deadline(&mut self, end: Instant) {
         match self {
             Self::Socket(ws) => ws.get_mut().end = end,
-            Self::Pipe { reader, writer } => {
+            Self::Pipe { reader, writer, .. } => {
                 reader.get_mut().end = end;
                 writer.end = end;
             }
@@ -252,24 +253,44 @@ impl Transport {
                 }
                 Ok(msg)
             }
-            Self::Pipe { reader, .. } => {
-                // Owned observation reads a full accessibility tree and DOM snapshot.
-                // Keep the frame bound independent of the smaller public projection.
-                let limit = if owned { 16 * 1024 * 1024 } else { 256 * 1024 };
-                let mut record = Vec::new();
-                reader
-                    .take((limit + 1) as u64)
-                    .read_until(0, &mut record)
-                    .map_err(|_| Fault::refuse("cdp_read_failed"))?;
-                require(
-                    record.len() <= limit && record.pop() == Some(0),
-                    "invalid_cdp_frame",
-                )?;
-                Ok(Message::text(
-                    String::from_utf8(record).map_err(|_| Fault::refuse("invalid_cdp_frame"))?,
-                ))
-            }
+            Self::Pipe { reader, record, .. } => Self::pipe_message(reader, record, owned)?
+                .ok_or_else(|| Fault::refuse("cdp_read_failed")),
         }
+    }
+
+    fn pipe_message(
+        reader: &mut BufReader<Timed<UnixStream>>,
+        record: &mut Vec<u8>,
+        owned: bool,
+    ) -> Result<Option<Message>> {
+        // An idle wait can expire in the middle of a record. The next read
+        // must continue the same frame, including when an RPC is now in flight.
+        let limit = if owned { 16 * 1024 * 1024 } else { 256 * 1024 };
+        let remaining = (limit + 1_usize).saturating_sub(record.len());
+        match reader.take(remaining as u64).read_until(0, record) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(_) => return Err(Fault::refuse("cdp_read_failed")),
+        }
+        require(
+            record.len() <= limit && record.pop() == Some(0),
+            "invalid_cdp_frame",
+        )?;
+        Ok(Some(Message::text(
+            String::from_utf8(std::mem::take(record))
+                .map_err(|_| Fault::refuse("invalid_cdp_frame"))?,
+        )))
+    }
+
+    fn receive_idle(&mut self, until: Instant, owned: bool) -> Result<Option<Message>> {
+        let Self::Pipe { reader, record, .. } = self else {
+            return Ok(None);
+        };
+        let end = reader.get_ref().end;
+        reader.get_mut().end = end.min(until);
+        let message = Self::pipe_message(reader, record, owned);
+        reader.get_mut().end = end;
+        message
     }
 }
 const MAX_OWNED_TABS: usize = 16;
@@ -417,6 +438,160 @@ struct Port {
     // A renderer reply can arrive after the dialog is handled. Only the exact
     // interrupted request and its flattened session can be consumed later.
     interrupted: HashMap<u64, String>,
+    lifecycle: Option<LifecycleWatch>,
+}
+
+enum LifecycleWatch {
+    Startup {
+        target: Option<(String, String)>,
+        url: String,
+        title: Option<String>,
+        pending: bool,
+    },
+    Navigation {
+        session: String,
+        frame: String,
+        old_loader: String,
+        url: Option<String>,
+        committed: Option<String>,
+        pending: bool,
+        phase: u8,
+    },
+}
+
+impl LifecycleWatch {
+    fn startup(url: &str, title: Option<&str>) -> Self {
+        Self::Startup {
+            target: None,
+            url: url.into(),
+            title: title.map(str::to_owned),
+            pending: false,
+        }
+    }
+
+    fn navigation(session: &str, frame: &str, old_loader: &str, url: Option<&str>) -> Self {
+        Self::Navigation {
+            session: session.into(),
+            frame: frame.into(),
+            old_loader: old_loader.into(),
+            url: url.map(str::to_owned),
+            committed: None,
+            pending: false,
+            phase: 0,
+        }
+    }
+
+    fn pin_startup(&mut self, id: &str, context: &str) {
+        if let Self::Startup { target, .. } = self
+            && target.is_none()
+        {
+            *target = Some((id.into(), context.into()));
+        }
+    }
+
+    fn event(&mut self, event: &Value) {
+        let params = &event["params"];
+        match self {
+            Self::Startup {
+                target: Some((id, context)),
+                url,
+                title,
+                pending,
+            } if event.get("sessionId").is_none() => {
+                let info = &params["targetInfo"];
+                match event["method"].as_str() {
+                    Some("Target.targetInfoChanged") if info["targetId"] == id.as_str() => {
+                        *pending = info["browserContextId"] == context.as_str()
+                            && info["type"] == "page"
+                            && info.get("subtype").is_none()
+                            && info["url"] == url.as_str()
+                            && title.as_ref().is_none_or(|title| info["title"] == *title);
+                    }
+                    Some("Target.targetDestroyed") if params["targetId"] == id.as_str() => {
+                        *pending = false;
+                    }
+                    _ => {}
+                }
+            }
+            Self::Navigation {
+                session,
+                frame,
+                old_loader,
+                url,
+                committed,
+                pending,
+                phase,
+            } if event["sessionId"] == session.as_str() => match event["method"].as_str() {
+                Some("Page.frameNavigated") if params["frame"].get("parentId").is_none() => {
+                    let root = &params["frame"];
+                    *committed = root["loaderId"]
+                        .as_str()
+                        .filter(|loader| {
+                            !loader.is_empty()
+                                && *loader != old_loader
+                                && root["id"] == frame.as_str()
+                                && url.as_ref().is_some_and(|url| {
+                                    root["url"].as_str().is_some_and(|base| {
+                                        url.strip_prefix(base)
+                                            == Some(root["urlFragment"].as_str().unwrap_or(""))
+                                    })
+                                })
+                        })
+                        .map(str::to_owned);
+                    *pending = committed.is_some();
+                    *phase = 0;
+                }
+                Some("Page.lifecycleEvent")
+                    if params["frameId"] == frame.as_str()
+                        && committed
+                            .as_deref()
+                            .is_some_and(|id| params["loaderId"] == id) =>
+                {
+                    let next = match params["name"].as_str() {
+                        Some("DOMContentLoaded") => 1,
+                        Some("load") => 2,
+                        _ => 0,
+                    };
+                    if next > *phase {
+                        *phase = next;
+                        *pending = true;
+                    }
+                }
+                Some("Page.frameDetached" | "Page.navigatedWithinDocument")
+                    if params["frameId"] == frame.as_str() =>
+                {
+                    *committed = None;
+                    *pending = false;
+                }
+                _ => {}
+            },
+            Self::Navigation {
+                session,
+                committed,
+                pending,
+                ..
+            } if event.get("sessionId").is_none()
+                && event["method"] == "Target.detachedFromTarget"
+                && params["sessionId"] == session.as_str() =>
+            {
+                session.clear();
+                *committed = None;
+                *pending = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn take(&mut self, loader: Option<&str>) -> bool {
+        match self {
+            Self::Startup { pending, .. } => std::mem::take(pending),
+            Self::Navigation {
+                committed, pending, ..
+            } => {
+                std::mem::take(pending) && loader.is_none_or(|id| committed.as_deref() == Some(id))
+            }
+        }
+    }
 }
 
 struct OwnedWorld {
@@ -511,6 +686,7 @@ impl Port {
             owned_world: None,
             world_revision: 0,
             interrupted: HashMap::new(),
+            lifecycle: None,
         }
     }
     fn socket(port: u16, browser_id: &str, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -637,6 +813,20 @@ impl Port {
         result
     }
 
+    fn dispatch_key(&mut self, key: &EditorKey) -> Result<()> {
+        let enter = key.key == "Enter";
+        for kind in [if enter { "keyDown" } else { "rawKeyDown" }, "keyUp"] {
+            let mut event = json!({"type":kind,"key":key.key,"code":key.code,
+                                  "windowsVirtualKeyCode":key.virtual_key,"modifiers":key.modifiers});
+            if enter && kind == "keyDown" {
+                event["text"] = json!("\r");
+                event["unmodifiedText"] = json!("\r");
+            }
+            self.call("Input.dispatchKeyEvent", event)?;
+        }
+        Ok(())
+    }
+
     fn rpc(&mut self, method: &str, params: Value, target: bool) -> Result<Value> {
         let session = self.session.clone().filter(|_| target);
         self.session_rpc(method, params, session.as_deref())
@@ -721,6 +911,140 @@ impl Port {
         }
     }
 
+    fn receive_event(&mut self, event: &str, res: &Value) -> Result<Option<JavaScriptDialog>> {
+        if let Some(watch) = &mut self.lifecycle {
+            watch.event(res);
+        }
+        if res.get("sessionId").is_none() {
+            if self.owned && event == "Browser.downloadWillBegin" {
+                self.download_triggered = true;
+            }
+            if let Some(tabs) = &mut self.tabs {
+                tabs.event(event, &res["params"]);
+            }
+        }
+        if event == "Target.detachedFromTarget" {
+            let id = res["params"]["sessionId"].as_str();
+            if id.is_none_or(|id| Some(id) == self.session.as_deref()) {
+                require(self.owned && id.is_some(), "attachment_lost")?;
+                self.session = None;
+                self.root_frame = None;
+                self.generation += 1;
+                self.dialog = None;
+                self.clear_owned_world();
+            }
+            return Ok(None);
+        }
+        if self.owned
+            && self.session.is_some()
+            && res["sessionId"].as_str() == self.session.as_deref()
+        {
+            match event {
+                "Page.frameNavigated"
+                | "Page.navigatedWithinDocument"
+                | "Page.frameAttached"
+                | "Page.frameDetached"
+                | "Page.frameStartedLoading"
+                | "Page.javascriptDialogOpening"
+                | "Runtime.executionContextsCleared" => self.clear_owned_world(),
+                "Runtime.executionContextDestroyed"
+                    if self.owned_world.as_ref().is_none_or(|world| {
+                        res["params"]["executionContextId"].as_i64() == Some(world.context)
+                    }) =>
+                {
+                    self.clear_owned_world()
+                }
+                _ => {}
+            }
+        }
+        if res["sessionId"].as_str() == self.session.as_deref()
+            && matches!(
+                res["method"].as_str(),
+                Some("Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameDetached")
+            )
+        {
+            if let Some(root) = &self.root_frame {
+                let path = if res["method"] == "Page.frameNavigated" {
+                    "/params/frame/id"
+                } else {
+                    "/params/frameId"
+                };
+                let frame = field(res, path)?;
+                if frame != root && self.dialog.as_ref().is_none_or(|d| d.frame != frame) {
+                    return Ok(None);
+                }
+            }
+            require(
+                self.owned || res["method"] != "Page.frameDetached",
+                "attachment_lost",
+            )?;
+            self.generation += 1;
+            self.dialog = None;
+        }
+        if matches!(
+            event,
+            "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"
+        ) {
+            return self.dialog_event(event, res);
+        }
+        Ok(None)
+    }
+
+    fn consume_interrupted(&mut self, res: &Value) -> Result<bool> {
+        if let Some(id) = res["id"].as_u64()
+            && let Some(interrupted) = self.interrupted.get(&id)
+            && res["sessionId"].as_str() == Some(interrupted.as_str())
+        {
+            require(
+                valid_cdp_result(res) || valid_cdp_error(res),
+                "foreign_or_failed_reply",
+            )?;
+            self.interrupted.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn wait_lifecycle(&mut self, end: Instant, loader: Option<&str>) -> Result<bool> {
+        if self.lifecycle.is_none()
+            || !self.valid
+            || !matches!(self.transport, Transport::Pipe { .. })
+        {
+            return Ok(crate::authority::retry_poll(end));
+        }
+        let tick = end.min(Instant::now() + Duration::from_millis(25));
+        let result = crate::authority::timed("poll_wait", || {
+            for _ in 0..256 {
+                if Instant::now() >= tick
+                    || self.dialog.is_some()
+                    || self
+                        .lifecycle
+                        .as_mut()
+                        .is_some_and(|watch| watch.take(loader))
+                {
+                    return Ok(());
+                }
+                let Some(Message::Text(message)) = self.transport.receive_idle(tick, self.owned)?
+                else {
+                    return Ok(());
+                };
+                let reply: Value = serde_json::from_str(&message)?;
+                if reply.get("id").is_none() {
+                    self.receive_event(field(&reply, "/method")?, &reply)?;
+                } else {
+                    require(self.consume_interrupted(&reply)?, "foreign_or_failed_reply")?;
+                }
+            }
+            // Keep a noisy pipe from driving unbounded synchronous probes.
+            std::thread::sleep(tick.saturating_duration_since(Instant::now()));
+            Ok(())
+        });
+        if result.is_err() {
+            self.valid = false;
+        }
+        result.map(|()| Instant::now() < end)
+    }
+
     fn exchange(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         self.seq += 1;
         let mut req = json!({"id":self.seq,"method":method,"params":params});
@@ -751,123 +1075,41 @@ impl Port {
             let mut res: Value = serde_json::from_str(&s)?;
             if res.get("id").is_none() {
                 let event = field(&res, "/method")?;
-                if res.get("sessionId").is_none() {
-                    if self.owned && event == "Browser.downloadWillBegin" {
-                        self.download_triggered = true;
-                    }
-                    if let Some(tabs) = &mut self.tabs {
-                        tabs.event(event, &res["params"]);
-                    }
-                }
                 if event == "Target.detachedFromTarget" {
                     let id = res["params"]["sessionId"].as_str();
                     detach_confirmed |= id.is_some() && id == detaching;
-                    if id
-                        .is_none_or(|id| Some(id) == self.session.as_deref() || Some(id) == session)
-                    {
-                        // The owned pipe can bind a different page after a tab closes.
+                    detached |= session.is_some() && id == session;
+                    if session.is_some() && (id.is_none() || id == session) {
                         require(self.owned && id.is_some(), "attachment_lost")?;
-                        detached |= session.is_some() && id == session;
-                        if id == self.session.as_deref() {
-                            self.session = None;
-                            self.root_frame = None;
-                            self.generation += 1;
-                            self.dialog = None;
-                            self.clear_owned_world();
-                        }
-                    }
-                    continue;
-                }
-                if self.owned
-                    && self.session.is_some()
-                    && res["sessionId"].as_str() == self.session.as_deref()
-                {
-                    match event {
-                        "Page.frameNavigated"
-                        | "Page.navigatedWithinDocument"
-                        | "Page.frameAttached"
-                        | "Page.frameDetached"
-                        | "Page.frameStartedLoading"
-                        | "Page.javascriptDialogOpening"
-                        | "Runtime.executionContextsCleared" => self.clear_owned_world(),
-                        "Runtime.executionContextDestroyed"
-                            if self.owned_world.as_ref().is_none_or(|world| {
-                                res["params"]["executionContextId"].as_i64() == Some(world.context)
-                            }) =>
-                        {
-                            self.clear_owned_world()
-                        }
-                        _ => {}
                     }
                 }
-                if res["sessionId"].as_str() == self.session.as_deref()
-                    && matches!(
-                        res["method"].as_str(),
-                        Some(
-                            "Page.frameNavigated"
-                                | "Page.navigatedWithinDocument"
-                                | "Page.frameDetached"
-                        )
-                    )
+                let serial = self.dialog_serial;
+                if let Some(dialog) = self.receive_event(event, &res)?
+                    && handling == Some(dialog.serial)
                 {
-                    if let Some(root) = &self.root_frame {
-                        let path = if res["method"] == "Page.frameNavigated" {
-                            "/params/frame/id"
-                        } else {
-                            "/params/frameId"
-                        };
-                        let frame = field(&res, path)?;
-                        if frame != root && self.dialog.as_ref().is_none_or(|d| d.frame != frame) {
-                            continue;
-                        }
-                    }
                     require(
-                        self.owned || res["method"] != "Page.frameDetached",
-                        "attachment_lost",
+                        req["params"]["accept"] == res["params"]["result"]
+                            && res["params"]["result"].is_boolean(),
+                        "unsettled_browser_input",
                     )?;
-                    self.generation += 1;
-                    self.dialog = None;
-                }
-                if matches!(
-                    event,
-                    "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"
-                ) {
-                    let serial = self.dialog_serial;
-                    if let Some(dialog) = self.dialog_event(event, &res)?
-                        && handling == Some(dialog.serial)
-                    {
-                        require(
-                            req["params"]["accept"] == res["params"]["result"]
-                                && res["params"]["result"].is_boolean(),
-                            "unsettled_browser_input",
-                        )?;
-                        closed = true;
-                        if let Some(result) = acknowledged {
-                            self.valid = true;
-                            return Ok(result);
-                        }
-                    }
-                    if self.dialog_serial != serial
-                        && handling.is_none()
-                        && let Some(session) = session
-                    {
-                        require(self.interrupted.len() < 256, "cdp_event_limit")?;
-                        self.interrupted.insert(self.seq, session.to_owned());
+                    closed = true;
+                    if let Some(result) = acknowledged {
                         self.valid = true;
-                        return Err(Fault::refuse("js_dialog_open"));
+                        return Ok(result);
                     }
+                }
+                if self.dialog_serial != serial
+                    && handling.is_none()
+                    && let Some(session) = session
+                {
+                    require(self.interrupted.len() < 256, "cdp_event_limit")?;
+                    self.interrupted.insert(self.seq, session.to_owned());
+                    self.valid = true;
+                    return Err(Fault::refuse("js_dialog_open"));
                 }
                 continue;
             }
-            if let Some(id) = res["id"].as_u64()
-                && let Some(interrupted) = self.interrupted.get(&id)
-                && res["sessionId"].as_str() == Some(interrupted.as_str())
-            {
-                require(
-                    valid_cdp_result(&res) || valid_cdp_error(&res),
-                    "foreign_or_failed_reply",
-                )?;
-                self.interrupted.remove(&id);
+            if self.consume_interrupted(&res)? {
                 continue;
             }
             require(
@@ -1137,6 +1379,18 @@ fn browser_origin(url: &str) -> String {
     String::new()
 }
 
+fn canonical_navigation_url(url: &str) -> String {
+    let origin = browser_origin(url);
+    let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
+    if path == origin {
+        if url.contains('#') {
+            return format!("{origin}/#{fragment}");
+        }
+        return format!("{origin}/");
+    }
+    url.to_owned()
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct OwnedDocument {
     target: String,
@@ -1148,8 +1402,14 @@ pub(crate) struct OwnedDocument {
     visibility: u64,
     pub(crate) tab_selected: bool,
     history_entry: Option<i64>,
-    history_back: Option<i64>,
-    history_forward: Option<i64>,
+    history_back: Option<HistoryNeighbor>,
+    history_forward: Option<HistoryNeighbor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryNeighbor {
+    id: i64,
+    url: String,
 }
 
 impl OwnedDocument {
@@ -1168,7 +1428,11 @@ impl OwnedDocument {
 fn navigation_history(
     history: &Value,
     current_url: &str,
-) -> Result<(Option<i64>, Option<i64>, Option<i64>)> {
+) -> Result<(
+    Option<i64>,
+    Option<HistoryNeighbor>,
+    Option<HistoryNeighbor>,
+)> {
     let entries = history["entries"]
         .as_array()
         .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?;
@@ -1192,12 +1456,17 @@ fn navigation_history(
     }
     let (current_id, url) = entry(&entries[index])?;
     require(url == current_url, "rotated_document")?;
-    let neighbor = |index: Option<usize>| -> Result<Option<i64>> {
+    let neighbor = |index: Option<usize>| -> Result<Option<HistoryNeighbor>> {
         let Some(row) = index.and_then(|index| entries.get(index)) else {
             return Ok(None);
         };
         let (id, url) = entry(row)?;
-        Ok((id != current_id && browser_url(url).is_ok()).then_some(id))
+        Ok(
+            (id != current_id && browser_url(url).is_ok()).then(|| HistoryNeighbor {
+                id,
+                url: url.to_owned(),
+            }),
+        )
     };
     Ok((
         Some(current_id),
@@ -1685,6 +1954,7 @@ impl ProfilePort {
                     stream: writer,
                     end,
                 },
+                record: Vec::new(),
             }),
             false,
         ))
@@ -1864,7 +2134,11 @@ impl ProfilePort {
                 selected = Some((id, page));
             }
         }
-        selected.ok_or_else(|| Fault::refuse("window_profile_unproved"))
+        let (window, page) = selected.ok_or_else(|| Fault::refuse("window_profile_unproved"))?;
+        if let Some(watch) = &mut self.port.lifecycle {
+            watch.pin_startup(field(&page, "/targetId")?, context);
+        }
+        Ok((window, page))
     }
 
     fn sample_owned_tabs(&mut self) -> Result<(i64, Value)> {
@@ -1984,15 +2258,18 @@ impl ProfilePort {
     ) -> Result<Value> {
         let end = self.service_deadline(Duration::from_secs(3));
         self.command_line(p)?;
-        loop {
-            match self.bracket(p, x, w, |_, doc| Ok(doc.url == url)) {
-                Ok((proof, true)) if proof["title"] == title => return Ok(proof),
-                Ok(_) => {}
-                Err(e) if e.code == "rotated_document" => {}
-                Err(e) => return Err(e),
+        let watch = self.startup_lifecycle(url, Some(title))?;
+        self.with_lifecycle(watch, |this| {
+            loop {
+                match this.bracket(p, x, w, |_, doc| Ok(doc.url == url)) {
+                    Ok((proof, true)) if proof["title"] == title => return Ok(proof),
+                    Ok(_) => {}
+                    Err(e) if e.code == "rotated_document" => {}
+                    Err(e) => return Err(e),
+                }
+                require(this.port.wait_lifecycle(end, None)?, "wrong_document")?;
             }
-            require(crate::authority::retry_poll(end), "wrong_document")?;
-        }
+        })
     }
 
     pub(crate) fn owned_ready(
@@ -2011,6 +2288,18 @@ impl ProfilePort {
             json!({"behavior":"deny","eventsEnabled":true}),
             false,
         )?;
+        let watch = self.startup_lifecycle(url, None)?;
+        self.with_lifecycle(watch, |this| this.join_owned_ready(p, x, w, url, end))
+    }
+
+    fn join_owned_ready(
+        &mut self,
+        p: &crate::profile::Candidate,
+        x: &x11::X,
+        w: &x11::Witness,
+        url: &str,
+        end: Instant,
+    ) -> Result<()> {
         loop {
             let ready = match self.owned_document(p, x, w) {
                 Ok(doc) if (doc.root.url == "about:blank") == (url == "about:blank") => {
@@ -2030,17 +2319,67 @@ impl ProfilePort {
                 _ => None,
             };
             if let Some((doc, serial)) = ready {
-                self.port
-                    .rpc("Target.setDiscoverTargets", json!({"discover":true}), false)?;
-                // Begin recording births after the discovery acknowledgement and pin the launch page.
+                if self.port.lifecycle.is_none() {
+                    self.port
+                        .rpc("Target.setDiscoverTargets", json!({"discover":true}), false)?;
+                }
+                // Begin recording births after synchronous admission of the launch page.
                 self.port.tabs = Some(OwnedTabs::new(&doc.context, doc.window, &doc.target));
                 self.context = Some(doc.context.clone());
                 self.logical = Some(doc.window);
                 self.pending_doc = Some((doc, serial));
                 return Ok(());
             }
-            require(crate::authority::retry_poll(end), "wrong_document")?;
+            require(self.port.wait_lifecycle(end, None)?, "wrong_document")?;
         }
+    }
+
+    fn startup_lifecycle(
+        &mut self,
+        url: &str,
+        title: Option<&str>,
+    ) -> Result<Option<LifecycleWatch>> {
+        let result = self
+            .port
+            .rpc("Target.setDiscoverTargets", json!({"discover":true}), false);
+        match result {
+            // A CDP implementation can refuse the optional early subscription.
+            Err(error) if self.port.valid && error.code == "foreign_or_failed_reply" => Ok(None),
+            result => {
+                result?;
+                Ok(Some(LifecycleWatch::startup(
+                    &canonical_navigation_url(url),
+                    title,
+                )))
+            }
+        }
+    }
+
+    fn with_lifecycle<T>(
+        &mut self,
+        watch: Option<LifecycleWatch>,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.port.lifecycle = watch;
+        let result = work(self);
+        self.port.lifecycle = None;
+        result
+    }
+
+    fn navigation_lifecycle(
+        &self,
+        doc: &OwnedDocument,
+        url: Option<&str>,
+    ) -> Option<LifecycleWatch> {
+        let session = self.port.session.as_deref()?;
+        // The attachment was checked against the target, context and root
+        // document before dispatch. Flattened events must keep that session.
+        Some(LifecycleWatch::navigation(
+            session,
+            &doc.root.frame,
+            &doc.root.loader,
+            url,
+        ))
     }
 
     fn service_deadline(&mut self, legacy: Duration) -> Instant {
@@ -2338,6 +2677,13 @@ impl ProfilePort {
             self.port.call("DOM.enable", json!({}))?;
             self.port.call("Accessibility.enable", json!({}))?;
             self.port.call("Runtime.enable", json!({}))?;
+            let lifecycle = self
+                .port
+                .call("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
+            if !matches!(&lifecycle, Err(error) if self.port.valid && error.code == "foreign_or_failed_reply")
+            {
+                lifecycle?;
+            }
             self.owned_domains_ready = true;
         }
         let (frames, root) = self.owned_root()?;
@@ -2459,6 +2805,32 @@ impl ProfilePort {
                 "unproved_browser_popup",
             )
         })?;
+        let watch = match input {
+            BrowserInput::TabUrl { url, .. } => {
+                self.navigation_lifecycle(doc, Some(&canonical_navigation_url(url)))
+            }
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+left") => doc
+                .history_back
+                .as_ref()
+                .and_then(|entry| self.navigation_lifecycle(doc, Some(&entry.url))),
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+right") => doc
+                .history_forward
+                .as_ref()
+                .and_then(|entry| self.navigation_lifecycle(doc, Some(&entry.url))),
+            _ => None,
+        };
+        self.with_lifecycle(watch, |this| {
+            this.dispatch_tab_input(surface, doc, input, attempted)
+        })
+    }
+
+    fn dispatch_tab_input(
+        &mut self,
+        (p, x, w): (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        doc: &OwnedDocument,
+        input: &BrowserInput,
+        attempted: &mut bool,
+    ) -> Result<(Value, OwnedDocument)> {
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let before: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
         let mut next = None;
@@ -2510,12 +2882,13 @@ impl ProfilePort {
                     || keysym.eq_ignore_ascii_case("alt+right") =>
             {
                 let (operation, entry) = if keysym.eq_ignore_ascii_case("alt+left") {
-                    ("back", doc.history_back)
+                    ("back", doc.history_back.as_ref())
                 } else {
-                    ("forward", doc.history_forward)
+                    ("forward", doc.history_forward.as_ref())
                 };
                 let entry_id = entry
                     .filter(|_| doc.tab_selected)
+                    .map(|entry| entry.id)
                     .ok_or_else(|| Fault::refuse("unsupported_capability"))?;
                 *attempted = true;
                 self.port
@@ -2538,16 +2911,7 @@ impl ProfilePort {
                         && reply["isDownload"] != true,
                     "unsettled_browser_input",
                 )?;
-                let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
-                let expected = if path == origin {
-                    if url.contains('#') {
-                        format!("{origin}/#{fragment}")
-                    } else {
-                        format!("{origin}/")
-                    }
-                } else {
-                    url.clone()
-                };
+                let expected = canonical_navigation_url(url);
                 navigation = Some((field(&reply, "/loaderId")?.to_owned(), expected));
             }
             _ => return Err(Fault::refuse("unsupported_capability")),
@@ -2616,7 +2980,11 @@ impl ProfilePort {
                     ) => {}
                 Err(e) => return Err(e),
             }
-            require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+            let loader = navigation.as_ref().map(|(loader, _)| loader.as_str());
+            require(
+                self.port.wait_lifecycle(end, loader)?,
+                "unsettled_browser_input",
+            )?;
         }
     }
 
@@ -3521,56 +3889,50 @@ impl ProfilePort {
             ));
         }
         self.port.transport.live()?;
+        let watch = if navigates {
+            self.navigation_lifecycle(doc, field.node.activation["url"].as_str())
+        } else {
+            None
+        };
         if matches!(input, BrowserInput::Click { .. }) {
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
-            self.port.dispatch_click(field.point, attempted)?;
-            // Both mouse commands were acknowledged. Missing effect evidence must
-            // not erase known delivery or trigger a second dispatch.
-            let result = if let Some(before) = before.as_ref() {
-                self.editable_click_effect(surface, doc, field, before)
-                    .map(|effect| (effect, None))
-            } else {
-                self.navigation_successor(p, x, w, doc)
-                    .map(|doc| (json!({"kind":"document_changed"}), Some(doc)))
-            };
-            return match result {
-                Err(error) if error.code != "js_dialog_open" => {
-                    Ok((json!({"kind":"unproved","reason":error.code}), None))
+            return self.with_lifecycle(watch, |this| {
+                this.port.dispatch_click(field.point, attempted)?;
+                // Both mouse commands were acknowledged. Missing effect evidence must
+                // not erase known delivery or trigger a second dispatch.
+                let result = if let Some(before) = before.as_ref() {
+                    this.editable_click_effect(surface, doc, field, before)
+                        .map(|effect| (effect, None))
+                } else {
+                    this.navigation_successor(p, x, w, doc)
+                        .map(|doc| (json!({"kind":"document_changed"}), Some(doc)))
+                };
+                match result {
+                    Err(error) if error.code != "js_dialog_open" => {
+                        Ok((json!({"kind":"unproved","reason":error.code}), None))
+                    }
+                    result => result,
                 }
-                result => result,
-            };
+            });
         }
         *attempted = true;
+        if navigates {
+            return self.with_lifecycle(watch, |this| {
+                this.port.dispatch_key(key.as_ref().expect("checked key"))?;
+                let successor = this.navigation_successor(p, x, w, doc)?;
+                Ok((json!({"kind":"document_changed"}), Some(successor)))
+            });
+        }
         match input {
             _ if insertion.is_some() => {
                 self.port
                     .call("Input.insertText", json!({"text":insertion.unwrap()}))?;
             }
             BrowserInput::Key { .. } => {
-                let key = key.as_ref().expect("checked key");
-                for kind in [
-                    if key.key == "Enter" {
-                        "keyDown"
-                    } else {
-                        "rawKeyDown"
-                    },
-                    "keyUp",
-                ] {
-                    let mut event = json!({"type":kind,"key":key.key,"code":key.code,
-                                       "windowsVirtualKeyCode":key.virtual_key,"modifiers":key.modifiers});
-                    if kind == "keyDown" && key.key == "Enter" {
-                        event["text"] = json!("\r");
-                        event["unmodifiedText"] = json!("\r");
-                    }
-                    self.port.call("Input.dispatchKeyEvent", event)?;
-                }
+                self.port.dispatch_key(key.as_ref().expect("checked key"))?;
             }
             _ => unreachable!("checked browser input"),
-        }
-        if navigates {
-            let successor = self.navigation_successor(p, x, w, doc)?;
-            return Ok((json!({"kind":"document_changed"}), Some(successor)));
         }
         self.owned_deadline();
         let end = Instant::now() + Duration::from_millis(450);
@@ -3697,7 +4059,11 @@ impl ProfilePort {
                 }
                 Err(e) => return Err(e),
             }
-            require(crate::authority::retry_poll(end), "unsettled_browser_input")?;
+            let loader = previous.as_ref().map(|doc| doc.root.loader.as_str());
+            require(
+                self.port.wait_lifecycle(end, loader)?,
+                "unsettled_browser_input",
+            )?;
         }
     }
 
@@ -4887,85 +5253,116 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tab_birth_requires_context_event_and_owned_opener_or_create_reply() {
-        let mut tabs = OwnedTabs::new("context", 1, "initial");
-        tabs.creating = true;
-        let event = |id: &str, context: &str, opener: Option<&str>| {
-            let mut row = json!({"targetId":id,"type":"page","browserContextId":context});
-            if let Some(opener) = opener {
-                row["openerId"] = json!(opener);
-            }
-            row
+    fn lifecycle_rejects_foreign_replaced_and_wrong_url_progress() {
+        let url = "https://example.test/next";
+        let mut watch = LifecycleWatch::navigation("session", "frame", "old", Some(url));
+        let commit = |session: &str, frame: &str, loader: &str, url: &str| {
+            json!({"method":"Page.frameNavigated","sessionId":session,
+                   "params":{"frame":{"id":frame,"loaderId":loader,"url":url}}})
         };
-        for info in [
-            event("foreign-context", "other", Some("initial")),
-            event("foreign-opener", "context", Some("outside")),
-            event("same-browser", "context", None),
-            event("created", "context", None),
-            event("foreign-window", "context", Some("initial")),
-            event("popup", "context", Some("initial")),
-            event("grandchild", "context", Some("popup")),
+        let lifecycle = |loader: &str| {
+            json!({"method":"Page.lifecycleEvent","sessionId":"session",
+                   "params":{"frameId":"frame","loaderId":loader,"name":"DOMContentLoaded"}})
+        };
+        for event in [
+            commit("foreign", "frame", "next", url),
+            commit("session", "foreign", "next", url),
+            commit("session", "frame", "old", url),
+            commit("session", "frame", "next", "https://example.test/wrong"),
+            lifecycle("next"),
         ] {
-            tabs.event("Target.targetCreated", &json!({"targetInfo":info}));
+            watch.event(&event);
+            assert!(!watch.take(Some("next")));
         }
-        tabs.created = Some("created".into());
-        tabs.creating = false;
-        assert!(tabs.candidates().iter().any(|id| id == "initial"));
-        assert!(tabs.admit("created", 1));
-        assert!(!tabs.admit("foreign-window", 2));
-        assert!(!tabs.admit("foreign-window", 1));
-        assert!(tabs.admit("popup", 1));
-        assert!(tabs.admit("grandchild", 1));
-        for id in [
-            "foreign-context",
-            "foreign-opener",
-            "same-browser",
-            "no-event",
-        ] {
-            assert!(!tabs.admit(id, 1), "{id}");
-        }
-        assert!(
-            !tabs
-                .targets
-                .iter()
-                .find(|tab| tab.id == "popup")
-                .unwrap()
-                .selected
-        );
-        tabs.event("Target.targetDestroyed", &json!({"targetId":"popup"}));
-        assert!(!tabs.admit("popup", 1));
-        assert!(!tabs.candidates().iter().any(|id| id == "popup"));
+        watch.event(&commit("session", "frame", "next", url));
+        watch.event(&commit("session", "frame", "replacement", url));
+        watch.event(&lifecycle("next"));
+        assert!(!watch.take(Some("next")));
+        watch.event(&commit("session", "frame", "next", url));
+        assert!(watch.take(Some("next")));
+        assert!(!watch.take(Some("next")));
+        watch.event(&lifecycle("next"));
+        watch.event(&json!({"method":"Target.detachedFromTarget",
+                            "params":{"sessionId":"session"}}));
+        watch.event(&lifecycle("next"));
+        assert!(!watch.take(Some("next")));
     }
 
-    fn test_pipe() -> (Port, UnixStream) {
-        let (client, peer) = UnixStream::pair().unwrap();
+    #[test]
+    fn lifecycle_startup_requires_the_sampled_target_context_and_entry() {
+        let url = "https://example.test/entry";
+        let mut watch = LifecycleWatch::startup(url, Some("Ready"));
+        let event = |target: &str, context: &str, url: &str, title: &str| {
+            json!({"method":"Target.targetInfoChanged","params":{"targetInfo":{
+                "type":"page","targetId":target,"browserContextId":context,"url":url,"title":title
+            }}})
+        };
+        watch.event(&event("target", "context", url, "Ready"));
+        assert!(!watch.take(None));
+        watch.pin_startup("target", "context");
+        for event in [
+            event("foreign", "context", url, "Ready"),
+            event("target", "foreign", url, "Ready"),
+            event("target", "context", "https://example.test/wrong", "Ready"),
+            event("target", "context", url, "Loading"),
+        ] {
+            watch.event(&event);
+            assert!(!watch.take(None));
+        }
+        watch.event(&event("target", "context", url, "Ready"));
+        assert!(watch.take(None));
+        assert!(!watch.take(None));
+    }
+
+    fn lifecycle_pipe() -> (Port, UnixStream) {
+        let (reader, incoming) = UnixStream::pair().unwrap();
+        let (writer, _) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
         let end = Instant::now() + Duration::from_secs(2);
-        client.set_nonblocking(true).unwrap();
-        let port = Port::new(Transport::Pipe {
-            reader: BufReader::new(Timed {
-                stream: client.try_clone().unwrap(),
-                end,
+        (
+            Port::new(Transport::Pipe {
+                reader: BufReader::new(Timed {
+                    stream: reader,
+                    end,
+                }),
+                writer: Timed {
+                    stream: writer,
+                    end,
+                },
+                record: Vec::new(),
             }),
-            writer: Timed {
-                stream: client,
-                end,
-            },
+            incoming,
+        )
+    }
+
+    #[test]
+    fn lifecycle_wakes_between_timer_probes_and_preserves_partial_frames() {
+        let event = br#"{"method":"Target.targetInfoChanged","params":{"targetInfo":{"type":"page","targetId":"target","browserContextId":"context","url":"https://example.test/entry"}}}"#;
+        let (mut port, mut incoming) = lifecycle_pipe();
+        let mut watch = LifecycleWatch::startup("https://example.test/entry", None);
+        watch.pin_startup("target", "context");
+        port.lifecycle = Some(watch);
+
+        incoming.write_all(&event[..17]).unwrap();
+        let begin = Instant::now();
+        let end = begin + Duration::from_secs(1);
+        assert!(port.wait_lifecycle(end, None).unwrap());
+        assert!(begin.elapsed() >= Duration::from_millis(25));
+        assert!(port.valid);
+        assert_eq!(port.seq, 0);
+
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            incoming.write_all(&event[17..]).unwrap();
+            incoming.write_all(&[0]).unwrap();
+            incoming
         });
-        (port, peer)
-    }
-
-    fn dialog_pipe() -> (Port, UnixStream) {
-        let (mut port, peer) = test_pipe();
-        port.owned = true;
-        port.session = Some("session".into());
-        port.root_frame = Some("root".into());
-        (port, peer)
-    }
-
-    fn dialog_opening(session: &str, frame: &str) -> Value {
-        json!({"method":"Page.javascriptDialogOpening","sessionId":session,
-            "params":{"frameId":frame,"url":"http://localhost/entry","type":"confirm",
-                      "hasBrowserHandler":true,"message":"fixture"}})
+        let begin = Instant::now();
+        assert!(port.wait_lifecycle(end, None).unwrap());
+        assert!(begin.elapsed() < Duration::from_millis(25));
+        let _incoming = sender.join().unwrap();
+        assert_eq!(port.seq, 0);
+        assert!(port.valid);
     }
 
     #[test]
@@ -4978,7 +5375,17 @@ mod tests {
         ]});
         assert_eq!(
             navigation_history(&history, url).unwrap(),
-            (Some(11), Some(10), Some(12))
+            (
+                Some(11),
+                Some(HistoryNeighbor {
+                    id: 10,
+                    url: "about:blank".into()
+                }),
+                Some(HistoryNeighbor {
+                    id: 12,
+                    url: url.into()
+                })
+            )
         );
         history["entries"][0]["url"] = json!("chrome://settings/");
         history["entries"][2]["url"] = json!("file:///example");
@@ -5031,573 +5438,6 @@ mod tests {
             );
         }
         assert!(check_click_point(&Value::Null, [0, 0], [0, 0]).is_err());
-    }
-
-    #[test]
-    fn owned_click_requires_a_matching_release_ack() {
-        for session in ["session", "foreign"] {
-            let (mut port, mut peer) = dialog_pipe();
-            for (id, session) in [(1, "session"), (2, session)] {
-                write!(
-                    peer,
-                    "{}\0",
-                    json!({"id":id,"sessionId":session,"result":{}})
-                )
-                .unwrap();
-            }
-            let mut attempted = false;
-            let result = port.dispatch_click([25, 30], &mut attempted);
-            assert!(attempted);
-            if session == "session" {
-                result.unwrap();
-            } else {
-                assert_eq!(result.unwrap_err().code, "foreign_or_failed_reply");
-            }
-        }
-    }
-
-    #[test]
-    fn owned_dialog_interrupted_mouse_reply_is_drained_once() {
-        for delayed_session in ["session", "foreign"] {
-            let (mut port, mut peer) = dialog_pipe();
-            let open = dialog_opening("session", "root");
-            let closed = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
-                "params":{"frameId":"root","result":false,"userInput":""}});
-            let reply = |id, session| json!({"id":id,"sessionId":session,"result":{}});
-            write!(
-                peer,
-                "{open}\0{}\0{closed}\0{}\0{}\0",
-                reply(2, "session"),
-                reply(1, delayed_session),
-                reply(3, "session"),
-            )
-            .unwrap();
-            assert_eq!(
-                port.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased"}))
-                    .unwrap_err()
-                    .code,
-                "js_dialog_open"
-            );
-            port.call("Page.handleJavaScriptDialog", json!({"accept":false}))
-                .unwrap();
-            let next = port.call("Page.getFrameTree", json!({}));
-            if delayed_session == "session" {
-                next.unwrap();
-                write!(peer, "{}\0", reply(1, "session")).unwrap();
-                assert_eq!(
-                    port.call("Page.getFrameTree", json!({})).unwrap_err().code,
-                    "foreign_or_failed_reply"
-                );
-            } else {
-                assert_eq!(next.unwrap_err().code, "foreign_or_failed_reply");
-            }
-            assert_eq!(
-                port.call("Page.getFrameTree", json!({})).unwrap_err().code,
-                "attachment_lost"
-            );
-        }
-    }
-
-    #[test]
-    fn owned_dialog_foreign_or_stale_events_cannot_authorize_handling() {
-        for (session, frame) in [("foreign", Some("root")), ("session", None)] {
-            let (mut port, mut peer) = dialog_pipe();
-            let mut open = dialog_opening(session, frame.unwrap_or_default());
-            if frame.is_none() {
-                open["params"].as_object_mut().unwrap().remove("frameId");
-            }
-            let reply = json!({"id":1,"sessionId":"session","result":{}});
-            write!(peer, "{open}\0{reply}\0").unwrap();
-            port.call("DOM.getDocument", json!({})).unwrap();
-            assert_eq!(
-                port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-                    .unwrap_err()
-                    .code,
-                "stale_browser_target"
-            );
-            assert_eq!(port.seq, 1, "handling must not dispatch");
-        }
-
-        let (mut port, mut peer) = dialog_pipe();
-        let open = dialog_opening("session", "retired");
-        write!(peer, "{open}\0").unwrap();
-        assert_eq!(
-            port.call("DOM.getDocument", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        let mut profile = ProfilePort::new(port, false);
-        profile.owned_target = Some("target".into());
-        assert_eq!(
-            profile
-                .dialog_for(&dialog_document("root"))
-                .err()
-                .unwrap()
-                .code,
-            "stale_browser_target"
-        );
-        assert_eq!(profile.port.seq, 1, "handling must not dispatch");
-    }
-
-    fn dialog_document(frame: &str) -> OwnedDocument {
-        OwnedDocument {
-            target: "target".into(),
-            window: 1,
-            context: "ctx".into(),
-            root: Document {
-                generation: 0,
-                frame: frame.into(),
-                loader: "loader".into(),
-                url: "http://localhost/entry".into(),
-            },
-            frames: json!({"frameTree":{
-                "frame":{"id":frame,"url":"http://localhost/entry","urlFragment":"#root"},
-                "childFrames":[{"frame":{
-                    "id":"iframe","url":"http://localhost/frame","urlFragment":"#child"
-                }}]
-            }}),
-            world: 1,
-            visibility: 0,
-            tab_selected: true,
-            history_entry: None,
-            history_back: None,
-            history_forward: None,
-        }
-    }
-
-    #[test]
-    fn owned_iframe_dialog_matches_child_frame_and_closes_without_frame_id() {
-        let (mut port, mut peer) = dialog_pipe();
-        let mut open = dialog_opening("session", "iframe");
-        open["params"]["url"] = json!("http://localhost/frame#child");
-        let ack = json!({"id":2,"sessionId":"session","result":{}});
-        let wrong_close = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
-            "params":{"frameId":"root","result":false}});
-        let close = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
-            "params":{"result":true}});
-        write!(peer, "{open}\0{ack}\0{wrong_close}\0{close}\0").unwrap();
-        assert_eq!(
-            port.call("DOM.getDocument", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        let mut profile = ProfilePort::new(port, false);
-        profile.owned_target = Some("target".into());
-        let mut doc = dialog_document("root");
-        assert_eq!(profile.dialog_for(&doc).unwrap().unwrap().kind(), "confirm");
-        let root = &doc.frames["frameTree"]["frame"];
-        assert!(frame_url_matches(root, "http://localhost/entry#root"));
-        assert!(!frame_url_matches(root, "http://localhost/frame#child"));
-        doc.frames["frameTree"]["childFrames"][0]["frame"]["urlFragment"] = json!("#other");
-        assert_eq!(
-            profile.dialog_for(&doc).err().unwrap().code,
-            "stale_browser_target"
-        );
-        profile
-            .port
-            .call("Page.handleJavaScriptDialog", json!({"accept":true}))
-            .unwrap();
-        assert!(profile.port.dialog.is_none());
-    }
-
-    #[test]
-    fn owned_preexisting_dialog_before_frame_tree_matches_pending_doc() {
-        let (mut port, mut peer) = test_pipe();
-        port.owned = true;
-        port.session = Some("session".into());
-        let open = dialog_opening("session", "pre-root");
-        write!(peer, "{open}\0").unwrap();
-        assert_eq!(
-            port.call("Page.enable", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        let mut profile = ProfilePort::new(port, false);
-        profile.owned_target = Some("target".into());
-        let mut page = json!({"targetId":"target","url":"http://localhost/entry"});
-        let (doc, serial) = profile
-            .pending_dialog_document(1, &page, "ctx", "http://localhost/entry")
-            .unwrap()
-            .unwrap();
-        assert!(doc.root.frame.is_empty());
-        assert_eq!(doc.world, 0);
-        profile.pending_doc = Some((doc.clone(), Some(serial)));
-        assert_eq!(profile.dialog_for(&doc).unwrap().unwrap().kind(), "confirm");
-
-        page["url"] = json!("http://other.example/entry");
-        assert_eq!(
-            profile
-                .pending_dialog_document(1, &page, "ctx", "http://localhost/entry")
-                .err()
-                .unwrap()
-                .code,
-            "stale_browser_target"
-        );
-        profile.port.dialog.as_mut().unwrap().serial += 1;
-        assert_eq!(
-            profile.dialog_for(&doc).err().unwrap().code,
-            "stale_browser_target"
-        );
-    }
-
-    #[test]
-    fn owned_dialog_checks_expiry_and_does_not_revive_a_lost_connection() {
-        let (mut port, mut peer) = dialog_pipe();
-        write!(peer, "{}\0", dialog_opening("session", "root")).unwrap();
-        assert_eq!(
-            port.call("DOM.getDocument", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        port.transport.deadline(Instant::now());
-        assert_eq!(
-            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-                .unwrap_err()
-                .code,
-            "child_deadline"
-        );
-        assert_eq!(port.seq, 1);
-        assert!(port.valid);
-        port.transport
-            .deadline(Instant::now() + Duration::from_secs(2));
-        drop(peer);
-        assert!(
-            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-                .is_err()
-        );
-        assert_eq!(
-            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-                .unwrap_err()
-                .code,
-            "attachment_lost"
-        );
-        assert_eq!(port.seq, 2);
-    }
-
-    #[test]
-    fn owned_dialog_requires_matching_closure_and_retains_a_chained_dialog() {
-        let closed = |session, frame| {
-            json!({"method":"Page.javascriptDialogClosed","sessionId":session,
-            "params":{"frameId":frame,"result":true,"userInput":""}})
-        };
-        let (mut port, mut peer) = dialog_pipe();
-        let open = dialog_opening("session", "root");
-        let ack = json!({"id":2,"sessionId":"session","result":{}});
-        write!(
-            peer,
-            "{open}\0{}\0{}\0{}\0{open}\0{ack}\0",
-            closed("foreign", "root"),
-            closed("session", "retired"),
-            closed("session", "root"),
-        )
-        .unwrap();
-        assert_eq!(
-            port.call("DOM.getDocument", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        let first = port.dialog.as_ref().unwrap().serial;
-        port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-            .unwrap();
-        assert!(port.dialog.as_ref().unwrap().serial > first);
-        assert_eq!(
-            port.call("DOM.getDocument", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        assert_eq!(port.seq, 2);
-    }
-
-    #[test]
-    fn owned_dialog_ack_without_matching_closure_expires() {
-        let (mut port, mut peer) = dialog_pipe();
-        let open = dialog_opening("session", "root");
-        let ack = json!({"id":2,"sessionId":"session","result":{}});
-        let foreign = json!({"method":"Page.javascriptDialogClosed","sessionId":"foreign",
-            "params":{"frameId":"root","result":true}});
-        let stale = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
-            "params":{"frameId":"retired","result":true}});
-        write!(peer, "{open}\0{ack}\0{foreign}\0{stale}\0").unwrap();
-        assert_eq!(
-            port.call("DOM.getDocument", json!({})).unwrap_err().code,
-            "js_dialog_open"
-        );
-        port.transport
-            .deadline(Instant::now() + Duration::from_millis(100));
-        assert!(
-            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-                .is_err()
-        );
-        assert_eq!(
-            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
-                .unwrap_err()
-                .code,
-            "attachment_lost"
-        );
-        assert_eq!(port.seq, 2);
-    }
-
-    #[test]
-    fn owned_tab_close_during_visibility_probe_preserves_pipe() {
-        let run = |race_at, detached_session| {
-            let (mut port, mut peer) = test_pipe();
-            port.owned = true;
-            let mut tabs = OwnedTabs::new("context", 1, "closing");
-            tabs.targets.push(OwnedTab {
-                id: "survivor".into(),
-                selected: true,
-            });
-            port.tabs = Some(tabs);
-            let mut profile = ProfilePort::new(port, false);
-            let mut requests = BufReader::new(peer.try_clone().unwrap());
-            let server = std::thread::spawn(move || {
-                let targets = ["closing", "survivor"]
-                    .map(|id| json!({"targetId":id,"browserContextId":"context","type":"page"}));
-                let mut input = Vec::new();
-                while requests.read_until(0, &mut input).unwrap() > 0 {
-                    let request: Value = serde_json::from_slice(&input[..input.len() - 1]).unwrap();
-                    input.clear();
-                    let method = request["method"].as_str().unwrap();
-                    let params = &request["params"];
-                    let probe =
-                        request["sessionId"] == "closing" || params["sessionId"] == "closing";
-                    let mut reply = json!({"id":request["id"]});
-                    if let Some(session) = request.get("sessionId") {
-                        reply["sessionId"] = session.clone();
-                    }
-                    if probe && method == race_at {
-                        let detached = json!({"method":"Target.detachedFromTarget",
-                            "params":{"sessionId":detached_session,"targetId":"closing"}});
-                        let destroyed = json!({"method":"Target.targetDestroyed",
-                            "params":{"targetId":"closing"}});
-                        write!(peer, "{detached}\0{destroyed}\0").unwrap();
-                    }
-                    if probe && (method == race_at || race_at == "Page.getFrameTree") {
-                        reply["error"] =
-                            json!({"code":-32000,"message":"No session with given id"});
-                    } else {
-                        reply["result"] = match method {
-                            "Target.getTargets" => json!({"targetInfos":targets}),
-                            "Browser.getWindowForTarget" => json!({"windowId":1}),
-                            "Target.attachToTarget" => json!({"sessionId":params["targetId"]}),
-                            "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root"}}}),
-                            "Page.createIsolatedWorld" => json!({"executionContextId":1}),
-                            "Runtime.evaluate" => json!({"result":{"value":
-                                if probe { "hidden" } else { "visible" }}}),
-                            "Target.detachFromTarget" => json!({}),
-                            _ => panic!("unexpected CDP request {method}"),
-                        };
-                    }
-                    write!(peer, "{reply}\0").unwrap();
-                }
-            });
-            let active = profile
-                .sample_owned_tabs()
-                .map(|(_, row)| row["targetId"].as_str().unwrap().to_owned())
-                .map_err(|error| error.code);
-            let valid = profile.port.valid;
-            let view = std::mem::take(&mut profile.tab_view);
-            drop(profile);
-            server.join().unwrap();
-            (active, valid, view)
-        };
-        for race_at in ["Page.getFrameTree", "Target.detachFromTarget"] {
-            let (active, valid, view) = run(race_at, "closing");
-            assert!(valid, "{race_at}: {active:?}");
-            assert_eq!(active, Ok("survivor".into()), "{race_at}");
-            assert_eq!(view.len(), 1, "{race_at}");
-            assert_eq!(view[0]["active"], true);
-        }
-        let (active, valid, _) = run("Target.detachFromTarget", "unrelated");
-        assert_eq!(active, Err("foreign_or_failed_reply".into()));
-        assert!(!valid);
-    }
-
-    fn document_port(frames: Vec<Value>) -> (Port, UnixStream) {
-        let (mut port, mut peer) = test_pipe();
-        for (index, frame) in frames.into_iter().enumerate() {
-            let reply = json!({
-                "id": index + 1,
-                "sessionId": "session",
-                "result": {"frameTree": {"frame": frame}},
-            });
-            write!(peer, "{reply}\0").unwrap();
-        }
-        // Keep the peer open for the request writes.
-        port.session = Some("session".into());
-        port.root_frame = Some("root".into());
-        (port, peer)
-    }
-
-    #[test]
-    fn perf5_owned_world_reuses_setup_and_discards_lost_contexts() {
-        let (mut port, mut peer) = test_pipe();
-        port.owned = true;
-        port.session = Some("session".into());
-        let mut root = Document {
-            generation: 0,
-            frame: "root".into(),
-            loader: "loader".into(),
-            url: "http://localhost/entry".into(),
-        };
-        let world_reply = |id, context| {
-            json!({"id":id,"sessionId":"session",
-                                                "result":{"executionContextId":context}})
-        };
-        let invalidate = |session| {
-            json!({"method":"Runtime.executionContextDestroyed","sessionId":session,
-                                         "params":{"executionContextId":11}})
-        };
-        let empty = |id| json!({"id":id,"sessionId":"session","result":{}});
-        let frame_event = json!({"method":"Page.frameNavigated","sessionId":"session",
-                                 "params":{"frame":{"id":"root"}}});
-        for reply in [
-            world_reply(1, 11),
-            invalidate("foreign"),
-            empty(2),
-            invalidate("session"),
-            empty(3),
-            world_reply(4, 12),
-            frame_event,
-            empty(5),
-            world_reply(6, 13),
-            world_reply(7, 13),
-            world_reply(8, 13),
-            world_reply(9, 14),
-        ] {
-            write!(peer, "{reply}\0").unwrap();
-        }
-        assert_eq!(port.owned_world("target", &root, true).unwrap(), 11);
-        assert_eq!(port.owned_world("target", &root, true).unwrap(), 11);
-        assert_eq!(port.seq, 1, "stable samples create one isolated world");
-        port.call("Runtime.evaluate", json!({})).unwrap();
-        assert_eq!(port.owned_world("target", &root, true).unwrap(), 11);
-        port.call("Runtime.evaluate", json!({})).unwrap();
-        assert_eq!(port.owned_world("target", &root, true).unwrap(), 12);
-        port.call("Page.getFrameTree", json!({})).unwrap();
-        root.generation = port.generation;
-        assert_eq!(port.owned_world("target", &root, true).unwrap(), 13);
-        assert_eq!(port.owned_world("target", &root, false).unwrap(), 13);
-        assert_eq!(port.owned_world("target", &root, false).unwrap(), 13);
-        root.loader = "new loader".into();
-        assert_eq!(port.owned_world("target", &root, true).unwrap(), 14);
-        assert_eq!(port.seq, 9);
-    }
-
-    #[test]
-    fn root_document_pending_then_valid() {
-        let entry = "http://localhost/entry";
-        let (mut port, _peer) = document_port(vec![
-            json!({"id": "root", "loaderId": "loader", "url": ""}),
-            json!({"id": "root", "loaderId": "loader", "url": entry}),
-        ]);
-        assert_eq!(port.document().unwrap_err().code, "rotated_document");
-        assert_eq!(port.document().unwrap().url, entry);
-    }
-
-    #[test]
-    fn root_document_rejects_malformed_and_foreign_replies() {
-        let mut frames = vec![json!({"id": "root", "loaderId": "loader"})];
-        frames.extend(
-            [Value::Null, json!(7), json!(false)]
-                .map(|url| json!({"id": "root", "loaderId": "loader", "url": url})),
-        );
-        frames.push(json!({"id": "root", "loaderId": "", "url": ""}));
-        frames.push(json!({"id": "foreign", "loaderId": "loader", "url": ""}));
-        let (mut port, _peer) = document_port(frames);
-        for _ in 0..5 {
-            assert_eq!(port.document().unwrap_err().code, "invalid_cdp_reply");
-        }
-        assert_eq!(port.document().unwrap_err().code, "foreign_frame");
-    }
-
-    #[test]
-    #[ignore = "uses the packaged Chrome identity and private Xvfb"]
-    fn fixture_ready_retries_rotation_and_keeps_url_title_and_deadline() {
-        const ENTRY: &str = "http://localhost/entry";
-        const TITLE: &str = "Fixture";
-        let seat = x11::tests::TestDisplay::new();
-        fs::create_dir(seat.work.join("Default")).unwrap();
-        let profile = crate::profile::fixture(&seat.work).unwrap();
-        let x = seat.connect();
-        let (_, _, (pid, start_time)) = seat.identity();
-        let window = x11::Witness {
-            xid: x11::root(&x),
-            pid,
-            start_time,
-            executable: "/usr/bin/Xvfb".into(),
-            class: String::new(),
-            parent: 0,
-            x: 0,
-            y: 0,
-            width: 640,
-            height: 480,
-            depth: 24,
-            visual: 0,
-        };
-        for (empty_first, url, title) in [
-            (true, ENTRY, TITLE),
-            (false, "", TITLE),
-            (false, "http://localhost/other", TITLE),
-            (false, ENTRY, "Other title"),
-        ] {
-            let (port, mut peer) = test_pipe();
-            let root = profile.root.clone();
-            let server = std::thread::spawn(move || {
-                let mut requests = BufReader::new(peer.try_clone().unwrap());
-                let mut input = Vec::new();
-                let mut trees = 0;
-                let mut detaches = 0;
-                while requests.read_until(0, &mut input).unwrap() > 0 {
-                    let request: Value = serde_json::from_slice(&input[..input.len() - 1]).unwrap();
-                    let result = match request["method"].as_str().unwrap() {
-                        "Browser.getBrowserCommandLine" => json!({"arguments": [
-                            "chrome", format!("--user-data-dir={}", root.display()), "--profile-directory=Default"
-                        ]}),
-                        "Target.getBrowserContexts" => {
-                            json!({"defaultBrowserContextId": "context"})
-                        }
-                        "Target.getTargets" => json!({"targetInfos": [
-                            {"type": "page", "targetId": "target", "browserContextId": "context", "url": url, "title": title}
-                        ]}),
-                        "Browser.getWindowForTarget" => json!({"windowId": 1}),
-                        "Target.attachToTarget" => json!({"sessionId": "session"}),
-                        "Target.getTargetInfo" => {
-                            json!({"targetInfo": {"type": "page", "targetId": "target"}})
-                        }
-                        "Page.getFrameTree" => {
-                            let url = if empty_first && trees == 0 { "" } else { url };
-                            trees += 1;
-                            json!({"frameTree": {"frame": {"id": "root", "loaderId": "loader", "url": url}}})
-                        }
-                        "Page.enable" => json!({}),
-                        "Target.detachFromTarget" => {
-                            detaches += 1;
-                            json!({})
-                        }
-                        method => panic!("unexpected CDP request {method}"),
-                    };
-                    let mut reply = json!({"id": request["id"], "result": result});
-                    if let Some(session) = request.get("sessionId") {
-                        reply["sessionId"] = session.clone();
-                    }
-                    write!(peer, "{reply}\0").unwrap();
-                    input.clear();
-                }
-                detaches
-            });
-            let started = Instant::now();
-            let mut profile_port = ProfilePort::new(port, false);
-            let result = profile_port.ready(&profile, &x, &window, ENTRY, TITLE);
-            let elapsed = started.elapsed();
-            drop(profile_port);
-            let detaches = server.join().unwrap();
-            if empty_first {
-                assert_eq!(result.unwrap()["title"], TITLE);
-                assert_eq!(detaches, 2);
-            } else {
-                assert_eq!(
-                    result.unwrap_err().code,
-                    "wrong_document",
-                    "{url:?} {title}"
-                );
-                assert!(elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(5));
-            }
-        }
     }
 
     type Layout = Option<([f64; 4], [&'static str; 3])>;

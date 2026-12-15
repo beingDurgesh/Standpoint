@@ -6,7 +6,7 @@ Standpoint provides MCP tools for isolated Linux application sessions. This pre-
 
 ## Support
 
-Version 0.0.12 batches OCR for retained visual marks. The canvas and GNOME Mines fixtures produced byte-identical retained boxes and labels after batching. Hosted Linux `x86_64` qualification is pending. [Release notes](CHANGELOG.md#0012--2026-12-15)
+Version 0.0.13 makes visual-mark OCR available on request in compact observations with CDP or AT-SPI targets. Compact observations on pure-vision surfaces still label retained marks by default. Hosted Linux `x86_64` qualification is pending. [Release notes](CHANGELOG.md#0013--2026-12-15)
 
 | Surface | Evidence |
 |---|---|

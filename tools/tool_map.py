@@ -78,7 +78,7 @@ def schema_reference(ref, parents=()):
         if isinstance(value, dict):
             if "$ref" in value:
                 reference = value["$ref"]
-                if not re.fullmatch(r"(?:[\w.-]+\.json)?#/[\w./~$-]+", reference):
+                if not re.fullmatch(r"(?:[\w.-]+\.json(?:#/[\w./~$-]+)?|#/[\w./~$-]+)", reference):
                     raise ValueError(f"unsupported schema reference: {reference}")
                 target = reference if reference.startswith("#") else "contracts/" + reference
                 schema_reference(path + target if target.startswith("#") else target, (*parents, key))

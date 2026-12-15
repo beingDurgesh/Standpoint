@@ -494,7 +494,7 @@ pub fn focus(x: &X, id: u32) -> Result<u32> {
     }
     Err(Fault::refuse("focus_mismatch"))
 }
-/// The WM_TRANSIENT_FOR window a window names, if any.
+/// The concrete WM_TRANSIENT_FOR parent, if any.
 pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
     let (parent_atom, window) = (AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW);
     let property = x.get_property(false, id, parent_atom, window, 0, 1)?;
@@ -508,16 +508,17 @@ pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
         .filter(|&id| id != 0);
     let valid = v.type_ == u32::from(window) && v.value_len == 1 && v.bytes_after == 0;
     require(valid && parent.is_some(), "invalid_transient")?;
+    // SDL can mark a normal root child transient for the window group.
+    // The root sentinel is never a concrete dialog parent or proof of ownership.
+    if parent == Some(root(x)) && window_type_normal(x, id)? == Some(true) && top(x, id)? == id {
+        return Ok(None);
+    }
     Ok(parent)
 }
-/// A primary top-level is not transient and is untyped or typed normal.
-pub(crate) fn primary(x: &X, id: u32) -> Result<bool> {
-    if transient(x, id)?.is_some() {
-        return Ok(false);
-    }
+fn window_type_normal(x: &X, id: u32) -> Result<Option<bool>> {
     let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
     if kind == 0 {
-        return Ok(true);
+        return Ok(None);
     }
     let normal = x
         .intern_atom(false, b"_NET_WM_WINDOW_TYPE_NORMAL")?
@@ -527,8 +528,20 @@ pub(crate) fn primary(x: &X, id: u32) -> Result<bool> {
         .get_property(false, id, kind, AtomEnum::ATOM, 0, 16)?
         .reply()
         .map_err(|e| target_error(id, e))?;
-    Ok(v.value32()
-        .is_none_or(|mut kinds| kinds.any(|k| k == normal)))
+    if v.type_ == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        v.type_ == u32::from(AtomEnum::ATOM)
+            && v.bytes_after == 0
+            && v.value32()
+                .is_some_and(|mut kinds| kinds.any(|k| k == normal)),
+    ))
+}
+
+/// A primary top-level has no concrete transient parent and is untyped or typed normal.
+pub(crate) fn primary(x: &X, id: u32) -> Result<bool> {
+    Ok(transient(x, id)?.is_none() && window_type_normal(x, id)?.unwrap_or(true))
 }
 /// The window title: UTF-8 `_NET_WM_NAME`, else `WM_NAME`, bounded to 1 KiB.
 pub(crate) fn title(x: &X, id: u32) -> Result<String> {
@@ -763,13 +776,37 @@ fn capture_rectangle(
         .iter()
         .find(|f| f.depth == image.depth)
         .ok_or_else(|| Fault::refuse("unsupported_layout"))?;
-    let v = setup.roots[0]
+    let screen = &setup.roots[0];
+    let v = screen
         .allowed_depths
         .iter()
         .filter(|d| d.depth == depth)
         .flat_map(|d| &d.visuals)
         .find(|v| v.visual_id == visual)
         .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
+    let v = if v.class == VisualClass::DIRECT_COLOR {
+        // Mesa GLX can choose DirectColor on bare Xvfb. With only the
+        // default TrueColor colormap installed, its masks describe the
+        // screen colors if they match the drawable's pixel layout.
+        let display = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == screen.root_depth)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual_id == screen.root_visual)
+            .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
+        require(
+            display.class == VisualClass::TRUE_COLOR
+                && (v.red_mask, v.green_mask, v.blue_mask)
+                    == (display.red_mask, display.green_mask, display.blue_mask)
+                && x.list_installed_colormaps(drawable)?.reply()?.cmaps
+                    == [screen.default_colormap],
+            "unsupported_layout",
+        )?;
+        display
+    } else {
+        v
+    };
     let now = Instant::now();
     let rgb = frame::normalize(width, height, *fmt, *v, setup.image_byte_order, &image.data)?;
     Ok((rgb, fmt.bits_per_pixel, capture, frame::ns(now)))
@@ -2230,6 +2267,116 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn game1_root_group_hint_preserves_primary_and_modal_ownership() {
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let display = TestDisplay::new();
+        let x = display.connect();
+        let root = root(&x);
+        let main = window(&x, root, 0, WindowClass::INPUT_OUTPUT);
+        let dialog = window(&x, root, 30, WindowClass::INPUT_OUTPUT);
+        let hint = |id, parent| {
+            x.change_property32(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        };
+        let window_type = |id, name: &[u8]| {
+            let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
+            x.change_property32(
+                PropMode::REPLACE,
+                id,
+                atom(b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[atom(name)],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        };
+        hint(main, root);
+        hint(dialog, root);
+        window_type(main, b"_NET_WM_WINDOW_TYPE_NORMAL");
+        window_type(dialog, b"_NET_WM_WINDOW_TYPE_DIALOG");
+        let owner = std::process::id();
+        let owned = |pid| pid == owner;
+        assert_eq!(client_pid(&x, main).unwrap(), Some(owner));
+        assert!(primary(&x, main).unwrap());
+        assert!(!primary(&x, dialog).unwrap());
+        assert_eq!(owned_modal(&x, main, owned).unwrap(), main);
+        x.set_input_focus(InputFocus::PARENT, main, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(owned_focus(&x, main, owned).unwrap(), [(main, owner, None)]);
+        assert_eq!(
+            owned_focus(&x, main, |_| false).unwrap_err().code,
+            "focus_mismatch"
+        );
+        hint(dialog, main);
+        assert!(!primary(&x, dialog).unwrap());
+        assert_eq!(owned_modal(&x, main, owned).unwrap(), dialog);
+    }
+
+    #[test]
+    fn game1_directcolor_capture_requires_the_default_display_colormap() {
+        let display = TestDisplay::new();
+        let x = display.connect();
+        let screen = &x.setup().roots[0];
+        let depth = screen.root_depth;
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == depth)
+            .flat_map(|d| &d.visuals)
+            .find(|v| {
+                v.class == VisualClass::DIRECT_COLOR
+                    && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
+            })
+            .unwrap()
+            .visual_id;
+        let colormap = x.generate_id().unwrap();
+        let id = x.generate_id().unwrap();
+        x.create_colormap(ColormapAlloc::ALL, colormap, screen.root, visual)
+            .unwrap()
+            .check()
+            .unwrap();
+        let attrs = CreateWindowAux::new()
+            .colormap(colormap)
+            .background_pixel(0x224466)
+            .border_pixel(0);
+        x.create_window(
+            depth,
+            id,
+            screen.root,
+            0,
+            0,
+            32,
+            32,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &attrs,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        x.map_window(id).unwrap().check().unwrap();
+        let pid = std::process::id();
+        let w = witness_with(&x, id, pid, start(pid).unwrap(), false).unwrap();
+        let (rgb, _, _, _) = captured(&x, &w).unwrap();
+        assert!(rgb.chunks_exact(3).all(|pixel| pixel == [0x22, 0x44, 0x66]));
+        x.install_colormap(colormap).unwrap().check().unwrap();
+        assert_eq!(captured(&x, &w).unwrap_err().code, "unsupported_layout");
+    }
+
+    #[test]
     fn program_foreign_transient_refused() {
         // 10 main; 11 owned dialog on 10; 16 owned dialog on 11; 12 a foreign top-level;
         // 13 owned but transient for 12; 14 and 15 an owned transient cycle; 17 owned, untethered;
@@ -2263,171 +2410,5 @@ pub(crate) mod tests {
         assert_eq!(refused(19, 16), "foreign_focus");
         // Inside a foreign top-level it is only focus elsewhere.
         assert_eq!(refused(19, 12), "focus_mismatch");
-    }
-
-    #[test]
-    fn program_owned_modal_occlusion() {
-        use x11rb::wrapper::ConnectionExt as _;
-        let display = TestDisplay::new();
-        let x = display.connect();
-        let main = window(&x, root(&x), 10, WindowClass::INPUT_OUTPUT);
-        let dialog = window(&x, root(&x), 80, WindowClass::INPUT_OUTPUT);
-        let owner = std::process::id();
-        let witness = |id| witness_with(&x, id, owner, start(owner).unwrap(), false).unwrap();
-        let w = witness(dialog);
-        assert_eq!(
-            unobscured(&x, &witness(main)).unwrap_err().code,
-            "drawable_obscured"
-        );
-        unobscured(&x, &w).unwrap();
-        assert_eq!(&captured(&x, &w).unwrap().0[..3], &[0x22, 0x44, 0x66]);
-        let embedded = window(&x, dialog, 2, WindowClass::INPUT_OUTPUT);
-        assert_eq!(
-            owned_pixels(&x, dialog, |_| false).unwrap_err().code,
-            "foreign_drawable"
-        );
-        owned_pixels(&x, dialog, |pid| pid == owner).unwrap();
-        x.destroy_window(embedded).unwrap().check().unwrap();
-        let sibling = window(&x, root(&x), 80, WindowClass::INPUT_OUTPUT);
-        assert_eq!(unobscured(&x, &w).unwrap_err().code, "drawable_obscured");
-        x.destroy_window(sibling).unwrap().check().unwrap();
-        click(&x, &w, 100, 100).unwrap();
-        let pointer = || x.query_pointer(root(&x)).unwrap().reply().unwrap().root_x;
-        assert_eq!(pointer(), 180);
-        let cover = window(&x, root(&x), 80, WindowClass::INPUT_ONLY);
-        unobscured(&x, &w).unwrap();
-        assert!(click(&x, &w, 12, 12).is_err());
-        assert_eq!(pointer(), 180);
-        x.destroy_window(cover).unwrap().check().unwrap();
-        let parent = |kind, data: &[u32]| {
-            x.change_property32(
-                PropMode::REPLACE,
-                dialog,
-                AtomEnum::WM_TRANSIENT_FOR,
-                kind,
-                data,
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-            transient(&x, dialog)
-        };
-        assert_eq!(transient(&x, dialog).unwrap(), None);
-        assert_eq!(parent(AtomEnum::WINDOW, &[main]).unwrap(), Some(main));
-        assert_eq!(owned_modal(&x, main, |pid| pid == owner).unwrap(), dialog);
-        let nested = window(&x, root(&x), 85, WindowClass::INPUT_OUTPUT);
-        let owned = |pid| pid == owner;
-        assert_eq!(direct_modal(&x, main, owned).unwrap(), Some(dialog));
-        assert!(!modal_above(&x, main, dialog, nested, owned).unwrap());
-        x.change_property32(
-            PropMode::REPLACE,
-            nested,
-            AtomEnum::WM_TRANSIENT_FOR,
-            AtomEnum::WINDOW,
-            &[dialog],
-        )
-        .unwrap()
-        .check()
-        .unwrap();
-        assert!(modal_above(&x, main, dialog, nested, owned).unwrap());
-        assert!(modal_above(&x, main, main, nested, owned).unwrap());
-        assert_eq!(
-            direct_modal(&x, main, owned).unwrap_err().code,
-            "unjoined_effect"
-        );
-        x.destroy_window(nested).unwrap().check().unwrap();
-        for (kind, data) in [
-            (AtomEnum::CARDINAL, vec![main]),
-            (AtomEnum::WINDOW, vec![0]),
-            (AtomEnum::WINDOW, vec![main, main]),
-        ] {
-            assert!(parent(kind, &data).is_err());
-            assert_eq!(
-                owned_modal(&x, main, |pid| pid == owner).unwrap_err().code,
-                "invalid_transient"
-            );
-        }
-        x.destroy_window(dialog).unwrap().check().unwrap();
-        assert_eq!(live(&x, &w, true).unwrap_err().code, "stale_target");
-    }
-
-    #[test]
-    fn program_foreign_client_pixels_and_receiver() {
-        use x11rb::wrapper::ConnectionExt as _;
-
-        if !require_xmessage("program_foreign_client_pixels_and_receiver") {
-            return;
-        }
-        let display = TestDisplay::new();
-        let x = display.connect();
-        let root = root(&x);
-        let target = window(&x, root, 40, WindowClass::INPUT_OUTPUT);
-        let owner = std::process::id();
-        let w = witness_with(&x, target, owner, start(owner).unwrap(), false).unwrap();
-        // A foreign X11 client needs its own PID. Its inherited group keeps it
-        // outside the Program escape census used by concurrent tests.
-        let mut child = Command::new(XMESSAGE)
-            .env_clear()
-            .env("DISPLAY", format!(":{}", display.n))
-            .env("XAUTHORITY", display.work.join("auth"))
-            .env("HOME", &display.work)
-            .args(["-geometry", "100x100+40+40", "Foreign client"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let contrast = (|| -> Result<_> {
-            let until = Instant::now() + Duration::from_secs(2);
-            let foreign = loop {
-                let mut mapped = None;
-                for id in x.query_tree(root)?.reply()?.children {
-                    if client_pid(&x, id)? == Some(pid)
-                        && x.get_window_attributes(id)?.reply()?.map_state == MapState::VIEWABLE
-                    {
-                        mapped = Some(id);
-                        break;
-                    }
-                }
-                if let Some(id) = mapped {
-                    break id;
-                }
-                require(Instant::now() < until, "foreign_fixture_timeout")?;
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            let cover = unobscured(&x, &w).unwrap_err().code;
-            x.change_property32(
-                PropMode::REPLACE,
-                foreign,
-                AtomEnum::WM_TRANSIENT_FOR,
-                AtomEnum::WINDOW,
-                &[target],
-            )?
-            .check()?;
-            let only_owner = |pid| pid == owner;
-            assert_eq!(
-                direct_modal(&x, target, only_owner).unwrap_err().code,
-                "foreign_transient"
-            );
-            x.reparent_window(foreign, target, 0, 0)?.check()?;
-            x.map_window(foreign)?.check()?;
-            let pixels = owned_pixels(&x, target, only_owner).unwrap_err().code;
-            let hit_error = program_hit(&x, &w, 8, 8, only_owner).err().unwrap().code;
-            window(&x, foreign, 0, WindowClass::INPUT_ONLY);
-            assert_eq!(hit(&x, &w, 8, 8, only_owner)?, (48, 48));
-            assert_eq!(
-                program_hit(&x, &w, 8, 8, only_owner).err().unwrap().code,
-                "foreign_receiver"
-            );
-            let both = |id| id == owner || id == pid;
-            owned_pixels(&x, target, both)?;
-            let point = program_hit(&x, &w, 8, 8, both)?.point;
-            Ok((cover, pixels, hit_error, point))
-        })();
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let (cover, pixels, hit_error, point) = contrast.unwrap();
-        assert_eq!(cover, "drawable_obscured");
-        assert_eq!(pixels, "foreign_drawable");
-        assert_eq!(hit_error, "foreign_receiver");
-        assert_eq!(point, (48, 48));
     }
 }

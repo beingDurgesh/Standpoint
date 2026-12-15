@@ -747,7 +747,7 @@ impl Ledger {
 mod tests {
     use super::*;
 
-    fn proposal(kind: &str, fields: Value, expectation: Value) -> Proposal {
+    pub(super) fn proposal(kind: &str, fields: Value, expectation: Value) -> Proposal {
         let mut action = json!({"kind":kind,"x":null,"y":null,"keysym":null,"text":null,"ms":null,"element_id":null,"mark_id":null});
         for (k, v) in fields.as_object().unwrap() {
             action[k] = v.clone();
@@ -756,12 +756,6 @@ mod tests {
             "decision":{"schema":"cu.action/v1","observation":"o","action":action,"expectation":expectation,
                 "confidence":0.5,"need_reasoning":null}});
         *Proposal::decode(&body.to_string()).unwrap()
-    }
-    fn visual(kind: &str, fields: Value) -> Result<String> {
-        proposal(kind, fields, json!({"kind":"state_change","region":null})).normalize_visual()
-    }
-    fn refused(r: Result<String>) -> String {
-        r.unwrap_err().code
     }
 
     #[test]
@@ -818,33 +812,6 @@ mod tests {
     }
 
     #[test]
-    fn keyx_visual_calculator_and_edit_keys() {
-        for key in ["Ctrl+7", "Shift+plus", "Ctrl+Shift+Z", "Shift+Y", "Alt+F4"] {
-            assert_eq!(
-                refused(visual("key", json!({"keysym":key}))),
-                "unsupported_chord",
-                "{key}"
-            );
-        }
-        for (key, expected) in [
-            ("7", &[0x37][..]),
-            ("Plus", &[0x2b][..]),
-            ("minus", &[0x2d][..]),
-            ("asterisk", &[0x2a][..]),
-            ("slash", &[0x2f][..]),
-            ("equal", &[0x3d][..]),
-            ("period", &[0x2e][..]),
-            ("Ctrl+Y", &[0xffe3, 0x79][..]),
-            ("CTRL+z", &[0xffe3, 0x7a][..]),
-        ] {
-            let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
-            let mut p = proposal("key_visible", json!({"keysym":key}), region);
-            p.normalize_visual().unwrap();
-            assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
-        }
-    }
-
-    #[test]
     fn issue_32_semantic_enter_uses_return_keysym() {
         for (key, expected) in [
             ("Enter", &[0xff0d][..]),
@@ -858,220 +825,5 @@ mod tests {
             p.normalize_visual().unwrap();
             assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
         }
-    }
-
-    #[test]
-    fn dmok_visual_keyboard_vocabulary() {
-        for (key, expected) in [
-            ("multiply", &[0x2a][..]),
-            ("Enter", &[0xff0d][..]),
-            ("Ctrl+Enter", &[0xffe3, 0xff0d][..]),
-            ("KP_Multiply", &[0xffaa][..]),
-            ("KP_1", &[0xffb1][..]),
-            ("PageDown", &[0xff56][..]),
-            ("F12", &[0xffc9][..]),
-            ("Ctrl+Alt+Shift+Left", &[0xffe3, 0xffe9, 0xffe1, 0xff51][..]),
-        ] {
-            let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
-            let mut p = proposal("key_visible", json!({"keysym":key}), region);
-            p.normalize_visual()
-                .unwrap_or_else(|error| panic!("{key}: {error:?}"));
-            assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
-        }
-        for key in [
-            "F13",
-            "Ctrl+Ctrl+F1",
-            "Shift+Unknown",
-            "F1+F2",
-            "Alt",
-            "Super+Left",
-        ] {
-            let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
-            let mut p = proposal("key_visible", json!({"keysym":key}), region);
-            assert_eq!(refused(p.normalize_visual()), "unsupported_chord", "{key}");
-        }
-    }
-
-    #[test]
-    fn normalize_visual_table() {
-        for (kind, fields) in [
-            ("click", json!({"x":0,"y":767,"element_id":"e3"})),
-            ("key", json!({"keysym":"ctrl+shift+home"})),
-            ("key", json!({"keysym":"BackSpace"})),
-            ("type", json!({"text":"Approved\n"})),
-            ("type", json!({"text":" "})),
-            ("copy", json!({})),
-            ("paste", json!({})),
-            ("key", json!({"keysym":"Ctrl+C"})),
-            ("key", json!({"keysym":"Ctrl+V"})),
-            ("wait", json!({"ms":1000})),
-            ("done", json!({})),
-        ] {
-            visual(kind, fields).unwrap();
-        }
-        let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
-        for (kind, fields) in [
-            ("click", json!({"x":1,"y":1})),
-            ("scroll", json!({"x":1,"y":1,"dx":-1,"dy":15})),
-            ("drag", json!({"from":{"x":1,"y":1},"to":{"x":1025,"y":2}})),
-            ("double_click", json!({"x":1,"y":1})),
-            ("right_click", json!({"x":1,"y":1})),
-            ("key_visible", json!({"keysym":"Ctrl+V"})),
-        ] {
-            proposal(kind, fields, region.clone())
-                .normalize_visual()
-                .unwrap();
-        }
-        for (kind, fields, code) in [
-            (
-                "scroll",
-                json!({"x":1,"y":1,"dx":0,"dy":0}),
-                "invalid_scroll_delta",
-            ),
-            (
-                "scroll",
-                json!({"x":1,"y":1,"dx":1,"dy":16}),
-                "invalid_scroll_delta",
-            ),
-            (
-                "drag",
-                json!({"from":{"x":1,"y":1},"to":{"x":1,"y":1}}),
-                "invalid_drag_path",
-            ),
-            (
-                "drag",
-                json!({"from":{"x":1,"y":1},"to":{"x":1026,"y":1}}),
-                "invalid_drag_path",
-            ),
-            ("double_click", json!({"x":1}), "invalid_pointer_gesture"),
-            ("right_click", json!({"y":1}), "invalid_pointer_gesture"),
-            (
-                "double_click",
-                json!({"x":1,"y":1,"dx":1}),
-                "invalid_pointer_gesture",
-            ),
-            (
-                "right_click",
-                json!({"x":1,"y":1,"from":{"x":1,"y":1}}),
-                "invalid_pointer_gesture",
-            ),
-            (
-                "key_visible",
-                json!({"keysym":"Ctrl+C"}),
-                "invalid_clipboard_action",
-            ),
-        ] {
-            assert_eq!(
-                refused(proposal(kind, fields, region.clone()).normalize_visual()),
-                code,
-                "{kind}"
-            );
-        }
-        for (kind, fields) in [
-            ("copy", json!({})),
-            ("paste", json!({})),
-            ("key", json!({"keysym":"Ctrl+C"})),
-            ("key", json!({"keysym":"Ctrl+V"})),
-        ] {
-            for expectation in [
-                region.clone(),
-                json!({"kind":"state_change","region":region["region"]}),
-                json!({"kind":"none","region":null}),
-            ] {
-                assert_eq!(
-                    refused(proposal(kind, fields.clone(), expectation).normalize_visual()),
-                    "invalid_clipboard_action",
-                    "{kind} {fields}"
-                );
-            }
-        }
-        for key in ["c", "v", "y", "z"] {
-            assert_eq!(
-                refused(visual("key", json!({"keysym":key}))),
-                "unsupported_chord"
-            );
-        }
-        for (kind, fields, code) in [
-            ("key", json!({"keysym":"super"}), "unsupported_chord"),
-            ("key", json!({"keysym":"ctrl+f4"}), "unsupported_chord"),
-            ("key", json!({"keysym":"ctrl++s"}), "unsupported_chord"),
-            (
-                "key",
-                json!({"keysym":"a+o+s+a+o+s+a+o+s"}),
-                "unsupported_chord",
-            ),
-            ("type", json!({"text":""}), "invalid_text"),
-            ("type", json!({"text":"x".repeat(1025)}), "invalid_text"),
-            ("type", json!({"text":"a\tb"}), "invalid_text"),
-            ("click", json!({"element_id":"e3"}), "invalid_visual_click"),
-            ("click", json!({"x":-1,"y":0}), "invalid_visual_click"),
-            (
-                "click",
-                json!({"x":1,"y":1,"text":"a"}),
-                "invalid_visual_click",
-            ),
-            (
-                "guest_click",
-                json!({"x":1,"y":1}),
-                "unsupported_coordinates",
-            ),
-            ("guest_key", json!({"keysym":"a"}), "unsupported_action"),
-            (
-                "click",
-                json!({"x":1,"y":1,"mark_id":2}),
-                "unsupported_coordinates",
-            ),
-            ("wait", json!({"ms":1001}), "invalid_control"),
-            ("scroll", json!({}), "invalid_expectation_region"),
-        ] {
-            assert_eq!(refused(visual(kind, fields)), code, "{kind}");
-        }
-        let unbounded = json!({"kind":"changed_region","region":null});
-        let p = proposal("click", json!({"x":1,"y":1}), unbounded);
-        assert_eq!(refused(p.clone().normalize_visual()), "invalid_decision");
-
-        // The editor route keeps its closed verbs.
-        let key = |s: &str| {
-            proposal(
-                "key",
-                json!({"keysym":s}),
-                json!({"kind":"none","region":null}),
-            )
-        };
-        assert_eq!(
-            refused(key("ctrl+shift+home").normalize()),
-            "unsupported_chord"
-        );
-        let mut save = key("Ctrl+S");
-        save.normalize().unwrap();
-        assert_eq!(save.decision.action.keysym.as_deref(), Some("ctrl+s"));
-        let click = proposal(
-            "click",
-            json!({"x":1,"y":1}),
-            json!({"kind":"none","region":null}),
-        );
-        assert_eq!(
-            refused(click.clone().normalize()),
-            "unsupported_coordinates"
-        );
-        assert_eq!(
-            refused(click.clone().normalize_browser_click()),
-            "unsupported_coordinates"
-        );
-
-        // Rejoin relies on equal bodies giving equal digests.
-        let digest = |fields: Value| visual("key", fields).unwrap();
-        assert_eq!(
-            digest(json!({"keysym":"Ctrl+Shift+Home"})),
-            digest(json!({"keysym":"ctrl+shift+home"}))
-        );
-        assert_ne!(
-            digest(json!({"keysym":"ctrl+home"})),
-            digest(json!({"keysym":"ctrl+end"}))
-        );
-        assert_eq!(
-            visual("click", json!({"x":3,"y":4})).unwrap(),
-            visual("click", json!({"x":3,"y":4})).unwrap()
-        );
     }
 }

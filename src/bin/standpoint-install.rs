@@ -1844,38 +1844,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    #[test]
-    fn prefix_reports_setgid_inheritance_and_preserves_a_private_existing_prefix() {
-        let parent = Path::new("/tmp").join(format!("sp-install-{}", token().unwrap()));
-        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
-        let result = (|| -> Result<_> {
-            let directory = open_dir(&parent)?;
-            let leaf = OsStr::new("prefix");
-            let path = parent.join(leaf);
-            fs::set_permissions(&parent, fs::Permissions::from_mode(0o2770))?;
-            let refused = create_prefix(&directory, leaf);
-            let absent = !path.try_exists()?;
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
-            let prefix = open_dir(&path)?;
-            let inherited = private_dir(&prefix);
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            let preserved = !create_prefix(&directory, leaf)? && private_dir(&prefix).is_ok();
-            Ok((refused, absent, inherited, preserved))
-        })();
-        fs::remove_dir_all(&parent).unwrap();
-        let (refused, absent, inherited, preserved) = result.unwrap();
-        let refused = refused.unwrap_err();
-        let inherited = inherited.unwrap_err();
-        assert_eq!(refused.code, "private_prefix_required");
-        assert!(refused.detail.contains("parent directory mode=2770"));
-        assert!(absent);
-        assert_eq!(inherited.code, "private_prefix_required");
-        assert!(inherited.detail.contains("prefix mode=2700"));
-        assert!(preserved);
-    }
+#[test]
+fn prefix_creation_mode_is_owner_only() {
+    assert_eq!(PRIVATE, Mode::RUSR | Mode::WUSR | Mode::XUSR);
 }

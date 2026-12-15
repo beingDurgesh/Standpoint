@@ -6,19 +6,23 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 from secrets import token_hex
 import selectors
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import sysconfig
+import tarfile
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
+from zlib import crc32
 
 _spec = importlib.util.spec_from_file_location("wheel_backend", Path(__file__).with_name("wheel_backend.py"))
 wheel_backend = importlib.util.module_from_spec(_spec)
@@ -125,6 +129,190 @@ def _published_assets(arch):
     return {"runtime-manifest.json": f"runtime-manifest{suffix}.json",
             "standpoint-install": f"standpoint-install{suffix}",
             "standpoint-viewer": f"standpoint-viewer{suffix}"}
+
+
+_OBJCOPY = "objcopy"
+# Preserve the linked symbol table and remove only DWARF sections.
+_RELEASE_STRIP = ("--remove-section=.debug*", "--remove-section=.zdebug*")
+
+
+def _symbol_asset_names(arch):
+    return (f"build-identity-{arch}.json", f"standpoint-debug-{arch}.tar.zst",
+            f"standpoint-unstripped-{arch}.tar.zst")
+
+
+def _shipped_natives(directory, payload, scratch, *, published):
+    arch = payload["arch"]
+    wheel = _published_wheel(payload, arch)
+    names = _published_assets(arch)
+    extension = "_native" + payload["abi"]["ext_suffix"]
+    _require(re.fullmatch(r"_native\.[A-Za-z0-9._-]+\.so", extension), "invalid native extension name")
+    natives = {}
+    with ZipFile(directory / wheel) as archive:
+        for key, name, member in (("_native", extension, f"standpoint/{extension}"),
+                                  ("standpoint-host", "standpoint-host", wheel_backend.RESIDENT)):
+            path = scratch / name
+            with archive.open(member) as content, path.open("xb") as target:
+                shutil.copyfileobj(content, target)
+            natives[name] = (key, f"{wheel}!{member}", path)
+    for key in ("standpoint-install", "standpoint-viewer"):
+        natives[key] = (key, names[key], directory / (names[key] if published else key))
+    return natives
+
+
+def _elf_build_id(path, arch, *, symbols=False):
+    with path.open("rb") as source:
+        header = source.read(20)
+    _require(header[:7] == b"\x7fELF\x02\x01\x01" and len(header) == 20
+             and int.from_bytes(header[18:20], "little") == {"x86_64": 62, "aarch64": 183}[arch],
+             f"wrong ELF format or architecture in {path.name}")
+    notes = subprocess.check_output(["readelf", "-W", "-n", "-S", path], stderr=subprocess.PIPE,
+                                    env={**os.environ, "LC_ALL": "C"})
+    if symbols:
+        _require(re.search(rb"\.symtab\s+SYMTAB\b", notes), f"missing ELF symbols in {path.name}")
+    build_ids = re.findall(rb"Build ID: ([0-9a-f]+)", notes)
+    _require(len(build_ids) == 1, f"missing or ambiguous GNU build ID in {path.name}")
+    return build_ids[0].decode("ascii")
+
+
+def _scan_symbol_paths(path):
+    strings = ["strings", "-a", "-n", "3", "-e", "S"]
+    folded = subprocess.check_output([*strings, path]).lower()
+    roots = {Path.home(), wheel_backend.ROOT}
+    roots.update(Path(os.environ[name]) for name in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR")
+                 if os.environ.get(name))
+    roots.update(root.resolve() for root in tuple(roots))
+    prefixes = {os.fsencode(root).lower() for root in roots if root.is_absolute() and root != Path("/")}
+    prefixes.update((b"/home", b"/root", b"/users", b"/tmp/s", b"/tmp/c", b"/tmp/rust", b"/tmp/t", b"/tmp/h"))
+    message = f"private build string in {path.name}"
+    _require(not any(prefix + b"/" in folded or prefix + b"\n" in folded for prefix in prefixes), message)
+
+    identities = {pwd.getpwuid(os.getuid()).pw_name, socket.gethostname(), os.environ.get("RUNNER_NAME")}
+    names = b"|".join(re.escape(os.fsencode(name).lower()) for name in sorted(filter(None, identities)))
+    if not names:
+        return
+    identity = re.compile(rb"(?<![\w.-])(?:" + names + rb")(?![\w.-])")
+    if not identity.search(folded):
+        return
+
+    # Compiler banners can share a host or account name. Keep the full-file path scan above.
+    sections = subprocess.check_output(["readelf", "-W", "-S", path], stderr=subprocess.PIPE,
+                                       env={**os.environ, "LC_ALL": "C"})
+    comments = re.findall(rb"^\s*\[\s*\d+\]\s+\.comment\s+PROGBITS\s+[0-9a-f]+\s+"
+                          rb"([0-9a-f]+)\s+([0-9a-f]+)\b", sections, re.MULTILINE)
+    _require(len(comments) == 1, message)
+    start, size = (int(field, 16) for field in comments[0])
+    data = path.read_bytes()
+    _require(0 < start < start + size <= len(data), message)
+    outside_comment = subprocess.check_output(strings, input=data[:start] + b"\0" + data[start + size:])
+    _require(identity.search(outside_comment.lower()) is None, message)
+
+
+def _copy_elf(*arguments):
+    subprocess.run([_OBJCOPY, *arguments], check=True, capture_output=True)
+
+
+def _write_symbol_archive(path, files, temporary):
+    tar = temporary / "symbols.tar"
+    with tarfile.open(tar, "w") as archive:
+        for source in sorted(files):
+            member = tarfile.TarInfo(source.name)
+            member.size = source.stat().st_size
+            member.mode = 0o644 if source.name.endswith(".debug") else 0o755
+            with source.open("rb") as content:
+                archive.addfile(member, content)
+    subprocess.run(["zstd", "-q", "-o", path, "--", tar], check=True, capture_output=True)
+
+
+def _read_symbol_archive(path, directory, names):
+    directory.mkdir()
+    remaining = set(names)
+    with TemporaryDirectory() as temporary:
+        tar = Path(temporary) / "symbols.tar"
+        subprocess.run(["zstd", "-q", "-d", "-o", tar, "--", path], check=True, capture_output=True)
+        with tarfile.open(tar, "r:") as archive:
+            for member in archive:
+                _require(member.isfile() and member.name in remaining, f"invalid members in {path.name}")
+                remaining.remove(member.name)
+                with archive.extractfile(member) as content, (directory / member.name).open("xb") as target:
+                    shutil.copyfileobj(content, target)
+    _require(not remaining, f"missing members in {path.name}")
+
+
+def _symbol_rows(natives, debug, unstripped, scratch, arch, claims=None):
+    rows = {}
+    for name, (_, location, shipped) in natives.items():
+        original, symbols, linked = unstripped / name, debug / f"{name}.debug", debug / name
+        for path in (original, symbols, linked):
+            _scan_symbol_paths(path)
+        build_id = _elf_build_id(shipped, arch)
+        _require(all(_elf_build_id(path, arch, symbols=True) == build_id for path in (original, symbols))
+                 and _elf_build_id(linked, arch) == build_id,
+                 f"GNU build ID differs in {name}")
+        checksum = f"{crc32(symbols.read_bytes()):08x}"
+        if claims is not None:
+            _require(claims[name]["debuglink_crc32"] == checksum, f"debuglink CRC differs in {name}")
+        reproduced = scratch / "reproduced"
+        digest = _sha256_file(shipped)
+        _copy_elf(*_RELEASE_STRIP, original, reproduced)
+        stripped_digest = _sha256_file(reproduced)
+        _require(stripped_digest == digest, f"strip reproduction differs in {name}")
+        _copy_elf("--only-keep-debug", original, reproduced)
+        _require(_sha256_file(reproduced) == _sha256_file(symbols), f"split debug differs in {name}")
+        _copy_elf(f"--add-gnu-debuglink={symbols}", shipped, reproduced)
+        _require(_sha256_file(reproduced) == _sha256_file(linked), f"debuglink carrier differs in {name}")
+        rows[name] = dict(format="ELF64", sha256=digest, bytes=shipped.stat().st_size, gnu_build_id=build_id,
+                          shipped_path=location, debuglink_crc32=checksum, debug_sha256=_sha256_file(symbols),
+                          unstripped_sha256=_sha256_file(original), strip_reproduced_sha256=stripped_digest)
+    return rows
+
+
+def _write_symbol_assets(directory, revision, built):
+    payload = json.loads((directory / "runtime-manifest.json").read_bytes())
+    arch = payload["arch"]
+    identity, debug_asset, unstripped_asset = _symbol_asset_names(arch)
+    _require(payload["revision"] == revision, "build identity revision differs")
+    with TemporaryDirectory(dir=directory) as temporary:
+        scratch = Path(temporary)
+        natives = _shipped_natives(directory, payload, scratch, published=False)
+        debug, unstripped = scratch / "debug", scratch / "unstripped"
+        debug.mkdir()
+        unstripped.mkdir()
+        for name, (key, _, shipped) in natives.items():
+            symbols = debug / f"{name}.debug"
+            original = unstripped / name
+            shutil.copyfile(built[key], original)
+            _copy_elf("--only-keep-debug", original, symbols)
+            _copy_elf(f"--add-gnu-debuglink={symbols}", shipped, debug / name)
+        objects = _symbol_rows(natives, debug, unstripped, scratch, arch)
+        _write_symbol_archive(scratch / debug_asset, debug.iterdir(), scratch)
+        _write_symbol_archive(scratch / unstripped_asset, unstripped.iterdir(), scratch)
+        (scratch / identity).write_text(json.dumps(dict(schema="standpoint.build-identity/v1", arch=arch,
+                                                        revision=revision, strip=["objcopy", *_RELEASE_STRIP],
+                                                        objects=objects), sort_keys=True) + "\n", encoding="utf-8")
+        for name in (identity, debug_asset, unstripped_asset):
+            (scratch / name).rename(directory / name)
+
+
+def _verify_symbol_assets(directory, arch, revision):
+    names = _published_assets(arch)
+    payload = json.loads((directory / names["runtime-manifest.json"]).read_bytes())
+    identity, debug_asset, unstripped_asset = _symbol_asset_names(arch)
+    manifest = json.loads((directory / identity).read_bytes())
+    _require(payload["arch"] == arch and payload["revision"] == revision
+             and manifest["revision"] == revision and manifest["arch"] == arch
+             and manifest["schema"] == "standpoint.build-identity/v1"
+             and manifest["strip"] == ["objcopy", *_RELEASE_STRIP], "build identity differs from release")
+    with TemporaryDirectory() as temporary:
+        scratch = Path(temporary)
+        natives = _shipped_natives(directory, payload, scratch, published=True)
+        claims = manifest["objects"]
+        _require(claims.keys() == natives.keys(), "build identity differs from native inventory")
+        debug, unstripped = scratch / "debug", scratch / "unstripped"
+        _read_symbol_archive(directory / debug_asset, debug, {*natives, *(f"{name}.debug" for name in natives)})
+        _read_symbol_archive(directory / unstripped_asset, unstripped, natives)
+        _require(_symbol_rows(natives, debug, unstripped, scratch, arch, claims) == claims,
+                 "build identity differs from shipped binaries")
 
 
 def _published_wheel(payload, arch):
@@ -239,20 +427,24 @@ def _stage_x86_release(work, out, revision):
         for name in (wheel_backend.RESIDENT, "standpoint/_native" + payload["abi"]["ext_suffix"]):
             scan(name, archive.read(name))
 
-    assets = _published_assets("x86_64") | {wheel: wheel}
+    assets = _published_assets("x86_64") | {wheel: wheel} | {
+        name: name for name in _symbol_asset_names("x86_64")
+    }
     out.mkdir(mode=0o700)
     for name, published in assets.items():
         shutil.copyfile(source / name, out / published)
-    (out / _X86_SUMS).write_text(
-        "".join(f"{digests[name]}  {published}\n" for name, published in sorted(assets.items())), encoding="ascii")
-    _verify_x86_stage(out, _sha256_file(out / _X86_SUMS))
+        if name in digests:
+            _require(_sha256_file(out / published) == digests[name], "staged asset differs from installed smoke")
+    _write_release_sums(out, _X86_SUMS, assets.values())
+    _verify_x86_stage(out, _sha256_file(out / _X86_SUMS), revision)
 
 
 _X86_SUMS = "SHA256SUMS-x86_64"
 
 
 def _x86_asset_names():
-    return {*_published_assets("x86_64").values(), f"{wheel_backend.DIST}-{X86_TAG}.whl", _X86_SUMS}
+    return {*_published_assets("x86_64").values(), f"{wheel_backend.DIST}-{X86_TAG}.whl", _X86_SUMS,
+            *_symbol_asset_names("x86_64")}
 
 
 def _sha256_file(path):
@@ -261,7 +453,12 @@ def _sha256_file(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def _verify_x86_stage(directory, sums_pin):
+def _write_release_sums(directory, name, assets):
+    (directory / name).write_text(
+        "".join(f"{_sha256_file(directory / asset)}  {asset}\n" for asset in sorted(assets)), encoding="ascii")
+
+
+def _verify_x86_stage(directory, sums_pin, revision):
     names = _x86_asset_names()
     _require({path.name for path in directory.iterdir()} == names, "staged asset inventory mismatch")
     sums = directory / _X86_SUMS
@@ -276,6 +473,7 @@ def _verify_x86_stage(directory, sums_pin):
     _require(len(rows) == len(pins) and pins.keys() == names - {_X86_SUMS}, "invalid staged checksum inventory")
     for name, digest in pins.items():
         _require(_sha256_file(directory / name) == digest, f"staged asset differs: {name}")
+    _verify_symbol_assets(directory, "x86_64", revision)
     return pins | {_X86_SUMS: sums_pin}
 
 
@@ -332,7 +530,7 @@ def _github_x86_promotion(mode, work):
             subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact}/zip"],
                            stdout=output, check=True, timeout=180)
         _extract_x86_stage(archive, directory, artifact_pin)
-    pins = _verify_x86_stage(directory, sums_pin)
+    pins = _verify_x86_stage(directory, sums_pin, revision)
 
     release = json.loads(api(f"releases/tags/{tag}"))
     _require(release["tag_name"] == tag, "GitHub release tag differs")
@@ -395,7 +593,10 @@ def _remap_release_paths():
     flags = env.get("CARGO_ENCODED_RUSTFLAGS")
     flags = flags.split("\x1f") if flags else env.get("RUSTFLAGS", "").split()
     home = Path.home()
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
     paths = {Path(env.get("CARGO_HOME", home / ".cargo")).resolve(): "/cargo",
+             Path(env.get("RUSTUP_HOME", home / ".rustup")).resolve(): "/rustup",
+             Path(sysroot).resolve(strict=True): "/toolchain",
              wheel_backend.ROOT: "/standpoint", home: "/build-home"}
     if "CARGO_TARGET_DIR" in env:
         paths[Path(env["CARGO_TARGET_DIR"]).resolve()] = "/build-target"
@@ -809,13 +1010,17 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--wheelhouse", type=Path, required=True)
     parser.add_argument("--python", type=Path)
+    parser.add_argument("--symbols", action="store_true", help="produce optional release symbol archives and checksums")
     args = parser.parse_args()
     if args.python is not None:
         python = args.python.absolute()
-        os.execv(python, [python, "-IB", Path(__file__).resolve(), "--out", args.out, "--wheelhouse", args.wheelhouse])
+        options = ["--symbols"] if args.symbols else []
+        os.execv(python, [python, "-IB", Path(__file__).resolve(), "--out", args.out,
+                          "--wheelhouse", args.wheelhouse, *options])
     args.out.mkdir(mode=0o700)
     os.environ["CARGO_NET_OFFLINE"] = "true"
-    if os.uname().machine == "x86_64":
+    arch = os.uname().machine
+    if arch in {"aarch64", "x86_64"}:
         _remap_release_paths()
     # Keep the new source-only workflow admissible in the native release build.
     workflow = ".github/workflows/release-x86_64.yml"
@@ -829,6 +1034,11 @@ def main() -> None:
         shutil.copyfile(built[path.name], path)
         path.chmod(0o755)
     result = manifest(args.out, wheel, installer, helper, args.wheelhouse, revision)
+    if args.symbols:
+        _write_symbol_assets(args.out, revision, built)
+        sums = _X86_SUMS if arch == "x86_64" else "SHA256SUMS"
+        _write_release_sums(args.out, sums,
+                            (wheel.name, installer.name, helper.name, result.name, *_symbol_asset_names(arch)))
     data = result.read_bytes()
     print(json.dumps(dict(manifest=str(result), manifest_sha256=sha256(data).hexdigest(),
                           installer_sha256=json.loads(data)["installer"]["sha256"])))
@@ -844,7 +1054,7 @@ if __name__ == "__main__":
         request = promotion.parse_args(sys.argv[2:])
         try:
             _github_x86_promotion(request.mode, request.work)
-        except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        except (BadZipFile, KeyError, OSError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
             detail = str(error) if type(error) is ValueError else type(error).__name__
             promotion.exit(1, f"promotion blocked ({detail})\n")
     else:

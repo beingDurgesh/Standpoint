@@ -149,9 +149,10 @@
       "properties": {
         "include": {
           "type": "array",
-          "items": {"enum": ["image", "ocr", "structure", "targets", "description"]},
+          "description": "Use labels for a compact observation with OCR labels on retained visual marks. In a compact observation, ocr also requests those labels.",
+          "items": {"enum": ["image", "ocr", "structure", "targets", "description", "labels"]},
           "minItems": 1,
-          "maxItems": 5,
+          "maxItems": 6,
           "uniqueItems": true
         }
       }
@@ -524,7 +525,7 @@
         "context": {"$ref": "#/$defs/OpaqueContext"},
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
-        "timing": {"$ref": "#/$defs/Timing"},
+        "timing": {"$ref": "timing-v1.schema.json"},
         "result": {
           "type": "object",
           "properties": {"observation": {"$ref": "#/$defs/AccessibilityResult"}}
