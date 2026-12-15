@@ -104,9 +104,9 @@ pub fn check_viewer_placement(
 }
 
 pub(crate) fn endpoint(path: &Path) -> Result<&Path> {
+    check_socket_length(path)?;
     require(
         path.is_absolute()
-            && path.as_os_str().len() < 108
             && !path.as_os_str().as_encoded_bytes().contains(&0)
             && path.file_name().is_some(),
         "invalid_endpoint",
@@ -114,12 +114,29 @@ pub(crate) fn endpoint(path: &Path) -> Result<&Path> {
     let dir = path
         .parent()
         .ok_or_else(|| Fault::refuse("invalid_endpoint"))?;
+    private_endpoint_directory(dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn check_socket_length(path: &Path) -> Result<()> {
+    const LIMIT: usize = 107;
+    let length = path.as_os_str().len();
+    if length > LIMIT {
+        let mut fault = Fault::refuse("socket_path_too_long");
+        fault.detail = format!("private socket path is {length} bytes (limit {LIMIT} bytes)");
+        return Err(fault);
+    }
+    Ok(())
+}
+
+fn private_endpoint_directory(dir: &Path) -> Result<()> {
     let m = fs::symlink_metadata(dir)?;
     require(
-        dir.canonicalize()? == dir
+        dir.is_absolute()
+            && dir.canonicalize()? == dir
             && m.is_dir()
             && m.uid() == getuid().as_raw()
-            && m.mode() & 0o777 == 0o700,
+            && m.mode() & 0o7777 == 0o700,
         "invalid_endpoint",
     )?;
     for ancestor in dir.ancestors().skip(1) {
@@ -132,7 +149,7 @@ pub(crate) fn endpoint(path: &Path) -> Result<&Path> {
             "invalid_endpoint",
         )?;
     }
-    Ok(dir)
+    Ok(())
 }
 fn check_socket(path: &Path) -> Result<fs::Metadata> {
     endpoint(path)?;
@@ -1889,7 +1906,9 @@ pub fn serve_with_viewer(
     stop: Arc<AtomicBool>,
     viewer: Result<vm_endpoint::Launch>,
 ) -> Result<()> {
-    require(endpoint(path)? == work, "invalid_work_directory")?;
+    if endpoint(path)? != work {
+        private_endpoint_directory(work).map_err(|_| Fault::refuse("invalid_work_directory"))?;
+    }
     // Prime the startup probes before publishing a ready endpoint.
     Calibration::process();
     let service = Service::new(work)?;
@@ -2175,10 +2194,12 @@ mod budget_tests {
         let path = PathBuf::from(format!("/{}/s", "a".repeat(105)));
         assert_eq!(path.as_os_str().len(), 108);
         let fault = authenticate_with(&path, None, |_| panic!("unexpected connect")).unwrap_err();
-        assert_eq!((fault.rc, fault.code.as_str()), (2, "invalid_endpoint"));
+        assert_eq!((fault.rc, fault.code.as_str()), (2, "socket_path_too_long"));
+        assert!(fault.detail.contains("108"));
+        assert!(fault.detail.contains("107"));
         assert_eq!(
             authenticated(&path, None).unwrap_err().code,
-            "invalid_endpoint"
+            "socket_path_too_long"
         );
     }
 

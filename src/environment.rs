@@ -34,7 +34,6 @@ use x11rb::protocol::{xproto::*, xtest};
 const SYSTEM_BIN: &str = "/usr/bin";
 const SYSTEM_GAMES: &str = "/usr/games";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
-const UNIX_SOCKET_PATH_BYTES: usize = 108;
 const BROWSER_WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct ProfileStartup {
@@ -2695,6 +2694,7 @@ pub struct Owned {
     secrets: Secrets,
     profile_markers: Option<crate::profile::NativeMarkers>,
     profile_tmp: Option<(PathBuf, fs::File)>,
+    socket_dir: Option<(PathBuf, fs::File)>,
     fixture_root: Option<(PathBuf, fs::File)>,
     staging_removed: bool,
     notified: bool,
@@ -2720,6 +2720,7 @@ impl Owned {
             secrets: Secrets::default(),
             profile_markers: None,
             profile_tmp: None,
+            socket_dir: None,
             fixture_root: None,
             staging_removed: false,
             notified: false,
@@ -2742,6 +2743,38 @@ impl Owned {
     }
     fn check_staging(&self) -> Result<()> {
         check_private_directory(&self.dir, &self.directory)
+    }
+
+    fn bus_socket(&self) -> PathBuf {
+        self.socket_dir
+            .as_ref()
+            .map_or(&self.dir, |(path, _)| path)
+            .join(SECRETS_SOCKET)
+    }
+
+    fn allocate_bus_socket(&mut self) -> Result<PathBuf> {
+        if self.socket_dir.is_none() && crate::ipc::check_socket_length(&self.bus_socket()).is_err()
+        {
+            for _ in 0..4 {
+                let path = Path::new("/tmp").join(format!("sp-{}", &token()?[..8]));
+                crate::ipc::check_socket_length(&path.join(SECRETS_SOCKET))?;
+                match create_private_directory(&path) {
+                    Ok(directory) => {
+                        self.socket_dir = Some((path, directory));
+                        break;
+                    }
+                    Err(error) if error.code == "staging_exists" => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            require(self.socket_dir.is_some(), "staging_exists")?;
+        }
+        if let Some((path, directory)) = &self.socket_dir {
+            check_private_directory(path, directory)?;
+        }
+        let socket = self.bus_socket();
+        crate::ipc::endpoint(&socket)?;
+        Ok(socket)
     }
 
     // Chrome's singleton markers live in the user-data root: the fixture's own root, else the clone.
@@ -2989,6 +3022,7 @@ impl Owned {
             || !self.resources.is_empty()
             || self.bound_display
             || self.profile_lease.is_some()
+            || self.socket_dir.is_some()
             || (remove_staging && (!self.staging_removed || self.profile_tmp.is_some()))
             || self
                 .program
@@ -3106,6 +3140,9 @@ impl Owned {
                 dependencies["session_bus"] = dependency;
                 info["bus"] = self.last_group();
                 info["bus"]["address"] = json!(bus);
+                if self.socket_dir.is_some() {
+                    info["bus"]["home"] = json!(self.dir);
+                }
                 let mut cmd = match &binary {
                     Some(binary) => {
                         binary.check(&argv[0])?;
@@ -3165,7 +3202,7 @@ impl Owned {
                 unreachable!("audited terminal command");
             };
             binary.owner.image.witness(pid, start, REPLACED)?;
-            let bus = self.dir.join("bus");
+            let bus = self.bus_socket();
             private_bus_owner(&bus, *bus_pid, name, (pid, start), deadline)?;
             binary.check(&argv[0])?;
             let mut client = binary
@@ -3314,7 +3351,7 @@ impl Owned {
                 let mut proof = json!({"route":"audited_entrypoint","processes":processes});
                 if let Some((name, bus_pid, _)) = terminal {
                     let owner = private_bus_owner(
-                        &self.dir.join("bus"),
+                        &self.bus_socket(),
                         bus_pid,
                         name,
                         (main.pid, main.start_time),
@@ -3367,7 +3404,7 @@ impl Owned {
         let pid = cmd.spawn().map_err(|_| Fault::refuse(UNAVAILABLE))?.id();
         let start = x11::start(pid).map_err(unavailable)?;
         let access = crate::atspi::ProgramAccess {
-            socket: self.dir.join("bus"),
+            socket: self.bus_socket(),
             bus,
             registry: (pid, start),
             image: binary.image,
@@ -3386,18 +3423,9 @@ impl Owned {
         deadline: Instant,
     ) -> Result<(String, Value)> {
         let until = deadline.min(Instant::now() + startup_span(4.0));
-        let socket = self.dir.join("bus");
-        let bytes = socket.as_os_str().as_bytes();
-        if bytes.len() >= UNIX_SOCKET_PATH_BYTES {
-            let mut fault = Fault::refuse("bus_socket_path_too_long");
-            fault.detail = format!(
-                "private bus socket path is {} bytes (maximum {} before the terminator)",
-                bytes.len(),
-                UNIX_SOCKET_PATH_BYTES - 1
-            );
-            return Err(fault);
-        }
         require(Instant::now() < until, "bus_unproved")?;
+        let socket = self.allocate_bus_socket()?;
+        let bytes = socket.as_os_str().as_bytes();
         let mut address = String::from("unix:path=");
         for &b in bytes {
             if b.is_ascii_alphanumeric() || b"-_/.\\*".contains(&b) {
@@ -3630,7 +3658,7 @@ impl Owned {
                     self.secrets.store = Some("gnome-libsecret");
                     cmd.env(
                         "DBUS_SESSION_BUS_ADDRESS",
-                        format!("unix:path={}", self.dir.join(SECRETS_SOCKET).display()),
+                        format!("unix:path={}", self.bus_socket().display()),
                     )
                     .arg("--password-store=gnome-libsecret");
                 } else {
@@ -3858,7 +3886,7 @@ impl Owned {
 
     /// Ask the bus behind the route which names exist, keeping what it said of the owner.
     fn names_behind(&mut self, until: Instant) -> Result<(Option<String>, bool)> {
-        let answer = names_behind(&self.dir.join(SECRETS_SOCKET), until);
+        let answer = names_behind(&self.bus_socket(), until);
         if let Ok((owner, true)) = &answer {
             self.secrets.owner = Some(owner.is_some());
             if let Ok(mut calls) = self.secrets.calls.lock() {
@@ -3882,15 +3910,14 @@ impl Owned {
         if !session_bus(upstream) {
             return Ok(Route::Failed("bus_unavailable"));
         }
-        let socket = self.dir.join(SECRETS_SOCKET);
-        if socket.as_os_str().len() >= UNIX_SOCKET_PATH_BYTES {
-            return Ok(Route::Failed("socket_path_unavailable"));
-        }
         if Instant::now() >= until {
             return Ok(Route::Failed("bus_unreachable"));
         }
         let Ok(binary) = Executable::system("xdg-dbus-proxy", "secrets_proxy_unavailable") else {
             return Ok(Route::Failed("proxy_unavailable"));
+        };
+        let Ok(socket) = self.allocate_bus_socket() else {
+            return Ok(Route::Failed("socket_path_unavailable"));
         };
         let mut cmd = binary.command();
         cmd.arg(upstream).arg(&socket).args([
@@ -4015,7 +4042,7 @@ impl Owned {
             }
             (false, _) => ("unreachable", "keyring_unreachable"),
         };
-        json!({
+        let mut receipt = json!({
             "secrets_grant": if granted { "scoped_proxy" } else { "none" },
             "session_bus": if granted { "scoped_proxy" } else { "disabled_by_policy" },
             "scope": if granted { SECRETS } else { "none" },
@@ -4033,7 +4060,11 @@ impl Owned {
             "keyring_reachability": keyring_reachability,
             "diagnosis": diagnosis,
             "site_decision": "unknown",
-        })
+        });
+        if granted && self.socket_dir.is_some() {
+            receipt["socket_path"] = json!(self.bus_socket());
+        }
+        receipt
     }
 
     /// The route's end: whether its proxy is gone and its socket left the staging tree.
@@ -4046,7 +4077,7 @@ impl Owned {
             .reaped
             .iter()
             .any(|row| row["pid"] == pid && row["start_time"] == start);
-        let absent = !present(&self.dir.join(SECRETS_SOCKET)).unwrap_or(true);
+        let absent = !present(&self.bus_socket()).unwrap_or(true);
         json!({
             "proxy": {"pid": pid, "start_time": start},
             "proxy_lifecycle": if !reaped {
@@ -4415,6 +4446,9 @@ impl Owned {
         if let Some(e) = first {
             return Err(e);
         }
+        if let Some((path, directory)) = &self.socket_dir {
+            remove_private_directory(path, directory)?;
+        }
         let mut receipt = json!({"reaped":self.reaped,"display_clean":true,"close_method":if self.notified {"graceful"} else {"group_drain"}});
         if self.owned_browser {
             receipt["outcome"] = json!("closed");
@@ -4423,6 +4457,7 @@ impl Owned {
             }
             receipt["secrets"] = self.secrets_removal();
         }
+        self.socket_dir = None;
         Ok(receipt)
     }
 }

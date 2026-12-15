@@ -317,17 +317,21 @@ fn check_row(file: &mut File, expected: &FileRow, path: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_artifact_mode(path: &str, expected: u32, observed: u32) -> Result<()> {
+    if expected & !0o777 != 0 || (expected | observed) & 0o6022 != 0 {
+        return Err(mismatch(
+            "artifact_mode",
+            format_args!("{path}: expected {expected:04o}, observed {observed:04o}"),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_installer(expected: &FileRow) -> Result<()> {
     let mut executable = File::open("/proc/self/exe")?;
     let row = native::file_row(&mut executable)?;
-    if expected.mode & !0o777 != 0
-        || expected.mode & 0o111 == 0
-        || row.bytes != expected.bytes
-        || row.sha256 != expected.sha256
-        || (row.mode != expected.mode
-            && !(row.mode == 0o500
-                && fd::fcntl_get_seals(&executable).is_ok_and(|flags| flags.contains(SEALED))))
-    {
+    check_artifact_mode("installer", expected.mode, row.mode)?;
+    if expected.mode & 0o111 == 0 || row.bytes != expected.bytes || row.sha256 != expected.sha256 {
         return Err(mismatch("artifact_drift", "installer"));
     }
     native::check_elf(&mut executable, true)
@@ -737,18 +741,17 @@ fn artifact_parent(path: &Path) -> Result<(File, &OsStr)> {
 fn admit_file(root: &File, name: &str, pin: &FileRow) -> Result<File> {
     let source = open_at(root, name, READ, Mode::empty()).map_err(|e| artifact_error(name, e))?;
     let meta = source.metadata()?;
+    check_artifact_mode(name, pin.mode, meta.mode() & 0o7777)?;
     require(
-        meta.is_file()
-            && meta.len() == pin.bytes
-            && meta.mode() & 0o7777 == pin.mode
-            && pin.mode & 0o7000 == 0,
+        meta.is_file() && meta.len() == pin.bytes,
         "artifact_identity_mismatch",
     )?;
     let mut copy = File::from(fd::memfd_create(
         "standpoint-release",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?);
-    io::copy(&mut source.take(pin.bytes.saturating_add(1)), &mut copy)?;
+    io::copy(&mut (&source).take(pin.bytes.saturating_add(1)), &mut copy)?;
+    check_artifact_mode(name, pin.mode, source.metadata()?.mode() & 0o7777)?;
     fd::fchmod(&copy, Mode::from_bits_truncate(pin.mode))?;
     fd::fcntl_add_seals(&copy, SEALED)?;
     check_row(&mut copy, pin, name)?;

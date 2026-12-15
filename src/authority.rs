@@ -1730,13 +1730,31 @@ fn drain_events(
 fn drain_observing(
     x: &X,
     main: u32,
+    epochs: (&mut u64, &mut u64, &mut WatchedWindows),
+    observe: impl FnMut(&Event) -> bool,
+) -> Result<()> {
+    drain_pending(x, main, epochs, Vec::new(), observe)
+}
+
+fn drain_pending(
+    x: &X,
+    main: u32,
     (geometry, control, windows): (&mut u64, &mut u64, &mut WatchedWindows),
+    pending: Vec<Event>,
     mut observe: impl FnMut(&Event) -> bool,
 ) -> Result<()> {
     if windows.program.is_none() && !windows.main_lost {
         windows.enroll(x, main)?;
     }
-    while let Some(event) = x.poll_for_event()? {
+    let mut pending = pending.into_iter();
+    loop {
+        let event = match pending.next() {
+            Some(event) => event,
+            None => match x.poll_for_event()? {
+                Some(event) => event,
+                None => break,
+            },
+        };
         if event.raw_response_type() & 0x80 != 0 || !observe(&event) {
             continue;
         }
@@ -3440,14 +3458,16 @@ impl Binding {
         let mut pointer_events = None;
         let (main, target) = (self.main(), self.w.xid);
         let program_click = self.program.as_ref().and_then(|_| raster?.program_click(g));
-        let stage_click = focus.is_none()
-            && (program_click.is_some()
-                || matches!(g, Gesture::Click(..))
-                    && raster.is_some_and(|proof| {
-                        proof.receiver.borrow().is_none()
-                            && proof.browser_readback.borrow().is_none()
-                    }));
-        let mut dispatch_grabbed = |browser: Option<&OwnedBrowser>, positioned| {
+        let early_hover = matches!(g, Gesture::Click(..))
+            && raster.is_some_and(|proof| {
+                proof.receiver.borrow().is_none() && proof.browser_readback.borrow().is_none()
+            });
+        let stage_click = focus.is_none() && (program_click.is_some() || early_hover);
+        let mut dispatch_grabbed = |browser: Option<&OwnedBrowser>,
+                                    mut staged: Option<_>,
+                                    geometry: &mut u64,
+                                    control: &mut u64,
+                                    dead: &mut WatchedWindows| {
             let owned = |pid| {
                 owners
                     .as_ref()
@@ -3497,13 +3517,7 @@ impl Binding {
                 _ => None,
             };
             if let Some(proof) = raster {
-                drain(
-                    &self.x,
-                    main,
-                    &mut self.geometry,
-                    &mut self.control,
-                    &mut self.dead,
-                )?;
+                drain(&self.x, main, geometry, control, dead)?;
                 let focused = x11::focus(&self.x, target)?;
                 if browser.is_some() {
                     require(
@@ -3512,17 +3526,12 @@ impl Binding {
                     )?;
                 }
                 let probe = x11::input_idle(&self.x, focused)?;
-                drain_observing(
-                    &self.x,
-                    main,
-                    (&mut self.geometry, &mut self.control, &mut self.dead),
-                    |event| {
-                        // A probe's own focus notifications must not consume the grant.
-                        !matches!(event, Event::FocusIn(e) | Event::FocusOut(e)
+                drain_observing(&self.x, main, (geometry, control, dead), |event| {
+                    // A probe's own focus notifications must not consume the grant.
+                    !matches!(event, Event::FocusIn(e) | Event::FocusOut(e)
                         if matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
                             && probe.contains(&e.sequence))
-                    },
-                )?;
+                })?;
                 require(x11::focus(&self.x, target)? == focused, "stale_focus")?;
                 let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
                 if let Gesture::Pointer(action) = *g
@@ -3550,11 +3559,28 @@ impl Binding {
                     "stale_process",
                 )?;
                 let pixels = x11::captured_region(&self.x, &self.w, proof.region)?;
-                if let Some(pos) = positioned {
+                if let Some(stage) = &mut staged {
+                    let stage: &mut StagedRasterClick<'_> = stage;
                     require(
-                        hit == Some(pos) && (pointer.root_x, pointer.root_y) == pos,
+                        hit == Some(stage.point) && (pointer.root_x, pointer.root_y) == stage.point,
                         "input_state_changed",
                     )?;
+                    require(owned_hit == stage.receiver, "stale_hover_receiver")?;
+                    require(
+                        owned_hit
+                            .as_ref()
+                            .map(|hit| hit.geometry(&self.x))
+                            .transpose()?
+                            == stage.geometry,
+                        "stale_geometry",
+                    )?;
+                    if stage.early && !stage.pixel_changed(proof, &pixels) {
+                        // Some producers report a broad DAMAGE rectangle for
+                        // a repaint elsewhere. Require fresh pixels at the hit.
+                        stage.witness = None;
+                        stage.early = false;
+                        return Ok((None, staged));
+                    }
                     proof.pre_input_rgb.replace(Some(pixels));
                     proof.positioned_program_click.set(program_click);
                 } else if !bound_text_region && frame::digest(&pixels) != proof.before_sha256 {
@@ -3590,7 +3616,7 @@ impl Binding {
             drain_events(
                 &self.x,
                 main,
-                (&mut self.geometry, &mut self.control, &mut self.dead),
+                (geometry, control, dead),
                 self.activation.as_mut(),
             )?;
             if let Some(a) = &mut self.activation {
@@ -3601,18 +3627,13 @@ impl Binding {
                 )?;
                 a.probing = true;
                 let idle = x11::input_idle(&self.x, target);
-                let events = drain_events(
-                    &self.x,
-                    main,
-                    (&mut self.geometry, &mut self.control, &mut self.dead),
-                    Some(a),
-                );
+                let events = drain_events(&self.x, main, (geometry, control, dead), Some(a));
                 a.probing = false;
                 idle.and(events)?;
                 a.valid()?;
             }
-            require(self.geometry == issued.0, "stale_geometry")?;
-            require(self.control == issued.1, "stale_focus")?;
+            require(*geometry == issued.0, "stale_geometry")?;
+            require(*control == issued.1, "stale_focus")?;
             if let Some(selection) = &selection {
                 selection.check(&self.x)?;
                 require(
@@ -3639,12 +3660,17 @@ impl Binding {
                     .ok_or_else(|| Fault::refuse("unsupported_button"))?;
                 Some(button)
             } else {
-                positioned.map(|_| 1)
+                staged.as_ref().map(|_| 1)
             };
-            if stage_click && positioned.is_none() {
-                let pos = hit.expect("witnessed raster click");
-                x11::inject(&self.x, MOTION_NOTIFY_EVENT, 0, pos)?;
-                return Ok((None, Some(pos)));
+            if stage_click && staged.is_none() {
+                let stage = StagedRasterClick::start(
+                    &self.x,
+                    hit.expect("witnessed raster click"),
+                    owned_hit,
+                    click_point.filter(|_| early_hover),
+                    raster.expect("staged raster proof"),
+                )?;
+                return Ok((None, Some(stage)));
             }
             let delivery = recording
                 .take()
@@ -3682,44 +3708,67 @@ impl Binding {
             }
             Ok((delivery, None))
         };
-        let mut dispatch = |positioned: Option<(i16, i16)>| {
-            if positioned.is_some()
-                && let Some(browser) = &mut self.owned_browser
-            {
-                let at = browser
-                    .publication
-                    .as_ref()
-                    .filter(|at| at.frame == frame)
-                    .ok_or_else(|| Fault::refuse("stale_frame"))?;
-                owned_cdp_deadline(&mut browser.port)?;
-                browser.port.check_owned_document(
-                    &browser.profile,
+        let mut moved = false;
+        let mut dispatch = |mut staged: Option<_>| {
+            if let Some(stage) = &mut staged {
+                let stage: &mut StagedRasterClick<'_> = stage;
+                moved = true;
+                let waited = stage.wait();
+                // Replay events consumed by the hover witness even when the wait failed.
+                drain_pending(
                     &self.x,
-                    &self.w,
-                    &at.document,
+                    main,
+                    (&mut self.geometry, &mut self.control, &mut self.dead),
+                    std::mem::take(&mut stage.pending),
+                    |_| true,
                 )?;
+                waited?;
+                #[cfg(test)]
+                tests::interpose(&tests::AFTER_RASTER_HOVER);
             }
             if raster.is_some()
                 && let Some(browser) = &mut self.owned_browser
             {
                 browser.port.clear_download_triggered();
+                if staged.is_some() {
+                    let at = browser
+                        .publication
+                        .as_ref()
+                        .filter(|at| at.frame == frame)
+                        .ok_or_else(|| Fault::refuse("stale_frame"))?;
+                    #[cfg(test)]
+                    tests::check_hover_document(staged.as_ref().is_some_and(|stage| stage.early))?;
+                    // CDP may need Chrome's own X connection to complete.
+                    owned_cdp_deadline(&mut browser.port)?;
+                    browser.port.check_owned_document(
+                        &browser.profile,
+                        &self.x,
+                        &self.w,
+                        &at.document,
+                    )?;
+                }
             }
             x11::grabbed(&self.x, || {
-                dispatch_grabbed(self.owned_browser.as_ref(), positioned)
+                dispatch_grabbed(
+                    self.owned_browser.as_ref(),
+                    staged,
+                    &mut self.geometry,
+                    &mut self.control,
+                    &mut self.dead,
+                )
             })
         };
-        let outcome = dispatch(None).and_then(|(delivery, position)| {
-            if let Some(position) = position {
-                // GetImage omits the server cursor. Let the client repaint
-                // after motion so its own cursor is in the pre-button sample.
-                authority_sleep(RASTER_STABILITY)?;
-                #[cfg(test)]
-                tests::interpose(&tests::AFTER_RASTER_HOVER);
-                dispatch(Some(position)).map(|(delivery, _)| delivery)
-            } else {
-                Ok(delivery)
+        let outcome = dispatch(None).and_then(|(mut delivery, mut staged)| {
+            while let Some(stage) = staged {
+                (delivery, staged) = dispatch(Some(stage))?;
             }
+            Ok(delivery)
         });
+        if moved && outcome.is_err() {
+            // A failed hover may have consumed authority events or changed the
+            // visible receiver. Require a new publication before another action.
+            self.grant.take();
+        }
         let outcome = outcome.and_then(|outcome| {
             if let Some(text) = browser_insert {
                 authority_live()?;
@@ -6830,6 +6879,83 @@ mod raster_ax {
 const RASTER_STABILITY: Duration = Duration::from_millis(450);
 const RASTER_CLICK_RADIUS: usize = 48;
 
+struct StagedRasterClick<'a> {
+    point: (i16, i16),
+    receiver: Option<x11::Hit>,
+    geometry: Option<Vec<[i32; 5]>>,
+    witness: Option<x11::HoverDamage<'a>>,
+    pixel: Option<usize>,
+    until: Option<Instant>,
+    pending: Vec<Event>,
+    early: bool,
+}
+
+impl<'a> StagedRasterClick<'a> {
+    fn start(
+        x: &'a X,
+        point: (i16, i16),
+        receiver: Option<x11::Hit>,
+        hover_pixel: Option<(u16, u16)>,
+        proof: &RasterProof,
+    ) -> Result<Self> {
+        let geometry = receiver.as_ref().map(|hit| hit.geometry(x)).transpose()?;
+        let (left, top, width, height) = proof.region;
+        let pixel = hover_pixel
+            .and_then(|(px, py)| px.checked_sub(left).zip(py.checked_sub(top)))
+            .filter(|&(col, row)| col < width && row < height)
+            .map(|(col, row)| (usize::from(row) * usize::from(width) + usize::from(col)) * 3);
+        let mut witness = if pixel.is_some() {
+            receiver
+                .as_ref()
+                .and_then(|hit| x11::HoverDamage::arm(x, hit).ok().flatten())
+        } else {
+            None
+        };
+        authority_live()?;
+        if let Some(witness) = &mut witness {
+            witness.move_pointer(point)?;
+        } else {
+            x11::inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
+        }
+        Ok(Self {
+            point,
+            receiver,
+            geometry,
+            witness,
+            pixel,
+            until: None,
+            pending: Vec::new(),
+            early: false,
+        })
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        let until = *self
+            .until
+            .get_or_insert_with(|| Instant::now() + RASTER_STABILITY);
+        if let Some(witness) = &self.witness {
+            let deadline = DEADLINE.get().map_or(until, |d| until.min(d.end()));
+            self.early = timed("settle_wait", || witness.wait(deadline, &mut self.pending))?;
+        }
+        if !self.early
+            && let Some(remaining) = until.checked_duration_since(Instant::now())
+        {
+            authority_sleep(remaining)?;
+        }
+        #[cfg(test)]
+        if let Some((event, outcome)) = tests::HOVER_WAIT_RESULT.take() {
+            self.pending.push(event);
+            return outcome;
+        }
+        authority_live()
+    }
+
+    fn pixel_changed(&self, proof: &RasterProof, after: &[u8]) -> bool {
+        self.pixel
+            .is_some_and(|offset| proof.before_rgb[offset..offset + 3] != after[offset..offset + 3])
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CaretRegion {
     left: usize,
@@ -8102,12 +8228,15 @@ mod tests {
     use x11rb::wrapper::ConnectionExt as _;
 
     type Interposition = RefCell<Option<Box<dyn FnOnce()>>>;
+    type HoverDocumentCheck = RefCell<Option<Box<dyn FnMut(bool) -> Result<()>>>>;
     thread_local! {
         pub(super) static BEFORE_PROGRAM_PUBLICATION: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_PROGRAM_FOCUS: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DISPATCH_CUSTODY: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DELIVERY_PROOF: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_RASTER_HOVER: Interposition = const { RefCell::new(None) };
+        pub(super) static HOVER_DOCUMENT_CHECK: HoverDocumentCheck = const { RefCell::new(None) };
+        pub(super) static HOVER_WAIT_RESULT: RefCell<Option<(Event, Result<()>)>> = const { RefCell::new(None) };
         pub(super) static BEFORE_SETTLE: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_BROWSER_POPUP_RECHECK: Interposition = const { RefCell::new(None) };
         pub(super) static ROTATE_BROWSER_AFTER_PIXELS: Cell<bool> = const { Cell::new(false) };
@@ -8123,6 +8252,13 @@ mod tests {
         if let Some(after) = hook.take() {
             after();
         }
+    }
+
+    pub(super) fn check_hover_document(early: bool) -> Result<()> {
+        HOVER_DOCUMENT_CHECK.with_borrow_mut(|hook| match hook {
+            Some(check) => check(early),
+            None => Ok(()),
+        })
     }
 
     #[test]

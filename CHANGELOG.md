@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.14 — 2026-12-15
+
+- **TIM3** [Fixture/test] Fixed the `--release-symbols` verification failure that left 0.0.13 without Linux `x86_64` assets. The release declares one strip recipe (`strip: "none"`) and verifies byte identity with the unstripped build. ELF fixtures cover both `x86_64` and `aarch64`. Verification admits the AT-SPI object path `/accessible/root` while still refusing private build paths. Build identity and timing stage roots identify each native object and filename. Before/after measurements AUSENTE (`476e06f`, Lab `731452e`).
+- **PERF9** [Fixture/test] Staged pure-raster clicks can wake on owner-scoped X11 DAMAGE and verified hover repaint before the fixed stability interval of about 450 ms [CITED]. Browser document checks run outside the X server grab, buffered events replay on refusal, and the fixtures check single button delivery and effect proof. Measured before/after latency AUSENTE (`2c3b049`, Lab `361ed4c`).
+- **INST2** [Fixture/test] The installer accepts byte-identical copies with safe modes, normalizes staged copies to their pinned modes, and refuses unsafe modes with `artifact_mode`. Deep install and runtime paths use short, private Unix socket directories with peer and cleanup checks. Before/after measurements AUSENTE (`c949368`, Lab `ebe86b0`).
+- **PERF13** [Fixture/test] Prepared serial VM readiness and poweroff use PTY and launcher pidfd events in place of fixed 20 ms sleep ticks [CITED] when pidfd is available. The sleep fallback handles absent pidfds, and fixtures cover invalid descriptors, launcher exit, and prompt proof at the deadline. Measured before/after latency AUSENTE (`0af85c8`, Lab `1fd7d66`).
+- **CARCHIVE** [Lab fixture/test] Froze the pre-cut internal planner sources and fixtures for isolated L5 replay. The accepted Lab receipt records 6 Rust and 43 Python archive cases, 2 Rust and 8 Python live cases, and 6 baseline pair failures [CITED]. Before/after measurements AUSENTE (Lab `dc316ad`, `b815328`).
+
 ## 0.0.13 — 2026-12-15
 
 - **OCR2** [Fixture/test] Compact observations with CDP or AT-SPI targets report `visual_marks.labels="on_request"` and run batched mark OCR when `include` requests `labels` or `ocr`. Pure-vision observations retain default mark labeling. Tests cover frame binding, target and label parity, and refusal of unknown include values. Addresses residual default OCR work from [#41](https://github.com/oguirado/Standpoint/issues/41). GB10 p50 and token delta AUSENTE (`aa08534`).

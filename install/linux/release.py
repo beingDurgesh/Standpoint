@@ -132,8 +132,8 @@ def _published_assets(arch):
 
 
 _OBJCOPY = "objcopy"
-# Preserve the linked symbol table and remove only DWARF sections.
-_RELEASE_STRIP = ("--remove-section=.debug*", "--remove-section=.zdebug*")
+# The wheel backend and release assembly ship Cargo's ELF bytes directly.
+_RELEASE_STRIP = "none"
 
 
 def _symbol_asset_names(arch):
@@ -185,7 +185,10 @@ def _scan_symbol_paths(path):
     prefixes = {os.fsencode(root).lower() for root in roots if root.is_absolute() and root != Path("/")}
     prefixes.update((b"/home", b"/root", b"/users", b"/tmp/s", b"/tmp/c", b"/tmp/rust", b"/tmp/t", b"/tmp/h"))
     message = f"private build string in {path.name}"
-    _require(not any(prefix + b"/" in folded or prefix + b"\n" in folded for prefix in prefixes), message)
+    # AT-SPI encodes this object path as a full path or a linked string suffix.
+    # Keep any leading build path and check identities in the original strings.
+    paths = folded.replace(b"/accessible/root\n", b"/accessible/\n")
+    _require(not any(prefix + b"/" in paths or prefix + b"\n" in paths for prefix in prefixes), message)
 
     identities = {pwd.getpwuid(os.getuid()).pw_name, socket.gethostname(), os.environ.get("RUNNER_NAME")}
     names = b"|".join(re.escape(os.fsencode(name).lower()) for name in sorted(filter(None, identities)))
@@ -241,10 +244,12 @@ def _read_symbol_archive(path, directory, names):
 
 def _symbol_rows(natives, debug, unstripped, scratch, arch, claims=None):
     rows = {}
-    for name, (_, location, shipped) in natives.items():
+    for name, (key, location, shipped) in natives.items():
         original, symbols, linked = unstripped / name, debug / f"{name}.debug", debug / name
         for path in (original, symbols, linked):
             _scan_symbol_paths(path)
+        digest, original_digest = _sha256_file(shipped), _sha256_file(original)
+        _require(original_digest == digest, f"strip reproduction differs in {name}")
         build_id = _elf_build_id(shipped, arch)
         _require(all(_elf_build_id(path, arch, symbols=True) == build_id for path in (original, symbols))
                  and _elf_build_id(linked, arch) == build_id,
@@ -253,17 +258,14 @@ def _symbol_rows(natives, debug, unstripped, scratch, arch, claims=None):
         if claims is not None:
             _require(claims[name]["debuglink_crc32"] == checksum, f"debuglink CRC differs in {name}")
         reproduced = scratch / "reproduced"
-        digest = _sha256_file(shipped)
-        _copy_elf(*_RELEASE_STRIP, original, reproduced)
-        stripped_digest = _sha256_file(reproduced)
-        _require(stripped_digest == digest, f"strip reproduction differs in {name}")
         _copy_elf("--only-keep-debug", original, reproduced)
         _require(_sha256_file(reproduced) == _sha256_file(symbols), f"split debug differs in {name}")
         _copy_elf(f"--add-gnu-debuglink={symbols}", shipped, reproduced)
         _require(_sha256_file(reproduced) == _sha256_file(linked), f"debuglink carrier differs in {name}")
-        rows[name] = dict(format="ELF64", sha256=digest, bytes=shipped.stat().st_size, gnu_build_id=build_id,
+        rows[name] = dict(object=key, file=name, format="ELF64", sha256=digest,
+                          bytes=shipped.stat().st_size, gnu_build_id=build_id,
                           shipped_path=location, debuglink_crc32=checksum, debug_sha256=_sha256_file(symbols),
-                          unstripped_sha256=_sha256_file(original), strip_reproduced_sha256=stripped_digest)
+                          unstripped_sha256=original_digest, strip_reproduced_sha256=original_digest)
     return rows
 
 
@@ -278,17 +280,19 @@ def _write_symbol_assets(directory, revision, built):
         debug, unstripped = scratch / "debug", scratch / "unstripped"
         debug.mkdir()
         unstripped.mkdir()
-        for name, (key, _, shipped) in natives.items():
+        for name, (key, _, _) in natives.items():
             symbols = debug / f"{name}.debug"
             original = unstripped / name
             shutil.copyfile(built[key], original)
             _copy_elf("--only-keep-debug", original, symbols)
-            _copy_elf(f"--add-gnu-debuglink={symbols}", shipped, debug / name)
+            _copy_elf(f"--add-gnu-debuglink={symbols}", original, debug / name)
         objects = _symbol_rows(natives, debug, unstripped, scratch, arch)
         _write_symbol_archive(scratch / debug_asset, debug.iterdir(), scratch)
         _write_symbol_archive(scratch / unstripped_asset, unstripped.iterdir(), scratch)
+        objcopy_version = subprocess.check_output([_OBJCOPY, "--version"], text=True).splitlines()[0]
         (scratch / identity).write_text(json.dumps(dict(schema="standpoint.build-identity/v1", arch=arch,
-                                                        revision=revision, strip=["objcopy", *_RELEASE_STRIP],
+                                                        revision=revision, strip=_RELEASE_STRIP,
+                                                        debug_tool=dict(tool=_OBJCOPY, version=objcopy_version),
                                                         objects=objects), sort_keys=True) + "\n", encoding="utf-8")
         for name in (identity, debug_asset, unstripped_asset):
             (scratch / name).rename(directory / name)
@@ -302,7 +306,7 @@ def _verify_symbol_assets(directory, arch, revision):
     _require(payload["arch"] == arch and payload["revision"] == revision
              and manifest["revision"] == revision and manifest["arch"] == arch
              and manifest["schema"] == "standpoint.build-identity/v1"
-             and manifest["strip"] == ["objcopy", *_RELEASE_STRIP], "build identity differs from release")
+             and manifest["strip"] == _RELEASE_STRIP, "build identity differs from release")
     with TemporaryDirectory() as temporary:
         scratch = Path(temporary)
         natives = _shipped_natives(directory, payload, scratch, published=True)
@@ -354,6 +358,17 @@ def _check_file_row(pin, name):
              f"invalid release artifact metadata: {name}")
 
 
+def _check_artifact_mode(name, expected, observed):
+    _require(not (expected | observed) & 0o6022,
+             f"artifact_mode: {name}: expected {expected:04o}, observed {observed:04o}")
+
+
+def _check_artifact(path, pin, fault):
+    actual = _file_row(path)
+    _check_artifact_mode(path.name, pin["mode"], actual["mode"])
+    _require(actual["bytes"] == pin["bytes"] and actual["sha256"] == pin["sha256"], fault)
+
+
 def _fetch_asset(url, path, limit):
     with urlopen(url, timeout=60) as response, path.open("xb") as stream:
         while chunk := response.read(1 << 20):
@@ -390,6 +405,7 @@ def _download_release(tag, directory, revision, manifest_pin, installer_pin):
     for name, pin in rows.items():
         path = directory / name
         _check_file_row(pin, name)
+        _check_artifact_mode(name, pin["mode"], pin["mode"])
         _fetch_asset(f"{url}/{assets[name]}", path, pin["bytes"])
         path.chmod(pin["mode"])
         _require(_file_row(path) == pin, f"release artifact differs: {name}")
@@ -859,7 +875,9 @@ def _x86_release_inputs(payload, python, wheelhouse):
         names.add(name)
         _check_file_row(pin, name)
         path = wheelhouse / name
-        _require(path.is_file() and _file_row(path) == pin, f"artifact_drift: wheelhouse/{name}")
+        fault = f"artifact_drift: wheelhouse/{name}"
+        _require(path.is_file() and not path.is_symlink(), fault)
+        _check_artifact(path, pin, fault)
     return actual, patched
 
 
@@ -873,8 +891,13 @@ def _stage_distro_release(work, release, payload, interpreter):
                       (wheel, payload["wheel"]["row"])):
         _check_file_row(pin, name)
         path = staged / name
-        shutil.copy2(release / name, path, follow_symlinks=False)
-        _require(_file_row(path) == pin, f"release artifact differs: {name}")
+        source = release / name
+        fault = f"release artifact differs: {name}"
+        _check_artifact(source, pin, fault)
+        shutil.copyfile(source, path, follow_symlinks=False)
+        _require(not path.is_symlink(), fault)
+        path.chmod(pin["mode"])
+        _check_artifact(path, pin, fault)
     payload = dict(payload, interpreter=interpreter)
     data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
     (staged / "runtime-manifest.json").write_bytes(data)
@@ -942,7 +965,9 @@ def _bootstrap(args):
 
         env = dict(PATH=os.defpath, LANG="C.UTF-8", **_private_env(work))
         env["STANDPOINT_RUNS"] = str(work / "runs")
-        native = [shell, "native", "--installer", release / "standpoint-install",
+        installer = release / "standpoint-install"
+        _check_artifact(installer, payload["installer"], "artifact_drift: installer")
+        native = [shell, "native", "--installer", installer,
                   "--installer-sha256", installer_pin, "--"]
         pinned = ["--prefix", prefix, "--manifest", index, "--manifest-sha256", manifest_pin]
 
@@ -965,19 +990,23 @@ def _bootstrap(args):
         doctor["ocr"] = _doctor_ocr(generation / "app" / "bin" / "standpoint-host", work, env)
         host_sha256, = (file["row"]["sha256"] for file in payload["files"]
                         if file["path"] == "bin/standpoint-host")
-        client_root = Path(mkdtemp(prefix=".sp-mcp-", dir=prefix.parent))
-        runs = client_root / "runs"
+        probe_root = Path(mkdtemp(prefix="sp-mcp-", dir="/tmp"))
         try:
-            client = {"command": str(launcher), "args": ["mcp", "--runs", str(runs)], "env": _private_env(client_root)}
-        except OSError:
-            shutil.rmtree(client_root)
-            raise
-        try:
-            server, effect, cleanup = _smoke(launcher, work, runs,
-                                             dict(PATH=os.defpath, LANG="C.UTF-8", **client["env"]), args.revision)
+            probe_env = _private_env(probe_root)
+            server, effect, cleanup = _smoke(launcher, work, probe_root / "runs",
+                                             dict(PATH=os.defpath, LANG="C.UTF-8", **probe_env), args.revision)
             _require(verify() == installed, "active generation changed during bootstrap")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            print(f"bootstrap probe state: {client_root}", file=sys.stderr)
+            print(f"bootstrap probe state: {probe_root}", file=sys.stderr)
+            raise
+        shutil.rmtree(probe_root)
+
+        client_root = Path(mkdtemp(prefix=".sp-mcp-", dir=prefix.parent))
+        try:
+            client = {"command": str(launcher), "args": ["mcp", "--runs", str(client_root / "runs")],
+                      "env": _private_env(client_root)}
+        except OSError:
+            shutil.rmtree(client_root)
             raise
         platform = {"system": os.uname().sysname, "arch": payload["arch"], "abi": payload["abi"]["tag"]}
         return dict(schema="standpoint.bootstrap-receipt/v1", platform=platform, revision=args.revision, provenance=provenance,
@@ -1028,6 +1057,7 @@ def main() -> None:
         wheel_backend.SOURCE_ONLY.add(workflow)
     artifacts = {}
     wheel = args.out / wheel_backend.build_wheel(args.out, _artifacts=artifacts)
+    wheel.chmod(0o600)
     (revision, built), = artifacts.items()
     installer, helper = (args.out / name for name in ("standpoint-install", "standpoint-viewer"))
     for path in (installer, helper):

@@ -44,7 +44,7 @@ from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_a
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
 from standpoint.runtime_identity import admit_native_runtime, check_native_runtime, checkout_revision
 from standpoint.session import (
-    ENV, TIMEOUT, LaunchPrerequisiteError, LinuxProfiles, ROOT, _check_socket_path, _display_address, _display_paths,
+    ENV, TIMEOUT, LaunchPrerequisiteError, LinuxProfiles, ROOT, _display_address, _display_paths,
     _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display,
     digest, fixture_manifest, json_bytes,
     private_directory, program_screen, program_seed_name, require, serve_fixture, stage_program,
@@ -1724,8 +1724,71 @@ def _viewer_binary():
 
 
 @contextmanager
-def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None):
+def _private_socket_path(path, *, retain_directory=None):
+    if len(os.fsencode(path)) <= 107:
+        yield path
+        return
+    directory = Path("/tmp") / f"sp-{uuid4().hex[:8]}"
+    socket = directory / path.name
+    length = len(os.fsencode(socket))
+    if length > 107:
+        raise LaunchPrerequisiteError(
+            f"private socket path is {length} bytes (limit 107 bytes)",
+            "socket_path_too_long", "Choose a shorter socket name.", length_bytes=length, limit_bytes=107)
+    directory.mkdir(mode=0o700)
+    with _directory_fd(directory) as fd:
+        try:
+            if retain_directory is not None:
+                retain_directory(directory, fd)
+            yield socket
+        finally:
+            _require_same_directory(directory, fd)
+            directory.rmdir()
+
+
+def _socket_at(socket, local):
+    return (socket == local or (socket.name == local.name and socket.parent.parent == Path("/tmp")
+                                and re.fullmatch(r"sp-[0-9a-f]{8}", socket.parent.name)))
+
+
+def _claimed_host_socket(run_dir):
+    # The owned-Browser launcher uses the socket already published by the allocation.
+    name = "custody.json"
+    with _directory_fd(run_dir) as fd:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
+                    "invalid resident custody marker")
+            marker = json.load(stream)
+            require(_retention_stamp(info) == _retention_stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)),
+                    "resident custody marker changed")
+    require(isinstance(marker, dict) and marker.get("run_id") == run_dir.name
+            and marker.get("pid") == os.getpid() and marker.get("pid_starttime") == _process_start(os.getpid()),
+            "foreign resident custody marker")
+    local = run_dir / "host/h.sock"
+    raw = marker.get("socket")
+    require(isinstance(raw, str), "invalid resident socket placement")
+    socket = Path(raw)
+    require(raw == str(socket) and _socket_at(socket, local), "invalid resident socket placement")
+    if socket != local:
+        with _directory_fd(socket.parent) as fd:
+            require(_resource_path(socket.parent, os.fstat(fd)) == marker.get("socket_directory"),
+                    "resident socket directory changed")
+    return socket
+
+
+@contextmanager
+def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None, sock=None):
     """Run this run's private standpoint-host; yield a client pinned to its socket and process."""
+    if sock is None and evidence is not None and display_reservation is not None:
+        sock = _claimed_host_socket(run_dir)
+    if sock is None:
+        with _private_socket_path(run_dir / "host/h.sock") as sock, _owned_host(
+                run_dir, runtime=runtime, display_reservation=display_reservation, evidence=evidence,
+                vm_viewer=vm_viewer, sock=sock) as host:
+            yield host
+        return
     if runtime is None:
         from standpoint._native import Client
         binary = _host_binary()
@@ -1735,7 +1798,6 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
         binary = runtime.host.path
 
     work = run_dir / "host"
-    sock = _host_socket(run_dir)
     os.mkdir(work, 0o700)
     if evidence is not None:
         evidence.update(work=_resource_path(work), socket_path=str(sock))
@@ -2519,8 +2581,16 @@ def _secrets_removed(binding, stop, children):
             and _process_start(proxy["pid"], include_zombie=True) != proxy["start_time"],
             "secrets route proxy removal unproved")
     root = binding.get("clone", {}).get("root")
-    require(isinstance(root, str) and Path(root).is_absolute()
-            and not os.path.lexists(os.path.join(root, "bus")), "secrets route socket removal unproved")
+    reason = "secrets route socket placement unproved"
+    require(isinstance(root, str) and Path(root).is_absolute() and "\0" not in root
+            and ".." not in Path(root).parts, reason)
+    local = Path(root) / "bus"
+    raw = secrets.get("socket_path", str(local))
+    require(isinstance(raw, str) and "\0" not in raw and len(os.fsencode(raw)) <= 107, reason)
+    socket = Path(raw)
+    require(raw == str(socket) and _socket_at(socket, local), reason)
+    require(not os.path.lexists(socket) and (socket == local or not os.path.lexists(socket.parent)),
+            "secrets route socket removal unproved")
 
 
 def _program_cleanup(binding, stop, expected_display):
@@ -3089,6 +3159,7 @@ class _DynamicAllocation:
         self.pending = self.run / "custody.json"
         self.paths, self.host = ExitStack(), ExitStack()
         self.resources = {}
+        self.socket_directories = {}
         self.receipt = {"run_id": self.run_id, "resources": self.resources}
         self.session = self.binding = None
         self.custody = self.removed = self.disposed = False
@@ -3126,21 +3197,38 @@ class _DynamicAllocation:
         return [installed, *arguments]
 
     def _claim(self):
-        socket_path = _host_socket(self.run)
-        # Native Program uses e-<16 hex digits>/bus under its work directory.
-        bus = socket_path.parent / ("e-" + "0" * 16) / "bus"
-        _check_socket_path(bus, "private bus socket")
         self.runs_fd = self.paths.enter_context(_directory_fd(self.runs))
+        self.socket = self._claim_socket(self.run / "host/h.sock", "host_socket_directory")
         os.mkdir(self.run_id, mode=0o700, dir_fd=self.runs_fd)
         self.run_fd = self.paths.enter_context(_directory_fd(self.run))
         _require_same_directory(self.runs, self.runs_fd)
         self.runs_identity = os.fstat(self.runs_fd)
         self.resources["run"] = _resource_path(self.run, os.fstat(self.run_fd))
-        _publish_custody(self.pending, self.run_fd, {"run_id": self.run_id,
-            "receipt": str(self.run / "control-receipt.json"), "socket": str(socket_path)})
+        marker = {"run_id": self.run_id, "receipt": str(self.run / "control-receipt.json"),
+                  "socket": str(self.socket)}
+        if "host_socket_directory" in self.resources:
+            marker["socket_directory"] = self.resources["host_socket_directory"]
+        _publish_custody(self.pending, self.run_fd, marker)
         self.custody = True
         self.marker = _resource_path(self.pending, os.stat(self.pending.name, dir_fd=self.run_fd,
                                                           follow_symlinks=False))
+
+    def _claim_socket(self, path, key):
+        def retain(directory, fd):
+            pinned = os.dup(fd)
+            self.paths.callback(os.close, pinned)
+            self.socket_directories[directory] = pinned
+            self.resources[key] = _resource_path(directory, os.fstat(pinned))
+
+        return self.host.enter_context(_private_socket_path(path, retain_directory=retain))
+
+    def _close_host(self):
+        self.host.close()
+        # ExitStack consumes a failed removal callback. The pinned fd lets a later close retry.
+        for directory, fd in self.socket_directories.items():
+            if os.path.lexists(directory):
+                _require_same_directory(directory, fd)
+                directory.rmdir()
 
     def _check_paths(self):
         _require_same_directory(self.runs, self.runs_fd)
@@ -3161,10 +3249,16 @@ class _DynamicAllocation:
         auth = Path(binding["xauthority"])
         address = binding["bus"]["address"].split(",guid=", 1)[0].removeprefix("unix:path=")
         bus = Path(os.fsdecode(unquote_to_bytes(address)))
+        home = Path(binding["bus"].get("home", bus.parent))
         require(auth.name == "Xauthority" and auth.parent.parent == work
-                and bus.name == "bus" and bus.parent.parent == work and auth.parent != bus.parent,
+                and home.parent == work and auth.parent != home and bus.name == "bus"
+                and (bus.parent == home or (bus.parent.parent == Path("/tmp")
+                     and re.fullmatch(r"sp-[0-9a-f]{8}", bus.parent.name))),
                 "native resources outside the instance")
-        for path, key in ((auth.parent, "display_home"), (bus.parent, "home")):
+        directories = [(auth.parent, "display_home"), (home, "home")]
+        if bus.parent != home:
+            directories.append((bus.parent, "bus_directory"))
+        for path, key in directories:
             with _directory_fd(path) as fd:
                 self.resources[key] = _resource_path(path, os.fstat(fd))
         lock, socket_path = _display_paths(self.display[1:])
@@ -3214,7 +3308,8 @@ class _DynamicAllocation:
             self.open_stage = "resident_start"
         self.resources["host"] = host = {}
         client, _, self.incarnation = self.host.enter_context(
-            _owned_host(self.run, runtime=runtime, display_reservation=(self.display, reservation), evidence=host))
+            _owned_host(self.run, runtime=runtime, display_reservation=(self.display, reservation),
+                        evidence=host, sock=self.socket))
         self._record("resident.json", status="starting")
         self._check_paths()
         self._check_reservation(reservation)
@@ -3242,9 +3337,12 @@ class _DynamicAllocation:
         if "work" in host:
             require(_resource_path(self.run / "host") == host["work"], "host work directory changed")
             require(not os.path.lexists(host["socket_path"]), "resident socket removal unproved")
+        if self.custody:
+            require(not os.path.lexists(self.socket), "resident socket removal unproved")
         if "pid" in host:
             require(host.get("returncode") == OK, "resident exit unproved")
-        for key in ("home", "display_home", "bus_socket", "display_socket", "display_lock"):
+        for key in ("home", "display_home", "bus_socket", "bus_directory", "display_socket", "display_lock",
+                    "host_socket_directory", "viewer_bus_directory"):
             if key in self.resources:
                 require(not os.path.lexists(self.resources[key]["path"]), f"instance {key} removal unproved")
 
@@ -3268,7 +3366,7 @@ class _DynamicAllocation:
                 if stop.get("removed_verified") is not True or stop["native"].get("outcome") != "closed":
                     _close_visual(self.binding, self.session, self.display, self.receipt)
                 require(self.receipt["stop"]["native"].get("outcome") == "closed", "owned display removal unproved")
-            self.host.close()
+            self._close_host()
             host = self.resources.get("host", {})
             self.receipt["host_exit"] = ([{"pid": host["pid"], "returncode": host.get("returncode")}]
                                          if "pid" in host else [])
@@ -3296,7 +3394,7 @@ class _DynamicAllocation:
         self.disposed = True
         try:
             try:
-                self.host.close()
+                self._close_host()
             except OPERATION_ERRORS as error:
                 self.receipt.setdefault("cleanup_error", str(error))
             if (self.custody or self.removed) and not self.close_recorded:
@@ -3328,6 +3426,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
         super().__init__(runs, launch, selected_release=selected_release)
         self.registry = None
         self.handle = self.client = self.selector = self.seat = self.bus = None
+        self.bus_path = None
         self.serial = None
         self.id = self.vm_binding = None
         self.vm_cleanup = {}
@@ -3374,7 +3473,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
                                   managed=False)
             home = self.run / "viewer"
             home.mkdir(mode=0o700)
-            bus_path = _check_socket_path(home / "bus", "private viewer bus socket")
+            bus_path = self.bus_path = self._claim_socket(home / "bus", "viewer_bus_directory")
             env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home), XDG_CONFIG_HOME=str(home / "config"),
                        XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
                        DISPLAY=display, XAUTHORITY=str(self.seat.auth))
@@ -3391,7 +3490,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
             self.resources["host"] = host = {}
             self.client, _, self.incarnation = self.host.enter_context(_owned_host(
                 self.run, runtime=runtime, display_reservation=(display, reservation), evidence=host,
-                vm_viewer=(handle, self.seat, bus_path, env),
+                vm_viewer=(handle, self.seat, bus_path, env), sock=self.socket,
             ))
             guest = {"preparation_id": handle.preparation_id, "digest": handle.record_digest,
                      "console": str(handle.console_path), "protocol": handle.console_kind,
@@ -3527,10 +3626,11 @@ class _PreparedVmAllocation(_DynamicAllocation):
                     self.vm_cleanup["endpoint_detached"] = True
             except OPERATION_ERRORS:
                 pass
+        host_error = None
         try:
-            self.host.close()
+            self._close_host()
         except OPERATION_ERRORS as error:
-            self.receipt["cleanup_error"] = str(error)
+            host_error = error
         if self.handle is not None:
             try:
                 self.vm_cleanup.update(self.registry.release(self.handle))
@@ -3538,6 +3638,8 @@ class _PreparedVmAllocation(_DynamicAllocation):
             except PreparedVmError as error:
                 self.receipt["cleanup_error"] = error.code
         try:
+            if host_error is not None:
+                raise host_error
             require(self.handle is None and not self.rollback_unproved, "guest removal unproved")
             self._check_removed()
             host = self.resources.get("host", {})
@@ -3550,8 +3652,10 @@ class _PreparedVmAllocation(_DynamicAllocation):
                 require(_process_start(viewer["pid"], include_zombie=True) != viewer["start_time"],
                         "viewer process removal unproved")
             if self.bus is not None:
-                require(_process_start(self.bus.pid, include_zombie=True) != self.bus_birth
-                        and not (self.run / "viewer/bus").is_socket(), "viewer bus removal unproved")
+                require(_process_start(self.bus.pid, include_zombie=True) != self.bus_birth,
+                        "viewer bus removal unproved")
+            if self.bus_path is not None:
+                require(not os.path.lexists(self.bus_path), "viewer bus removal unproved")
             if self.seat is not None:
                 _display_removed(self.seat.name, self.seat.auth)
                 for child, birth in self.seat.processes:

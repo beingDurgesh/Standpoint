@@ -228,6 +228,7 @@ mod tests {
 
     #[test]
     fn proposal_digest_uses_mode_and_normalized_chord() {
+        Python::initialize();
         let body = |key| {
             json!({
                 "run": "run", "proposal_id": "proposal", "host": "host", "session": "session",

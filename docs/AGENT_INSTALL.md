@@ -67,6 +67,10 @@ For remote asset selection, replace `--release "$RELEASE"` with `--release-tag "
 
 The receipt binds the release, generation, manifest and installer, doctor and MCP revision, saved bytes and cleanup. Register its `client` entry. If bootstrap fails, check the failing stage. Pin or handshake failure produces no receipt. A failed probe after installation can be retried against the same verified generation.
 
+Release wheel copies must match the pinned byte count and SHA-256. Owner-only writable and read-only copies can have different modes from the manifest. The installer refuses group- or other-writable and setuid or setgid files with `artifact_mode` and reports the pinned and observed modes. Staged wheel copies use the pinned modes.
+
+Bootstrap runs its gedit probe from a short private directory in `/tmp`. The client entry in the receipt uses its own private home beside the installation prefix. Task-free sessions and doctor place sockets that would exceed the Linux AF_UNIX limit in owner-only directories under `/tmp`. A path that still exceeds the limit is reported as `socket_path_too_long` with its byte count and the limit.
+
 ## Native install
 
 To install manually, prepare a verified release using the build and manifest checks under [Locked offline wheel install](#locked-offline-wheel-install), or use a supplied release with both digests from its release owner. Set `INSTALLER` and `MANIFEST` to the release's `standpoint-install` and `runtime-manifest.json`.

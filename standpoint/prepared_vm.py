@@ -494,7 +494,7 @@ class _SerialConsole:
             os.close(self.slave)
             os.close(self.master)
             raise
-        self.proc = self.birth = None
+        self.proc = self.birth = self.pidfd = None
         self.generation = uuid4().hex
         self.sequence = 0
         self.ready = self.fenced = False
@@ -637,11 +637,23 @@ class _SerialConsole:
             return self.sequence, "\n".join(self.screen), self.ready and not self.fenced
 
     def wait_ready(self, deadline):
+        poll = select.poll()
+        poll.register(self.master, select.POLLIN)
+        if self.pidfd is not None:
+            poll.register(self.pidfd, select.POLLIN)
         while monotonic() < deadline:
-            if self.snapshot()[2]:
-                return
+            _, _, ready = self.snapshot()
             _require(not self.fenced, "VM_LAUNCH_EXITED")
-            sleep(0.02)
+            if ready:
+                return
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            events = dict(poll.poll(remaining * 1000))
+            if not events:
+                break
+            _require(not (events.get(self.pidfd, 0) & (select.POLLERR | select.POLLNVAL)),
+                     "VM_LAUNCH_EXITED")
         raise PreparedVmError("VM_READINESS_TIMEOUT")
 
     def request_poweroff(self):
@@ -660,16 +672,33 @@ class _SerialConsole:
     def _poweroff_effect(self, nonce, deadline):
         # The guest can drop its PTY and input grant before the launcher exits.
         # Once the key has been written, join it to the owned child's exit.
-        while (remaining := deadline - monotonic()) > 0:
-            code = self.proc.poll()
-            if code is not None:
-                if code == 0 and _group_absent(self.proc.pid):
-                    self.sequence += 1
-                    return dict(kind="guest-serial-poweroff", exit_status=code,
-                                nonce=nonce.decode("ascii"), sequence=self.sequence)
-                break
+        poll = None
+        watch_pty = self.pidfd is not None
+        if watch_pty:
+            poll = select.poll()
+            poll.register(self.pidfd, select.POLLIN)
+            poll.register(self.master, select.POLLIN)
+        while monotonic() < deadline and self.proc.poll() is None:
             self._drain()
-            sleep(min(0.02, remaining))
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return None
+            if poll is None:
+                sleep(min(0.02, remaining))
+                continue
+            if watch_pty and self.fenced:
+                # Once the channel is gone, a persistent hangup must not spin.
+                poll.unregister(self.master)
+                watch_pty = False
+            events = dict(poll.poll(remaining * 1000))
+            if not events or events.get(self.pidfd, 0) & (select.POLLERR | select.POLLNVAL):
+                return None
+            if self.pidfd in events:
+                break
+        if monotonic() < deadline and self.proc.poll() == 0 and _group_absent(self.proc.pid):
+            self.sequence += 1
+            return dict(kind="guest-serial-poweroff", exit_status=0,
+                        nonce=nonce.decode("ascii"), sequence=self.sequence)
         return None
 
     def perform(self, action, generation, sequence, nonce, cancelled):
@@ -998,7 +1027,7 @@ class PreparedVmRegistry:
             receipt = LauncherReceipt(argv, row["launch"]["sha256"], reservation.proc.pid, reservation.birth)
             if reservation.serial is not None:
                 serial = reservation.serial
-                serial.proc, serial.birth = reservation.proc, reservation.birth
+                serial.proc, serial.birth, serial.pidfd = reservation.proc, reservation.birth, reservation.pidfd
                 serial.wait_ready(deadline)
                 reservation.handle = PreparedVmHandle(preparation_id, revision, row["digest"], "serial",
                                                       None, None, receipt, None, serial)

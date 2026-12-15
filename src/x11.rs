@@ -984,9 +984,152 @@ pub(crate) fn hit(
     Ok(hit.point)
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Hit {
     pub(crate) point: (i16, i16),
     windows: Vec<u32>,
+}
+
+impl Hit {
+    pub(crate) fn geometry(&self, x: &X) -> Result<Vec<[i32; 5]>> {
+        self.windows
+            .iter()
+            .map(|&id| {
+                let g = x
+                    .get_geometry(id)?
+                    .reply()
+                    .map_err(|error| target_error(id, error))?;
+                Ok([
+                    i32::from(g.x),
+                    i32::from(g.y),
+                    i32::from(g.width),
+                    i32::from(g.height),
+                    i32::from(g.border_width),
+                ])
+            })
+            .collect()
+    }
+}
+
+/// One pre-motion DAMAGE subscription on the deepest paintable window of an
+/// already owner-checked hit. Only server events for this subscription count.
+pub(crate) struct HoverDamage<'a> {
+    x: &'a X,
+    opcode: u8,
+    event_type: u8,
+    drawable: u32,
+    id: u32,
+    local: (i16, i16),
+    motion: SequenceNumber,
+}
+
+impl<'a> HoverDamage<'a> {
+    pub(crate) fn arm(x: &'a X, hit: &Hit) -> Result<Option<Self>> {
+        let Some(extension) = x.extension_information("DAMAGE")? else {
+            return Ok(None);
+        };
+        let opcode = extension.major_opcode;
+        // DAMAGE 1.0 suffices for RawRectangles. Use the existing raw extension
+        // transport because this build of x11rb has no generated DAMAGE binding.
+        let mut query = extension_request::<12>(opcode, 0);
+        query[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        let version = x
+            .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
+            .raw_reply()?;
+        if version.len() != 32 || wire_u32(&version, 8) != 1 {
+            return Ok(None);
+        }
+        for &drawable in hit.windows.iter().rev() {
+            if x.get_geometry(drawable)?.reply()?.depth == 0 {
+                continue;
+            }
+            let translated = x
+                .translate_coordinates(root(x), drawable, hit.point.0, hit.point.1)?
+                .reply()?;
+            if !translated.same_screen {
+                return Ok(None);
+            }
+            let id = x.generate_id().map_err(Fault::runtime)?;
+            let mut create = extension_request::<16>(opcode, 1);
+            create[4..8].copy_from_slice(&id.to_ne_bytes());
+            create[8..12].copy_from_slice(&drawable.to_ne_bytes());
+            x.send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
+                .check()?;
+            return Ok(Some(Self {
+                x,
+                opcode,
+                event_type: extension.first_event,
+                drawable,
+                id,
+                local: (translated.dst_x, translated.dst_y),
+                motion: 0,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn move_pointer(&mut self, (x, y): (i16, i16)) -> Result<()> {
+        let motion = xtest::fake_input(self.x, MOTION_NOTIFY_EVENT, 0, 0, root(self.x), x, y, 0)?;
+        self.motion = motion.sequence_number();
+        motion.check()?;
+        Ok(())
+    }
+
+    pub(crate) fn wait(&self, until: Instant, pending: &mut Vec<Event>) -> Result<bool> {
+        let mut fds = [PollFd::from_borrowed_fd(
+            self.x.stream().0.as_fd(),
+            PollFlags::IN,
+        )];
+        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+            if pending.len() == 128 {
+                // Preserve authority events for its usual drain and finish with the bounded wait.
+                break;
+            }
+            if let Some((event, sequence)) = self.x.poll_for_event_with_sequence()? {
+                if let Event::Unknown(bytes) = &event
+                    && bytes.len() == 32
+                    && bytes[0] == self.event_type
+                    && bytes[1] & 0x7f == 0
+                    && wire_u32(bytes, 4) == self.drawable
+                    && wire_u32(bytes, 8) == self.id
+                {
+                    if sequence >= self.motion {
+                        let left = i32::from(wire_u16(bytes, 16) as i16);
+                        let top = i32::from(wire_u16(bytes, 18) as i16);
+                        let right = left + i32::from(wire_u16(bytes, 20));
+                        let bottom = top + i32::from(wire_u16(bytes, 22));
+                        let (x, y) = (i32::from(self.local.0), i32::from(self.local.1));
+                        if (left..right).contains(&x) && (top..bottom).contains(&y) {
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    pending.push(event);
+                }
+                continue;
+            }
+            let timeout = remaining.try_into().map_err(Fault::runtime)?;
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => break,
+                Ok(_) | Err(rustix::io::Errno::INTR) => (),
+                Err(error) => return Err(Fault::runtime(error)),
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for HoverDamage<'_> {
+    fn drop(&mut self) {
+        let mut destroy = extension_request::<8>(self.opcode, 2);
+        destroy[4..8].copy_from_slice(&self.id.to_ne_bytes());
+        if let Ok(request) = self
+            .x
+            .send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])
+        {
+            request.ignore_error();
+        }
+    }
 }
 
 pub(crate) fn program_hit(
@@ -1371,7 +1514,7 @@ impl Drop for RecordDeadline {
     }
 }
 
-fn record_request<const N: usize>(opcode: u8, minor: u8) -> [u8; N] {
+fn extension_request<const N: usize>(opcode: u8, minor: u8) -> [u8; N] {
     let mut request = [0; N];
     request[..2].copy_from_slice(&[opcode, minor]);
     request[2..4].copy_from_slice(&((N / 4) as u16).to_ne_bytes());
@@ -1439,7 +1582,7 @@ impl InputRecord {
             }],
         )?
         .check()?;
-        let mut query = record_request::<8>(opcode, 0);
+        let mut query = extension_request::<8>(opcode, 0);
         query[4..6].copy_from_slice(&1u16.to_ne_bytes());
         query[6..8].copy_from_slice(&13u16.to_ne_bytes());
         let version = observer
@@ -1453,7 +1596,7 @@ impl InputRecord {
         )?;
 
         let context = observer.generate_id().map_err(Fault::runtime)?;
-        let mut create = record_request::<48>(opcode, 1);
+        let mut create = extension_request::<48>(opcode, 1);
         create[4..8].copy_from_slice(&context.to_ne_bytes());
         create[8] = RECORD_SEQUENCE;
         create[12..16].copy_from_slice(&1u32.to_ne_bytes());
@@ -1464,7 +1607,7 @@ impl InputRecord {
         observer
             .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
             .check()?;
-        let mut enable = record_request::<8>(opcode, 5);
+        let mut enable = extension_request::<8>(opcode, 5);
         enable[4..8].copy_from_slice(&context.to_ne_bytes());
         let enabled =
             observer.send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
@@ -1637,7 +1780,7 @@ impl RecordedInput {
             )?;
         }
         self.end = Some(record_marker(x)?);
-        let mut disable = record_request::<8>(self.record.opcode, 6);
+        let mut disable = extension_request::<8>(self.record.opcode, 6);
         disable[4..8].copy_from_slice(&self.record.context.to_ne_bytes());
         x.send_request_without_reply(&[io::IoSlice::new(&disable)], vec![])?
             .check()?;
