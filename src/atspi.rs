@@ -41,9 +41,12 @@ pub(crate) const APP_UNREGISTERED: &str = "ax_app_unregistered";
 pub(crate) const WINDOW_MISMATCH: &str = "ax_window_mismatch";
 pub(crate) const EDITABLE_MISSING: &str = "ax_editable_missing";
 pub(crate) const EDITABLE_UNAVAILABLE: &str = "ax_editable_unavailable";
+pub(crate) const AX_DEADLINE: &str = "ax_deadline";
+const TREE_INCOMPLETE: &str = "ax_tree_incomplete";
 pub(crate) const PROGRAM_STARTUP_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const PROGRAM_READ_BUDGET: Duration = Duration::from_millis(1500);
 const PROGRAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const PROGRAM_TREE_BUDGET: Duration = Duration::from_millis(400);
 const LIMIT: i32 = 4096;
 // Leave space for the frame, dispatch receipt and proposal/rejoin metadata.
 const EDITABLE_JSON_TEXT_LIMIT: usize = 4096;
@@ -100,11 +103,16 @@ pub(crate) struct ProgramReceiver {
     app: String,
     window: String,
     focused: Option<Vec<String>>,
+    spreadsheet: Option<String>,
 }
 
 impl ProgramReceiver {
     pub(crate) fn tree_complete(&self) -> bool {
         self.focused.is_some()
+    }
+
+    pub(crate) fn spreadsheet(&self) -> bool {
+        self.spreadsheet.is_some()
     }
 }
 
@@ -336,6 +344,7 @@ impl ProgramReader {
         let bus_id = &mut self.bus_id;
         let observing = matches!(mode, ProgramRead::Observe { .. });
         let started = Instant::now();
+        let end = started + budget;
         let mut pending = None;
         let result = bounded_for(&self.runtime, budget, async {
             let bus = service.connect().await?;
@@ -363,7 +372,7 @@ impl ProgramReader {
             identity(&bus, &id, &app, w.pid).await?;
             pending = None;
             loop {
-                let window = match program_window(&bus, &app, w, title, modal).await {
+                let window = match program_window(&bus, &app, w, title, modal, end).await {
                     Ok(sample) => sample,
                     Err(error) if observing && error.code == WINDOW_MISMATCH => {
                         pending = Some((error, None));
@@ -373,6 +382,17 @@ impl ProgramReader {
                     }
                     Err(error) => return Err(error),
                 };
+                if pending.as_ref().is_some_and(|(_, sample)| sample.is_some())
+                    && window
+                        .snapshot
+                        .editable
+                        .as_ref()
+                        .is_err_and(|reason| reason == AX_DEADLINE)
+                {
+                    // Preserve the last complete startup read through the outer deadline.
+                    sleep(end.saturating_duration_since(Instant::now())).await;
+                    return Err(Fault::refuse(AX_DEADLINE));
+                }
                 if let ProgramRead::Recheck(Some(target)) = mode {
                     require(
                         window.snapshot.targets.contains(target),
@@ -387,6 +407,7 @@ impl ProgramReader {
                         app: app.clone(),
                         window: window.path,
                         focused: window.focused,
+                        spreadsheet: window.spreadsheet,
                     },
                     snapshot: window.snapshot,
                 };
@@ -412,7 +433,7 @@ impl ProgramReader {
             }
         });
         match result {
-            Err(error) if observing && error.code == "ax_deadline" => {
+            Err(error) if observing && error.code == AX_DEADLINE => {
                 let (mut error, snapshot) = pending.unwrap_or((error, None));
                 error.detail = format!(
                     "{} (waited_ms={})",
@@ -590,7 +611,22 @@ async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
 struct ProgramWindow {
     path: String,
     focused: Option<Vec<String>>,
+    spreadsheet: Option<String>,
     snapshot: ProgramSnapshot,
+}
+
+impl ProgramWindow {
+    fn limited(path: &str, reason: &str) -> Self {
+        Self {
+            path: path.into(),
+            focused: None,
+            spreadsheet: None,
+            snapshot: ProgramSnapshot {
+                editable: Err(reason.into()),
+                targets: Vec::new(),
+            },
+        }
+    }
 }
 
 async fn program_window(
@@ -599,6 +635,7 @@ async fn program_window(
     w: &Witness,
     title: &str,
     modal: bool,
+    end: Instant,
 ) -> Result<ProgramWindow> {
     let windows = children(bus, app, ROOT).await?;
     let gtk4 = gtk4_app(bus, app).await;
@@ -638,30 +675,59 @@ async fn program_window(
     }
     let (window, window_role, screen_joined) =
         matched.ok_or_else(|| Fault::refuse(WINDOW_MISMATCH))?;
-    let path = window.path_as_str();
-    // Keep the proved window identity for the independent raster lane when the
-    // tree cannot fit. Partial traversal never issues an AX target.
-    let tree_extent = || ProgramWindow {
-        path: path.into(),
-        focused: None,
-        snapshot: ProgramSnapshot {
-            editable: Err("ax_tree_incomplete".into()),
-            targets: Vec::new(),
-        },
+    let editable_window = match Role::try_from(window_role) {
+        _ if modal => Err("ax_modal_replacement"),
+        _ if windows.len() != 1 => Err("ax_ambiguous_window"),
+        Ok(Role::Dialog) => Err(WINDOW_MISMATCH),
+        _ if !screen_joined => Err(WINDOW_MISMATCH),
+        _ => Ok(drawable),
     };
+    let path = window.path_as_str();
+    // Reserve time to recheck the application and registry after the tree read.
+    let tree_budget = end
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(PROGRAM_POLL_INTERVAL)
+        .min(PROGRAM_TREE_BUDGET);
+    match timeout(
+        tree_budget,
+        program_tree(bus, app, window, surface, editable_window, gtk4),
+    )
+    .await
+    {
+        Ok(Err(error)) if error.code == TREE_INCOMPLETE => {
+            Ok(ProgramWindow::limited(path, TREE_INCOMPLETE))
+        }
+        Ok(sample) => sample,
+        Err(_) => Ok(ProgramWindow::limited(path, AX_DEADLINE)),
+    }
+}
+
+async fn program_tree(
+    bus: &Connection,
+    app: &str,
+    window: &ObjectRefOwned,
+    surface: Rect,
+    editable_window: std::result::Result<Rect, &str>,
+    gtk4: bool,
+) -> Result<ProgramWindow> {
+    let path = window.path_as_str();
     let mut stack = vec![(window.clone(), surface, 0)];
+    let mut deferred = Vec::new();
     let mut seen = HashSet::new();
     let mut focused = Vec::new();
     let mut candidate = None;
     let mut ambiguous_edit = false;
+    let mut spreadsheet = None;
     let mut targets = Vec::new();
     let mut click_bytes = 2;
-    while let Some((node, mut viewport, depth)) = stack.pop() {
-        if seen.len() >= 384 || depth > PROGRAM_TREE_DEPTH {
-            return Ok(tree_extent());
-        }
-        require(seen.insert(node.clone()), "ax_tree_incomplete")?;
+    while let Some((node, mut viewport, depth)) = stack.pop().or_else(|| deferred.pop()) {
+        require(
+            seen.len() < 384 && depth <= PROGRAM_TREE_DEPTH,
+            TREE_INCOMPLETE,
+        )?;
+        require(seen.insert(node.clone()), TREE_INCOMPLETE)?;
         let node_path = node.path_as_str();
+        let mut chrome = false;
         if depth != 0 {
             let states: StateSet = call(bus, app, node_path, ACC, "GetState", &()).await?;
             require(!states.contains(State::Defunct), "ax_defunct")?;
@@ -672,6 +738,29 @@ async fn program_window(
                 focused.push(node_path.to_owned());
             }
             let role: u32 = call(bus, app, node_path, ACC, "GetRole", &()).await?;
+            if role == Role::DocumentSpreadsheet as u32 && spreadsheet.is_none() {
+                // The in-cell editor is a child of the document. Its virtual
+                // sheet is a sibling and can contain billions of cells.
+                spreadsheet = Some(node_path.to_owned());
+                stack.clear();
+                deferred.clear();
+                focused.clear();
+                candidate = None;
+                ambiguous_edit = false;
+                targets.clear();
+            }
+            if matches!(Role::try_from(role), Ok(Role::Table | Role::TreeTable)) {
+                if spreadsheet.is_some() {
+                    continue;
+                }
+                let count = i32::try_from(property(bus, app, node_path, ACC, "ChildCount").await?)
+                    .map_err(Fault::runtime)?;
+                require((0..=128).contains(&count), TREE_INCOMPLETE)?;
+            }
+            chrome = matches!(
+                Role::try_from(role),
+                Ok(Role::MenuBar | Role::ToolBar | Role::StatusBar)
+            );
             if [Role::ScrollPane, Role::Viewport]
                 .iter()
                 .any(|r| *r as u32 == role)
@@ -685,6 +774,7 @@ async fn program_window(
                 }
             }
             if states.contains(State::Editable)
+                && (spreadsheet.is_none() || states.contains(State::Focused))
                 && [Role::Text, Role::Entry, Role::DocumentText, Role::Paragraph]
                     .iter()
                     .any(|r| *r as u32 == role)
@@ -694,7 +784,8 @@ async fn program_window(
                     .is_some();
             }
             // GTK4 reports the effective enabled state as Sensitive alone.
-            if let Some(public_role) = click_role(role)
+            if spreadsheet.is_none()
+                && let Some(public_role) = click_role(role)
                 && states.contains(State::Sensitive)
                 && (gtk4 || states.contains(State::Enabled))
                 && let Ok(bounds) = component_extents(bus, app, node_path, CoordType::Window).await
@@ -720,30 +811,19 @@ async fn program_window(
                 }
             }
         }
-        let children = match children(bus, app, node_path).await {
-            Ok(children) => children,
-            Err(error) if error.code == "ax_tree_incomplete" => return Ok(tree_extent()),
-            Err(error) => return Err(error),
-        };
-        if seen.len() + stack.len() + children.len() > 384 {
-            return Ok(tree_extent());
-        }
-        stack.extend(children.into_iter().map(|node| (node, viewport, depth + 1)));
+        let children = children(bus, app, node_path).await?;
+        require(
+            seen.len() + stack.len() + deferred.len() + children.len() <= 384,
+            TREE_INCOMPLETE,
+        )?;
+        let next = if chrome { &mut deferred } else { &mut stack };
+        next.extend(children.into_iter().map(|node| (node, viewport, depth + 1)));
     }
-    let editable = match (
-        modal,
-        windows.len(),
-        Role::try_from(window_role),
-        ambiguous_edit,
-        candidate,
-    ) {
-        (true, ..) => Err("ax_modal_replacement".into()),
-        (_, count, ..) if count != 1 => Err("ax_ambiguous_window".into()),
-        (_, _, Ok(Role::Dialog), ..) => Err("ax_window_mismatch".into()),
-        _ if !screen_joined => Err("ax_window_mismatch".into()),
-        (_, _, _, true, _) => Err("ax_ambiguous_editable".into()),
-        (_, _, _, _, None) => Err(EDITABLE_MISSING.into()),
-        (_, _, _, _, Some((node, states, viewport))) => read_editable(
+    let editable = match (editable_window, ambiguous_edit, candidate) {
+        (Err(reason), ..) => Err(reason.into()),
+        (_, true, _) => Err("ax_ambiguous_editable".into()),
+        (_, _, None) => Err(EDITABLE_MISSING.into()),
+        (Ok(drawable), _, Some((node, states, viewport))) => read_editable(
             bus,
             app,
             path,
@@ -758,6 +838,7 @@ async fn program_window(
     Ok(ProgramWindow {
         path: path.into(),
         focused: Some(focused),
+        spreadsheet,
         snapshot: ProgramSnapshot { editable, targets },
     })
 }
@@ -1026,7 +1107,7 @@ pub(crate) fn bounded_for<T>(
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     rt.block_on(async { timeout(limit, work).await })
-        .map_err(|_| Fault::refuse("ax_deadline"))?
+        .map_err(|_| Fault::refuse(AX_DEADLINE))?
 }
 
 pub(crate) fn bounded<T>(rt: &Runtime, work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -1094,7 +1175,7 @@ pub(crate) async fn children(
             && nodes
                 .iter()
                 .all(|n| n.name_as_str() == Some(app) && !n.is_null()),
-        "ax_tree_incomplete",
+        TREE_INCOMPLETE,
     )?;
     Ok(nodes)
 }

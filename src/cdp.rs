@@ -1107,6 +1107,16 @@ enum BrowserControl {
     Activate,
 }
 
+fn check_click_point(sample: &Value, [x, y]: [i64; 2], [sx, sy]: [i64; 2]) -> Result<()> {
+    require(
+        sample["clientX"] == x
+            && sample["clientY"] == y
+            && sample["screenX"] == sx
+            && sample["screenY"] == sy,
+        "stale_geometry",
+    )
+}
+
 impl BrowserField {
     pub(crate) fn editable(&self) -> bool {
         self.node.kind != BrowserControl::Activate
@@ -1117,19 +1127,59 @@ impl BrowserField {
     }
 
     pub(crate) fn center(&self) -> [i64; 2] {
-        let b = &self.row["box"];
-        [
-            b[0].as_i64().unwrap() + b[2].as_i64().unwrap() / 2,
-            b[1].as_i64().unwrap() + b[3].as_i64().unwrap() / 2,
-        ]
+        let [left, top, right, bottom] = self.bounds();
+        [(left + right) / 2, (top + bottom) / 2]
     }
 
-    fn covers(&self, x: i64, y: i64) -> bool {
+    pub(crate) fn bounds(&self) -> x11::SurfaceRect {
         let b = &self.row["box"];
         let coord = |i: usize| b[i].as_i64().expect("projected field box");
         let (left, top) = (coord(0), coord(1));
-        x11::covers([left, top, left + coord(2), top + coord(3)], [x, y])
+        [left, top, left + coord(2), top + coord(3)]
     }
+
+    fn covers(&self, x: i64, y: i64) -> bool {
+        x11::covers(self.bounds(), [x, y])
+    }
+}
+
+// Call under the same X server grab as browser_surface, which proves ownership
+// of the overlapping windows. A tooltip outside the protected pixels leaves
+// the focused page field available for text input.
+pub(crate) fn check_browser_text_surface(
+    x: &x11::X,
+    w: &x11::Witness,
+    popups: &[x11::SurfaceRect],
+    protected: &[x11::SurfaceRect],
+) -> Result<()> {
+    if popups.is_empty() {
+        return Ok(());
+    }
+    require(
+        popups.iter().all(|&[l, t, r, b]| {
+            protected.iter().all(|&[left, top, right, bottom]| {
+                l >= right || r <= left || t >= bottom || b <= top
+            })
+        }),
+        "unproved_browser_popup",
+    )?;
+    let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+    let tooltip = x
+        .intern_atom(true, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
+        .reply()?
+        .atom;
+    require(kind != 0 && tooltip != 0, "unproved_browser_popup")?;
+    x11::overlapped(x, w, |id| {
+        let property = x
+            .get_property(false, id, kind, AtomEnum::ATOM, 0, 1)?
+            .reply()?;
+        require(
+            property.bytes_after == 0
+                && property.value32().is_some_and(|atoms| atoms.eq([tooltip])),
+            "unproved_browser_popup",
+        )?;
+        Ok(true)
+    })
 }
 
 fn safe_activation(activation: &Value) -> bool {
@@ -1177,6 +1227,22 @@ enum BrowserRasterEffect {
 }
 
 impl BrowserRasterReadback {
+    pub(crate) fn text_field(&self) -> Option<&BrowserField> {
+        match &self.effect {
+            BrowserRasterEffect::Text(field, ..) => Some(field),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text_value_sha256(&self) -> Option<String> {
+        match &self.effect {
+            BrowserRasterEffect::Text(_, _, value, _) => {
+                Some(crate::frame::digest(value.as_bytes()))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn reports_semantic(&self) -> bool {
         match &self.effect {
             BrowserRasterEffect::Menu { exposed, .. } => exposed.get(),
@@ -2167,6 +2233,24 @@ impl ProfilePort {
         }
     }
 
+    fn owned_viewport(&mut self, doc: &OwnedDocument, w: &x11::Witness) -> Result<Viewport> {
+        let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
+        let reply = self.port.call(
+            "Runtime.evaluate",
+            json!({
+                "contextId":doc.world, "returnByValue":true,
+                "expression":"[window.innerWidth, window.innerHeight]"
+            }),
+        )?;
+        let inner = &reply["result"]["value"];
+        viewport(
+            w.width.into(),
+            w.height.into(),
+            &metrics,
+            Some([finite(&inner[0])?, finite(&inner[1])?]),
+        )
+    }
+
     pub(crate) fn owned_fields(
         &mut self,
         doc: &OwnedDocument,
@@ -2187,14 +2271,14 @@ impl ProfilePort {
             string(list(&dom, "strings")?, &dom["documents"][0]["frameId"])? == doc.root.frame,
             "foreign_frame",
         )?;
-        let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
-        let (_, _, cx, cy) = viewport(f64::from(w.width), f64::from(w.height), &metrics)?;
+        let view = self.owned_viewport(doc, w)?;
+        let (_, _, cx, cy) = view;
         let window = json!({"id":frame_id,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
         let mut fields = HashMap::new();
         let snapshot = element_projection(
             window,
             sequence,
-            [&ax, &dom, &metrics],
+            (&ax, &dom, view),
             (None, None),
             crate::ipc::result_room() / 2,
             Some(&mut fields),
@@ -2238,6 +2322,84 @@ impl ProfilePort {
         result.and_then(|value| release.map(|_| value))
     }
 
+    fn resolve_control(&mut self, doc: &OwnedDocument, backend: i64) -> Result<String> {
+        let obj = self.port.call(
+            "DOM.resolveNode",
+            json!({"backendNodeId":backend,"executionContextId":doc.world,
+                   "objectGroup":"standpoint-owned-control"}),
+        )?;
+        Ok(field(&obj, "/object/objectId")?.to_owned())
+    }
+
+    // A press sent to a cold renderer can itself trigger pointer entry and
+    // relayout between down and up. Move without a button, witness the actual
+    // screen point in the isolated world, then revalidate before pressing.
+    pub(crate) fn hover_control(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        control: &BrowserField,
+    ) -> Result<()> {
+        let [x, y] = control.point;
+        let [cx, cy] = control.center();
+        let screen = [i64::from(w.x) + cx, i64::from(w.y) + cy];
+        let result = (|| {
+            let id = self.resolve_control(doc, control.node.backend)?;
+            let armed = self.port.call("Runtime.callFunctionOn", json!({
+                "objectId":id, "objectGroup":"standpoint-owned-control",
+                "arguments":[{"value":x},{"value":y}],
+                "functionDeclaration":r#"function(x, y) {
+                    if (!this.contains(document.elementFromPoint(x, y))) return null;
+                    return new Promise(resolve => {
+                        let frame, previous;
+                        const finish = value => {
+                            removeEventListener("pointermove", moved, true);
+                            cancelAnimationFrame(frame);
+                            clearTimeout(timer);
+                            resolve(value);
+                        };
+                        const moved = e => {
+                            if (!e.isTrusted || e.pointerType !== "mouse") return;
+                            removeEventListener("pointermove", moved, true);
+                            const sample = () => {
+                                const rect = this.getBoundingClientRect();
+                                const hit = this.isConnected && document.hasFocus() &&
+                                    this.contains(document.elementFromPoint(x, y));
+                                if (hit && previous && rect.x === previous.x && rect.y === previous.y &&
+                                    rect.width === previous.width && rect.height === previous.height) {
+                                    const {clientX, clientY, screenX, screenY} = e;
+                                    finish({clientX, clientY, screenX, screenY});
+                                    return;
+                                }
+                                previous = hit ? rect : null;
+                                frame = requestAnimationFrame(sample);
+                            };
+                            frame = requestAnimationFrame(sample);
+                        };
+                        const timer = setTimeout(() => finish(null), 1000);
+                        addEventListener("pointermove", moved, true);
+                    });
+                }"#
+            }))?;
+            let promise = armed["result"]["objectId"]
+                .as_str()
+                .filter(|_| armed["result"]["subtype"] == "promise")
+                .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+            self.port.call(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
+            )?;
+            let reply = self.port.call(
+                "Runtime.awaitPromise",
+                json!({"promiseObjectId":promise,"returnByValue":true}),
+            )?;
+            let sample = &reply["result"]["value"];
+            require(sample.is_object(), "stale_browser_target")?;
+            check_click_point(sample, control.point, screen)
+        })();
+        self.release_controls(result)
+    }
+
     fn control_details(
         &mut self,
         doc: &OwnedDocument,
@@ -2245,12 +2407,7 @@ impl ProfilePort {
         operation: &str,
         point: [i64; 2],
     ) -> Result<Value> {
-        let obj = self.port.call(
-            "DOM.resolveNode",
-            json!({"backendNodeId":backend,"executionContextId":doc.world,
-                   "objectGroup":"standpoint-owned-control"}),
-        )?;
-        let id = field(&obj, "/object/objectId")?;
+        let id = self.resolve_control(doc, backend)?;
         let mut result = self.port.call(
             "Runtime.callFunctionOn",
             json!({
@@ -2348,6 +2505,43 @@ impl ProfilePort {
             .map_err(|_| Fault::refuse("unproved_browser_field"))
     }
 
+    fn check_owned_text_frame(
+        &mut self,
+        doc: &OwnedDocument,
+        point: Option<[i64; 2]>,
+    ) -> Result<()> {
+        // A renderer hit on an out-of-process iframe can report its owner element
+        // in the root frame. Reject embedding elements as well as a child-frame hit.
+        if let Some([x, y]) = point {
+            let hit = self
+                .port
+                .call("DOM.getNodeForLocation", json!({"x":x,"y":y}))?;
+            require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
+        }
+        let statement = format!(
+            r#"((point) => {{
+                const embeds = node => !!node && /^(iframe|frame|object|embed|fencedframe)$/.test(node.localName);
+                let active = document.activeElement;
+                while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+                if (embeds(active)) return false;
+                if (point === null) return true;
+                let hit = document.elementFromPoint(...point);
+                while (hit?.shadowRoot) {{
+                    const inner = hit.shadowRoot.elementFromPoint(...point);
+                    if (!inner || inner === hit) break;
+                    hit = inner;
+                }}
+                return !!hit && !embeds(hit);
+            }})({})"#,
+            json!(point),
+        );
+        let result = self.port.call(
+            "Runtime.evaluate",
+            json!({"expression":statement,"contextId":doc.world,"returnByValue":true}),
+        )?;
+        require(result["result"]["value"] == true, "foreign_frame")
+    }
+
     pub(crate) fn prepare_raster_readback(
         &mut self,
         doc: &OwnedDocument,
@@ -2358,8 +2552,7 @@ impl ProfilePort {
         region: (u16, u16, u16, u16),
     ) -> Result<Option<BrowserRasterReadback>> {
         if matches!(gesture, Gesture::Pointer(PointerAction::RightClick(_))) {
-            let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
-            let (_, _, left, top) = viewport(w.width.into(), w.height.into(), &metrics)?;
+            let (_, _, left, top) = self.owned_viewport(doc, w)?;
             let (x, y, width, height) = region;
             let (x, y) = (i64::from(x) - left as i64, i64::from(y) - top as i64);
             let region = [x, y, x + i64::from(width), y + i64::from(height)];
@@ -2382,8 +2575,7 @@ impl ProfilePort {
             }));
         }
         if let Gesture::Pointer(PointerAction::Scroll((x, y), dx, dy)) = *gesture {
-            let metrics = self.port.call("Page.getLayoutMetrics", json!({}))?;
-            let (vw, vh, left, top) = viewport(w.width.into(), w.height.into(), &metrics)?;
+            let (vw, vh, left, top) = self.owned_viewport(doc, w)?;
             let (x, y) = (f64::from(x) - left, f64::from(y) - top);
             if x < 0.0 || y < 0.0 || x >= vw || y >= vh {
                 return Ok(None);
@@ -2424,6 +2616,9 @@ impl ProfilePort {
             _ => false,
         };
         let mut candidates = fields.iter().filter(matches_gesture);
+        if matches!(gesture, Gesture::VisualText(_)) {
+            self.check_owned_text_frame(doc, candidates.clone().next().map(|field| field.point))?;
+        }
         if let Some(issued) = issued {
             let mut observed = issued.iter().filter(matches_gesture).peekable();
             require(
@@ -2649,6 +2844,7 @@ impl ProfilePort {
                 })
             }
             BrowserRasterEffect::Text(field, _, value, caret) => {
+                self.check_owned_text_frame(after, Some(field.point))?;
                 self.field_value(after, field).map(|current| {
                     current.focused
                         && &current.value == value
@@ -2737,6 +2933,7 @@ impl ProfilePort {
         )?;
         let (p, x, w) = surface;
         self.check_owned_document(p, x, w, &proof.document)?;
+        self.check_owned_text_frame(&proof.document, Some(field.point))?;
         require(
             self.field_value(&proof.document, field)? == *before,
             "stale_browser_target",
@@ -2875,6 +3072,7 @@ impl ProfilePort {
                     next.0 != before.value || before.start != before.end,
                     "browser_effect_already_present",
                 )?;
+                self.check_owned_text_frame(doc, Some(field.point))?;
                 Some(next)
             }
             _ if copy => None,
@@ -2909,6 +3107,9 @@ impl ProfilePort {
             if copy || paste {
                 require(popups.is_empty(), "unproved_browser_popup")?;
                 x11::clipboard_vacant(x)?;
+            }
+            if matches!(input, BrowserInput::Type { .. }) {
+                check_browser_text_surface(x, w, &popups, &[field.bounds()])?;
             }
             if matches!(input, BrowserInput::Click { .. }) {
                 require(
@@ -3006,6 +3207,9 @@ impl ProfilePort {
                     })
             };
             if settled {
+                if wanted.is_some() {
+                    self.check_owned_text_frame(doc, Some(field.point))?;
+                }
                 require(&self.owned_document(p, x, w)? == doc, "rotated_document")?;
                 if let Some(before) = before.as_ref().filter(|before| before.value != after.value)
                     && !matches!(key_readback, Some(KeyReadback::History(_)))
@@ -3355,30 +3559,37 @@ fn project_elements(
     (text_of, text_container): (Option<&str>, Option<&str>),
     room: usize,
 ) -> Result<Value> {
+    let view = viewport(finite(&window["w"])?, finite(&window["h"])?, metrics, None)?;
     element_projection(
         window,
         frame_seq,
-        [ax, snapshot, metrics],
+        (ax, snapshot, view),
         (text_of, text_container),
         room,
         None,
     )
 }
 
-fn viewport(ww: f64, wh: f64, metrics: &Value) -> Result<(f64, f64, f64, f64)> {
+type Viewport = (f64, f64, f64, f64);
+
+fn viewport(ww: f64, wh: f64, metrics: &Value, inner: Option<[f64; 2]>) -> Result<Viewport> {
     let view = &metrics["cssVisualViewport"];
     let (vw, vh) = (
         finite(&view["clientWidth"])?,
         finite(&view["clientHeight"])?,
     );
-    // Chrome's frame draws equal left, right and bottom borders; the rest is its toolbar.
-    let cx = ((ww - vw) / 2.0).floor();
-    let cy = wh - vh - cx;
+    // The visual viewport clips content. Only the inner window includes
+    // scrollbars, which must not count towards Chrome's frame or toolbar.
+    let [iw, ih] = inner.unwrap_or([vw, vh]);
+    let cx = ((ww - iw) / 2.0).floor();
+    let cy = wh - ih - cx;
     require(
         0.0 < vw
-            && vw <= ww
+            && vw <= iw
+            && iw <= ww
             && 0.0 < vh
-            && vh <= wh
+            && vh <= ih
+            && ih <= wh
             && cy >= 0.0
             && view["scale"].as_f64() == Some(1.0)
             && view["offsetX"].as_f64() == Some(0.0)
@@ -3391,12 +3602,11 @@ fn viewport(ww: f64, wh: f64, metrics: &Value) -> Result<(f64, f64, f64, f64)> {
 fn element_projection(
     window: Value,
     frame_seq: u64,
-    [ax, snapshot, metrics]: [&Value; 3],
+    (ax, snapshot, (vw, vh, cx, cy)): (&Value, &Value, Viewport),
     (text_of, text_container): (Option<&str>, Option<&str>),
     room: usize,
     mut owned_fields: Option<&mut HashMap<String, BrowserNode>>,
 ) -> Result<Value> {
-    let (vw, vh, cx, cy) = viewport(finite(&window["w"])?, finite(&window["h"])?, metrics)?;
     let strings = list(snapshot, "strings")?;
     let documents = list(snapshot, "documents")?;
     let doc = documents.first().ok_or_else(invalid)?;
@@ -3617,7 +3827,7 @@ fn element_projection(
             let native = string(strings, &names[i])?.to_ascii_lowercase();
             let attr = |name| attrs[i].get(name).map(String::as_str);
             if !tainted[i] && prop("disabled") != true && attr("disabled").is_none() {
-                let kind = if matches!(r, "textbox" | "searchbox")
+                let kind = if matches!(r, "textbox" | "searchbox" | "combobox")
                     && prop("readonly") != true
                     && attr("readonly").is_none()
                 {
@@ -4369,6 +4579,23 @@ mod tests {
         json!({"method":"Page.javascriptDialogOpening","sessionId":session,
             "params":{"frameId":frame,"url":"http://localhost/entry","type":"confirm",
                       "hasBrowserHandler":true,"message":"fixture"}})
+    }
+
+    #[test]
+    fn owned_click_rejects_mismatched_pointer_before_press() {
+        let sample = json!({"clientX":399,"clientY":79,"screenX":409,"screenY":242});
+        check_click_point(&sample, [399, 79], [409, 242]).unwrap();
+        for key in ["screenX", "screenY", "clientX", "clientY"] {
+            let mut shifted = sample.clone();
+            shifted[key] = json!(shifted[key].as_i64().unwrap() + 1);
+            assert_eq!(
+                check_click_point(&shifted, [399, 79], [409, 242])
+                    .unwrap_err()
+                    .code,
+                "stale_geometry"
+            );
+        }
+        assert!(check_click_point(&Value::Null, [0, 0], [0, 0]).is_err());
     }
 
     #[test]

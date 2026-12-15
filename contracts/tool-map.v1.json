@@ -447,12 +447,12 @@
           "remedies": ["NO_LEASE", "STALE_FRAME", "STALE_WINDOW", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED", "CANCELLED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
           "cleanup_owner": "TransportCoordinator and owned SessionActor",
-          "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts digits and the named keysyms plus, minus, asterisk, slash, equal and period when the focused receiver offers visual input.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
+          "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts letters, digits, arithmetic operators, Enter, navigation keys, F1–F12 and KP_* keypad keys. Optional Ctrl, Alt and Shift modifiers are written in that order. The private keymap determines the available physical keys and keypad state.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window"],
           "lifecycle": "active",
           "description": "Act on a fresh observation using its context.",
-          "input_sha256": "2983d8aab90b260c1246b20a01998fa3b7744e650fa13cd4f27fbb058bd4715b",
+          "input_sha256": "2f309ca8660941d43c01fee359cee3fd577b0c9ad618c4203eee45a30c963f6f",
           "branches": {
             "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click"],
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click"]
@@ -823,11 +823,11 @@
           "lane": "visual",
           "parameters": ["keysym", "region"],
           "executor": "src/authority.rs::Visual::execute_visual",
-          "effect": "Proved focus and changed declared crop, with a chord readback if available.",
+          "effect": "Proved focus and a stable change in the declared crop, with AT-SPI readback for keys with a supported semantic effect.",
           "proof": [
             {
               "level": "region_changed",
-              "predicate": "Proved focus and changed declared crop, with a chord readback if available.",
+              "predicate": "Proved focus and a stable change in the declared crop, with AT-SPI readback for keys with a supported semantic effect.",
               "evidence": "absent"
             }
           ],

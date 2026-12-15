@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -62,6 +63,7 @@ _REGION = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Region"})
 _POINT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Point"})
 _SCROLL_DELTA = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/ScrollDelta"})
 _VISUAL_TEXT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualText"})
+_VISUAL_KEYSYM = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualKeysym"})
 _ID = _CONTRACTS.resolve({"$ref": "#/$defs/Id"})
 _WINDOW_KEYS = ("host", "session", "xid", "pid", "start_time", "geometry_epoch", "width", "height")
 _FRAME_KEYS = (*_WINDOW_KEYS, "frame_id", "sequence", "sha256", "control_epoch")
@@ -72,6 +74,24 @@ _NEXT_ACTION = {
     "UNSUPPORTED_CAPABILITY": "inspect_actions", "NO_LEASE": "await_return",
     "UNPROVED": "inspect_session", "INPUT_UNCERTAIN": "inspect_session", "UNCERTAIN_OUTCOME": "inspect_session",
 }
+
+
+def _caret_content_sha256(rgb, width, box, caret):
+    x, y, w, h = box
+    cx, cy, cw, ch = caret
+    hashed = sha256()
+    view = memoryview(rgb)
+    zeros = bytes(cw * 3)
+    for row in range(h):
+        offset = ((y + row) * width + x) * 3
+        pixels = view[offset:offset + w * 3]
+        if cy <= row < cy + ch:
+            hashed.update(pixels[:cx * 3])
+            hashed.update(zeros)
+            hashed.update(pixels[(cx + cw) * 3:])
+        else:
+            hashed.update(pixels)
+    return hashed.hexdigest()
 
 
 def _reason(value, fallback):
@@ -156,13 +176,8 @@ class _FacadeRegistry(OperationRegistry):
             self._object(click_fields | {"x": coordinate, "y": coordinate}),
             self._object(click_fields | {"mark_id": by_kind["click"]["properties"]["target"]}),
         ]})
-        for kind, field in (("type_visible", "text"), ("key_visible", "keysym")):
-            underlying = _VISUAL_TEXT
-            if kind == "key_visible":
-                underlying = by_kind["key"]["properties"][field]
-                tab_pattern = r"^[Cc][Tt][Rr][Ll]\+(?:[Tt](?:[Aa][Bb])?|[Ww])(?![\s\S])"
-                window_pattern = r"^[Cc][Tt][Rr][Ll]\+(?:[Ss][Hh][Ii][Ff][Tt]\+)?[Nn](?![\s\S])"
-                underlying = underlying | {"pattern": "|".join((underlying["pattern"], tab_pattern, window_pattern))}
+        for kind, field, underlying in (("type_visible", "text", _VISUAL_TEXT),
+                                        ("key_visible", "keysym", _VISUAL_KEYSYM)):
             actions.append(self._object({"kind": {"const": kind}, field: underlying, "region": _REGION}))
             native_actions.append(self._object(null_slots
                                                | {"kind": {"const": kind}, field: underlying}))
@@ -240,6 +255,11 @@ class _FacadeRegistry(OperationRegistry):
         legacy_only = spec.legacy_schema["properties"].keys() - spec.minimal_schema["properties"].keys()
         if legacy_only & params.keys():
             raise InvalidRequest(-32602, "/context", "mixed_forms", "opaque context with a minimal action")
+        action = params.get("action")
+        if (isinstance(action, dict) and action.get("kind") in ("type", "type_visible")
+                and isinstance(action.get("text"), str) and "\t" in action["text"]):
+            raise InvalidRequest(-32602, "/action/text", "tab_in_text",
+                                 "text without tabs. Send Tab or Return with one key_visible call per key")
         validate(params, spec.minimal_schema)
         action = params["action"]
         kind = action["kind"]
@@ -1170,41 +1190,63 @@ class SessionActor:
         native_after = effect["after"]
         region = proposal.supplied.decision["expectation"]["region"]
         before, after = effect.get("before_region_sha256"), effect.get("after_region_sha256")
+        recapture = effect.get("recapture_region_sha256")
         first = effect.get("after_region_frame_id")
         kind = "browser-region-change" if self.browser is not None else "program-region-change"
+        action = proposal.supplied.decision["action"]
+        program_key = self.kind == "program" and action["kind"] == "key_visible"
+        caret = effect.get("caret")
+        box = tuple(region[key] for key in _REGION_KEYS)
         if not (effect.get("kind") == kind and effect.get("region_changed") is True
                 and effect.get("region") == region and wire.sha256(before) and wire.sha256(after)
-                and before == proposal.crop_sha256 and before != after == effect.get("recapture_region_sha256")
+                and before == proposal.crop_sha256 and before != after and before != recapture
+                and (after == recapture or caret is not None and wire.sha256(recapture))
                 and isinstance(first, str) and first and first not in {original["frame_id"], native_after["frame_id"]}):
             return None
-        frame = self.session.capture()
-        meta = None
-        try:
-            meta, rgb, _ = describe_native_frame(frame)
-            box = tuple(region[key] for key in _REGION_KEYS)
-            if not (self._follows(meta, original, native_after, epoch)
-                    and crop_sha256(rgb, meta["width"], box) == after):
+        if caret is not None:
+            if not isinstance(caret, dict):
                 return None
-            if self.browser is not None:
-                document, _ = self.browser.observe(meta)
-                if (effect.get("before_document_id"), effect.get("after_document_id")) != (
-                        proposal.document_id, document):
+            mask = caret.get("box")
+            if not (program_key and box_in_bounds(mask, box[2], box[3])
+                    and mask[2] <= min(16, mask[3]) and mask[3] <= 40
+                    and wire.sha256(caret.get("content_sha256"))):
+                return None
+
+        # A cursor may change phase just after an exact native settlement.
+        retry_until = time.monotonic() + 0.9 if program_key and caret is None else None
+        previous = native_after
+        while True:
+            frame = self.session.capture()
+            meta = None
+            try:
+                meta, rgb, _ = describe_native_frame(frame)
+                if not self._follows(meta, original, previous, epoch):
                     return None
-            else:
-                binding = self.allocation.binding["binding"]
-                if self.kind == "program":
-                    current = program_window(self.session, binding, meta, project=_program_window)
-                else:
-                    current = _program_window(self.session, binding, meta)
-                if proposal.window is None or not _same_drawable(proposal.window, current):
-                    return None
-            action = proposal.supplied.decision["action"]
-            # Both native routes use the facade's existing region proof.
-            return _EffectProof("program-region-change", action["kind"], str(original["xid"]),
-                                original["frame_id"], meta["frame_id"], region=box,
-                                region_before_sha256=before, region_after_sha256=after)
-        finally:
-            cancel_native_frame(self.session, frame, meta)
+                actual = crop_sha256(rgb, meta["width"], box)
+                if actual != before and (actual == recapture or caret is not None
+                        and _caret_content_sha256(rgb, meta["width"], box, mask) == caret["content_sha256"]):
+                    if self.browser is not None:
+                        document, _ = self.browser.observe(meta)
+                        if (effect.get("before_document_id"), effect.get("after_document_id")) != (
+                                proposal.document_id, document):
+                            return None
+                    else:
+                        binding = self.allocation.binding["binding"]
+                        if self.kind == "program":
+                            current = program_window(self.session, binding, meta, project=_program_window)
+                        else:
+                            current = _program_window(self.session, binding, meta)
+                        if proposal.window is None or not _same_drawable(proposal.window, current):
+                            return None
+                    return _EffectProof("program-region-change", action["kind"], str(original["xid"]),
+                                        original["frame_id"], meta["frame_id"], region=box,
+                                        region_before_sha256=before, region_after_sha256=actual)
+                previous = meta
+            finally:
+                cancel_native_frame(self.session, frame, meta)
+            if retry_until is None or time.monotonic() >= retry_until or not self._current_authority(epoch):
+                return None
+            time.sleep(0.05)
 
     def _browser_settlement(self, proposal, settled):
         original = proposal.metadata
@@ -1352,8 +1394,14 @@ class SessionActor:
                     proof, goal = None, "not_evaluated"
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             proof, goal = None, "not_evaluated"
-        return self._verification(proposal, delivery, proof=proof, goal=goal,
-                                  region_changed=region_changed and not raster)
+        result = self._verification(proposal, delivery, proof=proof, goal=goal,
+                                    region_changed=region_changed and not raster)
+        if proof is not None and raster and self.kind == "program":
+            fallback = native_effect.get("ax_fallback")
+            if fallback in ("ax_deadline", "ax_tree_incomplete", "ax_spreadsheet_editor_unavailable",
+                            "ax_spreadsheet_focus_transition"):
+                result["effect"]["ax_fallback"] = fallback
+        return result
 
     def open(self, request):
         args = request["args"]
@@ -1634,12 +1682,21 @@ class SessionActor:
                     raster = raster and (browser_tabs is None or browser_tabs["tab_selected"])
             controls = None
             if readback is not None and window is not None and can_execute:
-                scale = getattr(request, "scale", None)
-                if scale is None:
-                    controls = readback.read(window)
-                else:
-                    read_deadline = time.monotonic() + 5 * scale
-                    controls = readback.read(window, deadline=min(deadline, read_deadline) if deadline else read_deadline)
+                read_ax = getattr(frame, "program_editable", None)
+                try:
+                    native_ax = json.loads(read_ax()) if callable(read_ax) else {}
+                except (OSError, ValueError, TypeError):
+                    native_ax = {}
+                # The native frame has already scoped this read. A second tree walk can
+                # make Calc enumerate the virtual sheet and block the following proposal.
+                if not (isinstance(native_ax, dict) and native_ax.get("frame_id") == metadata["frame_id"]
+                        and native_ax.get("ax_scope") in ("spreadsheet", "window")):
+                    scale = getattr(request, "scale", None)
+                    if scale is None:
+                        controls = readback.read(window)
+                    else:
+                        read_deadline = time.monotonic() + 5 * scale
+                        controls = readback.read(window, deadline=min(deadline, read_deadline) if deadline else read_deadline)
 
             def click_filter(target):
                 return controls is not None and controls.click_refusal(target, calculator=readback.calculator) is None

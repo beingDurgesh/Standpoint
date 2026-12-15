@@ -143,6 +143,80 @@ const KEYSYMS: &[(&str, u32)] = &[
     ("equal", 0x3d),
     ("period", 0x2e),
 ];
+
+const VISUAL_KEYSYMS: &[(&str, u32)] = &[
+    ("alt", 0xffe9),
+    ("multiply", 0x2a),
+    ("enter", 0xff0d),
+    ("pageup", 0xff55),
+    ("page_up", 0xff55),
+    ("prior", 0xff55),
+    ("pagedown", 0xff56),
+    ("page_down", 0xff56),
+    ("next", 0xff56),
+    ("f1", 0xffbe),
+    ("f2", 0xffbf),
+    ("f3", 0xffc0),
+    ("f4", 0xffc1),
+    ("f5", 0xffc2),
+    ("f6", 0xffc3),
+    ("f7", 0xffc4),
+    ("f8", 0xffc5),
+    ("f9", 0xffc6),
+    ("f10", 0xffc7),
+    ("f11", 0xffc8),
+    ("f12", 0xffc9),
+    ("kp_enter", 0xff8d),
+    ("kp_multiply", 0xffaa),
+    ("kp_add", 0xffab),
+    ("kp_separator", 0xffac),
+    ("kp_subtract", 0xffad),
+    ("kp_decimal", 0xffae),
+    ("kp_divide", 0xffaf),
+    ("kp_equal", 0xffbd),
+    ("kp_0", 0xffb0),
+    ("kp_1", 0xffb1),
+    ("kp_2", 0xffb2),
+    ("kp_3", 0xffb3),
+    ("kp_4", 0xffb4),
+    ("kp_5", 0xffb5),
+    ("kp_6", 0xffb6),
+    ("kp_7", 0xffb7),
+    ("kp_8", 0xffb8),
+    ("kp_9", 0xffb9),
+];
+
+fn keysym(name: &str, visible: bool) -> Option<u32> {
+    KEYSYMS
+        .iter()
+        .chain(VISUAL_KEYSYMS.iter().filter(|_| visible))
+        .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|(_, sym)| *sym)
+        .or_else(|| match name.as_bytes() {
+            [letter] if visible && letter.is_ascii_alphabetic() => {
+                Some(u32::from(letter.to_ascii_lowercase()))
+            }
+            _ => None,
+        })
+}
+
+fn visual_chord(keys: &[u32]) -> bool {
+    const MODIFIERS: [u32; 3] = [0xffe3, 0xffe9, 0xffe1];
+    let Some((key, modifiers)) = keys.split_last() else {
+        return false;
+    };
+    let mut remaining = MODIFIERS.as_slice();
+    !MODIFIERS.contains(key)
+        && modifiers.iter().all(|modifier| {
+            if let Some(index) = remaining.iter().position(|m| m == modifier) {
+                remaining = &remaining[index + 1..];
+                true
+            } else {
+                false
+            }
+        })
+}
+
 impl Action {
     pub(crate) fn raster(&self) -> bool {
         matches!(
@@ -194,18 +268,17 @@ impl Action {
     }
 
     pub(crate) fn chord(&self) -> Result<Vec<u32>> {
+        let visible = self.kind == "key_visible";
         self.keysym
             .as_deref()
             .unwrap_or_default()
             .split('+')
-            .map(|name| {
-                KEYSYMS
-                    .iter()
-                    .find(|(known, _)| known.eq_ignore_ascii_case(name))
-                    .map(|(_, sym)| *sym)
-            })
+            .map(|name| keysym(name, visible))
             .collect::<Option<Vec<_>>>()
             .filter(|syms| {
+                if visible {
+                    return visual_chord(syms);
+                }
                 syms.len() <= 8
                     && (syms.len() == 1
                         || !syms
@@ -718,7 +791,7 @@ mod tests {
                 json!({"text":"Hi","x":0,"y":1}),
                 changed.clone(),
             ),
-            ("key_visible", json!({"keysym":"ctrl+f4"}), changed),
+            ("key_visible", json!({"keysym":"ctrl+ctrl+f4"}), changed),
             (
                 "type_visible",
                 json!({"text":"Hi"}),
@@ -768,6 +841,37 @@ mod tests {
             let mut p = proposal("key_visible", json!({"keysym":key}), region);
             p.normalize_visual().unwrap();
             assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn dmok_visual_keyboard_vocabulary() {
+        for (key, expected) in [
+            ("multiply", &[0x2a][..]),
+            ("Enter", &[0xff0d][..]),
+            ("KP_Multiply", &[0xffaa][..]),
+            ("KP_1", &[0xffb1][..]),
+            ("PageDown", &[0xff56][..]),
+            ("F12", &[0xffc9][..]),
+            ("Ctrl+Alt+Shift+Left", &[0xffe3, 0xffe9, 0xffe1, 0xff51][..]),
+        ] {
+            let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
+            let mut p = proposal("key_visible", json!({"keysym":key}), region);
+            p.normalize_visual()
+                .unwrap_or_else(|error| panic!("{key}: {error:?}"));
+            assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
+        }
+        for key in [
+            "F13",
+            "Ctrl+Ctrl+F1",
+            "Shift+Unknown",
+            "F1+F2",
+            "Alt",
+            "Super+Left",
+        ] {
+            let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
+            let mut p = proposal("key_visible", json!({"keysym":key}), region);
+            assert_eq!(refused(p.normalize_visual()), "unsupported_chord", "{key}");
         }
     }
 

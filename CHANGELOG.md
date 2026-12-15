@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.9 — 2026-12-15
+
+- **CLK3** [Fixture/test] Owned Chrome clicks account for scrollbars using inner viewport dimensions, then verify pointer landing and stable geometry before pressing. The redacted pointer trace fits the release log limit (`dd15d91`, `eaa70d5`). Hosted Linux `x86_64` qualification is pending.
+- **DMOB** [Fixture/test] Owned Chrome fields accept typing while the page's own autocomplete is open. Tests verify field-value readback and refusal of foreign or obstructing popups (`8094871`, `697db7a`).
+- **DMOA** [Fixture/test] LibreOffice Calc cell entry uses spreadsheet-scoped accessibility reads and a verified visual fallback. The lab checks entered cells and a formula result. Multiline semantic typing directs callers to separate `key_visible` calls, and tabbed text requests give equivalent guidance (`3ef55d5`).
+- **DMOK** [Fixture/test] Visual keys cover multiplication (`×`) in Calculator, `Enter` in GNOME Terminal and numpad view rotation in Blender (`eb9f828`, `fa0fb76`). [#32](https://github.com/oguirado/Standpoint/issues/32)
+- **GAMES1** [Fixture/test] Program discovery and launch include trusted `/usr/games` executables such as GNOME Mines (`cc797a3`).
+
 ## 0.0.8 — 2026-12-15
 
 This fix release prepares the prebuilt Linux `x86_64` assets for publication.

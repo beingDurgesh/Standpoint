@@ -41,9 +41,26 @@ PAGE = b"""<!doctype html><meta charset="utf-8"><title>Standpoint smoke</title>
 <script>
 const field = document.getElementById("field");
 let clicks = 0, inputs = 0;
+const events = [];
+const geometry = () => ({screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight,
+                         devicePixelRatio, focused: document.hasFocus()});
+let atClick;
 function report() {
+    const state = {clicks, inputs, value: field.value};
+    // Keep typed and stale replay readbacks byte-for-byte comparable.
+    if (!inputs) Object.assign(state, {geometry: atClick || geometry(), events});
     fetch("/state", { method: "POST", cache: "no-store",
-        body: JSON.stringify({clicks, inputs, value: field.value}) }).catch(() => {});
+        body: JSON.stringify(state) }).catch(() => {});
+}
+for (const type of ["pointermove", "pointerdown", "mousedown", "click"]) {
+    window.addEventListener(type, event => {
+        if (type === "pointermove" && events.length) return;
+        atClick = geometry();
+        const {clientX, clientY, screenX, screenY, target} = event;
+        events.push({type, clientX, clientY, screenX, screenY, tag: target.tagName,
+                     id: target.id, focused: atClick.focused});
+        report();
+    }, true);
 }
 field.addEventListener("click", () => { clicks++; report(); });
 field.addEventListener("input", () => { inputs++; report(); });
@@ -949,6 +966,41 @@ def browser_click_diagnostic(reply):
     }
 
 
+def browser_page_diagnostic(sample, box, frame):
+    # The loopback page and its POST body are untrusted. Never echo a URL,
+    # arbitrary DOM text, field value or unknown identifier into the CI log.
+    def integer(value):
+        return value if type(value) is int and abs(value) <= 1_000_000 else None
+
+    def focused(row):
+        return row.get("focused") if type(row.get("focused")) is bool else None
+
+    geometry = sample.get("geometry")
+    geometry = geometry if isinstance(geometry, dict) else {}
+    window = {key: integer(geometry.get(key)) for key in
+              ("screenX", "screenY", "outerWidth", "outerHeight", "innerWidth", "innerHeight")}
+    ratio = geometry.get("devicePixelRatio")
+    window.update(devicePixelRatio=ratio if type(ratio) in (float, int) and 0 < ratio <= 32 else None,
+                  focused=focused(geometry))
+    target = {key: integer(box.get(key)) for key in ("x", "y", "w", "h")}
+    point = None
+    if None not in (window["screenX"], window["screenY"], *target.values()):
+        point = dict(x=window["screenX"] + target["x"] + target["w"] // 2,
+                     y=window["screenY"] + target["y"] + target["h"] // 2)
+    events = []
+    rows = sample.get("events")
+    for row in rows[:8] if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("type") not in ("pointermove", "pointerdown", "mousedown", "click"):
+            continue
+        coords = {key: integer(row.get(key)) for key in ("clientX", "clientY", "screenX", "screenY")}
+        events.append(dict(type=row["type"], **coords, focused=focused(row),
+                           tag=row.get("tag") if row.get("tag") in ("HTML", "BODY", "LABEL", "INPUT") else None,
+                           id=row.get("id") if row.get("id") in ("", "field") else None))
+    return dict(page_clicks=integer(sample.get("clicks")), target_box=target,
+                frame_size={key: integer(frame.get(key)) for key in ("width", "height")},
+                screen_point=point, geometry=window, events=events)
+
+
 def browser_case(rpc, inputs, report):
     with case(report, "browser", "fresh browser click and type reach the independent loopback page") as row:
         with page() as (url, snapshot):
@@ -966,10 +1018,13 @@ def browser_case(rpc, inputs, report):
                 session.propose(seen, "click", element_id=target["id"], diagnose_click=True)
             except SmokeError as error:
                 samples = snapshot()
-                diagnostic = dict(page_clicks=samples[-1]["clicks"] if samples else None,
-                                  target_box=target["box"],
-                                  frame_size={key: seen["frame"][key] for key in ("width", "height")})
-                raise SmokeError(f"{error} {json.dumps(diagnostic)}") from error
+                sample = samples[-1] if samples else {}
+                diagnostic = browser_page_diagnostic(sample, target["box"], seen["frame"])
+                # Preserve the last event under the release logger's reason limit.
+                detail = json.dumps(diagnostic)
+                if len(str(error)) + 1 + len(detail) > 1024:
+                    detail = json.dumps(diagnostic, separators=(",", ":"))
+                raise SmokeError(f"{error} {detail}") from error
             row["stage"] = "type"
             nonce = token_hex(12)
             focused = session.observe(lambda event: any(t["focused"] and "type" in t["actions"]

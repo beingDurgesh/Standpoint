@@ -31,6 +31,7 @@ use std::{
 use x11rb::protocol::{xproto::*, xtest};
 
 const SYSTEM_BIN: &str = "/usr/bin";
+const SYSTEM_GAMES: &str = "/usr/games";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
 const UNIX_SOCKET_PATH_BYTES: usize = 108;
 const BROWSER_WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
@@ -267,8 +268,17 @@ pub(crate) fn editor() -> Result<Executable> {
     Executable::system("gedit", "editor_unavailable")
 }
 
-fn program_roots() -> [&'static Path; 2] {
-    [Path::new(SYSTEM_BIN), Path::new("/bin")]
+fn trusted_program_directory(path: &Path, system_owner: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && FileIdentity::trusted(&m, system_owner))
+}
+
+fn program_roots() -> Vec<&'static Path> {
+    let mut roots = vec![Path::new(SYSTEM_BIN), Path::new("/bin")];
+    let games = Path::new(SYSTEM_GAMES);
+    if fs::metadata("/usr").is_ok_and(|usr| trusted_program_directory(games, usr.uid())) {
+        roots.push(games);
+    }
+    roots
 }
 
 const LAUNCH_POLICY: &str = "unsupported_launch_policy";
@@ -619,7 +629,11 @@ fn program_path(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(system_io(e, "unsupported_launch_policy")),
         };
-        let root = if let Some(script) = script {
+        // Audited launchers can have pinned targets outside the program roots.
+        // Entries from the games directory use the ordinary root boundary.
+        let root = if let Some(script) = script
+            && !entry.starts_with(SYSTEM_GAMES)
+        {
             require(real == script.path(), LAUNCH_POLICY)
                 .map_err(|_| launch_policy_detail("unexpected_launcher_path"))?;
             PathBuf::from(script.0)
@@ -643,7 +657,7 @@ fn program_executable(argv: &[String]) -> Result<ProgramExecutable> {
     let roots = program_roots();
     let spec = AuditedLauncher::select(exe, &roots);
     let (path, root) = program_path(exe, &roots, spec.map(|spec| spec.script))?;
-    if let Some(spec) = spec {
+    if let Some(spec) = spec.filter(|spec| path == spec.script.path()) {
         return ProgramExecutable::audited(spec, &path);
     }
     let (image, file) = FileIdentity::open(&path, &root, LAUNCH_POLICY)?;
@@ -5153,19 +5167,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn program_root_refuses_writable_directory_and_symlink() {
+        let dir = work();
+        let games = dir.join("games");
+        fs::create_dir(&games).unwrap();
+        fs::set_permissions(&games, fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = fs::metadata(&games).unwrap().uid();
+        assert!(trusted_program_directory(&games, owner));
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&games, &alias).unwrap();
+        assert!(!trusted_program_directory(&alias, owner));
+        fs::set_permissions(&games, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!trusted_program_directory(&games, owner));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn program_resolution_refuses_ambiguous_names_and_accepts_root_aliases() {
         let dir = work();
         let first = dir.join("first");
         let second = dir.join("second");
+        let games = dir.join("games");
         fs::create_dir(&first).unwrap();
         fs::create_dir(&second).unwrap();
+        fs::create_dir(&games).unwrap();
         let file = first.join("editor");
-        for exe in [&file, &second.join("editor")] {
+        let game = games.join("editor");
+        for exe in [&file, &second.join("editor"), &game] {
             fs::write(exe, "test").unwrap();
             fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
         }
         assert_eq!(
             program_path("editor", &[&first, &second], None)
+                .unwrap_err()
+                .code,
+            "ambiguous_executable"
+        );
+        assert_eq!(
+            program_path("editor", &[&first, &games], None)
                 .unwrap_err()
                 .code,
             "ambiguous_executable"
@@ -5180,10 +5219,22 @@ pub(crate) mod tests {
             program_path("missing", &[&first], None).unwrap_err().code,
             "program_not_found"
         );
-        let outside = first.join("outside");
-        std::os::unix::fs::symlink(second.join("editor"), outside).unwrap();
+        let outside = games.join("outside");
+        std::os::unix::fs::symlink(second.join("editor"), &outside).unwrap();
         assert_eq!(
-            program_path("outside", &[&first], None).unwrap_err().code,
+            program_path("outside", &[&first, &games], None)
+                .unwrap_err()
+                .detail,
+            "unaudited_target_outside_program_roots"
+        );
+        assert_eq!(
+            program_path(
+                second.join("editor").to_str().unwrap(),
+                &[&first, &games],
+                None
+            )
+            .unwrap_err()
+            .code,
             "unsupported_launch_policy"
         );
         fs::remove_dir_all(dir).unwrap();
