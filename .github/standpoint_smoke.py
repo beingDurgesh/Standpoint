@@ -962,7 +962,14 @@ def browser_case(rpc, inputs, report):
             seen = session.observe(lambda event: any("click" in t["actions"] and t["name"] == "Smoke field"
                                                       for t in event["targets"]))
             target, = [t for t in seen["targets"] if t["name"] == "Smoke field" and "click" in t["actions"]]
-            session.propose(seen, "click", element_id=target["id"], diagnose_click=True)
+            try:
+                session.propose(seen, "click", element_id=target["id"], diagnose_click=True)
+            except SmokeError as error:
+                samples = snapshot()
+                diagnostic = dict(page_clicks=samples[-1]["clicks"] if samples else None,
+                                  target_box=target["box"],
+                                  frame_size={key: seen["frame"][key] for key in ("width", "height")})
+                raise SmokeError(f"{error} {json.dumps(diagnostic)}") from error
             row["stage"] = "type"
             nonce = token_hex(12)
             focused = session.observe(lambda event: any(t["focused"] and "type" in t["actions"]

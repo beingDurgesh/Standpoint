@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.8 — 2026-12-15
+
+This fix release prepares the prebuilt Linux `x86_64` assets for publication.
+
+- **CLK2** [Fixture/test] An owned Chrome click can settle when the field gains focus within the effect window and the owned document is verified within the request deadline. A delivered click with no effect remains `UNPROVED`. Cold-start smoke failures report the page's click count, target bounds and frame size (`8513277`, lab `c2d800e`). Hosted `x86_64` qualification is pending.
+
 ## 0.0.7 — 2026-12-15
 
 This fix release prepares the prebuilt Linux `x86_64` assets for publication.

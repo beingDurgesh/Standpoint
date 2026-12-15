@@ -150,6 +150,11 @@ pub(crate) fn browser_click_focus_deadline() -> Instant {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn before_browser_click_document_recheck() {
+    tests::interpose(&tests::BEFORE_SETTLE);
+}
+
 fn with_child_deadline<T>(end: Instant, work: impl FnOnce() -> T) -> T {
     let _scope = DEADLINE.get().map(|parent| parent.limit_child(end).enter());
     work()
@@ -9143,10 +9148,11 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
             None,
             crate::budget::Calibration::process().cpu,
         );
-        for (delay, expected) in [
-            (1200, "focused_control"),
-            (3000, "unproved"),
-            (0, "unproved"),
+        for (delay, recheck_delay, expected) in [
+            (1200, 0, "focused_control"),
+            (1200, 1200, "focused_control"),
+            (3000, 0, "unproved"),
+            (0, 0, "unproved"),
         ] {
             f.script(&format!(
                 r#"(() => {{
@@ -9177,6 +9183,11 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
             let budget = RequestBudget::start(calibration, Kind::Ordinary);
             x11::deadline(budget.operation_deadline());
             let _scope = AuthorityDeadline::new(budget, false).enter();
+            if recheck_delay != 0 {
+                BEFORE_SETTLE.set(Some(Box::new(move || {
+                    std::thread::sleep(Duration::from_millis(recheck_delay));
+                })));
+            }
             let reply = f
                 .service
                 .request(Operation::BrowserInput {

@@ -3047,9 +3047,13 @@ impl ProfilePort {
             require(Instant::now() < end, "unsettled_browser_input")?;
             match sample {
                 Ok(after) if after.focused => {
-                    let current = self.check_owned_document(p, x, w, doc);
-                    require(Instant::now() < end, "unsettled_browser_input")?;
-                    current?;
+                    // The field was focused within the effect window. Join that
+                    // sample to the owned document under a separate, request-bounded
+                    // CDP cap so identity checks do not consume the focus budget.
+                    self.owned_deadline();
+                    #[cfg(test)]
+                    crate::authority::before_browser_click_document_recheck();
+                    self.check_owned_document(p, x, w, doc)?;
                     if before.value != after.value {
                         self.edit = Some(BrowserEdit {
                             document: doc.clone(),
