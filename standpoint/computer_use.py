@@ -47,9 +47,11 @@ _SELECT_KEYS = frozenset({"ctrl+a", "shift+home", "shift+end", "shift+left", "sh
 _DELETE_KEYS = frozenset({"backspace", "delete"})
 _FOCUS_KEYS = frozenset({"tab", "shift+tab"})
 _CHOICE_KEYS = frozenset({"up", "down", "left", "right", "home", "end", "return", "escape"})
+_CALCULATOR_KEYS = frozenset((*"0123456789", "plus", "minus", "asterisk", "slash", "equal", "period"))
+_HISTORY_KEYS = frozenset({"ctrl+y", "ctrl+z"})
 _NATIVE_KEYSYMS = {name.lower(): name for name in (
     "Ctrl", "Shift", "Home", "End", "Left", "Right", "Up", "Down",
-    "BackSpace", "Delete", "Return", "Tab", "Escape", "a", "o", "s",
+    "BackSpace", "Delete", "Return", "Tab", "Escape", "a", "o", "s", "y", "z", *_CALCULATOR_KEYS,
 )}
 BROWSER_READBACK_TIMEOUT_S = 75
 # A launched Program can still restack its main window while it starts. Its first
@@ -610,7 +612,10 @@ def _prepare(action, before, fresh, capability):
         _check(isinstance(keysym, str) and len(keysym) <= 32
                and re.fullmatch(r"[a-zA-Z0-9_]+(?:\+[a-zA-Z0-9_]+){0,7}", keysym), "invalid key chord")
         names = keysym.lower().split("+")
-        _check(all(name in _NATIVE_KEYSYMS for name in names), "unsupported key in chord")
+        _check(all(name in _NATIVE_KEYSYMS for name in names)
+               and (len(names) == 1 or _CALCULATOR_KEYS.isdisjoint(names))
+               and ({"y", "z"}.isdisjoint(names) or "+".join(names) in _HISTORY_KEYS),
+               "unsupported key in chord")
         native = _action("key", keysym="+".join(names), element_id=action.get("element_id"))
         return _wire_action(native), native, target
     text = action.get("text")

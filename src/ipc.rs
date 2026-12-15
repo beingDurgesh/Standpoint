@@ -1,6 +1,7 @@
 use crate::{
     Fault, Result,
     authority::{Operation, Service},
+    budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
     frame::{self, Frame, MAX_BODY},
     require, token,
     vm::endpoint as vm_endpoint,
@@ -20,7 +21,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -28,16 +29,22 @@ use std::{
 };
 
 const HEADER: usize = 16 * 1024;
+// Keep the fixed test envelope used by the private IPC overlay.
+#[cfg(test)]
 const DEADLINE: Duration = Duration::from_secs(12);
-const OWNED_BROWSER_OPEN_DEADLINE: Duration = Duration::from_secs(120);
 
-fn request_window(op: Option<&str>) -> Duration {
-    if op == Some("open_owned_browser") {
-        OWNED_BROWSER_OPEN_DEADLINE
-    } else {
-        DEADLINE
+fn request_kind(op: Option<&str>) -> Kind {
+    match op {
+        Some("open_owned_browser") => Kind::OwnedOpen,
+        Some("close" | "detach") => Kind::Teardown,
+        _ => Kind::Ordinary,
     }
 }
+
+fn request_budget(kind: Kind) -> RequestBudget {
+    RequestBudget::current(kind)
+}
+
 fn peer(s: &UnixStream, uid: u32) -> Result<UnixCredentials> {
     // A client outside this PID namespace can have a kernel-reported PID of zero.
     let p = getsockopt(s, PeerCredentials).map_err(Fault::runtime)?;
@@ -45,19 +52,41 @@ fn peer(s: &UnixStream, uid: u32) -> Result<UnixCredentials> {
     Ok(p)
 }
 pub(crate) fn connect_local(path: &Path) -> Result<UnixStream> {
+    local_socket(path).map_err(Fault::runtime)
+}
+
+fn local_socket(path: &Path) -> rustix::io::Result<UnixStream> {
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let address = SocketAddrUnix::new(path)?;
     let fd = net::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
         SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
         None,
-    )
-    .map_err(Fault::runtime)?;
-    net::connect(&fd, &SocketAddrUnix::new(path).map_err(Fault::runtime)?)
-        .map_err(Fault::runtime)?;
-    let socket = UnixStream::from(fd);
-    socket.set_nonblocking(false)?;
-    Ok(socket)
+    )?;
+    net::connect(&fd, &address)?;
+    rustix::io::ioctl_fionbio(&fd, false)?;
+    Ok(UnixStream::from(fd))
+}
+
+fn connect_until(path: &Path, end: Instant) -> Result<UnixStream> {
+    use rustix::io::Errno;
+    let mut attempt = 0;
+    loop {
+        remaining(end)?;
+        match local_socket(path) {
+            Ok(socket) => {
+                remaining(end)?;
+                return Ok(socket);
+            }
+            Err(Errno::AGAIN) => {
+                thread::sleep(remaining(end)?.min(RequestBudget::backoff(attempt)));
+                attempt += 1;
+            }
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(Fault::runtime(error)),
+        }
+    }
 }
 
 pub fn check_viewer_placement(
@@ -74,18 +103,22 @@ pub fn check_viewer_placement(
 }
 
 pub(crate) fn endpoint(path: &Path) -> Result<&Path> {
+    require(
+        path.is_absolute()
+            && path.as_os_str().len() < 108
+            && !path.as_os_str().as_encoded_bytes().contains(&0)
+            && path.file_name().is_some(),
+        "invalid_endpoint",
+    )?;
     let dir = path
         .parent()
         .ok_or_else(|| Fault::refuse("invalid_endpoint"))?;
     let m = fs::symlink_metadata(dir)?;
     require(
-        path.is_absolute()
-            && path.as_os_str().len() < 108
-            && dir.canonicalize()? == dir
+        dir.canonicalize()? == dir
             && m.is_dir()
             && m.uid() == getuid().as_raw()
-            && m.mode() & 0o777 == 0o700
-            && path.file_name().is_some(),
+            && m.mode() & 0o777 == 0o700,
         "invalid_endpoint",
     )?;
     for ancestor in dir.ancestors().skip(1) {
@@ -114,17 +147,25 @@ fn remaining(end: Instant) -> Result<Duration> {
         .filter(|d| !d.is_zero())
         .ok_or_else(|| Fault::refuse("deadline"))
 }
+fn wire_io(error: std::io::Error, end: Instant) -> Fault {
+    if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        && let Err(expired) = remaining(end)
+    {
+        return expired;
+    }
+    Fault::runtime(error)
+}
 fn read_exact(s: &mut UnixStream, mut buf: &mut [u8], end: Instant) -> Result<()> {
     while !buf.is_empty() {
         s.set_read_timeout(Some(remaining(end)?))?;
         let n = match s.read(buf) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            result => result?,
+            result => result.map_err(|error| wire_io(error, end))?,
         };
         require(n != 0, "truncated_message")?;
         buf = &mut buf[n..];
     }
-    Ok(())
+    remaining(end).map(drop)
 }
 fn header<T: DeserializeOwned>(s: &mut UnixStream, end: Instant) -> Result<T> {
     let mut size = [0; 4];
@@ -146,7 +187,7 @@ fn send(s: &mut UnixStream, msg: &impl Serialize, body: &[u8], end: Instant) -> 
             s.set_write_timeout(Some(remaining(end)?))?;
             let n = match s.write(buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                result => result?,
+                result => result.map_err(|error| wire_io(error, end))?,
             };
             require(n != 0, "short_write")?;
             buf = &buf[n..];
@@ -164,6 +205,7 @@ struct Request {
     op: String,
     args: Box<RawValue>,
     custody: Option<Custody>,
+    budget: Option<WireBudget>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +313,7 @@ fn receive(s: &mut UnixStream, id: &str, end: Instant, capture: Option<&str>) ->
             frame: Some(f),
             bytes,
             credit: None,
+            budget: None,
         })
     } else {
         require(r.body_len == 0, "unexpected_body")?;
@@ -279,6 +322,7 @@ fn receive(s: &mut UnixStream, id: &str, end: Instant, capture: Option<&str>) ->
             frame: None,
             bytes: vec![],
             credit: None,
+            budget: None,
         })
     }
 }
@@ -307,6 +351,8 @@ pub struct Received {
     pub result: Value,
     pub bytes: Vec<u8>,
     pub credit: Option<Credit>,
+    /// Local transport budget frozen before connecting.
+    pub budget: Option<BudgetReport>,
 }
 pub struct Control {
     stream: UnixStream,
@@ -314,8 +360,9 @@ pub struct Control {
 }
 impl Control {
     pub fn take(path: &Path, frame: &Frame) -> Result<Self> {
+        let budget = request_budget(Kind::Ordinary);
         check_socket(path)?;
-        let mut stream = connect_local(path)?;
+        let mut stream = connect_until(path, budget.connect_deadline())?;
         peer(&stream, getuid().as_raw())?;
         let op = Operation::HumanControl {
             session: frame.session.clone(),
@@ -323,7 +370,7 @@ impl Control {
             geometry: frame.geometry_epoch,
             epoch: frame.control_epoch,
         };
-        let result = exchange(&mut stream, &op)?;
+        let result = exchange(&mut stream, &op, &budget)?;
         let epoch = result["control_epoch"]
             .as_u64()
             .ok_or_else(|| Fault::refuse("invalid_reply"))?;
@@ -341,6 +388,7 @@ impl Control {
                 epoch: self.epoch,
                 input,
             },
+            &request_budget(Kind::Ordinary),
         )?;
         let (holder, epoch) = if returning {
             ("ai", self.epoch.checked_add(1))
@@ -354,10 +402,12 @@ impl Control {
         Ok(result)
     }
 }
-fn exchange(stream: &mut UnixStream, op: &Operation) -> Result<Value> {
+fn exchange(stream: &mut UnixStream, op: &Operation, budget: &RequestBudget) -> Result<Value> {
     let id = token()?;
-    let end = Instant::now() + DEADLINE;
-    send(stream, &envelope(op, &id)?, &[], end)?;
+    let end = budget.ipc_deadline();
+    let mut request = envelope(op, &id)?;
+    put_budget(&mut request, budget)?;
+    send(stream, &request, &[], end)?;
     Ok(receive(stream, &id, end, None)?.result)
 }
 pub fn call(path: &Path, op: Operation) -> Result<Received> {
@@ -374,7 +424,18 @@ pub struct PeerPin {
 }
 
 pub fn call_pinned(path: &Path, op: Operation, pin: Option<PeerPin>) -> Result<Received> {
-    checked_call(path, op, pin, None)
+    checked_call(path, op, pin, None, None)
+}
+
+/// Let callers reuse the admission across retries or an encompassing viewer update.
+/// The caller constructs the budget for the operation class it is about to execute.
+pub fn call_pinned_with_budget(
+    path: &Path,
+    op: Operation,
+    pin: Option<PeerPin>,
+    budget: &RequestBudget,
+) -> Result<Received> {
+    checked_call(path, op, pin, None, Some(budget))
 }
 
 pub fn close_owned(
@@ -389,6 +450,7 @@ pub fn close_owned(
         Operation::Close { session },
         Some(pin),
         Some(Custody { host, epoch }),
+        None,
     )
 }
 pub fn detach_borrowed(
@@ -403,6 +465,7 @@ pub fn detach_borrowed(
         Operation::Detach { session },
         Some(pin),
         Some(Custody { host, epoch }),
+        None,
     )
 }
 fn checked_call(
@@ -410,6 +473,7 @@ fn checked_call(
     op: Operation,
     pin: Option<PeerPin>,
     custody: Option<Custody>,
+    budget: Option<&RequestBudget>,
 ) -> Result<Received> {
     let mut request = serde_json::to_value(&op)?;
     if let Some(custody) = custody {
@@ -427,12 +491,14 @@ fn checked_call(
         request,
         expected.map(|s| (s, matches!(op, Operation::CaptureGuest { .. }))),
         matches!(op, Operation::Propose { .. }),
+        budget,
     )
 }
 
 pub fn pin_peer(path: &Path) -> Result<PeerPin> {
+    let budget = request_budget(Kind::Ordinary);
     let before = check_socket(path)?;
-    let socket = connect_local(path)?;
+    let socket = connect_until(path, budget.connect_deadline())?;
     let pin = peer_pin(&socket, &before)?;
     let after = check_socket(path)?;
     require(
@@ -464,13 +530,28 @@ pub fn endpoint_call(
         Observe { session, .. } => Some((session.as_str(), true)),
         _ => None,
     };
+    let budget = request_budget(
+        if matches!(request.command, Detach { .. } | Retire { .. }) {
+            Kind::Teardown
+        } else {
+            Kind::Ordinary
+        },
+    );
     wire_call(
         path,
         Some(pin),
         json!({"op":"endpoint","args":request}),
         capture,
         matches!(request.command, Submit { rejoin: false, .. }),
+        Some(&budget),
     )
+}
+
+fn put_budget(request: &mut Value, budget: &RequestBudget) -> Result<()> {
+    if let Some(wire) = budget.wire() {
+        request["budget"] = serde_json::to_value(wire)?;
+    }
+    Ok(())
 }
 
 fn wire_call(
@@ -479,16 +560,33 @@ fn wire_call(
     mut request: Value,
     capture: Option<(&str, bool)>,
     proposing: bool,
+    budget: Option<&RequestBudget>,
 ) -> Result<Received> {
-    let mut s = authenticated(path, pin)?;
-    let end = Instant::now() + request_window(request["op"].as_str());
+    let local;
+    let budget = if let Some(budget) = budget {
+        budget
+    } else {
+        local = request_budget(request_kind(request["op"].as_str()));
+        &local
+    };
+    let mut s = authenticate_budgeted(path, pin, budget)
+        .map_err(|error| budget.annotate(error, "connect"))?;
+    let end = budget.ipc_deadline();
     let id = token()?;
     request["version"] = json!(1);
     request["request_id"] = json!(id);
     request["body_len"] = json!(0);
-    send(&mut s, &request, &[], end)?;
+    if request["op"] != "identity" {
+        put_budget(&mut request, budget)?;
+    }
+    send(&mut s, &request, &[], end).map_err(|error| budget.annotate(error, "ipc_write"))?;
     let mut received =
         receive(&mut s, &id, end, capture.map(|(session, _)| session)).map_err(|e| {
+            let e = if e.detail == "deadline" {
+                budget.annotate(e, "ipc_read")
+            } else {
+                e
+            };
             if proposing
                 && (e.rc == 1
                     || e.code.starts_with("invalid_message")
@@ -524,6 +622,7 @@ fn wire_call(
             id,
         });
     }
+    received.budget = Some(budget.report(None, None)?);
     Ok(received)
 }
 
@@ -927,6 +1026,17 @@ fn detached_endpoint_refuses_foreign_binding() {
 type State = Arc<Mutex<(Service, Flights)>>;
 type StateGuard<'a> = MutexGuard<'a, (Service, Flights)>;
 
+fn queued_state(shared: &State, end: Instant) -> Result<StateGuard<'_>> {
+    loop {
+        let left = remaining(end)?;
+        match shared.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) => thread::sleep(left.min(Duration::from_millis(2))),
+            Err(error) => return Err(Fault::runtime(error)),
+        }
+    }
+}
+
 // A poisoned lock can recover custody, but can no longer admit or publish an Open.
 fn resume_open(shared: &State) -> (StateGuard<'_>, Result<()>) {
     match shared.lock() {
@@ -961,7 +1071,7 @@ fn await_open<'a>(
             .map_err(Fault::runtime)?;
         require(*resolved, "deadline")?;
     }
-    let guard = shared.lock().map_err(Fault::runtime)?;
+    let guard = queued_state(shared, end)?;
     require(!stop.load(Ordering::Acquire), "host_stopping")?;
     remaining(end)?;
     Ok(guard)
@@ -1046,25 +1156,88 @@ fn open_reply(
     settled.and(sent)
 }
 
-fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()> {
+#[cfg(test)]
+fn handle(s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()> {
+    let began_ns = crate::action::mono_ns();
+    handle_at(
+        s,
+        shared,
+        stop,
+        Instant::now(),
+        began_ns,
+        Calibration::process(),
+    )
+}
+
+fn handle_at(
+    mut s: UnixStream,
+    shared: State,
+    stop: Arc<AtomicBool>,
+    began: Instant,
+    began_ns: u64,
+    calibration: Calibration,
+) -> Result<()> {
     let p = peer(&s, getuid().as_raw())?;
-    let began = Instant::now();
-    let req: Request = header(&mut s, began + DEADLINE)?;
-    let end = began + request_window(Some(&req.op));
+    let intake = RequestBudget::at(began, began_ns, calibration, Kind::Ordinary);
+    let req: Request = header(&mut s, intake.operation_deadline())?;
+    let kind = if req.op == "endpoint"
+        && let Ok(payload) = serde_json::from_str::<Value>(req.args.get())
+        && matches!(payload["command"]["op"].as_str(), Some("detach" | "retire"))
+    {
+        Kind::Teardown
+    } else {
+        request_kind(Some(&req.op))
+    };
+    let mut budget = RequestBudget::at(began, began_ns, calibration, kind);
+    if let Some(wire) = req.budget.as_ref() {
+        budget = wire.admit(began, began_ns, budget);
+    }
+    let operation_end = budget.operation_deadline();
+    let guard = match queued_state(&shared, operation_end) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return reply(
+                &mut s,
+                &req.request_id,
+                Err(budget.annotate(error, "queue")),
+                budget.ipc_deadline(),
+            );
+        }
+    };
+    handle_queued(s, &shared, &stop, req, p, budget, guard)
+}
+
+fn handle_queued<'a>(
+    mut s: UnixStream,
+    shared: &'a State,
+    stop: &AtomicBool,
+    req: Request,
+    p: UnixCredentials,
+    budget: RequestBudget,
+    mut guard: StateGuard<'a>,
+) -> Result<()> {
+    let operation_end = budget.operation_deadline();
+    let end = budget.ipc_deadline();
+    let operation_fault = |error| budget.annotate(error, "operation");
+    let respond = |s: &mut UnixStream, result: Result<_>| {
+        reply(s, &req.request_id, result.map_err(operation_fault), end)
+    };
     if req.op == "identity" {
         req.validate()?;
         require(
             serde_json::from_str::<Value>(req.args.get())? == json!({}),
             "invalid_request",
         )?;
-        let identity = {
-            let guard = shared.lock().map_err(Fault::runtime)?;
-            require(!stop.load(Ordering::Acquire), "host_stopping")
-                .map(|()| (json!({"host":guard.0.incarnation}), vec![]))
-        };
-        return reply(&mut s, &req.request_id, identity, end);
+        let identity = require(!stop.load(Ordering::Acquire), "host_stopping").and_then(|()| {
+            remaining(operation_end)?;
+            Ok((
+                json!({"host":guard.0.incarnation, "request_budget":budget.report(None, None)?}),
+                vec![],
+            ))
+        });
+        drop(guard);
+        return respond(&mut s, identity);
     }
-    let mut guard = shared.lock().map_err(Fault::runtime)?;
     if stop.load(Ordering::Acquire) {
         drop(guard);
         let stopped = Fault::refuse("host_stopping");
@@ -1074,8 +1247,11 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
         }
         return Err(stopped);
     }
-    remaining(end)?;
-    crate::x11::deadline(end);
+    if let Err(error) = remaining(operation_end) {
+        drop(guard);
+        return respond(&mut s, Err(error));
+    }
+    crate::x11::deadline(operation_end);
     let mut opening = None;
     let scoped = req.op == "endpoint";
     let op = if scoped {
@@ -1095,9 +1271,16 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
             }
         };
         match guard.1.pending_endpoint(&request.command) {
-            Ok(Some(pending)) => match await_open(&shared, guard, &pending, &stop, end) {
+            Ok(Some(pending)) => match await_open(shared, guard, &pending, stop, operation_end) {
                 Ok(ready) => guard = ready,
-                Err(e) => return reply(&mut s, &req.request_id, Err(e), end),
+                Err(error) => {
+                    return reply(
+                        &mut s,
+                        &req.request_id,
+                        Err(budget.annotate(error, "queue")),
+                        end,
+                    );
+                }
             },
             Ok(None) => {}
             Err(e) => {
@@ -1127,13 +1310,14 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
             };
             drop(guard);
             let mut staged = None;
-            let prepared = viewer.prepare(&work, &record, end, &stop, &mut staged);
-            let (resumed, usable) = resume_open(&shared);
+            let prepared = remaining(operation_end)
+                .and_then(|_| viewer.prepare(&work, &record, operation_end, stop, &mut staged));
+            let (resumed, usable) = resume_open(shared);
             guard = resumed;
             let owner = guard.1.endpoints()?;
             let still_current = usable.and_then(|()| {
                 require(!stop.load(Ordering::Acquire), "host_stopping")?;
-                remaining(end)?;
+                remaining(operation_end)?;
                 require(
                     owner.store()?.select(&selector)? == &record,
                     "stale_endpoint_revision",
@@ -1162,7 +1346,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
                 Err((child, reason)) => {
                     let fault = owner.rollback_open(&record.handle, child, reason);
                     drop(guard);
-                    return reply(&mut s, &req.request_id, Err(fault), end);
+                    return respond(&mut s, Err(fault));
                 }
             }
         } else {
@@ -1178,7 +1362,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
                         Ok(EndpointDispatch::Route(_)) => unreachable!(),
                     };
                     events::attach_completion(&mut result, drain, end);
-                    return reply(&mut s, &req.request_id, result, end);
+                    return respond(&mut s, result);
                 }
             }
         }
@@ -1244,9 +1428,16 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
                 end,
             );
         }
-        guard = match await_open(&shared, guard, &pending, &stop, end) {
+        guard = match await_open(shared, guard, &pending, stop, operation_end) {
             Ok(ready) => ready,
-            Err(e) => return reply(&mut s, &req.request_id, Err(e), end),
+            Err(error) => {
+                return reply(
+                    &mut s,
+                    &req.request_id,
+                    Err(budget.annotate(error, "queue")),
+                    end,
+                );
+            }
         };
     }
     let (state, flights) = &mut *guard;
@@ -1302,7 +1493,13 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
         })();
         drop(guard);
         events::attach_completion(&mut checked, drain, end);
-        return reply(&mut s, &req.request_id, checked, end);
+        return respond(&mut s, checked);
+    }
+    if opening.is_none()
+        && let Err(error) = remaining(operation_end)
+    {
+        drop(guard);
+        return respond(&mut s, Err(error));
     }
     let rejoin = matches!(op, Operation::Rejoin { .. });
     if let Operation::Propose { proposal } | Operation::Rejoin { proposal } = op {
@@ -1323,7 +1520,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
             }
             measured.sink.end(start);
         }
-        return reply(&mut s, &req.request_id, result, end);
+        return respond(&mut s, result);
     }
     if let Operation::HumanControl {
         session,
@@ -1337,7 +1534,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
         drop(guard);
         let (lease, epoch) = match reservation.and_then(|lease| lease.acquire(geometry, epoch)) {
             Ok(pair) => pair,
-            Err(e) => return reply(&mut s, &req.request_id, Err(e), end),
+            Err(error) => return respond(&mut s, Err(error)),
         };
         reply(
             &mut s,
@@ -1346,15 +1543,34 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
             end,
         )?;
         loop {
-            wait_message(&s, &stop)?;
-            let end = Instant::now() + DEADLINE;
-            crate::x11::deadline(end);
-            let request: Request = header(&mut s, end)?;
+            wait_message(&s, stop)?;
+            let began_ns = crate::action::mono_ns();
+            let began = Instant::now();
+            let mut budget =
+                RequestBudget::at(began, began_ns, Calibration::process(), Kind::Ordinary);
+            let request: Request = header(&mut s, budget.operation_deadline())?;
+            if let Some(wire) = request.budget.as_ref() {
+                budget = wire.admit(began, began_ns, budget);
+            }
+            if let Err(error) = remaining(budget.operation_deadline()) {
+                return reply(
+                    &mut s,
+                    &request.request_id,
+                    Err(budget.annotate(error, "operation")),
+                    budget.ipc_deadline(),
+                );
+            }
+            crate::x11::deadline(budget.operation_deadline());
             let Operation::HumanInput { epoch, input } = request.operation()? else {
                 return Err(Fault::refuse("invalid_control_channel"));
             };
             if lease.reply(epoch, input, |result| {
-                reply(&mut s, &request.request_id, result, end)
+                reply(
+                    &mut s,
+                    &request.request_id,
+                    result.map_err(|error| budget.annotate(error, "operation")),
+                    budget.ipc_deadline(),
+                )
             })? {
                 return Ok(());
             }
@@ -1368,7 +1584,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
             .and_then(|m| m.sink.begin());
         let observe = state.observation(session.clone(), kind.clone());
         drop(guard);
-        let result = observe.and_then(|observe| observe(Some(end)));
+        let result = observe.and_then(|observe| observe(Some(operation_end)));
         let ended = started.map(|start| (start, crate::action::mono_ns()));
         if let Some((start, at)) = ended
             && let Ok(mut guard) = shared.lock()
@@ -1397,14 +1613,14 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
         {
             eprintln!("view_offer frame={id} ns={}", crate::action::mono_ns());
         }
-        let sent = reply(&mut s, &req.request_id, result, end);
+        let sent = respond(&mut s, result);
         if let Some(frame) = frame {
             return settle_lease(
                 &mut s,
                 &req.request_id,
                 &session,
                 &frame,
-                &stop,
+                stop,
                 sent,
                 || {
                     let release = shared
@@ -1456,7 +1672,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
                 .transpose()?;
             flights.close_session(state, session, owned, epoch, &mut drain)
         })(),
-        _ => state.request(op),
+        _ => remaining(operation_end).and_then(|_| state.request(op)),
     };
     if let Some(run) = enrollment
         && let Some(grant) = &flights.enrollment
@@ -1491,7 +1707,14 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
         info["peer_gid"] = json!(p.gid());
     }
     if let Some(session) = action {
-        return input_reply(state, &session, &mut s, &req.request_id, result, end);
+        return input_reply(
+            state,
+            &session,
+            &mut s,
+            &req.request_id,
+            result.map_err(operation_fault),
+            end,
+        );
     }
     if let Some(display) = display
         && let Ok((info, _)) = &mut result
@@ -1514,9 +1737,18 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
             owned: info["mode"] == "owned",
             endpoint,
         };
-        return open_reply(&shared, guard, &stop, end, opened, || {
+        let mut expired = false;
+        let outcome = open_reply(shared, guard, stop, end, opened, || {
+            if let Err(error) = remaining(operation_end) {
+                expired = true;
+                return Err(error);
+            }
             reply(&mut s, &req.request_id, result, end)
         });
+        return match outcome {
+            Err(error) if expired => respond(&mut s, Err(error)),
+            result => result,
+        };
     }
     if let Some((record, _, viewer)) = opening {
         let fault = result
@@ -1528,7 +1760,7 @@ fn handle(mut s: UnixStream, shared: State, stop: Arc<AtomicBool>) -> Result<()>
     }
     drop(guard);
     events::attach_completion(&mut result, drain, end);
-    reply(&mut s, &req.request_id, result, end)
+    respond(&mut s, result)
 }
 fn wait_message(s: &UnixStream, stop: &AtomicBool) -> Result<()> {
     let mut marker = [0u8; 1];
@@ -1591,6 +1823,8 @@ pub fn serve_with_viewer(
     viewer: Result<vm_endpoint::Launch>,
 ) -> Result<()> {
     require(endpoint(path)? == work, "invalid_work_directory")?;
+    // Prime the startup probes before publishing a ready endpoint.
+    Calibration::process();
     let service = Service::new(work)?;
     let incarnation = service.incarnation.clone();
     let enrollment = std::env::var_os("STANDPOINT_MEAS_GRANTS").map(PathBuf::from);
@@ -1658,13 +1892,15 @@ fn accept_connections(
         }
         match accept() {
             Ok((s, _)) if workers.len() < 32 => {
+                let began_ns = crate::action::mono_ns();
+                let began = Instant::now();
                 let shared = state.clone();
                 let flag = stop.clone();
                 let wake = s.try_clone()?;
                 workers.push((
                     wake,
                     thread::Builder::new().spawn(move || {
-                        let _ = handle(s, shared, flag);
+                        let _ = handle_at(s, shared, flag, began, began_ns, Calibration::process());
                     })?,
                 ));
             }
@@ -1730,24 +1966,39 @@ pub(super) fn input_reply(
 }
 
 pub fn identify(path: &Path, pin: Option<PeerPin>) -> Result<String> {
-    let mut stream = authenticated(path, pin)?;
-    let id = token()?;
-    let end = Instant::now() + DEADLINE;
-    send(
-        &mut stream,
-        &json!({"version":1,"request_id":id,"body_len":0,"op":"identity","args":{}}),
-        &[],
-        end,
-    )?;
-    let reply = receive(&mut stream, &id, end, None)?;
-    reply.result["host"]
+    identity(path, pin)?["host"]
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| Fault::refuse("invalid_reply"))
 }
 
+/// Query the frozen resident admission without changing its sessions.
+pub fn identity(path: &Path, pin: Option<PeerPin>) -> Result<Value> {
+    Ok(wire_call(
+        path,
+        pin,
+        json!({"op":"identity","args":{}}),
+        None,
+        false,
+        None,
+    )?
+    .result)
+}
+
+#[cfg(test)]
 fn authenticated(path: &Path, pin: Option<PeerPin>) -> Result<UnixStream> {
-    authenticate_with(path, pin, connect_local)
+    authenticate_budgeted(path, pin, &request_budget(Kind::Ordinary))
+}
+
+fn authenticate_budgeted(
+    path: &Path,
+    pin: Option<PeerPin>,
+    budget: &RequestBudget,
+) -> Result<UnixStream> {
+    let end = budget.connect_deadline();
+    let stream = authenticate_with(path, pin, |path| connect_until(path, end))?;
+    remaining(end)?;
+    Ok(stream)
 }
 
 fn authenticate_with(
@@ -1775,6 +2026,206 @@ fn authenticate_with(
         )?;
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn post_queue_operation_expiry_reaches_the_client() {
+        use crate::budget::CpuCapacity;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(token().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        check_socket(&path).unwrap();
+        let shared = Arc::new(Mutex::new((
+            Service::new(&dir).unwrap(),
+            Flights::default(),
+        )));
+        let calibration = Calibration::from_load(
+            None,
+            None,
+            CpuCapacity {
+                affinity_cpus: None,
+                quota_cpus: None,
+                effective_cpus: None,
+            },
+        );
+        let stop = AtomicBool::new(false);
+        let worker = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let intake_end = Instant::now() + DEADLINE;
+                let req = header(&mut stream, intake_end).unwrap();
+                let peer = peer(&stream, getuid().as_raw()).unwrap();
+                let guard = queued_state(&shared, intake_end).unwrap();
+                // Inject expiry after lock admission, with the socket reply reserve intact.
+                let start = Instant::now() - Duration::from_secs(24);
+                let budget = RequestBudget::at(start, 1, calibration, Kind::Ordinary);
+                let _ = handle_queued(stream, &shared, &stop, req, peer, budget, guard);
+            }
+        });
+        let faults = ["view_status", "identity"]
+            .map(|op| wire_call(&path, None, json!({"op":op,"args":{}}), None, false, None).err());
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        for fault in faults {
+            let fault = fault.unwrap();
+            assert_eq!((fault.rc, fault.code.as_str()), (2, "deadline"));
+            let report: Value = serde_json::from_str(&fault.detail).unwrap();
+            assert_eq!(report["exhausted_phase"], "operation");
+            assert_eq!(report["started_ns"], 1);
+        }
+    }
+
+    #[test]
+    fn identity_reports_frozen_budget_after_delayed_wakeup() {
+        let dir = std::env::temp_dir().join(token().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let state = Arc::new(Mutex::new((
+            Service::new(&dir).unwrap(),
+            Flights::default(),
+        )));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let id = token().unwrap();
+        let end = Instant::now() + DEADLINE;
+        let worker = thread::spawn(move || handle(server, state, Arc::default()));
+        let delayed = Instant::now();
+        thread::sleep(Duration::from_millis(25));
+        send(
+            &mut client,
+            &json!({"version":1,"request_id":id,"body_len":0,"op":"identity","args":{}}),
+            &[],
+            end,
+        )
+        .unwrap();
+        let received = receive(&mut client, &id, end, None).unwrap();
+        worker.join().unwrap().unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(delayed.elapsed() >= Duration::from_millis(25));
+        let timing = &received.result["request_budget"];
+        assert_eq!(timing["calibration"]["status"], "uncalibrated");
+        assert_eq!(timing["calibration"]["scale"], 2.0);
+        assert!(timing["elapsed_ns"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn overlong_socket_is_refused_before_lookup_or_connect() {
+        let path = PathBuf::from(format!("/{}/s", "a".repeat(105)));
+        assert_eq!(path.as_os_str().len(), 108);
+        let fault = authenticate_with(&path, None, |_| panic!("unexpected connect")).unwrap_err();
+        assert_eq!((fault.rc, fault.code.as_str()), (2, "invalid_endpoint"));
+        assert_eq!(
+            authenticated(&path, None).unwrap_err().code,
+            "invalid_endpoint"
+        );
+    }
+
+    #[test]
+    fn stalled_launch_queue_expires_before_dispatch() {
+        use crate::budget::{CpuCapacity, PROBE_VERSION, ProbeRound, SAMPLE_COUNT};
+        let dir = std::env::temp_dir().join(token().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let state = Arc::new(Mutex::new((
+            Service::new(&dir).unwrap(),
+            Flights::default(),
+        )));
+        let held = state.lock().unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let probe = ProbeRound {
+            version: PROBE_VERSION,
+            sample_count: SAMPLE_COUNT,
+            raster_hash_p50_ns: Some(100.0),
+            wakeup_p50_ns: Some(100.0),
+            wakeup_p90_ns: Some(100.0),
+            rtt_p50_ns: Some(100.0),
+        };
+        let cpu = CpuCapacity {
+            affinity_cpus: Some(4),
+            quota_cpus: Some(2.0),
+            effective_cpus: Some(2.0),
+        };
+        let calibration = Calibration::from_load(Some(probe), Some(probe), cpu);
+        let age = Duration::from_secs(114) + Duration::from_millis(850);
+        let began = Instant::now();
+        let began_ns = crate::action::mono_ns() + age.as_nanos() as u64;
+        let started_ns = began_ns - age.as_nanos() as u64;
+        let budget = RequestBudget::at(began - age, started_ns, calibration, Kind::OwnedOpen);
+        let id = token().unwrap();
+        // An invalid launch cannot reach decoding or allocation while the queue is stalled.
+        let mut request =
+            json!({"version":1,"request_id":id,"body_len":0,"op":"open_owned_browser","args":{}});
+        put_budget(&mut request, &budget).unwrap();
+        assert!(request["budget"].is_object());
+        let end = began + Duration::from_secs(2);
+        let worker = {
+            let state = state.clone();
+            thread::spawn(move || {
+                handle_at(server, state, Arc::default(), began, began_ns, calibration)
+            })
+        };
+        send(&mut client, &request, &[], end).unwrap();
+        let fault = receive(&mut client, &id, end, None).err().unwrap();
+        assert!(held.1.opening.is_empty());
+        drop(held);
+        worker.join().unwrap().unwrap();
+        drop(state);
+        fs::remove_dir(dir).unwrap();
+        assert_eq!((fault.rc, fault.code.as_str()), (2, "deadline"));
+        let budget: Value = serde_json::from_str(&fault.detail).unwrap();
+        assert_eq!(budget["exhausted_phase"], "queue");
+        assert_eq!(budget["started_ns"], started_ns);
+        assert_eq!(
+            budget["operation_deadline_ns"],
+            started_ns + 115_000_000_000
+        );
+        assert_eq!(budget["ipc_deadline_ns"], started_ns + 120_000_000_000);
+        assert_eq!(budget["calibration"]["status"], "calibrated");
+        assert_eq!(
+            budget["calibration"]["reference"]["sample_count"],
+            SAMPLE_COUNT
+        );
+        assert_eq!(budget["calibration"]["scale"], 1.0);
+    }
+
+    #[test]
+    fn full_connect_queue_reuses_the_original_deadline() {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let path = std::env::temp_dir().join(token().unwrap());
+        let listener = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        net::listen(&listener, 0).unwrap();
+        let _held = connect_local(&path).unwrap();
+        let started = Instant::now();
+        let end = started + Duration::from_millis(75);
+        let fault = connect_until(&path, end).unwrap_err();
+        let elapsed = started.elapsed();
+        let _first = net::accept(&listener).unwrap();
+        assert_eq!(
+            net::accept(&listener).unwrap_err(),
+            rustix::io::Errno::AGAIN
+        );
+        fs::remove_file(path).unwrap();
+        assert_eq!(fault.code, "deadline");
+        assert!(
+            elapsed >= Duration::from_millis(75) && elapsed < Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+    }
 }
 
 pub mod events {

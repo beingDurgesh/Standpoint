@@ -1,6 +1,8 @@
 //! Operations on the immutable packed RGB body authenticated by the HOST receiver.
 use crate::{
     Fault, Result,
+    action::mono_ns,
+    budget::Calibration,
     environment::{Executable, FileIdentity},
     frame::Frame,
     require,
@@ -13,7 +15,8 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::{Child, Command, Stdio},
+    sync::{Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -27,12 +30,41 @@ const MARK_CANDIDATE_LIMIT: usize = 2 * MARK_LIMIT;
 const MARK_SAMPLE_LIMIT: usize = 1 << 20;
 const MARK_PROBE_LIMIT: usize = 1 << 20;
 const LABEL_LIMIT: usize = 64;
-const LABEL_WORKERS: usize = 4;
 const LABEL_CROP_LIMIT: usize = 1024;
 const LABEL_PAGE_LIMIT: usize = 1024;
 const LABEL_PIXEL_LIMIT: usize = 256 * 1024;
 const LABEL_CHAR_LIMIT: usize = 128;
-const LABEL_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Bound local OCR work by the caller's monotonic expiry and a snapshot of LOAD.
+#[derive(Clone, Copy)]
+pub struct OcrBudget {
+    expires: Option<Instant>,
+    scale: f64,
+    workers: usize,
+}
+
+impl OcrBudget {
+    pub fn current(expires_ns: Option<u64>) -> Self {
+        let expires = expires_ns.map(|end| {
+            let now = Instant::now();
+            now + Duration::from_nanos(end.saturating_sub(mono_ns()))
+        });
+        let calibration = Calibration::process();
+        Self {
+            expires,
+            scale: calibration.scale(),
+            workers: calibration
+                .cpu
+                .effective_cpus
+                .map_or(1, |cpus| ((cpus / 2.0) as usize).clamp(1, 4)),
+        }
+    }
+
+    fn deadline(self, seconds: f64) -> Instant {
+        let limit = Instant::now() + Duration::from_secs_f64(seconds);
+        self.expires.map_or(limit, |expires| limit.min(expires))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VisualMarks {
@@ -573,9 +605,6 @@ impl Ocr {
     }
 
     fn resolve(explicit: Option<&[&str]>) -> Result<Self> {
-        if let Some(languages) = explicit {
-            Self::validate_languages(languages)?;
-        }
         Self::resolve_in(
             Executable::system("tesseract", OCR_BINARY_UNAVAILABLE),
             TESSDATA_DIRS.iter().map(Path::new),
@@ -609,7 +638,14 @@ impl Ocr {
                 }
                 row
             }
-            Err(fault) => json!({"status":"unavailable","code":fault.code,"reason":fault.detail}),
+            Err(fault) => {
+                let status = if fault.code == "ocr_timeout" {
+                    "failed"
+                } else {
+                    "unavailable"
+                };
+                json!({"status":status,"code":fault.code,"reason":fault.detail})
+            }
         }
     }
 }
@@ -701,7 +737,7 @@ impl<'a> Raster<'a> {
 
     /// Enrich an existing inventory with best-effort OCR. Labels cannot change a mark or its ID.
     pub fn label_marks(&self, marks: &VisualMarks) -> Result<VisualMarks> {
-        self.label_marks_in(marks, None)
+        self.label_marks_bounded(marks, None, OcrBudget::current(None))
     }
 
     /// Enrich an existing inventory using the caller's ordered language IDs.
@@ -710,29 +746,34 @@ impl<'a> Raster<'a> {
         marks: &VisualMarks,
         languages: &[&str],
     ) -> Result<VisualMarks> {
-        self.label_marks_in(marks, Some(languages))
+        self.label_marks_bounded(marks, Some(languages), OcrBudget::current(None))
     }
 
-    fn label_marks_in(
+    pub fn label_marks_bounded(
         &self,
         marks: &VisualMarks,
         languages: Option<&[&str]>,
+        budget: OcrBudget,
     ) -> Result<VisualMarks> {
         require(
             marks.frame_id == self.frame.frame_id && marks.rgb_sha256 == self.frame.sha256,
             "foreign_visual_marks",
         )?;
-        let ocr = Ocr::resolve(languages);
-        if languages.is_some()
-            && let Err(fault) = &ocr
-            && fault.code == OCR_INVALID_LANG
-        {
-            return Err(fault.clone());
+        if let Some(languages) = languages {
+            Ocr::validate_languages(languages)?;
         }
-        Ok(self.label_marks_resolved(marks, ocr))
+        let deadline = budget.deadline(6.0 * budget.scale);
+        let ocr = remaining(deadline).and_then(|_| Ocr::resolve(languages));
+        Ok(self.label_marks_resolved(marks, ocr, budget, deadline))
     }
 
-    fn label_marks_resolved(&self, marks: &VisualMarks, ocr: Result<Ocr>) -> VisualMarks {
+    fn label_marks_resolved(
+        &self,
+        marks: &VisualMarks,
+        ocr: Result<Ocr>,
+        budget: OcrBudget,
+        deadline: Instant,
+    ) -> VisualMarks {
         let mut result = marks.clone();
         result.ocr = Some(Ocr::status(ocr.as_ref()));
         let attempted = result.marks.len().min(LABEL_LIMIT);
@@ -740,13 +781,15 @@ impl<'a> Raster<'a> {
             mark.label = None;
             mark.label_reason = Some("ocr_label_limit".into());
         }
-        let chunk = attempted.div_ceil(LABEL_WORKERS).max(1);
+        let chunk = attempted.div_ceil(budget.workers).max(1);
+        let label_timeout = Duration::from_secs_f64((1.5 * budget.scale).max(2.5));
         thread::scope(|scope| {
             for marks in result.marks[..attempted].chunks_mut(chunk) {
                 let ocr = &ocr;
                 scope.spawn(move || {
                     for mark in marks {
-                        match self.mark_label(mark.area, ocr.as_ref()) {
+                        let deadline = deadline.min(Instant::now() + label_timeout);
+                        match self.mark_label(mark.area, ocr.as_ref(), deadline, budget.workers) {
                             Ok(label) => {
                                 mark.label_reason = label.is_none().then(|| "ocr_no_text".into());
                                 mark.label = label;
@@ -841,8 +884,10 @@ impl<'a> Raster<'a> {
         &self,
         (x, y, w, h): BoxPx,
         ocr: std::result::Result<&Ocr, &Fault>,
+        deadline: Instant,
+        workers: usize,
     ) -> Result<Option<MarkLabel>> {
-        let deadline = Instant::now() + LABEL_TIMEOUT;
+        remaining(deadline)?;
         let dx = (h / 12).clamp(4, 8).min(w.saturating_sub(2) / 2);
         let dy = (h / 7).clamp(4, 10).min(h.saturating_sub(2) / 2);
         let area = (
@@ -853,7 +898,7 @@ impl<'a> Raster<'a> {
         );
         let page = self.crop(Some(area))?.label_page()?;
         let ocr = ocr.map_err(Clone::clone)?;
-        ocr.label(deadline, &page)
+        ocr.label(deadline, workers, &page)
     }
 
     pub fn crop(&self, area: Option<BoxPx>) -> Result<Crop<'a>> {
@@ -895,7 +940,7 @@ impl Crop<'_> {
             .map(|row| &row[self.offset..self.offset + self.width * 3])
     }
 
-    fn encode(&self, out: impl Write) -> Result<()> {
+    fn encode(&self, out: impl Write, deadline: Option<Instant>) -> Result<()> {
         let mut encoder = png::Encoder::new(out, self.width as u32, self.height as u32);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
@@ -903,6 +948,9 @@ impl Crop<'_> {
         let mut writer = encoder.write_header().map_err(Fault::runtime)?;
         let mut stream = writer.stream_writer().map_err(Fault::runtime)?;
         for row in self.rows() {
+            if let Some(deadline) = deadline {
+                remaining(deadline)?;
+            }
             stream.write_all(row)?;
         }
         stream.finish().map_err(Fault::runtime)?;
@@ -911,22 +959,28 @@ impl Crop<'_> {
 
     pub fn png(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.encode(&mut out)?;
+        self.encode(&mut out, None)?;
         Ok(out)
     }
 
     pub fn ocr(&self) -> Result<String> {
-        self.ocr_in(None)
+        self.ocr_bounded(None, OcrBudget::current(None))
     }
 
     /// Read the crop using the caller's ordered language IDs.
     pub fn ocr_with_languages(&self, languages: &[&str]) -> Result<String> {
-        self.ocr_in(Some(languages))
+        self.ocr_bounded(Some(languages), OcrBudget::current(None))
     }
 
-    fn ocr_in(&self, languages: Option<&[&str]>) -> Result<String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        Ocr::resolve(languages)?.read(deadline, "6", None, None, |out| self.encode(out))
+    pub fn ocr_bounded(&self, languages: Option<&[&str]>, budget: OcrBudget) -> Result<String> {
+        if let Some(languages) = languages {
+            Ocr::validate_languages(languages)?;
+        }
+        let deadline = budget.deadline(5.0 * budget.scale);
+        remaining(deadline)?;
+        Ocr::resolve(languages)?.read(deadline, budget.workers, "6", None, None, |out| {
+            self.encode(out, Some(deadline))
+        })
     }
 
     fn label_page(&self) -> Result<LabelPage> {
@@ -1345,16 +1399,26 @@ impl Ocr {
         Ok(())
     }
 
-    fn label(&self, deadline: Instant, page: &LabelPage) -> Result<Option<MarkLabel>> {
+    fn label(
+        &self,
+        deadline: Instant,
+        workers: usize,
+        page: &LabelPage,
+    ) -> Result<Option<MarkLabel>> {
         remaining(deadline)?;
         if let Some(glyph) = page.glyph {
             return Ok(MarkLabel::from_ocr(glyph));
         }
         let (w, h) = page.ink_size;
         let recognize = |mode| -> Result<RecognizedLabel> {
-            let text = self.read(deadline, mode, Some("tsv"), page.whitelist, |out| {
-                page.encode(out)
-            })?;
+            let text = self.read(
+                deadline,
+                workers,
+                mode,
+                Some("tsv"),
+                page.whitelist,
+                |out| page.encode(out),
+            )?;
             let mut label = read_label_pages(&text, 1)?.pop().unwrap();
             // Small one-band glyphs can be misread as two disconnected bars.
             if h <= 12 && label.text == "=" && page.ink_bands != 2 {
@@ -1384,19 +1448,19 @@ impl Ocr {
     fn read(
         &self,
         deadline: Instant,
+        workers: usize,
         segmentation: &str,
         config: Option<&str>,
         whitelist: Option<&str>,
         encode: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<String> {
+        remaining(deadline)?;
         // An anonymous seekable stdin avoids a blocked input writer if the child stalls.
         let mut input = File::from(
             memfd_create("standpoint-ocr", MemfdFlags::CLOEXEC).map_err(Fault::runtime)?,
         );
         encode(&mut input)?;
         input.rewind()?;
-        remaining(deadline)?;
-        self.check_traineddata()?;
         remaining(deadline)?;
         let mut command = self.binary.command();
         command
@@ -1415,27 +1479,80 @@ impl Ocr {
         if let Some(characters) = whitelist {
             command.args(["-c", &format!("tessedit_char_whitelist={characters}")]);
         }
-        let child = command
+        command
             .args(config)
             .stdin(input)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| match e.kind() {
-                ErrorKind::NotFound | ErrorKind::PermissionDenied => ocr_unavailable(
-                    Fault::refuse(OCR_BINARY_UNAVAILABLE),
-                    OCR_BINARY_UNAVAILABLE,
-                ),
-                _ => Fault::runtime(e),
-            })?;
-        let text = OcrChild(child).text(deadline);
+            .stderr(Stdio::null());
+        let text = OCR_WORKERS.run(&mut command, deadline, workers, || self.check_traineddata())?;
         self.check_traineddata()?;
-        text
+        remaining(deadline)?;
+        Ok(text)
     }
 }
+
 fn remaining(end: Instant) -> Result<Duration> {
     end.checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
         .ok_or_else(|| Fault::refuse("ocr_timeout"))
+}
+
+// Crops and labels in concurrent sessions share the same process-wide capacity.
+static OCR_WORKERS: OcrWorkers = OcrWorkers {
+    active: Mutex::new(0),
+    available: Condvar::new(),
+};
+
+#[derive(Default)]
+struct OcrWorkers {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl OcrWorkers {
+    fn acquire(&self, limit: usize, deadline: Instant) -> Result<OcrPermit<'_>> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let left = remaining(deadline)?;
+            if *active < limit {
+                *active += 1;
+                return Ok(OcrPermit(self));
+            }
+            (active, _) = self
+                .available
+                .wait_timeout(active, left)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn run(
+        &self,
+        command: &mut Command,
+        deadline: Instant,
+        limit: usize,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
+        let _permit = self.acquire(limit, deadline)?;
+        check()?;
+        remaining(deadline)?;
+        let child = command.spawn().map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::PermissionDenied => ocr_unavailable(
+                Fault::refuse(OCR_BINARY_UNAVAILABLE),
+                OCR_BINARY_UNAVAILABLE,
+            ),
+            _ => Fault::runtime(e),
+        })?;
+        OcrChild(child).text(deadline)
+    }
+}
+
+struct OcrPermit<'a>(&'a OcrWorkers);
+
+impl Drop for OcrPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.available.notify_all();
+    }
 }
 struct OcrChild(Child);
 impl Drop for OcrChild {
@@ -1597,7 +1714,8 @@ mod tests {
         let raster = Raster::new(&frame, &rgb).unwrap();
         let start = Instant::now();
         let marks = raster.marks();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let limit = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 2 });
+        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
         assert_eq!(marks, raster.marks());
         assert!(marks.sample_step > 1);
         assert!(marks.marks.len() <= MARK_LIMIT);
@@ -1662,6 +1780,26 @@ mod tests {
             assert!(after.label.is_none());
             assert_eq!(after.label_reason.as_deref(), Some(reason), "{index}");
         }
+
+        let expired = OcrBudget::current(Some(0));
+        let labeled = raster
+            .label_marks_bounded(&marks, Some(&["eng"]), expired)
+            .unwrap();
+        assert_eq!(labeled.ocr.unwrap()["code"], "ocr_timeout");
+        for (index, mark) in labeled.marks.iter().enumerate() {
+            let reason = if index < LABEL_LIMIT {
+                "ocr_timeout"
+            } else {
+                "ocr_label_limit"
+            };
+            assert_eq!(mark.label_reason.as_deref(), Some(reason), "{index}");
+            assert!(mark.label.is_none());
+        }
+        let crop = raster.crop(None).unwrap();
+        assert_eq!(
+            crop.ocr_bounded(Some(&["eng"]), expired).unwrap_err().code,
+            "ocr_timeout"
+        );
     }
 
     #[test]
@@ -1803,7 +1941,8 @@ mod tests {
             label_reason: None,
         })
         .collect();
-        let labeled = raster.label_marks_resolved(&marks, ocr);
+        let budget = OcrBudget::current(None);
+        let labeled = raster.label_marks_resolved(&marks, ocr, budget, budget.deadline(6.0));
         assert_eq!(
             labeled.ocr.unwrap(),
             json!({"status":"unavailable","code":"ocr_unavailable","reason":"ocr_binary_unavailable"})
@@ -1922,7 +2061,7 @@ mod tests {
             assert!(!Path::new(&format!("/proc/{pid}")).exists());
             result
         };
-        let budget = Duration::from_secs(2);
+        let budget = Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 2 });
         assert_eq!(
             run(r"printf 'left  right\n\f'", budget).unwrap(),
             "left  right"
@@ -1940,5 +2079,26 @@ mod tests {
                 "ocr_timeout"
             );
         }
+    }
+
+    #[test]
+    fn ocr_queued_worker_expires_without_spawning() {
+        let workers = OcrWorkers::default();
+        let permit = workers
+            .acquire(1, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 9"]).stdout(Stdio::piped());
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let run = |command: &mut Command, deadline| workers.run(command, deadline, 1, || Ok(()));
+        assert_eq!(run(&mut command, deadline).unwrap_err().code, "ocr_timeout");
+        drop(permit);
+        assert_eq!(run(&mut command, deadline).unwrap_err().code, "ocr_timeout");
+        assert_eq!(
+            run(&mut command, Instant::now() + Duration::from_secs(1))
+                .unwrap_err()
+                .code,
+            "ocr_child_failed"
+        );
     }
 }

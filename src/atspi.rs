@@ -13,7 +13,6 @@ use std::{
     collections::HashSet,
     fs,
     future::Future,
-    io::{Write, stderr},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -38,12 +37,12 @@ const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
-const APP_UNREGISTERED: &str = "ax_app_unregistered";
-const WINDOW_MISMATCH: &str = "ax_window_mismatch";
-const EDITABLE_MISSING: &str = "ax_editable_missing";
-const EDITABLE_UNAVAILABLE: &str = "ax_editable_unavailable";
-const PROGRAM_STARTUP_BUDGET: Duration = Duration::from_secs(2);
-const PROGRAM_READ_BUDGET: Duration = Duration::from_millis(650);
+pub(crate) const APP_UNREGISTERED: &str = "ax_app_unregistered";
+pub(crate) const WINDOW_MISMATCH: &str = "ax_window_mismatch";
+pub(crate) const EDITABLE_MISSING: &str = "ax_editable_missing";
+pub(crate) const EDITABLE_UNAVAILABLE: &str = "ax_editable_unavailable";
+pub(crate) const PROGRAM_STARTUP_BUDGET: Duration = Duration::from_secs(5);
+pub(crate) const PROGRAM_READ_BUDGET: Duration = Duration::from_millis(1500);
 const PROGRAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const LIMIT: i32 = 4096;
 // Leave space for the frame, dispatch receipt and proposal/rejoin metadata.
@@ -93,6 +92,31 @@ impl ProgramSnapshot {
     pub(crate) fn click_views(&self) -> Value {
         Value::Array(self.targets.iter().map(ClickTarget::view).collect())
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ProgramReceiver {
+    registry: String,
+    app: String,
+    window: String,
+    focused: Option<Vec<String>>,
+}
+
+impl ProgramReceiver {
+    pub(crate) fn tree_complete(&self) -> bool {
+        self.focused.is_some()
+    }
+}
+
+pub(crate) struct ProgramSample {
+    pub(crate) receiver: ProgramReceiver,
+    pub(crate) snapshot: ProgramSnapshot,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ProgramRead<'a> {
+    Observe { expects_editor: bool },
+    Recheck(Option<&'a ClickTarget>),
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {
@@ -180,10 +204,12 @@ impl ProgramAccess {
         let rt = Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| Fault::refuse(UNAVAILABLE))?;
-        bounded(&rt, async {
-            require(x11::start(self.bus.0)? == self.bus.1, UNAVAILABLE)?;
-            let bus = connect_peer(&self.socket, Some(self.bus.0)).await?;
+            .map_err(program_reader_init)?;
+        let limit = crate::authority::child_deadline(5.0, PROGRAM_STARTUP_BUDGET);
+        let budget = limit.saturating_duration_since(Instant::now());
+        require(!budget.is_zero(), UNAVAILABLE)?;
+        bounded_for(&rt, budget, async {
+            let bus = self.connect().await?;
             let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
             let names = zbus::fdo::DBusProxy::new(&bus)
                 .await
@@ -195,23 +221,46 @@ impl ProgramAccess {
                 match names.get_name_owner(name.clone()).await {
                     Ok(owner) => {
                         identity(&bus, &id, owner.as_str(), self.registry.0).await?;
-                        require(
-                            names.get_name_owner(name).await.ok() == Some(owner),
-                            UNAVAILABLE,
-                        )?;
-                        require(x11::start(self.bus.0)? == self.bus.1, UNAVAILABLE)?;
-                        return self
-                            .image
-                            .witness(self.registry.0, self.registry.1, UNAVAILABLE);
+                        check_program_registry(&bus, owner.as_str(), self).await?;
+                        return Ok(());
                     }
-                    Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
+                    Err(zbus::fdo::Error::NameHasNoOwner(_)) => sleep(PROGRAM_POLL_INTERVAL).await,
                     Err(error) => return Err(Fault::runtime(error)),
                 }
             }
         })
-        .map_err(|_| Fault::refuse(UNAVAILABLE))
+        .map_err(|error| match error.code.as_str() {
+            "ax_bus_unavailable" | "ax_bus_mismatch" | "ax_peer_mismatch" | "invalid_ax_socket" => {
+                error
+            }
+            _ => Fault {
+                code: UNAVAILABLE.into(),
+                ..error
+            },
+        })
+    }
+
+    async fn connect(&self) -> Result<Connection> {
+        check_program_bus(self)?;
+        connect_peer(&self.socket, Some(self.bus.0))
+            .await
+            .map_err(|error| {
+                if error.code == "runtime" {
+                    Fault {
+                        code: "ax_bus_unavailable".into(),
+                        ..error
+                    }
+                } else {
+                    error
+                }
+            })
+    }
+}
+
+fn program_reader_init(error: std::io::Error) -> Fault {
+    Fault {
+        detail: error.to_string(),
+        ..Fault::refuse("ax_reader_init")
     }
 }
 
@@ -219,26 +268,36 @@ pub(crate) struct ProgramReader {
     service: ProgramAccess,
     runtime: Runtime,
     bus_id: Option<String>,
-    startup_budget: Option<Duration>,
+    #[cfg(test)]
+    startup_budget: Duration,
 }
 
 impl ProgramReader {
     pub(crate) fn new(service: ProgramAccess) -> Result<Self> {
-        Self::with_startup_budget(service, PROGRAM_STARTUP_BUDGET)
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(program_reader_init)?;
+        Ok(Self {
+            service,
+            runtime,
+            bus_id: None,
+            #[cfg(test)]
+            startup_budget: PROGRAM_STARTUP_BUDGET,
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn with_startup_budget(
         service: ProgramAccess,
         startup_budget: Duration,
     ) -> Result<Self> {
-        Ok(Self {
-            service,
-            runtime: Builder::new_current_thread().enable_all().build()?,
-            bus_id: None,
-            startup_budget: (!startup_budget.is_zero()).then_some(startup_budget),
-        })
+        let mut reader = Self::new(service)?;
+        reader.startup_budget = startup_budget;
+        Ok(reader)
     }
 
+    #[cfg(test)]
     pub(crate) fn read(
         &mut self,
         w: &Witness,
@@ -246,98 +305,120 @@ impl ProgramReader {
         modal: bool,
         click: Option<&ClickTarget>,
     ) -> Result<ProgramSnapshot> {
+        let startup = if !modal && click.is_none() {
+            std::mem::take(&mut self.startup_budget)
+        } else {
+            Duration::ZERO
+        };
+        let (mode, budget) = if startup.is_zero() {
+            (ProgramRead::Recheck(click), PROGRAM_READ_BUDGET)
+        } else {
+            (
+                ProgramRead::Observe {
+                    expects_editor: true,
+                },
+                startup,
+            )
+        };
+        self.probe(w, title, modal, mode, budget)
+            .map(|sample| sample.snapshot)
+    }
+
+    pub(crate) fn probe(
+        &mut self,
+        w: &Witness,
+        title: &str,
+        modal: bool,
+        mode: ProgramRead<'_>,
+        budget: Duration,
+    ) -> Result<ProgramSample> {
         let service = &self.service;
         let bus_id = &mut self.bus_id;
-        // Only the first main-window read gets a startup budget. The second
-        // sample of the same capture and input rechecks keep the ordinary deadline.
-        let startup = if !modal && click.is_none() {
-            self.startup_budget.take()
-        } else {
-            None
-        };
+        let observing = matches!(mode, ProgramRead::Observe { .. });
         let started = Instant::now();
         let mut pending = None;
-        let result = bounded_for(
-            &self.runtime,
-            startup.unwrap_or(PROGRAM_READ_BUDGET),
-            async {
-                require(
-                    x11::start(service.bus.0)? == service.bus.1,
-                    "ax_bus_mismatch",
-                )?;
-                service.image.witness(
-                    service.registry.0,
-                    service.registry.1,
-                    "ax_registry_mismatch",
-                )?;
-                let bus = connect_peer(&service.socket, Some(service.bus.0)).await?;
-                let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
-                require(bus_id.get_or_insert(id.clone()) == &id, "ax_bus_mismatch")?;
-                let registry: String =
-                    call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
-                identity(&bus, &id, &registry, service.registry.0).await?;
-                let app = loop {
-                    require(x11::start(w.pid)? == w.start_time, "stale_process")?;
-                    match editor_application(&bus, &registry, w.pid).await {
-                        Ok(app) => break app,
-                        Err(error) if startup.is_some() && error.code == APP_UNREGISTERED => {
-                            pending = Some((error, None));
-                            sleep(PROGRAM_POLL_INTERVAL).await;
-                            check_program_registry(&bus, &registry, service).await?;
-                        }
-                        Err(error) => return Err(error),
+        let result = bounded_for(&self.runtime, budget, async {
+            let bus = service.connect().await?;
+            service.image.witness(
+                service.registry.0,
+                service.registry.1,
+                "ax_registry_mismatch",
+            )?;
+            let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
+            require(bus_id.get_or_insert(id.clone()) == &id, "ax_bus_mismatch")?;
+            let registry: String = call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
+            identity(&bus, &id, &registry, service.registry.0).await?;
+            let app = loop {
+                require(x11::start(w.pid)? == w.start_time, "stale_process")?;
+                match editor_application(&bus, &registry, w.pid).await {
+                    Ok(app) => break app,
+                    Err(error) if observing && error.code == APP_UNREGISTERED => {
+                        pending = Some((error, None));
+                        sleep(PROGRAM_POLL_INTERVAL).await;
+                        check_program_registry(&bus, &registry, service).await?;
                     }
-                };
-                identity(&bus, &id, &app, w.pid).await?;
-                pending = None;
-                loop {
-                    let snapshot = match program_window(&bus, &app, w, title, modal).await {
-                        Ok(snapshot) => snapshot,
-                        Err(error) if startup.is_some() && error.code == WINDOW_MISMATCH => {
-                            pending = Some((error, None));
-                            sleep(PROGRAM_POLL_INTERVAL).await;
-                            check_program_application(&bus, &id, &registry, service, &app, w)
-                                .await?;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    if let Some(target) = click {
-                        require(snapshot.targets.contains(target), "ax_target_changed")?;
-                        click_receiver(&bus, target).await?;
-                    }
-                    check_program_application(&bus, &id, &registry, service, &app, w).await?;
-                    if startup.is_none() {
-                        return Ok(snapshot);
-                    }
-                    let reason = match &snapshot.editable {
-                        Ok(edit) if !edit.focused => EDITABLE_UNAVAILABLE,
-                        Err(reason)
-                            if reason == EDITABLE_MISSING || reason == EDITABLE_UNAVAILABLE =>
-                        {
-                            reason
-                        }
-                        _ => return Ok(snapshot),
-                    };
-                    let error = Fault::refuse(reason);
-                    // A joined unfocused editable or click inventory remains observable.
-                    let retain = snapshot.editable.is_ok() || !snapshot.targets.is_empty();
-                    pending = Some((error, retain.then_some(snapshot)));
-                    sleep(PROGRAM_POLL_INTERVAL).await;
+                    Err(error) => return Err(error),
                 }
-            },
-        );
+            };
+            identity(&bus, &id, &app, w.pid).await?;
+            pending = None;
+            loop {
+                let window = match program_window(&bus, &app, w, title, modal).await {
+                    Ok(sample) => sample,
+                    Err(error) if observing && error.code == WINDOW_MISMATCH => {
+                        pending = Some((error, None));
+                        sleep(PROGRAM_POLL_INTERVAL).await;
+                        check_program_application(&bus, &id, &registry, service, &app, w).await?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let ProgramRead::Recheck(Some(target)) = mode {
+                    require(
+                        window.snapshot.targets.contains(target),
+                        "ax_target_changed",
+                    )?;
+                    click_receiver(&bus, target).await?;
+                }
+                check_program_application(&bus, &id, &registry, service, &app, w).await?;
+                let sample = ProgramSample {
+                    receiver: ProgramReceiver {
+                        registry: registry.clone(),
+                        app: app.clone(),
+                        window: window.path,
+                        focused: window.focused,
+                    },
+                    snapshot: window.snapshot,
+                };
+                if !matches!(
+                    mode,
+                    ProgramRead::Observe {
+                        expects_editor: true
+                    }
+                ) {
+                    return Ok(sample);
+                }
+                let reason = match &sample.snapshot.editable {
+                    Ok(edit) if !edit.focused => EDITABLE_UNAVAILABLE,
+                    Err(reason) if reason == EDITABLE_MISSING || reason == EDITABLE_UNAVAILABLE => {
+                        reason
+                    }
+                    _ => return Ok(sample),
+                };
+                let error = Fault::refuse(reason);
+                // A joined unfocused editable or click inventory remains observable.
+                pending = Some((error, Some(sample)));
+                sleep(PROGRAM_POLL_INTERVAL).await;
+            }
+        });
         match result {
-            Err(error) if startup.is_some() && error.code == "ax_deadline" => {
+            Err(error) if observing && error.code == "ax_deadline" => {
                 let (mut error, snapshot) = pending.unwrap_or((error, None));
                 error.detail = format!(
                     "{} (waited_ms={})",
                     error.code,
                     started.elapsed().as_millis()
                 );
-                // Observation carries the reason code. Keep the timing in the
-                // native fault and the resident's diagnostic stream.
-                let _ = writeln!(stderr(), "{}", error.detail);
                 snapshot.ok_or(error)
             }
             result => result,
@@ -345,11 +426,20 @@ impl ProgramReader {
     }
 }
 
+fn check_program_bus(service: &ProgramAccess) -> Result<()> {
+    let start = x11::start(service.bus.0).map_err(|error| Fault {
+        code: "ax_bus_unavailable".into(),
+        ..error
+    })?;
+    require(start == service.bus.1, "ax_bus_mismatch")
+}
+
 async fn check_program_registry(
     bus: &Connection,
     registry: &str,
     service: &ProgramAccess,
 ) -> Result<()> {
+    check_program_bus(service)?;
     let current: String = call(bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
     require(current == registry, "ax_registry_mismatch")?;
     service.image.witness(
@@ -497,13 +587,19 @@ async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
     Err(Fault::refuse(CHANGED))
 }
 
+struct ProgramWindow {
+    path: String,
+    focused: Option<Vec<String>>,
+    snapshot: ProgramSnapshot,
+}
+
 async fn program_window(
     bus: &Connection,
     app: &str,
     w: &Witness,
     title: &str,
     modal: bool,
-) -> Result<ProgramSnapshot> {
+) -> Result<ProgramWindow> {
     let windows = children(bus, app, ROOT).await?;
     let gtk4 = gtk4_app(bus, app).await;
     let drawable = (w.x.into(), w.y.into(), w.width.into(), w.height.into());
@@ -543,23 +639,37 @@ async fn program_window(
     let (window, window_role, screen_joined) =
         matched.ok_or_else(|| Fault::refuse(WINDOW_MISMATCH))?;
     let path = window.path_as_str();
+    // Keep the proved window identity for the independent raster lane when the
+    // tree cannot fit. Partial traversal never issues an AX target.
+    let tree_extent = || ProgramWindow {
+        path: path.into(),
+        focused: None,
+        snapshot: ProgramSnapshot {
+            editable: Err("ax_tree_incomplete".into()),
+            targets: Vec::new(),
+        },
+    };
     let mut stack = vec![(window.clone(), surface, 0)];
     let mut seen = HashSet::new();
+    let mut focused = Vec::new();
     let mut candidate = None;
     let mut ambiguous_edit = false;
     let mut targets = Vec::new();
     let mut click_bytes = 2;
     while let Some((node, mut viewport, depth)) = stack.pop() {
-        require(
-            seen.len() < 384 && depth <= PROGRAM_TREE_DEPTH && seen.insert(node.clone()),
-            "ax_tree_incomplete",
-        )?;
+        if seen.len() >= 384 || depth > PROGRAM_TREE_DEPTH {
+            return Ok(tree_extent());
+        }
+        require(seen.insert(node.clone()), "ax_tree_incomplete")?;
         let node_path = node.path_as_str();
         if depth != 0 {
             let states: StateSet = call(bus, app, node_path, ACC, "GetState", &()).await?;
             require(!states.contains(State::Defunct), "ax_defunct")?;
             if !showing(states) {
                 continue;
+            }
+            if states.contains(State::Focused) {
+                focused.push(node_path.to_owned());
             }
             let role: u32 = call(bus, app, node_path, ACC, "GetRole", &()).await?;
             if [Role::ScrollPane, Role::Viewport]
@@ -610,11 +720,14 @@ async fn program_window(
                 }
             }
         }
-        let children = children(bus, app, node_path).await?;
-        require(
-            seen.len() + stack.len() + children.len() <= 384,
-            "ax_tree_incomplete",
-        )?;
+        let children = match children(bus, app, node_path).await {
+            Ok(children) => children,
+            Err(error) if error.code == "ax_tree_incomplete" => return Ok(tree_extent()),
+            Err(error) => return Err(error),
+        };
+        if seen.len() + stack.len() + children.len() > 384 {
+            return Ok(tree_extent());
+        }
         stack.extend(children.into_iter().map(|node| (node, viewport, depth + 1)));
     }
     let editable = match (
@@ -641,7 +754,12 @@ async fn program_window(
         .await
         .map_err(|error| error.code),
     };
-    Ok(ProgramSnapshot { editable, targets })
+    focused.sort_unstable();
+    Ok(ProgramWindow {
+        path: path.into(),
+        focused: Some(focused),
+        snapshot: ProgramSnapshot { editable, targets },
+    })
 }
 
 async fn read_editable(

@@ -13,10 +13,13 @@ from unicodedata import normalize
 
 
 class InvalidRequest(ValueError):
-    def __init__(self, code: int, path="", reason="invalid", expected="valid arguments", next_action="correct_field"):
+    def __init__(self, code: int, path="", reason="invalid", expected="valid arguments", next_action="correct_field",
+                 *, retry_after_ms=None):
         super().__init__(code)
         self.code = code
         self.data = dict(path=path or "/", reason=reason, expected=expected, next_action=next_action)
+        if retry_after_ms is not None:
+            self.data["retry_after_ms"] = retry_after_ms
 
 
 class _Contracts:
@@ -49,11 +52,13 @@ class _Contracts:
 _CONTRACTS = _Contracts()
 _DEFS = _CONTRACTS.documents["control-v2.schema.json"]["$defs"]
 _ENVELOPE = _CONTRACTS.resolve(_DEFS["Envelope"])
+_PROGRAM_ACCESSIBILITY = _CONTRACTS.resolve({"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility"})
 REQUEST = _ENVELOPE["properties"]["schema"]["const"]
 REPLY = _DEFS["Reply"]["properties"]["schema"]["const"]
 WAIT_VERIFY = "standpoint.wait_verify"
 _CAPABILITIES = "standpoint.capabilities"
 _PROPOSE = "standpoint.propose"
+_CLOSE = "standpoint.session.close"
 _MINIMAL = _CONTRACTS.resolve(_DEFS["MinimalProposal"])
 _GUEST_CLICK = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/MinimalGuestClick"})
 _ALIASES = {alias: op for op, row in _CONTRACTS.tool_map["operations"].items() for alias in row["aliases"]}
@@ -151,6 +156,23 @@ def _violation(value, schema, path):
 def validate(value, schema, path=""):
     if error := _violation(value, schema, path):
         raise error
+
+
+def program_ax_state(witness):
+    """Validate the native readiness fields before allowing them to describe a reply."""
+    if "ax_readiness" not in witness:
+        return {}
+    state = witness["ax_readiness"]
+    result = {"ax_readiness": state}
+    if state in ("pending", "unavailable") and "reason" in witness:
+        result["reason"] = witness["reason"]
+    if state == "pending" and "next_action" in witness:
+        result["next_action"] = witness["next_action"]
+    try:
+        validate(result, _PROGRAM_ACCESSIBILITY)
+    except InvalidRequest:
+        return {"ax_readiness": "unavailable", "reason": "ax_witness_unavailable"}
+    return result
 
 
 def visual_text(text, path):
@@ -354,6 +376,7 @@ class _Operation:
     args: dict
     minimal: dict | None = None
     mcp_properties: dict | None = None
+    nested_context: bool = False
 
     @cached_property
     def legacy_schema(self):
@@ -376,8 +399,23 @@ class _Operation:
         return self.minimal | {"properties": properties, "required": [*names, *self.minimal["required"]]}
 
     @cached_property
+    def nested_schema(self):
+        legacy = self.legacy_schema
+        fields = self.context["properties"]
+        properties = {key: value for key, value in legacy["properties"].items() if key not in fields}
+        required = [key for key in legacy["required"] if key not in fields]
+        return legacy | {"properties": properties | {"context": self.context}, "required": [*required, "context"]}
+
+    @cached_property
     def input_schema(self):
         legacy = self.legacy_schema
+        if self.nested_context:
+            nested = self.nested_schema
+            required = [key for key in nested["required"] if key != "context"]
+            return {"type": "object", "required": required, "oneOf": [
+                form | {"required": [key for key in form["required"] if key not in required]}
+                for form in (legacy, nested)
+            ]}
         if self.minimal is None:
             return legacy
         modern = self.minimal_schema
@@ -465,7 +503,8 @@ class OperationRegistry:
             name, description = _declared(op, profile)
             minimal = _MINIMAL if op == _PROPOSE and (not provisioned or facade) else None
             extra = {"detail": {"type": "boolean"}} if op == _CAPABILITIES else None
-            self._operations[op] = _Operation(description, spec.request_id, spec.context, spec.args, minimal, extra)
+            self._operations[op] = _Operation(description, spec.request_id, spec.context, spec.args, minimal, extra,
+                                              nested_context=op == _CLOSE and not provisioned)
             self._tools[name] = op
 
     def manifest(self):
@@ -492,6 +531,11 @@ class OperationRegistry:
     def from_mcp(self, tool, params, identity, *, resolve_context=None):
         op = self.mcp_operation(tool)
         spec = self._operations[op]
+        if spec.nested_context and isinstance(params, dict) and "context" in params:
+            if params.keys() & spec.context["properties"].keys():
+                raise InvalidRequest(-32602, "/context", "mixed_forms", "nested or flat session binding")
+            validate(params, spec.nested_schema)
+            params = {key: value for key, value in params.items() if key != "context"} | params["context"]
         if spec.minimal is not None and isinstance(params, dict) and {"action", "context"} & params.keys():
             if (params.keys() - {"request_id", "dry_run", "context", "action"}) & spec.legacy_schema["properties"].keys():
                 raise InvalidRequest(-32602, "/context", "mixed_forms", "opaque context with a minimal action")

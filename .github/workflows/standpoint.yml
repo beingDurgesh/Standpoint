@@ -123,6 +123,21 @@ jobs:
           runpy.run_path(".github/standpoint_smoke.py")["retain_diagnostics"](*map(Path, sys.argv[1:]))
           ' "${RUNNER_TEMP}/standpoint-smoke-private" "${RUNNER_TEMP}/standpoint-smoke-diagnostics"
 
+      - name: Print scanned failing cases
+        if: ${{ failure() && steps.smoke_diagnostics.outcome == 'success' }}
+        shell: bash
+        run: |
+          /usr/bin/python3 -IB -c '
+          from pathlib import Path
+          import json
+          import runpy
+          import sys
+          summary, temporary = map(Path, sys.argv[1:])
+          lines = runpy.run_path("install/linux/release.py")["_smoke_failure_lines"]
+          for row in lines(summary, temporary):
+              print("smoke failure " + json.dumps(row))
+          ' "${RUNNER_TEMP}/standpoint-smoke-diagnostics/summary.json" "${RUNNER_TEMP}"
+
       - name: Upload scanned smoke diagnostics
         if: ${{ failure() && steps.smoke_diagnostics.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

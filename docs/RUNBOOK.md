@@ -59,7 +59,7 @@ After changing the tool map, use `python3 -IB tools/tool_map.py --emit map` and 
 
 | Reply or symptom | Retryable | Next action |
 |---|---|---|
-| `-32602` | yes | Refresh tools/list and repair the request fields before submitting. |
+| `-32602` | yes | Use the error path and expected input to repair the request. Refresh tools/list for the accepted forms. |
 | `REQUEST_ID_CONFLICT` | yes | Look up the original with its exact arguments. Use a fresh ID only for new work. |
 | `HOLD` | yes | Poll the original request within a deadline and inspect the owned session state. |
 | `NO_LEASE` | no | Reestablish session authority on the owning connection. After a human return, resume with known delivery. |
@@ -96,3 +96,9 @@ After changing the tool map, use `python3 -IB tools/tool_map.py --emit map` and 
 | `retired_session` | no | Select a current owned session before sending a proposal. |
 | `stale_endpoint_revision` | no | Refresh the saved record and use its current revision. |
 <!-- END TOOL MAP REFUSALS -->
+
+## Release qualification
+
+Commit the final lab log first. Pin that lab commit in the product's `lab.lock`, then commit the product candidate. After integration, read both heads again and compare `git show HEAD:lab.lock` in the product checkout with the lab's `git rev-parse HEAD`. A later lab log commit requires a new product pin and a fresh candidate.
+
+Use the committed product and lab revisions for the lab runner's `--mode exact-release --scope full`. Check the tool map and package versions, then match the installed smoke report and the `.github/workflows/standpoint.yml` result to the same product commit. Record both revisions, the lock digests and the exact artifact inputs and digests with the qualification results.

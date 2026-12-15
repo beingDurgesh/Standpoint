@@ -35,7 +35,7 @@ from standpoint.computer_use import (
     validate_proposal_reply,
     read_browser_store, read_program_exchange,
 )
-from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
+from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN, _request_scale
 from standpoint.coordinator import Observation, SerialVmActor, SessionActor, Settlement, _context
 from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable, SnapshotPending, network_enforcement
@@ -1387,7 +1387,7 @@ def _initial_program(use, request, viewer, cancel, receipt, row, fixture):
     """Bind every seed and the declared starting view before planning input."""
     perception = use.perception
     filename = row.get("open_on_start")
-    deadline = time.monotonic() + READBACK_TIMEOUT_S["program"]
+    deadline = time.monotonic() + READBACK_TIMEOUT_S["program"] * _request_scale()
     unavailable = "Program startup frame was unavailable"
     while True:
         cancel.check()
@@ -1428,7 +1428,7 @@ def _explicit_surface_identity(row, fixture_lock):
 
 def _read_goal(use, request, exchange, viewer, cancel):
     kind = request.profile.kind
-    deadline = time.monotonic() + READBACK_TIMEOUT_S[kind]
+    deadline = time.monotonic() + READBACK_TIMEOUT_S[kind] * _request_scale()
     goal = use.goal_capture
     while time.monotonic() < deadline:
         cancel.check()

@@ -88,7 +88,7 @@
           "guards": ["transport principal", "approved launch or task", "owned binding and lease publication"],
           "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
           "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch.",
-          "live_offers": ["Open an owned session and request a ready view with ready_include.", "A prepared aarch64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
+          "live_offers": ["Open an owned session and request a ready view with ready_include.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
           "grant_spent": "none",
           "proof": [
             {
@@ -263,7 +263,7 @@
           "guards": ["transport principal", "owned session", "retirement and cleanup checks"],
           "prerequisites": [],
           "consent": "The action stays within the authenticated caller's owned binding.",
-          "live_offers": ["Close the owned session and prove removal."],
+          "live_offers": ["Close the owned session and prove removal. Dynamic MCP accepts the session binding in context or as top-level fields."],
           "grant_spent": "retire the current grant",
           "proof": [
             {
@@ -272,15 +272,15 @@
               "evidence": "absent"
             }
           ],
-          "remedies": ["NO_LEASE", "CLEANUP_UNPROVED"],
+          "remedies": ["-32602", "NO_LEASE", "CLEANUP_UNPROVED"],
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
           "cleanup_owner": "TransportCoordinator and owned SessionActor",
-          "limits": [],
+          "limits": ["Use one session binding form per request. Mixed nested and flat bindings are refused."],
           "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
           "lifecycle": "active",
           "description": "Close the session.",
-          "input_sha256": "7a11cd787dd906a04c0bae8fb68273c8aa958ef4f9c7fb756691e403f18ffcd4"
+          "input_sha256": "2588caf6583afb556c1944e1d4b09112a401064070e8e4340292ca7eb154b05d"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -349,7 +349,7 @@
           "guards": ["transport principal", "owned session", "current frame and inventory"],
           "prerequisites": [],
           "consent": "The action stays within the authenticated caller's owned binding.",
-          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
+          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
           "grant_spent": "retire the superseded frame",
           "proof": [
             {
@@ -358,15 +358,15 @@
               "evidence": "absent"
             }
           ],
-          "remedies": ["NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
+          "remedies": ["-32602", "NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
           "recovery": "Recapture after frame replacement or a lost image.",
           "cleanup_owner": "TransportCoordinator and owned SessionActor",
-          "limits": [],
-          "cost": "One MCP call with capture and optional or guest PNG.",
+          "limits": ["ocr_languages accepts one to four distinct language IDs."],
+          "cost": "One MCP call with capture and optional OCR or PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
           "lifecycle": "active",
           "description": "Observe the session.",
-          "input_sha256": "8f595e7c0d32077458b69186e5fda42665a2abef257a6fe0bf05ebdd9061b67c"
+          "input_sha256": "cee7ae5a6a067a928a0e23b819be0065d7efca1ae769bfc2e0f0edd8df4a31e7"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -435,7 +435,7 @@
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
           "prerequisites": [],
           "consent": "The action stays within the authenticated caller's owned binding.",
-          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter, Ctrl+C and Ctrl+D."],
+          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
@@ -447,12 +447,12 @@
           "remedies": ["NO_LEASE", "STALE_FRAME", "STALE_WINDOW", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED", "CANCELLED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
           "cleanup_owner": "TransportCoordinator and owned SessionActor",
-          "limits": ["Generic Browser launch may lack owned input.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
+          "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts digits and the named keysyms plus, minus, asterisk, slash, equal and period when the focused receiver offers visual input.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window"],
           "lifecycle": "active",
           "description": "Act on a fresh observation using its context.",
-          "input_sha256": "8c9bc1c156d5b1eb1b5801dfcad68c099ebf372f91ed7d819d3b42e2113f2b3f",
+          "input_sha256": "2983d8aab90b260c1246b20a01998fa3b7744e650fa13cd4f27fbb058bd4715b",
           "branches": {
             "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click"],
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click"]
@@ -482,7 +482,7 @@
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "lifecycle": "compatibility",
           "description": "Submit one decision for the bound observation.",
-          "input_sha256": "2f6279977489851f8aefe0373a64f2417547c26bd275ad50989529b3e14fa86f",
+          "input_sha256": "f7cb54bdc8d10da2cf1b56f561ca8e966fb90b38dcd70121794985bea15fbfc4",
           "branches": {
             "decision.action": ["click", "key", "type"],
             "action": ["click", "key", "type"]
@@ -538,7 +538,7 @@
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "lifecycle": "compatibility",
           "description": "Submit one decision for the bound observation.",
-          "input_sha256": "43ffa9e01b3768d1cfb64b9f42674b868aa9533e8e1021e7650c1c3c735eeb53",
+          "input_sha256": "83f7cda7b4328dcc2e6ec4f78dd90ac3d07a9e83090e78848379186343613aa8",
           "branches": {
             "decision.action": ["click", "type", "key"]
           }
@@ -1061,6 +1061,44 @@
           ],
           "refusal": "UNPROVED",
           "native": ["action:guest_click", "guest:guest_click"]
+        },
+        {
+          "kind": "type",
+          "status": "active",
+          "profiles": ["D"],
+          "surfaces": ["VM"],
+          "lane": "guest",
+          "parameters": ["text"],
+          "executor": "standpoint/prepared_vm.py::_SerialConsole.perform",
+          "effect": "Match the exact echo and its nonce on a successor sequence of the owned serial channel.",
+          "proof": [
+            {
+              "level": "edit_verified",
+              "predicate": "Join the exact echo digest, nonce, serial generation and successor sequence.",
+              "evidence": "absent"
+            }
+          ],
+          "refusal": "UNPROVED",
+          "native": []
+        },
+        {
+          "kind": "key",
+          "status": "active",
+          "profiles": ["D"],
+          "surfaces": ["VM"],
+          "lane": "guest",
+          "parameters": ["keysym"],
+          "executor": "standpoint/prepared_vm.py::_SerialConsole.perform",
+          "effect": "Verify a nonce-matched command exit or line clear, or the owned launcher and process group exit after poweroff.",
+          "proof": [
+            {
+              "level": "state_changed",
+              "predicate": "Join the exit, clear or poweroff proof to the owned serial generation and successor sequence.",
+              "evidence": "absent"
+            }
+          ],
+          "refusal": "UNPROVED",
+          "native": []
         },
         {
           "kind": "type",
@@ -2327,7 +2365,7 @@
   "remedies": {
     "-32602": {
       "retryable": true,
-      "next_action": "Refresh tools/list and repair the request fields before submitting."
+      "next_action": "Use the error path and expected input to repair the request. Refresh tools/list for the accepted forms."
     },
     "REQUEST_ID_CONFLICT": {
       "retryable": true,

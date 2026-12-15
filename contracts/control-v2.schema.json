@@ -470,6 +470,12 @@
       "required": ["path", "sha256"],
       "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/Digest"}}
     },
+    "AccessibilityResult": {
+      "type": "object",
+      "dependentSchemas": {
+        "ax_readiness": {"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility"}
+      }
+    },
     "Reply": {
       "type": "object",
       "additionalProperties": false,
@@ -493,7 +499,10 @@
         "context": {"$ref": "#/$defs/OpaqueContext"},
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
-        "result": {"type": "object"},
+        "result": {
+          "type": "object",
+          "properties": {"observation": {"$ref": "#/$defs/AccessibilityResult"}}
+        },
         "effective_request_sha256": {"$ref": "#/$defs/Digest"},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/Evidence"}},
         "not_verified": {"type": "array", "items": {"type": "string", "minLength": 1}},
@@ -523,6 +532,12 @@
           }
         }
       },
+      "allOf": [
+        {
+          "if": {"properties": {"ok": {"const": true}, "op": {"enum": ["standpoint.session.open", "standpoint.observe"]}}},
+          "then": {"properties": {"result": {"$ref": "#/$defs/AccessibilityResult"}}}
+        }
+      ],
       "if": {"properties": {"ok": {"const": false}}},
       "then": {"properties": {"result": {"$ref": "#/$defs/Empty"}}}
     },

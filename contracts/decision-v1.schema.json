@@ -54,7 +54,7 @@
     "Keysym": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[cC][tT][rR][lL]\\+[aA]|[cC][tT][rR][lL]\\+[sS]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
+      "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[0-9]|[pP][lL][uU][sS]|[mM][iI][nN][uU][sS]|[aA][sS][tT][eE][rR][iI][sS][kK]|[sS][lL][aA][sS][hH]|[eE][qQ][uU][aA][lL]|[pP][eE][rR][iI][oO][dD]|[cC][tT][rR][lL]\\+[aAsSyYzZ]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
     },
     "TypeText": {
       "type": "string",

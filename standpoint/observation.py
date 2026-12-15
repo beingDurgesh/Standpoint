@@ -4,8 +4,10 @@ import json
 import os
 import re
 import stat
+import time
 
 from standpoint.program import _CALCULATOR_BUTTONS
+from standpoint.protocol import program_ax_state
 from standpoint.session import digest, json_bytes, require
 
 
@@ -18,9 +20,25 @@ DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
 COMPACT_TARGET_LIMIT = 24
-_COMPACT_CALCULATOR_LIMIT = 13
+_COMPACT_CALCULATOR_LIMIT = 12
+_COMPACT_EDITABLE_PROGRAM_LIMIT = 12
 _CALCULATOR_KEYPAD = frozenset("0123456789+=")
-_OCR_UNAVAILABLE = {"ocr_unavailable", "ocr_binary_unavailable", "ocr_data_unavailable", "ocr_invalid_lang"}
+_OCR_UNAVAILABLE = {"ocr_unavailable", "ocr_binary_unavailable", "ocr_data_unavailable"}
+_OCR_LIMITATIONS = _OCR_UNAVAILABLE | {"ocr_label_limit", "ocr_timeout"}
+
+_NS_PER_SECOND = 1_000_000_000
+
+
+def observation_lifetime(scale):
+    return min(300, 180 * scale)
+
+
+def observation_expiry(scale):
+    return time.monotonic_ns() + round(observation_lifetime(scale) * _NS_PER_SECOND)
+
+
+def observation_remaining_ns(expires_ns):
+    return expires_ns - time.monotonic_ns()
 
 
 def compact_browser_tabs(tabs):
@@ -118,14 +136,19 @@ def public_target(identity, role, name, bounds, *, enabled, focused, editable, s
 
 def _program_witness(frame, meta):
     read = getattr(frame, "program_editable", None)
+    reason = "ax_bridge_unavailable"
     if not callable(read):
-        return None, "ax_bridge_unavailable"
+        return None, reason, {"ax_readiness": "unavailable", "reason": reason}
     try:
         witness = json.loads(read())
         require(witness["frame_id"] == meta["frame_id"], "foreign Program witness")
-        return witness, None
+        ax = program_ax_state(witness)
+        if ax.get("ax_readiness") in ("pending", "unavailable"):
+            return None, ax["reason"], ax
+        return witness, None, ax
     except (OSError, ValueError, KeyError, TypeError):
-        return None, "ax_witness_unavailable"
+        reason = "ax_witness_unavailable"
+        return None, reason, {"ax_readiness": "unavailable", "reason": reason}
 
 
 def _frame_box(bounds, meta):
@@ -160,7 +183,7 @@ def _edit_witness(edit, reason, meta):
 
 def program_editable(frame, meta):
     """Read the resident's editable witness for this ordinary publication."""
-    witness, reason = _program_witness(frame, meta)
+    witness, reason, _ = _program_witness(frame, meta)
     return _edit_witness(witness, reason, meta)
 
 
@@ -196,16 +219,23 @@ def _image(frame, evidence):
         return {"status": "failed"}
 
 
-def _ocr(frame, meta, text):
+def _ocr_failure(error):
+    code = getattr(error, "code", None)
+    if code == "ocr_invalid_lang":
+        raise error
+    detail = getattr(error, "detail", None)
+    return detail if code == "ocr_unavailable" and detail in _OCR_UNAVAILABLE else code
+
+
+def _ocr(frame, meta, text, options):
     try:
         if text is None:
-            text = frame.ocr((0, 0, meta["width"], meta["height"]))
+            text = frame.ocr((0, 0, meta["width"], meta["height"]), **options)
         require(isinstance(text, str) and len(text.encode("utf-8")) <= DESCRIPTION_LIMIT, "invalid OCR output")
-        return {"status": "available", "text": text, "blocks": []}
+        return {"status": "available", "text": text, "blocks": []}, None
     except (OSError, ValueError) as error:
-        if getattr(error, "code", None) in _OCR_UNAVAILABLE:
-            return {"status": "unavailable"}
-        return {"status": "failed"}
+        reason = _ocr_failure(error)
+        return {"status": "unavailable" if reason in _OCR_UNAVAILABLE else "failed"}, reason
 
 
 def _box_iou(a, b):
@@ -216,10 +246,9 @@ def _box_iou(a, b):
     return intersection / (a["w"] * a["h"] + b["w"] * b["h"] - intersection) if intersection else 0
 
 
-def _visual_targets(frame, meta):
+def _visual_targets(frame, meta, options):
     try:
-        # The native resolver selects the installed OCR languages for this raster.
-        inventory = frame.marks(include_ocr=True)
+        inventory = frame.marks(include_ocr=True, **options)
         require(inventory["source"] == "visual" and inventory["coordinate_space"] == "frame"
                 and inventory["frame_id"] == meta["frame_id"] and inventory["rgb_sha256"] == meta["sha256"]
                 and (inventory["width"], inventory["height"]) == (meta["width"], meta["height"]),
@@ -240,30 +269,39 @@ def _visual_targets(frame, meta):
             targets.append(target)
         limits = {key: inventory[key] for key in ("inventory_version", "limit", "scan_complete",
                                                   "truncated", "omitted")}
-        ocr_unavailable = ((inventory.get("ocr") or {}).get("status") == "unavailable"
-                           or any(t.get("label_reason") in _OCR_UNAVAILABLE for t in targets))
-        return targets, limits, ocr_unavailable
+        ocr = inventory.get("ocr") or {}
+        reasons = {t.get("label_reason") for t in targets} | {ocr.get("code"), ocr.get("reason")}
+        if ocr.get("status") == "unavailable" or reasons & _OCR_UNAVAILABLE:
+            reasons.add("ocr_unavailable")
+        return targets, limits, reasons & _OCR_LIMITATIONS
     except (AttributeError, OSError, ValueError, KeyError, TypeError) as error:
-        return [], None, getattr(error, "code", None) in _OCR_UNAVAILABLE
+        reason = _ocr_failure(error)
+        reasons = {"ocr_unavailable", reason} if reason in _OCR_UNAVAILABLE else {reason}
+        return [], None, reasons & _OCR_LIMITATIONS
 
 
 def _target_order(row, calculator):
     # Keep the basic keypad available in the calculator's smaller compact inventory.
     calculator_button = calculator and row["source"] == "atspi" and row["role"] == "button"
-    return (not row["actions"], not row["focused"],
-            not (calculator_button and row["name"] in _CALCULATOR_KEYPAD),
+    return (not row["actions"], not (calculator_button and row["name"] in _CALCULATOR_KEYPAD),
+            not row["focused"],
             not (calculator_button and row["name"] in _CALCULATOR_BUTTONS))
 
 
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
                        program_save=False, calculator=False, raster=False, compact=False, retained_targets=None,
-                       click_filter=None, windows=None, window_input=False):
+                       click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     limitations = list(limitations)
+    ax = {}
+    if kind == "program" and source == "none":
+        witness, reason, ax = _program_witness(frame, meta)
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
-        witness, reason = _program_witness(frame, meta)
         edit, reason = _edit_witness(witness, reason, meta)
+        if edit is None and reason == "ax_witness_unavailable":
+            ax = {"ax_readiness": "unavailable", "reason": reason}
+            witness = None
         clicks = _program_click_targets(witness, meta, input_available, click_filter)
         if edit is None:
             limitations.append(reason)
@@ -283,12 +321,20 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             source = "atspi"
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
-    visual, mark_limits, ocr_unavailable = _visual_targets(frame, meta) if raster and compact else ([], None, False)
+    label_marks = raster and compact
+    ocr_options = {} if ocr_languages is None else {"languages": ocr_languages}
+    if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None)):
+        if budget := getattr(frame, "ocr_budget", None):
+            ocr_options["budget"] = budget(ocr_expires_ns)
+    visual, mark_limits, label_limitations = (_visual_targets(frame, meta, ocr_options)
+                                              if label_marks else ([], None, ()))
+    mark_count = len(visual)
     if visual:
-        # A plain AT-SPI button still supplies coordinates for click_at.
-        semantic_boxes = [target["box"] for target in targets if target["actions"]
-                          or target["source"] == "atspi" and target["role"] == "button"]
+        semantic_boxes = [target["box"] for target in targets if target["actions"]]
         visual = [mark for mark in visual if not any(_box_iou(mark["box"], box) >= 0.5 for box in semantic_boxes)]
+    if kind != "program":
+        # Browser limits describe the visual inventory after CDP deduplication.
+        mark_count = len(visual)
     image_reason = None
     if "image" in include:
         image_reason = "requested"
@@ -299,13 +345,15 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         raster = False
         visual = []
         mark_limits = None
-    ocr = _ocr(frame, meta, ocr_text) if "ocr" in include else {"status": "omitted"}
+    ocr, reason = (_ocr(frame, meta, ocr_text, ocr_options) if "ocr" in include else ({"status": "omitted"}, None))
     if "status" in image and (not compact or image["status"] != "omitted"):
         limitations.append("image_" + image["status"])
     if ocr["status"] != "available" and (not compact or "ocr" in include):
         limitations.append("ocr_" + ocr["status"])
-    if ocr_unavailable and "ocr_unavailable" not in limitations:
-        limitations.append("ocr_unavailable")
+    ocr_reasons = set(label_limitations or ())
+    if reason in _OCR_LIMITATIONS:
+        ocr_reasons.add(reason)
+    limitations.extend(sorted(ocr_reasons.difference(limitations)))
     structure = {"source": "none"}
     if "structure" not in include:
         limitations.append("structure_omitted")
@@ -317,14 +365,17 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         inventory.sort(key=lambda row: _target_order(row, calculator))
         if "targets" not in include:
             limit = _COMPACT_CALCULATOR_LIMIT if calculator else COMPACT_TARGET_LIMIT
+            if kind == "program" and any("type" in target["actions"] for target in targets):
+                # Leave room for the editor value and its focus and readiness fields.
+                limit = min(limit, _COMPACT_EDITABLE_PROGRAM_LIMIT)
             omitted = max(0, len(inventory) - limit)
             inventory = inventory[:limit]
             if mark_limits is not None:
-                retained_marks = sum(row["source"] == "visual" for row in inventory)
                 mark_limits["limit"] = min(mark_limits["limit"], limit)
-                mark_limits["omitted"] += len(visual) - retained_marks
-                mark_limits["truncated"] = (not mark_limits["scan_complete"] or mark_limits["truncated"]
-                                            or mark_limits["omitted"] > 0)
+    if mark_limits is not None:
+        retained_marks = sum(row["source"] == "visual" for row in inventory)
+        mark_limits["omitted"] += mark_count - retained_marks
+        mark_limits["truncated"] |= not mark_limits["scan_complete"] or mark_limits["omitted"] > 0
     if retained_targets is not None:
         retained_targets.extend(inventory)
     if compact and "targets" not in include:
@@ -379,6 +430,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                          "effects": effects},
         "image": image, "ocr": ocr, "structure": structure, "targets": inventory,
         "inventory_sha256": inventory_sha, "limitations": limitations,
+        **ax,
     }
     if windows is not None:
         result["windows"] = windows

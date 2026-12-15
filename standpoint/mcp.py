@@ -10,9 +10,9 @@ import re
 import sys
 import tomllib
 
-from standpoint.control import OBSERVE, InvalidRequest, decode_message, stdio_lines
+from standpoint.control import OBSERVE, InvalidRequest, decode_message, project_reply_remedy, stdio_lines
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
-from standpoint.protocol import endpoint_tools, mcp_input_schema, remedy, validate
+from standpoint.protocol import endpoint_tools, mcp_input_schema, validate
 from standpoint.session import json_bytes
 
 
@@ -112,8 +112,7 @@ def _serve(control, source, sink, *, identity, cancelled):
                         reply = {key: value for key, value in reply.items() if key != "_endpoint_image"}
                     elif reply["ok"] and reply.get("op") == OBSERVE and reply["result"].get("schema") == OBSERVATION_SCHEMA:
                         reply, image = _observation_content(reply, control.dispatcher, identity)
-                    if (recovery := remedy(reply.get("code"))) is not None:
-                        reply = reply | recovery
+                    reply = project_reply_remedy(reply)
                     result = {"isError": not reply["ok"],
                               "content": [{"type": "text", "text": json_bytes(reply).decode()}]}
                     if image is not None:

@@ -4,7 +4,7 @@
 
 Start at `README.md`, then read the relevant promise row below and follow it to the contract.
 
-Source coordinates refer to the current checkout. The installed smoke report records the exact product revision tested. Historical run revisions are recorded in the lab's `lab:docs/EVIDENCE.md`. Findings without execution evidence are marked absent.
+Source coordinates refer to the current checkout. Read `lab.lock` from the exact product commit to identify its paired lab revision. Match the installed smoke report to that product commit and the lab qualification report to both revisions. Historical runs are recorded in `lab:docs/EVIDENCE.md`. Findings without execution evidence are marked absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
 
 Static evidence is code or documentation inspection. Fixture evidence exercises controlled inputs. Installed evidence checks an installed artifact or entry point. Live evidence observes a running application or guest. A run can be both installed and live and use a disposable fixture.
 
@@ -164,6 +164,8 @@ Call `standpoint_capabilities` for the active lanes, blockers and tool-map diges
 | `double_click` | visual | D | Browser | active | region_changed |  |
 | `right_click` | visual | D | Browser | active | region_changed |  |
 | `guest_click` | guest | D | VM | active | state_changed |  |
+| `type` | guest | D | VM | active | edit_verified |  |
+| `key` | guest | D | VM | active | state_changed |  |
 | `type` | visual | R | Program | active | edit_verified |  |
 | `key` | visual | R | Program | active | persistence_verified |  |
 | `wait` | visual | R | Program | active | read_only |  |

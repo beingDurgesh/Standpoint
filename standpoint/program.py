@@ -1,12 +1,17 @@
 """Open a dynamic Program through the resident's executable identity check."""
 
+import ctypes
 import json
 import os
 import re
+import stat
+import struct
 import subprocess
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,12 +125,13 @@ class ProgramDocument:
     path: Path
     title: str
     parent_identity: tuple[int, int]
+    file_identity: tuple[int, int] | None = None
 
     def matches(self, window):
         return (window is not None and not window.dialog
                 and window.title in (self.title, "*" + self.title))
 
-    def read(self):
+    def sample(self):
         from standpoint.computer_use import _exchange_file_info, _exchange_file_read
 
         parent = self.path.parent
@@ -135,12 +141,242 @@ class ProgramDocument:
             if (info.st_dev, info.st_ino) != self.parent_identity:
                 raise OSError("Program document directory changed")
             identity = _exchange_file_info(directory, self.path.name)
+            if self.file_identity is not None and identity[:2] != self.file_identity:
+                raise OSError("Program document replaced")
             data = _exchange_file_read(directory, self.path.name, identity)
             if not os.path.samestat(info, parent.lstat()):
                 raise OSError("Program document directory changed")
-            return data
+            return identity, data
         finally:
             os.close(directory)
+
+    def read(self):
+        return self.sample()[1]
+
+
+class SaveAsUnproved(ValueError):
+    pass
+
+
+class _SaveAsPending(SaveAsUnproved):
+    pass
+
+
+# Linux inotify records directory changes even when a path is replaced with identical bytes.
+_MODIFY, _ATTRIB, _CLOSE_WRITE, _MOVED_FROM, _MOVED_TO, _CREATE, _DELETE = 2, 4, 8, 64, 128, 256, 512
+_FILE_CHANGES = _MODIFY | _ATTRIB | _CLOSE_WRITE | _MOVED_FROM | _MOVED_TO | _CREATE | _DELETE
+_DIR_CHANGES = 1024 | 2048
+_INOTIFY_EVENT = struct.Struct("=iIII")
+_LIBC = ctypes.CDLL(None)
+
+
+@dataclass(frozen=True)
+class ProgramDocuments:
+    path: Path
+    identity: tuple[int, int]
+
+    @classmethod
+    def create(cls, path):
+        path.mkdir(mode=0o700)
+        info = path.lstat()
+        return cls(path, (info.st_dev, info.st_ino))
+
+    def destination(self, folder, value):
+        from standpoint.computer_use import _program_filename
+
+        if folder != self.path or "/" in value:
+            raise SaveAsUnproved("save_as_outside_document_directory")
+        if not _program_filename(value):
+            raise SaveAsUnproved("save_as_invalid_filename")
+        return value
+
+    @contextmanager
+    def watch(self, name, *, original=None):
+        try:
+            directory = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as error:
+            raise SaveAsUnproved("save_as_document_directory_changed") from error
+        try:
+            self.check(directory)
+            fd = _LIBC.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            if fd < 0:
+                raise SaveAsUnproved("save_as_document_watch_unavailable")
+            try:
+                if _LIBC.inotify_add_watch(fd, f"/proc/self/fd/{directory}".encode(),
+                                          _FILE_CHANGES | _DIR_CHANGES) < 0:
+                    raise SaveAsUnproved("save_as_document_watch_unavailable")
+                watch = _SaveAsWatch(self, directory, fd, name, original)
+                watch.arm()
+                yield watch
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+
+    def check(self, directory):
+        info = os.fstat(directory)
+        if ((info.st_dev, info.st_ino) != self.identity or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or not os.path.samestat(info, self.path.lstat())):
+            raise SaveAsUnproved("save_as_document_directory_changed")
+
+
+class _SaveAsWatch:
+    def __init__(self, documents, directory, fd, name, original):
+        self.documents, self.directory, self.fd, self.name = documents, directory, fd, name
+        self.original = original
+        self.events = []
+
+    def arm(self):
+        try:
+            os.stat(self.name, dir_fd=self.directory, follow_symlinks=False)
+        except FileNotFoundError:
+            if self.original is not None:
+                raise SaveAsUnproved("save_document_replaced") from None
+        else:
+            if self.original is None:
+                raise SaveAsUnproved("save_as_destination_exists")
+        try:
+            self.inventory = self._inventory()
+        except OSError as error:
+            raise SaveAsUnproved("save_as_document_inventory_unproved") from error
+        candidate = self.inventory.pop(self.name, None)
+        if candidate != self.original:
+            raise SaveAsUnproved("save_as_destination_exists" if self.original is None else "save_document_replaced")
+        if self._events():
+            raise SaveAsUnproved("save_as_directory_changed_before_dispatch")
+
+    def _inventory(self):
+        from standpoint.computer_use import _exchange_file_info
+
+        self.documents.check(self.directory)
+        return {name: _exchange_file_info(self.directory, name) for name in os.listdir(self.directory)}
+
+    def _events(self):
+        # A saturated queue is itself a loss of evidence. Bound ingestion under churn.
+        try:
+            data = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return self.events
+        offset = 0
+        while offset < len(data):
+            wd, mask, cookie, size = _INOTIFY_EVENT.unpack_from(data, offset)
+            start = offset + _INOTIFY_EVENT.size
+            offset = start + size
+            if wd < 0 or not size or offset > len(data):
+                raise SaveAsUnproved("save_as_document_watch_lost")
+            name = os.fsdecode(data[start:offset].split(b"\0", 1)[0])
+            self.events.append((name, mask, cookie))
+        if len(self.events) > 256:
+            raise SaveAsUnproved("save_as_document_watch_lost")
+        return self.events
+
+    def _check_events(self):
+        events = self._events()
+        target = [(mask, cookie) for name, mask, cookie in events if name == self.name]
+        born = [(mask, cookie) for mask, cookie in target if mask & (_CREATE | _MOVED_TO)]
+        if len(born) > 1 or any(mask & (_DELETE | _MOVED_FROM) for mask, _ in target):
+            raise SaveAsUnproved("save_as_file_replaced")
+        sibling = [(name, mask, move) for name, mask, move in events if name != self.name]
+        target_closes = sum(mask == _CLOSE_WRITE for mask, _ in target)
+        old_inode_only = {_ATTRIB, _CLOSE_WRITE}
+        if not sibling:
+            if not born and target_closes <= 1 and all(mask in old_inode_only for mask, _ in target):
+                # GIO may first close the unchanged old inode, then create its temporary file.
+                raise _SaveAsPending("save_as_file_not_created")
+            if target_closes > 1 or target_closes == 1 and target[-1][0] != _CLOSE_WRITE:
+                raise SaveAsUnproved("save_as_file_replaced")
+            if not born:
+                if self.original is not None and target_closes:
+                    return False
+                raise _SaveAsPending("save_as_file_not_created")
+            if born[0][0] == _CREATE and self.original is None:
+                if target_closes:
+                    return True
+                raise _SaveAsPending("save_as_file_not_created")
+            raise SaveAsUnproved("save_as_file_replaced")
+
+        # A GIO sibling may still be open or awaiting its paired rename. Any
+        # other sibling event invalidates the proof, even before the target exists.
+        temp, first, _ = sibling[0]
+        temp_closes = sum(mask == _CLOSE_WRITE for _, mask, _ in sibling)
+        if (temp in self.inventory or not temp.startswith(".goutputstream-") or first != _CREATE
+                or any(name != temp or mask not in {_ATTRIB, _MODIFY, _CLOSE_WRITE, _MOVED_FROM}
+                       for name, mask, _ in sibling[1:]) or temp_closes > 1
+                or any(mask == _MOVED_FROM for _, mask, _ in sibling[:-1])):
+            raise SaveAsUnproved("save_as_other_file_changed")
+        if not born:
+            if (not target or self.original is not None and target_closes <= 1
+                    and all(mask in old_inode_only for mask, _ in target)):
+                raise _SaveAsPending("save_as_file_not_created")
+            raise SaveAsUnproved("save_as_other_file_changed")
+        origin, cookie = born[0]
+        if origin == _MOVED_TO:
+            transfer = target.index((origin, cookie))
+            before, after = target[:transfer], target[transfer + 1:]
+            closes = temp_closes + sum(mask == _CLOSE_WRITE for mask, _ in after)
+            if (sibling[-1][1:] == (_MOVED_FROM, cookie) and cookie
+                    # GIO can open and close the old inode before publishing its
+                    # replacement. The old name must receive no modification.
+                    and all(self.original is not None and mask in old_inode_only for mask, _ in before)
+                    and sum(mask == _CLOSE_WRITE for mask, _ in before) <= 1
+                    and all(mask in old_inode_only for mask, _ in after) and closes <= 1):
+                if closes:
+                    return True
+                raise _SaveAsPending("save_as_file_not_created")
+        raise SaveAsUnproved("save_as_other_file_changed")
+
+    def verify(self, expected):
+        from standpoint.computer_use import _exchange_file_info, _exchange_file_read
+
+        try:
+            self.documents.check(self.directory)
+        except OSError as error:
+            raise SaveAsUnproved("save_as_document_directory_changed") from error
+        moved = self._check_events()
+        try:
+            identity = _exchange_file_info(self.directory, self.name)
+            if not moved and identity[:2] != self.original[:2]:
+                raise SaveAsUnproved("save_document_replaced")
+            data = _exchange_file_read(self.directory, self.name, identity)
+            inventory = self._inventory()
+            if inventory.pop(self.name) != identity:
+                raise SaveAsUnproved("save_as_file_replaced")
+        except (OSError, KeyError) as error:
+            raise SaveAsUnproved("save_as_file_replaced") from error
+        if inventory != self.inventory:
+            raise SaveAsUnproved("save_as_other_file_changed")
+        if self._check_events() != moved:
+            raise SaveAsUnproved("save_as_file_replaced")
+        if data not in expected:
+            raise SaveAsUnproved("save_as_buffer_mismatch")
+        return identity, data
+
+
+class _ProgramSession:
+    """Publish the proved document on its existing Program window row."""
+
+    def __init__(self, session, allocation):
+        self.session, self.allocation = session, allocation
+
+    def __getattr__(self, name):
+        return getattr(self.session, name)
+
+    def status(self):
+        status = json.loads(self.session.status())
+        document = self.allocation.program_document
+        if document is not None and document.file_identity is not None:
+            rows = status.get("program_windows", {}).get("windows", ())
+            matches = [row for row in rows if row["title"] in (document.title[:80], ("*" + document.title)[:80])]
+            if len(matches) == 1:
+                row, = matches
+                row["title"] = document.path.name
+                try:
+                    size = document.sample()[0][4]
+                except OSError:
+                    pass
+                else:
+                    row["document"] = {"basename": document.path.name, "size": size}
+        return json.dumps(status)
 
 
 _ACCESSIBLE = "org.a11y.atspi.Accessible"
@@ -164,6 +400,14 @@ class ProgramControls:
     values: tuple[tuple[str, str], ...]
     controls: tuple[tuple[str, str, tuple[int, ...], int], ...] = ()
     dialog: bool = False
+    entry: tuple[str, str] | None = None
+    entry_box: tuple[int, ...] | None = None
+    folder: Path | None = None
+    documents_box: tuple[int, ...] | None = None
+
+    def chooser(self):
+        return (self.application, self.window, self.focus, self.entry, self.entry_box,
+                self.folder, self.documents_box)
 
     def control(self, target):
         bounds = tuple(target["box"][k] for k in ("x", "y", "w", "h"))
@@ -196,9 +440,10 @@ class ProgramReadback:
     def __init__(self, allocation, session, argv):
         self.allocation, self.session = allocation, session
         self.binding = allocation.binding
-        self.calculator = Path(self.binding["binding"]["executable"]).name == "gnome-calculator"
-        self.question = (Path(self.binding["binding"]["executable"]).name == "zenity"
-                         and argv[1:] == ["--question"])
+        executable = Path(self.binding["binding"]["executable"]).name
+        self.calculator = executable == "gnome-calculator"
+        self.editor = executable == "gedit"
+        self.question = executable == "zenity" and argv[1:] == ["--question"]
 
     def window(self, meta):
         return program_window(self.session, self.binding["binding"], meta)
@@ -285,6 +530,8 @@ class ProgramReadback:
             return None
         path, = candidates
         stack, seen, focus, values, controls = children(path), set(), [], [], []
+        chooser = window.dialog and window.title == "Save As" and self.editor
+        entries, folders, documents_boxes = [], [], []
         while stack:
             node = stack.pop()
             if node in seen or len(seen) + len(stack) >= 384:
@@ -295,6 +542,25 @@ class ProgramReadback:
                 continue
             if has(bits, _FOCUSED, _SENSITIVE):
                 focus.append((app, node))
+            if chooser:
+                role = call(app, node, _ACCESSIBLE, "GetRoleName")
+                if role == "text" and has(bits, _EDITABLE, _SENSITIVE):
+                    value = call(app, node, _TEXT, "GetText", "ii", "0", "4097")
+                    if isinstance(value, str) and len(value) <= 4096:
+                        entries.append(((node, value), tuple(call(app, node, _COMPONENT, "GetExtents", "u", "1"))))
+                elif role == "filler" and name(node) == "PathBar Layer":
+                    panels = [child for child in children(node)
+                              if call(app, child, _ACCESSIBLE, "GetRoleName") == "panel"]
+                    buttons = [child for panel in panels for child in children(panel)
+                               if call(app, child, _ACCESSIBLE, "GetRoleName") == "toggle button"]
+                    checked = [index for index, child in enumerate(buttons) if has(state(child), 4)]
+                    if len(checked) == 1:
+                        crumbs = [name(child) for child in buttons[checked[0]:]]
+                        if (crumbs[-1] == "File System Root"
+                                and all(crumb not in {"", ".", ".."} and "/" not in crumb for crumb in crumbs[:-1])):
+                            folders.append(Path("/", *reversed(crumbs[:-1])))
+                elif role == "table cell" and name(node) == "documents":
+                    documents_boxes.append(tuple(call(app, node, _COMPONENT, "GetExtents", "u", "1")))
             if self.calculator and has(bits, _EDITABLE):
                 interfaces = call(app, node, _ACCESSIBLE, "GetInterfaces")
                 if _TEXT in interfaces:
@@ -302,7 +568,7 @@ class ProgramReadback:
                     if not isinstance(value, str) or len(value) > 4096:
                         return None
                     values.append((node, value))
-            if not self.calculator and not self.question and has(bits, _SENSITIVE):
+            if not chooser and not self.calculator and not self.question and has(bits, _SENSITIVE):
                 role = call(app, node, _ACCESSIBLE, "GetRoleName")
                 if role in {"menu item", "check menu item", "radio menu item", "list item",
                             "tree item", "table row", "toggle button"}:
@@ -312,8 +578,11 @@ class ProgramReadback:
         question = self.question and call(app, path, _ACCESSIBLE, "GetRoleName") == "dialog"
         self._pinned_path("bus_socket")
         _process_stat(pid, birth)
+        entry, entry_box = entries[0] if len(entries) == 1 else (None, None)
         return ProgramControls(app, path, focus[0] if len(focus) == 1 else None,
-                               tuple(values), tuple(controls), question)
+                               tuple(values), tuple(controls), question, entry, entry_box,
+                               folders[0] if len(folders) == 1 else None,
+                               documents_boxes[0] if len(documents_boxes) == 1 else None)
 
     def exit_status(self, window):
         """Join a retained child exit status to disappearance on its owned display."""
@@ -393,7 +662,172 @@ def _recheck_interaction(observed, readback, controls):
     raise ProgramActionRefused("STALE_FRAME", "program_focus_or_control_changed")
 
 
-def _execute_edit(client, run, observed, decision, identity, cancellation, *, document=None, readback=None):
+def _save_bytes(text):
+    buffer = text.encode("utf-8")
+    return (buffer,) if buffer.endswith(b"\n") else (buffer, buffer + b"\n")
+
+
+def _wait_for_save(probe, session, epoch):
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            return probe()
+        except _SaveAsPending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.025, remaining))
+            if time.monotonic() >= deadline:
+                raise
+            # The dispatch guard checks the pre-action epoch. Retrying requires
+            # custody at the epoch proved by the action's own native receipt.
+            try:
+                status = json.loads(session.status())
+            except (OSError, ValueError) as error:
+                raise SaveAsUnproved("save_as_custody_unproved") from error
+            if status.get("holder") != "ai" or status.get("control_epoch") != epoch:
+                raise SaveAsUnproved("save_as_custody_unproved")
+
+
+class _GeditSaveAs:
+    def __init__(self, allocation, readback):
+        self.allocation, self.readback = allocation, readback
+        self.documents = allocation.program_documents
+        self.pending = None
+
+    def admit(self, observed, action, document):
+        window = observed.window
+        key = (action.get("keysym") or "").lower()
+        kind = action["kind"]
+        if window is None:
+            return None, None, None
+        if not window.dialog:
+            self.pending = None
+            if kind == "key" and (key == "ctrl+shift+s" or (
+                    key == "ctrl+s" and document is None and window.title
+                    and window.title.lstrip("*").startswith("Untitled Document "))):
+                return "open", None, None
+            return None, None, None
+        if window.title != "Save As":
+            return None, None, None
+        if kind == "key" and key == "escape":
+            return "cancel", None, None
+        if self.pending is None or self.pending[0] != window.drawable:
+            raise ProgramActionRefused("UNPROVED", "save_as_dialog_unproved")
+        controls = observed.program_controls
+        if controls is None:
+            raise ProgramActionRefused("STALE_FRAME", "save_as_chooser_readback_unproved")
+        if kind == "double_click" and controls.folder == self.documents.path.parent:
+            if self._hit(action, controls.documents_box):
+                return "edit", None, controls
+        if kind == "click_at" and self._hit(action, controls.entry_box):
+            return "edit", None, controls
+        entry = controls.entry
+        if entry is None or controls.focus != (controls.application, entry[0]):
+            raise ProgramActionRefused("UNPROVED", "save_as_filename_focus_unproved")
+        if kind == "key" and key == "return":
+            try:
+                return "save", self.documents.destination(controls.folder, entry[1]), controls
+            except SaveAsUnproved as error:
+                raise ProgramActionRefused("UNPROVED", str(error)) from error
+        if (kind == "type_visible" and "\n" not in action["text"]
+                or kind == "key_visible" and key in {"ctrl+a", "backspace", "delete", "home", "end", "left", "right"}):
+            return "edit", None, controls
+        raise ProgramActionRefused("UNPROVED", "save_as_use_filename_and_return")
+
+    @staticmethod
+    def _hit(action, box):
+        if box is None:
+            return False
+        x, y, w, h = box
+        return x <= action["x"] < x + w and y <= action["y"] < y + h
+
+    def recheck(self, observed, controls):
+        try:
+            current = self.readback.read(observed.window)
+            if (current is not None and current.chooser() == controls.chooser()
+                    and self.readback.window(observed.metadata) == observed.window):
+                return
+        except (OSError, ValueError):
+            pass
+        raise ProgramActionRefused("STALE_FRAME", "save_as_chooser_changed")
+
+    def settle(self, command, observed, terminal, edit, watch):
+        from standpoint.observation import program_editable
+
+        original = observed.metadata
+        source = observed.window
+        native = terminal.get("effect", {})
+        after, transition = native.get("after", {}), native.get("activation", {})
+        opening = command == "open"
+        if not (terminal["status"] == "settled" and terminal["dispatch_count"] == 1
+                and transition.get("operation") == "FocusProgram"
+                and transition.get("trigger") == ("map" if opening else "unmap")
+                and transition.get("main") == source.main and transition.get("to_focus") == after.get("xid")
+                and transition.get("before", {}).get("xid") == source.drawable[0]
+                and transition.get("control_epoch") == after.get("control_epoch")
+                and after["control_epoch"] > original["control_epoch"] + 1):
+            raise SaveAsUnproved("save_as_dialog_transition_unproved")
+
+        if command == "save":
+            _, buffer = self.pending
+            self.pending = None
+            expected = _save_bytes(buffer)
+            relative = self.documents.path.relative_to(self.allocation.resources["home"]["path"])
+            titles = {f"{watch.name} ({parent}) - gedit"
+                      for parent in (self.documents.path, Path("~") / relative)}
+
+            def saved_editor():
+                saved = watch.verify(expected)
+                with self._modal_readback(source, after, opening) as (frame, meta, current):
+                    current_edit, _ = program_editable(frame, meta)
+                    if (current.title not in titles or current_edit is None or not current_edit["focused"]
+                            or current_edit["text"] != buffer):
+                        raise _SaveAsPending("save_as_editor_readback_unproved")
+                if watch.verify(expected) != saved:
+                    raise SaveAsUnproved("save_as_file_replaced")
+                return saved, meta, current
+
+            (identity, data), meta, current = _wait_for_save(saved_editor, self.readback.session, after["control_epoch"])
+            self.allocation.program_document = ProgramDocument(self.documents.path / watch.name, current.title,
+                                                               self.documents.identity, identity[:2])
+            return {"kind": "persisted-program-copy", "target": str(current.drawable[0]),
+                    "after_frame": meta["frame_id"], "value_sha256": sha256(data).hexdigest()}
+
+        with self._modal_readback(source, after, opening) as (_, meta, current):
+            proof = {"target": str(current.drawable[0]), "after_frame": meta["frame_id"]}
+            if opening:
+                if current.title != "Save As" or current.parent != source.main:
+                    raise SaveAsUnproved("save_as_dialog_transition_unproved")
+                self.pending = current.drawable, edit["text"]
+                proof["kind"] = "save-as-dialog-open"
+            else:
+                self.pending = None
+                proof["kind"] = "save-as-dialog-cancelled"
+            return proof
+
+    @contextmanager
+    def _modal_readback(self, source, after, opening):
+        from standpoint.computer_use import cancel_native_frame, describe_native_frame
+
+        frame = self.readback.session.capture()
+        meta = None
+        try:
+            meta, _, _ = describe_native_frame(frame)
+            current = self.readback.window(meta)
+            if not (current is not None and current.dialog == opening and current.main == source.main
+                    and current.drawable[1:] == source.drawable[1:]
+                    and all(meta[key] == after[key] for key in ("xid", "pid", "start_time", "control_epoch",
+                                                               "geometry_epoch", "host", "session"))
+                    and meta["sequence"] > after["sequence"] and meta["frame_id"] != after["frame_id"]):
+                raise SaveAsUnproved("save_as_dialog_transition_unproved")
+            yield frame, meta, current
+        finally:
+            cancel_native_frame(self.readback.session, frame, meta)
+
+
+def _execute_edit(client, run, observed, decision, identity, cancellation, *, document=None, readback=None,
+                  save_as=None):
     from standpoint import computer_use as cu
     from standpoint.coordinator import Settlement
     from standpoint.observation import RASTER_ACTIONS, program_editable
@@ -405,34 +839,43 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     if cancellation.is_set():
         raise ProgramActionRefused("CANCELLED")
     require(decision["observation"] == observed.identity, "foreign Program decision")
+    command = name = chooser = None
+    if save_as is not None:
+        document = save_as.allocation.program_document
+        command, name, chooser = save_as.admit(observed, action, document)
     interaction = program_interaction(action)
     raster = action["kind"] in RASTER_ACTIONS
-    save = action["kind"] == "key" and (action["keysym"] or "").lower() == "ctrl+s"
+    save_key = action["kind"] == "key" and (action["keysym"] or "").lower() == "ctrl+s"
+    save = save_key and command is None
     controls = target = edit = None
-    if interaction:
+    if interaction and command is None:
         controls, target = _interaction_witness(observed, action, readback)
-    elif not raster:
+    elif not raster and (command in (None, "open")):
         edit, _ = program_editable(observed.frame, meta)
-        if (action["kind"] != "type" and not save or edit is None or not edit["focused"]
-                or not save and edit["selection"] is not None
+        if (action["kind"] != "type" and not (save or command == "open") or edit is None or not edit["focused"]
+                or action["kind"] == "type" and edit["selection"] is not None
+                or command == "open" and action["element_id"] is not None
                 or action["element_id"] not in (None, edit["element_id"])):
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "editable_unavailable")
     expected_save = ()
+    save_identity = None
     if save:
         if document is None or not document.matches(observed.window):
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
         try:
-            before = document.read()
+            if save_as is not None and document.file_identity is not None:
+                save_identity, before = document.sample()
+            else:
+                before = document.read()
             before.decode("utf-8")
-            buffer = edit["text"].encode("utf-8")
+            expected_save = _save_bytes(edit["text"])
         except (OSError, ValueError) as error:
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "save_parent_unproved") from error
         if b"\r" in before or before.startswith(b"\xef\xbb\xbf"):
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
-        expected_save = (buffer,) if buffer.endswith(b"\n") else (buffer, buffer + b"\n")
         if before in expected_save:
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
-    native_action = action if interaction or raster else dict(action, element_id=edit["element_id"])
+    native_action = action if interaction or raster or command else dict(action, element_id=edit["element_id"])
     body = {"run": run, "proposal_id": identity, "host": meta["host"], "session": meta["session"],
             "frame": frame_id, "target": frame_id,
             "decision": dict(decision, observation=frame_id, action=native_action)}
@@ -444,8 +887,12 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
             raise ProgramActionRefused("CANCELLED")
         if observed.persist_native is not None:
             observed.persist_native(submitted, expected)
-        if interaction:
+        if chooser is not None:
+            save_as.recheck(observed, chooser)
+        elif interaction and command is None:
             _recheck_interaction(observed, readback, controls)
+        if watch is not None and watch._events():
+            raise ProgramActionRefused("UNPROVED", "save_as_directory_changed_before_dispatch")
         if save:
             try:
                 if document.read() != before:
@@ -462,42 +909,93 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
         original_reply = json.loads(client.proposal(raw, rejoin), object_pairs_hook=cu.check_pins.unique_object)
         return json.dumps(program_reply(original_reply, action))
 
+    verified_save = expected_save if save_identity is None else ()
+    watch = None
     try:
         port = SimpleNamespace(proposal=program_proposal) if action["kind"] == "click" or raster else client
-        terminal = cu.exchange_proposal(port, body, trace, persist, expected_digest=expected,
-                                        compare_journal=False)
+        if save_identity is not None:
+            name = document.path.name
+        files = save_as.documents.watch(name, original=save_identity) if name is not None else nullcontext()
+        with files as watch:
+            terminal = cu.exchange_proposal(port, body, trace, persist, expected_digest=expected,
+                                            compare_journal=False)
+            if command in {"open", "save", "cancel"} and terminal["status"] == "settled":
+                try:
+                    proof = save_as.settle(command, observed, terminal, edit, watch)
+                    terminal["program_document_effect"] = proof
+                except (SaveAsUnproved, OSError, ValueError) as error:
+                    terminal["reason"] = str(error) if isinstance(error, SaveAsUnproved) else "save_as_readback_unproved"
+            if save_identity is not None and terminal["status"] == "settled":
+                try:
+                    saved, _ = _wait_for_save(lambda: watch.verify(expected_save), save_as.readback.session,
+                                              meta["control_epoch"] + 1)
+                except SaveAsUnproved as error:
+                    terminal["reason"] = str(error)
+                else:
+                    # GIO can replace the existing inode atomically. The checked
+                    # write is the only point where the bound handle may rotate.
+                    save_as.allocation.program_document = replace(document, file_identity=saved[:2])
+                    verified_save = expected_save
+    except SaveAsUnproved as error:
+        raise ProgramActionRefused("UNPROVED", str(error)) from error
     except cu.UnsettledAction as error:
         error.trace = trace
         raise
     epoch = meta["control_epoch"] + int(terminal["status"] == "settled" or interaction and terminal["dispatch_count"] == 1)
+    if command in {"open", "save", "cancel"} and terminal.get("program_document_effect"):
+        epoch = terminal["effect"]["after"]["control_epoch"]
     return Settlement(epoch, native_reply=original_reply or trace["reply"], native_body=body,
-                      issued_editable=edit, expected_save=expected_save, program_controls=controls,
+                      issued_editable=edit, expected_save=verified_save, program_controls=controls,
                       program_target=target)
 
 
-def _editor_startup_limitation(session, binding):
-    from standpoint.computer_use import cancel_native_frame
-    from standpoint.observation import program_editable
+_EDITOR_STARTUP_SECONDS = 4.0
 
-    if binding.get("accessibility", {}).get("status") != "witnessed":
-        return "ax_bridge_unavailable"
-    frame = meta = None
-    try:
-        # The resident gives its first ordinary Program capture the AX registration budget.
-        frame = session.capture()
-        meta = json.loads(frame.metadata)
-        if (meta["host"] == binding["host"] and meta["session"] == session.id
-                and all(meta[key] == binding["binding"][key] for key in ("xid", "pid", "start_time"))):
-            edit, reason = program_editable(frame, meta)
+
+def _editor_startup_unready(failure):
+    if failure is not None:
+        return {"ax_readiness": "unavailable", "reason": failure}, failure
+    return {"ax_readiness": "pending", "reason": "ax_deadline", "next_action": "observe"}, "ax_deadline"
+
+
+def _editor_startup_limitation(session, binding, deadline, stopping, progress):
+    from standpoint.computer_use import cancel_native_frame
+    from standpoint.observation import _edit_witness, _program_witness
+
+    last = None
+    while not stopping() and time.monotonic() < deadline:
+        frame = meta = None
+        try:
+            frame = session.capture()
+            meta = json.loads(frame.metadata)
+            if (meta["host"] != binding["host"] or meta["session"] != session.id
+                    or any(meta[key] != binding["binding"][key] for key in ("xid", "pid", "start_time"))):
+                progress.failure = "ax_witness_unavailable"
+                return _editor_startup_unready(progress.failure)
+            if stopping() or time.monotonic() >= deadline:
+                break
+            witness, witness_reason, ax = _program_witness(frame, meta)
+            edit, reason = _edit_witness(witness, witness_reason, meta)
+            if ax.get("ax_readiness") == "unavailable" or reason == "ax_witness_unavailable":
+                progress.failure = reason
+                return _editor_startup_unready(reason)
+            if stopping() or time.monotonic() >= deadline:
+                break
+            progress.failure = None
             if edit is not None and edit["focused"] and edit["selection"] is None:
-                return None
-            return reason or "editable_unavailable"
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    finally:
-        if frame is not None:
-            cancel_native_frame(session, frame, meta)
-    return "ax_witness_unavailable"
+                return ax, None
+            last = ax, reason or "editable_unavailable"
+        except (OSError, ValueError, KeyError, TypeError):
+            if last is None:
+                progress.failure = "ax_witness_unavailable"
+        finally:
+            if frame is not None:
+                cancel_native_frame(session, frame, meta)
+                del frame
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+    if last is not None and last[0].get("ax_readiness") != "pending":
+        return last
+    return _editor_startup_unready(progress.failure)
 
 
 def open_program(allocation, argv):
@@ -557,7 +1055,6 @@ def open_program(allocation, argv):
     allocation._check_reservation(reservation)
     allocation._surface_resources(binding)
     allocation._check_paths()
-    allocation._record("allocation.json", status="open")
     document = None
     editor = Path(image["path"]).name == "gedit"
     if editor and len(argv) == 2:
@@ -575,8 +1072,12 @@ def open_program(allocation, argv):
     allocation.program_document = document
     readback = ProgramReadback(allocation, session, argv) if "bus" in binding else None
     allocation.program_readback = readback
+    save_as = None
+    if editor and readback is not None:
+        allocation.program_documents = ProgramDocuments.create(Path(allocation.resources["home"]["path"]) / "documents")
+        save_as = _GeditSaveAs(allocation, readback)
+        session = _ProgramSession(session, allocation)
+    allocation._record("allocation.json", status="open")
     allocation.execute_decision = partial(_execute_edit, client, allocation.run_id, document=document,
-                                          readback=readback)
-    if editor:
-        allocation.program_startup_limitation = _editor_startup_limitation(session, binding)
+                                          readback=readback, save_as=save_as)
     return session, image

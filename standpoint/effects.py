@@ -32,7 +32,10 @@ _EFFECTS = {
     "painted-target-selection": ("state_changed", {"click"}),
     "form-submitted": ("state_changed", {"click", "key"}),
     "structured-document-change": ("state_changed", {"click", "key"}),
+    "structured-modal-opened": ("state_changed", {"click", "key", "type"}),
+    "structured-modal-closed": ("state_changed", {"key"}),
     "save-as-dialog-open": ("state_changed", {"key"}),
+    "save-as-dialog-cancelled": ("state_changed", {"key"}),
     "file-chooser-open": ("state_changed", {"click", "key"}),
     "file-chooser-exchange": ("state_changed", {"click", "key"}),
     "file-visible-in-buffer": ("state_changed", {"click", "key"}),
@@ -64,6 +67,10 @@ def exact_edit(before, after, selection, text):
     return isinstance(after, str) and after != before and after == edited_value(before, selection, text)
 
 
+class _Delivery(dict):
+    document_effect = None
+
+
 def delivery_evidence(terminal, *, joined=False, attempted=True):
     terminal = terminal or {}
     status = terminal.get("status")
@@ -75,7 +82,16 @@ def delivery_evidence(terminal, *, joined=False, attempted=True):
     if not attempted or status in ("refused", "settled") and count == 0:
         result = {"status": "not_sent", "dispatch_count": 0}
     elif joined and status in {"settled", "unproved"} and count == 1:
-        result = {"status": "delivered", "dispatch_count": 1}
+        result = _Delivery(status="delivered", dispatch_count=1)
+        # The Program adapter attaches this only after checking the native modal
+        # receipt and independently recapturing the new drawable and document.
+        proof = terminal.get("program_document_effect")
+        if (status == "settled" and isinstance(proof, dict) and proof.get("kind") in {
+                "save-as-dialog-open", "save-as-dialog-cancelled", "persisted-program-copy"}
+                and (proof["kind"] != "persisted-program-copy" or valid_sha256(proof.get("value_sha256")))):
+            result.document_effect = _EffectProof(proof["kind"], "key", proof["target"],
+                                                 terminal["before"]["frame_id"], proof["after_frame"],
+                                                 value_sha256=proof.get("value_sha256"))
     else:
         result = {"status": "unknown", "dispatch_count": count}
     if status in {"settled", "refused", "unknown", "unproved"}:
@@ -128,6 +144,8 @@ def verification_result(proposal_id, observation_id, delivery, *, pending=False,
     levels = ["delivered"] if delivery["status"] == "delivered" else []
     if levels and region_changed:
         levels.append("region_changed")
+    if proof is None:
+        proof = getattr(delivery, "document_effect", None)
     level = proof.level() if isinstance(proof, _EffectProof) else None
     effect = {}
     if pending:

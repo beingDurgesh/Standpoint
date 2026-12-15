@@ -10,9 +10,6 @@
     "context",
     "surface",
     "capabilities",
-    "image",
-    "ocr",
-    "structure",
     "targets",
     "inventory_sha256",
     "limitations"
@@ -24,7 +21,7 @@
       "properties": {"surface": {"$ref": "#/$defs/Surface"}}
     },
     {
-      "required": ["text_screen"],
+      "required": ["text_screen", "image", "ocr", "structure"],
       "not": {"required": ["frame"]},
       "properties": {
         "surface": {"$ref": "#/$defs/SerialSurface"},
@@ -34,6 +31,13 @@
       }
     }
   ],
+  "dependentSchemas": {
+    "ax_readiness": {
+      "$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility",
+      "properties": {"surface": {"properties": {"kind": {"const": "program"}}}}
+    }
+  },
+  "dependentRequired": {"reason": ["ax_readiness"], "next_action": ["ax_readiness"]},
   "properties": {
     "schema": {"const": "standpoint.observation/v1"},
     "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
@@ -48,9 +52,30 @@
     "structure": {"$ref": "#/$defs/Structure"},
     "targets": {"type": "array", "items": {"$ref": "#/$defs/Target"}},
     "inventory_sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
-    "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}}
+    "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "ax_readiness": {"enum": ["pending", "ready", "unavailable"]},
+    "reason": {"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibilityReason"},
+    "next_action": {"const": "observe"},
+    "next_context": {"$ref": "control-v2.schema.json#/$defs/Session"},
+    "image_reason": {"enum": ["requested", "no_actionable_target"]},
+    "targets_omitted": {"type": "integer", "minimum": 1},
+    "visual_marks": {"$ref": "#/$defs/VisualMarks"},
+    "windows": {"type": "array", "items": {"type": "object"}},
+    "tabs": {"type": "array", "items": {"type": "object"}}
   },
   "$defs": {
+    "VisualMarks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inventory_version", "limit", "scan_complete", "truncated", "omitted"],
+      "properties": {
+        "inventory_version": {"type": "integer", "minimum": 1},
+        "limit": {"type": "integer", "minimum": 0},
+        "scan_complete": {"type": "boolean"},
+        "truncated": {"type": "boolean"},
+        "omitted": {"type": "integer", "minimum": 0}
+      }
+    },
     "SerialSurface": {
       "type": "object",
       "additionalProperties": false,
@@ -115,10 +140,13 @@
         "input": {"type": "boolean"},
         "actions": {
           "type": "array",
-          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key"]},
+          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "select_window",
+                             "click_at", "type_visible", "key_visible", "scroll", "drag", "double_click", "right_click"]},
           "uniqueItems": true
         },
-        "effects": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+        "effects": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "tab_shortcuts": {"type": "array", "items": {"type": "string"}},
+        "tab_url": {"type": "boolean"}
       }
     },
     "Image": {
@@ -185,6 +213,15 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["source", "inventory_sha256"],
+          "properties": {
+            "source": {"enum": ["cdp", "atspi", "visual"]},
+            "inventory_sha256": {"$ref": "control-v2.schema.json#/$defs/Digest"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["source"],
           "properties": {"source": {"const": "none"}}
         }
@@ -203,9 +240,10 @@
         "focused": {"type": "boolean"},
         "editable": {"type": "boolean"},
         "source": {"enum": ["cdp", "atspi", "visual", "editor", "guest"]},
+        "label_reason": {"type": "string"},
         "actions": {
           "type": "array",
-          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key"]},
+          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "click_at"]},
           "uniqueItems": true
         }
       }

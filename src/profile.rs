@@ -1,7 +1,7 @@
 //! Discovery and native window custody for existing Google Chrome profiles.
 use crate::{
     Fault, Result,
-    environment::{FileIdentity, dependency_result},
+    environment::{FileIdentity, dependency_result, startup_io},
     frame::digest,
     require,
     x11::{self, Witness, X},
@@ -83,16 +83,20 @@ fn metadata_owner(uid: u32, mode: u32) -> bool {
 
 fn directory_handle(path: &Path) -> Result<File> {
     open_directory(path, OFlags::PATH).map_err(|e| {
-        Fault::refuse(if e == Errno::NOENT {
+        let mut fault = startup_io(e);
+        fault.rc = 2;
+        fault.code = if e == Errno::NOENT {
             "profile_replaced"
         } else {
             "profile_path_unproved"
-        })
+        }
+        .into();
+        fault
     })
 }
 
 fn directory_identity(path: &Path) -> Result<(u64, u64)> {
-    let m = directory_handle(path)?.metadata()?;
+    let m = directory_handle(path)?.metadata().map_err(startup_io)?;
     Ok((m.dev(), m.ino()))
 }
 
@@ -121,11 +125,21 @@ fn open_directory(path: &Path, flags: OFlags) -> rustix::io::Result<File> {
 }
 
 pub(crate) fn read_directory(path: &Path) -> Result<File> {
-    open_directory(path, SOURCE_FLAGS).map_err(|_| Fault::refuse("profile_path_unproved"))
+    open_directory(path, SOURCE_FLAGS).map_err(|error| {
+        let mut fault = startup_io(error);
+        fault.code = "profile_path_unproved".into();
+        fault.rc = 2;
+        fault
+    })
 }
 
 fn read_lease(path: &Path) -> Result<File> {
-    let root = read_directory(path)?;
+    let root = open_directory(path, SOURCE_FLAGS).map_err(|error| {
+        let mut fault = crate::environment::startup_io(error);
+        fault.code = "profile_path_unproved".into();
+        fault.rc = 2;
+        fault
+    })?;
     // Share reads while excluding a resident's in-place writer.
     fd::flock(&root, fd::FlockOperation::NonBlockingLockShared)
         .map_err(|_| Fault::refuse("profile_busy"))?;
@@ -191,14 +205,16 @@ impl CopyAccess {
 
     fn witness(&mut self, handle: &File) -> Result<()> {
         use rustix::io::{FdFlags, fcntl_getfd};
-        let actual = fd::fcntl_getfl(handle)?;
+        let actual = fd::fcntl_getfl(handle).map_err(startup_io)?;
         require(
             actual & OFlags::ACCMODE == OFlags::RDONLY
                 && actual.contains(OFlags::NOATIME | OFlags::NOFOLLOW)
-                && fcntl_getfd(handle)?.contains(FdFlags::CLOEXEC),
+                && fcntl_getfd(handle)
+                    .map_err(startup_io)?
+                    .contains(FdFlags::CLOEXEC),
             "profile_source_flags",
         )?;
-        let meta = handle.metadata()?;
+        let meta = handle.metadata().map_err(startup_io)?;
         self.inodes.insert((meta.dev(), meta.ino()));
         Ok(())
     }
@@ -248,10 +264,12 @@ fn credential_entry(path: &str, name: &CStr) -> bool {
 }
 
 fn entry_fault(e: Errno) -> Fault {
-    match e {
-        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => Fault::refuse("profile_clone_entry"),
-        _ => e.into(),
+    let mut fault = crate::environment::startup_io(e);
+    if matches!(e, Errno::LOOP | Errno::XDEV | Errno::NOTDIR) {
+        fault.code = "profile_clone_entry".into();
+        fault.rc = 2;
     }
+    fault
 }
 
 fn source_entry(parent: &File, name: &CStr, kind: OFlags) -> Result<File> {
@@ -268,14 +286,7 @@ fn stamp(m: &fs::Metadata) -> (u64, i64, i64, i64, i64) {
     )
 }
 
-fn unchanged(file: &File, before: &fs::Metadata) -> Result<()> {
-    require(
-        stamp(&file.metadata()?) == stamp(before),
-        "profile_source_changed",
-    )
-}
-
-const CLONE_BUDGET: Duration = Duration::from_secs(4);
+const CLONE_SECONDS: f64 = 6.0;
 // Owned browser opens have a separate IPC window. Leave time for display startup,
 // CDP verification and rollback after the copy.
 const OWNED_CLONE_BASE: Duration = Duration::from_secs(12);
@@ -314,7 +325,7 @@ fn journal(bytes: &[u8], stores: &[CString]) -> bool {
 /// entry that left the source is skipped and recorded, and nothing here else refuses.
 struct CopyProfile {
     deadline: Instant,
-    owned_start: Option<Instant>,
+    owned_window: Option<(Instant, Instant)>,
     buffer: Vec<u8>,
     bytes: u64,
     reflink: u64,
@@ -347,8 +358,8 @@ struct Member {
 impl CopyProfile {
     fn new(began: Instant) -> Self {
         Self {
-            deadline: began + CLONE_BUDGET,
-            owned_start: None,
+            deadline: began + crate::environment::startup_span(CLONE_SECONDS),
+            owned_window: None,
             buffer: Vec::new(),
             bytes: 0,
             reflink: 0,
@@ -368,23 +379,23 @@ impl CopyProfile {
         }
     }
 
-    fn allow_owned_copy(&mut self, began: Instant) {
-        self.owned_start = Some(began);
-        self.deadline = began + OWNED_CLONE_BASE;
+    fn allow_owned_copy(&mut self, began: Instant, parent: Instant) {
+        let ceiling = parent.min(began + OWNED_CLONE_LIMIT);
+        self.owned_window = Some((began, ceiling));
+        self.deadline = ceiling.min(began + OWNED_CLONE_BASE);
     }
 
     fn account_for(&mut self, len: u64) {
-        if let Some(began) = self.owned_start {
+        if let Some((began, ceiling)) = self.owned_window {
             let seconds = self
                 .bytes
                 .saturating_add(len)
                 .div_ceil(CLONE_BYTES_PER_SECOND);
             let seconds = seconds.saturating_add((self.copied + self.reflink) / 1024);
-            self.deadline = self.deadline.max(
-                began
-                    + OWNED_CLONE_LIMIT
-                        .min(OWNED_CLONE_BASE.saturating_add(Duration::from_secs(seconds))),
-            );
+            let span = OWNED_CLONE_BASE.saturating_add(Duration::from_secs(seconds));
+            self.deadline = self
+                .deadline
+                .max(ceiling.min(began + span.min(OWNED_CLONE_LIMIT)));
         }
     }
 
@@ -426,11 +437,13 @@ impl CopyProfile {
         dest: &mut File,
         opaque: bool,
     ) -> Result<Option<(fs::Metadata, bool, bool)>> {
-        dest.set_len(0)?;
-        dest.seek(SeekFrom::Start(0))?;
+        use crate::environment::startup_io;
+        self.check_time()?;
+        dest.set_len(0).map_err(startup_io)?;
+        dest.seek(SeekFrom::Start(0)).map_err(startup_io)?;
         // A store read again starts over on both sides.
-        source.seek(SeekFrom::Start(0))?;
-        let before = source.metadata()?;
+        source.seek(SeekFrom::Start(0)).map_err(startup_io)?;
+        let before = source.metadata().map_err(startup_io)?;
         self.account_for(before.len());
         let mut truncated = false;
         let clone = || fd::ioctl_ficlone(&*dest, &*source);
@@ -468,7 +481,7 @@ impl CopyProfile {
                         ) => {
                             return Ok(None);
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(startup_io(e)),
                     }
                 }
                 false
@@ -483,7 +496,7 @@ impl CopyProfile {
                     let chunk = left.min(self.buffer.len() as u64) as usize;
                     match source.read_exact(&mut self.buffer[..chunk]) {
                         Ok(()) => {
-                            dest.write_all(&self.buffer[..chunk])?;
+                            dest.write_all(&self.buffer[..chunk]).map_err(startup_io)?;
                             #[cfg(test)]
                             if let Some(after_first_chunk) = self.after_first_chunk.take() {
                                 after_first_chunk();
@@ -499,19 +512,20 @@ impl CopyProfile {
                             }
                             break;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(startup_io(e)),
                     }
                     left -= chunk as u64;
                 }
                 false
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(startup_io(e)),
         };
         #[cfg(test)]
         if let Some(before_store_metadata) = self.before_store_metadata.take() {
             before_store_metadata();
         }
-        let after = source.metadata()?;
+        self.check_time()?;
+        let after = source.metadata().map_err(startup_io)?;
         // Simulate a same-tick rewrite so only the short read can force a retry.
         #[cfg(test)]
         let before = if injected_short_read {
@@ -529,23 +543,30 @@ impl CopyProfile {
     /// Copy a store and the journal siblings listed with it as one snapshot. `path` is the
     /// store's directory below the root of the clone, for the names it records.
     fn store(&mut self, from: &File, to: &File, names: &[CString], path: &str) -> Result<()> {
-        let parent = from.metadata()?;
+        let parent = from.metadata().map_err(startup_io)?;
         let parent = (parent.dev(), parent.ino());
         let mut members = Vec::new();
         for name in names {
+            self.check_time()?;
             let Some(source) = self.access.open(from, name, OFlags::empty())? else {
                 self.left(path, name)?;
                 continue;
             };
             // Opened without blocking: a journal may be anything, and only a regular file is a store.
-            require(source.metadata()?.is_file(), "profile_clone_entry")?;
-            let dest = File::from(fd::openat2(
-                to,
-                name,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-                DESCEND,
-            )?);
+            require(
+                source.metadata().map_err(startup_io)?.is_file(),
+                "profile_clone_entry",
+            )?;
+            let dest = File::from(
+                fd::openat2(
+                    to,
+                    name,
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                    DESCEND,
+                )
+                .map_err(startup_io)?,
+            );
             members.push(Member {
                 name: name.clone(),
                 source,
@@ -558,7 +579,9 @@ impl CopyProfile {
         let mut resting = false;
         for read in 0..RESTING_READS {
             if read > 0 {
-                thread::sleep(RESTING_PAUSE);
+                thread::sleep(
+                    RESTING_PAUSE.min(self.deadline.saturating_duration_since(Instant::now())),
+                );
             }
             for member in &mut members {
                 self.check_time()?;
@@ -582,7 +605,10 @@ impl CopyProfile {
                     Some((after, _)) if after.nlink() == 0 => {
                         match self.access.open(from, &members[i].name, OFlags::empty())? {
                             Some(source) => {
-                                require(source.metadata()?.is_file(), "profile_clone_entry")?;
+                                require(
+                                    source.metadata().map_err(startup_io)?.is_file(),
+                                    "profile_clone_entry",
+                                )?;
                                 // The replacement is read again from its start on the next round.
                                 members[i].source = source;
                                 members[i].changed = true;
@@ -595,7 +621,7 @@ impl CopyProfile {
                 };
                 if gone {
                     let gone = &members[i];
-                    fd::unlinkat(to, &gone.name, AtFlags::empty())?;
+                    fd::unlinkat(to, &gone.name, AtFlags::empty()).map_err(startup_io)?;
                     self.left(path, &gone.name)?;
                 } else {
                     members.swap(present, i);
@@ -613,13 +639,16 @@ impl CopyProfile {
             // The snapshot rests when every member stood still from before its own read to
             // the end of the round. A member changed under its read may be torn, so it is
             // read again whatever it stands as afterwards.
-            resting = members.iter().all(|member| {
-                !member.changed
-                    && member
-                        .after
-                        .as_ref()
-                        .is_some_and(|(after, _)| unchanged(&member.source, after).is_ok())
-            });
+            resting = true;
+            for member in &members {
+                let (after, _) = member.after.as_ref().unwrap();
+                if member.changed
+                    || stamp(&member.source.metadata().map_err(startup_io)?) != stamp(after)
+                {
+                    resting = false;
+                    break;
+                }
+            }
             if resting {
                 break;
             }
@@ -631,7 +660,7 @@ impl CopyProfile {
             if member.opaque {
                 self.access.credential_copied += 1;
             }
-            self.bytes += member.dest.metadata()?.len();
+            self.bytes += member.dest.metadata().map_err(startup_io)?.len();
             if *reflink {
                 self.reflink += 1;
             } else {
@@ -648,6 +677,7 @@ impl CopyProfile {
 
     /// Copy the tree at `from` into `to`; `path` is `from` below the root of the clone.
     fn directory(&mut self, from: &File, to: &File, depth: usize, path: &str) -> Result<()> {
+        self.check_time()?;
         require(depth < 128, "profile_clone_depth")?;
         // One listing orders the walk; an entry that appears afterwards belongs to a later copy.
         let mut names: Vec<CString> = Vec::new();
@@ -655,22 +685,30 @@ impl CopyProfile {
             .access
             .open(from, c".", OFlags::DIRECTORY)?
             .ok_or_else(|| Fault::refuse("profile_source_changed"))?;
-        for (i, entry) in Dir::new(listing)?.filter(is_entry).enumerate() {
+        for (i, entry) in Dir::new(listing)
+            .map_err(startup_io)?
+            .filter(is_entry)
+            .enumerate()
+        {
+            self.check_time()?;
             require(i < ENTRY_LIMIT, "metadata_limit")?;
-            names.push(entry?.file_name().to_owned());
+            names.push(entry.map_err(startup_io)?.file_name().to_owned());
         }
         names.sort();
         names.dedup();
         // A journal is copied with its store: a regular file beside it that no clone leaves out.
         let mut stores = Vec::new();
         for name in &names {
-            if !excluded(name.as_bytes(), depth)
-                && matches!(
-                    fd::statat(from, name, AtFlags::SYMLINK_NOFOLLOW),
-                    Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile
-                )
-            {
-                stores.push(name.clone());
+            self.check_time()?;
+            if excluded(name.as_bytes(), depth) {
+                continue;
+            }
+            match fd::statat(from, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile => {
+                    stores.push(name.clone())
+                }
+                Ok(_) | Err(Errno::NOENT) => (),
+                Err(error) => return Err(startup_io(error)),
             }
         }
         for name in &names {
@@ -692,7 +730,7 @@ impl CopyProfile {
                     self.left(path, name)?;
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(startup_io(e)),
             };
             if FileType::from_raw_mode(m.st_mode) == FileType::Directory {
                 let Some(source) = self.access.open(from, name, OFlags::DIRECTORY)? else {
@@ -729,14 +767,17 @@ pub(crate) fn exclusive(dir: File, busy: &str) -> Result<File> {
 }
 
 pub(crate) fn create_directory(parent: &File, name: &CStr) -> Result<File> {
-    fd::mkdirat(parent, name, Mode::RWXU)?;
-    Ok(File::from(fd::openat2(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        DESCEND,
-    )?))
+    fd::mkdirat(parent, name, Mode::RWXU).map_err(startup_io)?;
+    Ok(File::from(
+        fd::openat2(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            DESCEND,
+        )
+        .map_err(startup_io)?,
+    ))
 }
 
 fn unlink_owned(dir: BorrowedFd<'_>, name: &CStr, inode: (u64, u64), flags: AtFlags) -> Result<()> {
@@ -860,8 +901,8 @@ const IMMEDIATE: Timespec = Timespec {
 };
 
 fn process_scope() -> Result<(String, (u64, u64))> {
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    let namespace = fs::metadata("/proc/self/ns/pid")?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(startup_io)?;
+    let namespace = fs::metadata("/proc/self/ns/pid").map_err(startup_io)?;
     Ok((boot.trim().to_owned(), file_id(&namespace)))
 }
 
@@ -876,7 +917,8 @@ impl CloneOwner {
             path.parent()
                 .ok_or_else(|| Fault::refuse("staging_replaced"))?,
         )?
-        .metadata()?;
+        .metadata()
+        .map_err(startup_io)?;
         require(
             private_mode(meta, 0o700) && private_mode(&work, 0o700),
             "staging_replaced",
@@ -901,15 +943,18 @@ impl CloneOwner {
     }
 
     fn write_marker(&self, dir: &File, name: &CStr) -> Result<()> {
-        let marker = File::from(fd::openat(
-            dir,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        serde_json::to_writer(&marker, self)?;
-        marker.sync_all()?;
-        dir.sync_all()?;
+        let marker = File::from(
+            fd::openat(
+                dir,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(startup_io)?,
+        );
+        serde_json::to_writer(&marker, self).map_err(startup_io)?;
+        marker.sync_all().map_err(startup_io)?;
+        dir.sync_all().map_err(startup_io)?;
         Ok(())
     }
 
@@ -1637,8 +1682,13 @@ impl Candidate {
     }
 
     /// The private copy of this profile at `dest`, with its receipt.
-    pub(crate) fn copy_to(&self, dest: &Path, target: &File) -> Result<(Self, Value)> {
-        let (clone, receipt, _) = self.copy_profile(dest, target, false)?;
+    pub(crate) fn copy_to(
+        &self,
+        dest: &Path,
+        target: &File,
+        until: Instant,
+    ) -> Result<(Self, Value)> {
+        let (clone, receipt, _) = self.copy_profile(dest, target, until, false)?;
         Ok((clone, receipt))
     }
 
@@ -1646,31 +1696,39 @@ impl Candidate {
         &self,
         dest: &Path,
         target: &File,
+        until: Instant,
     ) -> Result<(Self, Value, SourceIdentity)> {
-        self.copy_profile(dest, target, true)
+        self.copy_profile(dest, target, until, true)
     }
 
     fn copy_profile(
         &self,
         dest: &Path,
         target: &File,
+        until: Instant,
         owned: bool,
     ) -> Result<(Self, Value, SourceIdentity)> {
+        let began = Instant::now();
+        let mut copy = CopyProfile::new(began);
+        if owned {
+            copy.allow_owned_copy(began, until);
+        } else {
+            copy.deadline = copy.deadline.min(until);
+        }
+        copy.check_time()?;
         self.clone_allowed(dest)?;
-        let meta = target.metadata()?;
+        let meta = target.metadata().map_err(startup_io)?;
         require(
-            dest.canonicalize()? == dest && directory_identity(dest)? == (meta.dev(), meta.ino()),
+            dest.canonicalize().map_err(startup_io)? == dest
+                && directory_identity(dest)? == (meta.dev(), meta.ino()),
             "staging_replaced",
         )?;
         CloneOwner::record(dest, target, &meta)?;
-        let began = Instant::now();
-        let mut copy = CopySource::open(self, began)?;
-        if owned {
-            copy.copy.allow_owned_copy(began);
-        }
+        let mut copy = CopySource::open(self, began, copy)?;
         copy.local_state(target)?;
         let directory = copy.profile(target)?;
         if owned {
+            copy.copy.check_time()?;
             normalize_owned_exit(&directory)?;
         }
         copy.finish(dest, owned)
@@ -1768,7 +1826,8 @@ impl Candidate {
                 require(!has_root, "window_profile_unproved")?;
                 if bytes != root.as_bytes() {
                     let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
-                    require(external && path.is_absolute(), "window_profile_unproved")?;
+                    // Chrome can report a canonical spelling of the launch switch.
+                    require(path.is_absolute(), "window_profile_unproved")?;
                     let m =
                         fs::metadata(path).map_err(|_| Fault::refuse("window_profile_unproved"))?;
                     require(
@@ -2001,14 +2060,23 @@ impl Candidate {
             .window_name
             .as_deref()
             .ok_or_else(|| Fault::refuse("launcher_unqualified"))?;
-        let title = x
-            .get_property(false, w.xid, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 96)?
-            .reply()?;
-        require(
-            title.bytes_after == 0 && title.value == name.as_bytes(),
-            "window_profile_unproved",
-        )?;
-        Ok(seal)
+        let net = x.intern_atom(true, b"_NET_WM_NAME")?.reply()?.atom;
+        let utf8 = x.intern_atom(true, b"UTF8_STRING")?.reply()?.atom;
+        for (atom, kind) in [
+            (net, utf8),
+            (AtomEnum::WM_NAME.into(), AtomEnum::ANY.into()),
+        ] {
+            if atom == 0 || (atom == net && utf8 == 0) {
+                continue;
+            }
+            let reply = x.get_property(false, w.xid, atom, kind, 0, 96)?.reply();
+            let title =
+                x11::sibling_reply(w.xid, reply)?.ok_or_else(|| Fault::refuse("stale_target"))?;
+            if title.format == 8 && title.bytes_after == 0 && title.value == name.as_bytes() {
+                return Ok(seal);
+            }
+        }
+        Err(Fault::refuse("window_profile_unproved"))
     }
 }
 
@@ -2024,9 +2092,9 @@ struct CopySource<'a> {
 
 impl<'a> CopySource<'a> {
     /// Share the root lease and pin the root and profile directory by path.
-    fn open(candidate: &'a Candidate, began: Instant) -> Result<Self> {
+    fn open(candidate: &'a Candidate, began: Instant, mut copy: CopyProfile) -> Result<Self> {
+        copy.check_time()?;
         candidate.recheck()?;
-        let mut copy = CopyProfile::new(began);
         // The lease shares reads while excluding a resident's in-place writer. The browser
         // that owns the profile holds no lease, so it may keep running on the source.
         copy.access.admit(SOURCE_FLAGS | OFlags::DIRECTORY)?;
@@ -2041,8 +2109,8 @@ impl<'a> CopySource<'a> {
             .access
             .open(&root, &name, OFlags::DIRECTORY)?
             .ok_or_else(|| Fault::refuse("profile_replaced"))?;
-        let r = root.metadata()?;
-        let s = profile.metadata()?;
+        let r = root.metadata().map_err(startup_io)?;
+        let s = profile.metadata().map_err(startup_io)?;
         require(
             Candidate::profile_id(
                 [&candidate.executable, &candidate.root, &candidate.dir],
@@ -2061,6 +2129,7 @@ impl<'a> CopySource<'a> {
     }
 
     fn local_state(&mut self, target: &File) -> Result<()> {
+        self.copy.check_time()?;
         match fd::statat(&self.root, c"Local State", AtFlags::SYMLINK_NOFOLLOW) {
             Ok(m) => {
                 require(
@@ -2071,12 +2140,13 @@ impl<'a> CopySource<'a> {
                     .store(&self.root, target, &[c"Local State".to_owned()], "")?;
             }
             Err(Errno::NOENT) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(startup_io(e)),
         }
         Ok(())
     }
 
     fn profile(&mut self, target: &File) -> Result<File> {
+        self.copy.check_time()?;
         let mut path = self.label.to_string_lossy().into_owned();
         path.push('/');
         let directory = create_directory(target, &self.label)?;
@@ -2094,6 +2164,7 @@ impl<'a> CopySource<'a> {
             &dest.join(OsStr::from_bytes(self.label.as_bytes())),
             self.candidate.package.clone(),
         )?;
+        self.copy.check_time()?;
         clone.window_name = self.candidate.window_name.clone();
         let mut receipt = self.copy.receipt(
             dest,
@@ -2126,15 +2197,17 @@ fn normalize_owned_exit(directory: &File) -> Result<()> {
     ) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(startup_io(e)),
     };
-    let entry = file.metadata()?;
+    let entry = file.metadata().map_err(startup_io)?;
     require(entry.is_file() && entry.nlink() == 1, "profile_clone_entry")?;
     // Chrome owns recovery of malformed preferences. The launch switch also suppresses
     // the restore bubble if there is no usable exit record here.
     let reader = std::io::BufReader::new(&mut file);
-    let Ok(mut preferences) = serde_json::from_reader::<_, Value>(reader) else {
-        return Ok(());
+    let mut preferences: Value = match serde_json::from_reader(reader) {
+        Ok(preferences) => preferences,
+        Err(error) if error.is_io() => return Err(startup_io(error)),
+        Err(_) => return Ok(()),
     };
     let Some(profile) = preferences
         .get_mut("profile")
@@ -2148,9 +2221,9 @@ fn normalize_owned_exit(directory: &File) -> Result<()> {
         profile.insert("exit_type".into(), json!("Normal"));
         profile.insert("exited_cleanly".into(), json!(true));
         let bytes = serde_json::to_vec(&preferences)?;
-        file.rewind()?;
-        file.write_all(&bytes)?;
-        file.set_len(bytes.len() as u64)?;
+        file.rewind().map_err(startup_io)?;
+        file.write_all(&bytes).map_err(startup_io)?;
+        file.set_len(bytes.len() as u64).map_err(startup_io)?;
     }
     Ok(())
 }
@@ -2212,6 +2285,7 @@ impl Catalogue {
         root: &Path,
         work: Option<&Path>,
     ) -> Result<(Vec<PathBuf>, Vec<Candidate>)> {
+        let until = Instant::now() + crate::environment::startup_span(7.5);
         let mut binaries = vec![];
         for name in names {
             for bin in bins {
@@ -2228,6 +2302,7 @@ impl Catalogue {
             }
         }
         if app == "gedit" {
+            require(Instant::now() < until, "profile_discovery_timeout")?;
             return Ok((binaries, vec![]));
         }
         // package() admits one canonical launcher. Inspect it once per discovery.
@@ -2251,6 +2326,7 @@ impl Catalogue {
             )?;
         }
         let advisory = work.is_some();
+        require(Instant::now() < until, "profile_discovery_timeout")?;
         let expected = if advisory {
             match open_directory(root, OFlags::PATH) {
                 Ok(handle) => {
@@ -2279,6 +2355,7 @@ impl Catalogue {
             )?;
         }
         for (i, e) in entries(&handle)?.enumerate() {
+            require(Instant::now() < until, "profile_discovery_timeout")?;
             require(i < 4096, "metadata_limit")?;
             let e = e?;
             let name = OsStr::from_bytes(e.file_name().to_bytes());
@@ -2335,6 +2412,7 @@ impl Catalogue {
             require(root_inode == directory_identity(root)?, "profile_replaced")?;
         }
         items.sort_by(|a, b| a.dir.cmp(&b.dir).then(a.id.cmp(&b.id)));
+        require(Instant::now() < until, "profile_discovery_timeout")?;
         Ok((binaries, items))
     }
 }
@@ -2502,7 +2580,8 @@ mod unit_tests {
         CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    const STORE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+    const STORE_CHANGE_TIMEOUT: Duration =
+        Duration::from_secs(if cfg!(debug_assertions) { 12 } else { 5 });
 
     struct StoreChange {
         stop: AtomicBool,
@@ -2567,10 +2646,11 @@ mod unit_tests {
 
     #[test]
     fn owned_clone_budget_accounts_for_measured_bytes() {
-        let began = Instant::now() - CLONE_BUDGET;
+        let began = Instant::now();
         let mut copy = CopyProfile::new(began);
+        copy.deadline = began;
         assert_eq!(copy.check_time().unwrap_err().code, "profile_clone_timeout");
-        copy.allow_owned_copy(began);
+        copy.allow_owned_copy(began, began + OWNED_CLONE_LIMIT);
         copy.account_for(20 * CLONE_BYTES_PER_SECOND);
         assert_eq!(
             copy.deadline,
@@ -2579,6 +2659,11 @@ mod unit_tests {
         copy.check_time().unwrap();
         copy.account_for(u64::MAX);
         assert_eq!(copy.deadline, began + OWNED_CLONE_LIMIT);
+
+        let parent = began + Duration::from_secs(2);
+        copy.allow_owned_copy(began, parent);
+        copy.account_for(u64::MAX);
+        assert_eq!(copy.deadline, parent);
     }
 
     #[test]
@@ -2703,7 +2788,7 @@ mod unit_tests {
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let path = env::temp_dir().join(format!(
+            let path = env::temp_dir().canonicalize().unwrap().join(format!(
                 "sp-clone-{name}-{}",
                 &crate::token().unwrap()[..16]
             ));
@@ -2745,6 +2830,34 @@ mod unit_tests {
             .mode(0o600)
             .open(path)?
             .write_all(data.as_ref())
+    }
+
+    #[test]
+    fn cix_owned_switches_prove_the_canonical_root_and_label() {
+        let scratch = Scratch::new("switches");
+        let root = scratch.join("chrome");
+        let default = root.join("Default");
+        private_dir(&default).unwrap();
+        let candidate =
+            Candidate::new(&env::current_exe().unwrap(), &root, &default, None).unwrap();
+        let check = |path: &Path, label: &[u8]| {
+            let switch = [b"--user-data-dir=".as_slice(), path.as_os_str().as_bytes()].concat();
+            candidate.check_switches([switch.as_slice(), label].into_iter(), false)
+        };
+        for (path, label) in [
+            (&*scratch, b"--profile-directory=Default".as_slice()),
+            (
+                Path::new("chrome"),
+                b"--profile-directory=Default".as_slice(),
+            ),
+            (root.as_path(), b"--profile-directory=Profile 1".as_slice()),
+        ] {
+            assert_eq!(
+                check(path, label).unwrap_err().code,
+                "window_profile_unproved"
+            );
+        }
+        assert!(check(&root.join("."), b"--profile-directory=Default").unwrap());
     }
 
     #[test]
@@ -2833,12 +2946,49 @@ mod unit_tests {
     }
 
     #[test]
+    fn clone_destination_collision_preserves_redacted_os_cause() {
+        let (scratch, root, candidate) = profile_in_use("collision");
+        let dest = scratch.join("clone");
+        private_dir(&dest).unwrap();
+        let directory = read_directory(&dest).unwrap();
+        let local_state = dest.join("Local State");
+        private_write(&local_state, b"existing destination").unwrap();
+
+        let deadline = Instant::now() + OWNED_CLONE_LIMIT;
+        let fault = match candidate.copy_owned_to(&dest, &directory, deadline) {
+            Ok(_) => panic!("a clone replaced an existing destination"),
+            Err(error) => crate::environment::browser_open_stage(error, "profile_clone", None),
+        };
+        assert_eq!(fault.code, "runtime");
+        assert_eq!(
+            serde_json::from_str::<Value>(&fault.detail).unwrap(),
+            json!({
+                "stage": "profile_clone",
+                "reason": "runtime",
+                "exit_status": null,
+                "cause": {"kind": "already_exists", "errno": Errno::EXIST.raw_os_error()}
+            })
+        );
+        assert_eq!(fs::read(&local_state).unwrap(), b"existing destination");
+        assert_eq!(fs::read(root.join("Local State")).unwrap(), b"state");
+        fs::remove_file(&local_state).unwrap();
+        candidate
+            .copy_owned_to(&dest, &directory, deadline)
+            .unwrap();
+        assert_eq!(fs::read(&local_state).unwrap(), b"state");
+        drain_directory(&directory).unwrap();
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+    }
+
+    #[test]
     fn clone_copies_a_profile_its_browser_may_be_using() {
         let (scratch, _root, candidate) = profile_in_use("in-use");
         let dest = scratch.join("clone");
         private_dir(&dest).unwrap();
         let directory = read_directory(&dest).unwrap();
-        let (clone, receipt) = candidate.copy_to(&dest, &directory).unwrap();
+        let (clone, receipt) = candidate
+            .copy_to(&dest, &directory, Instant::now() + OWNED_CLONE_LIMIT)
+            .unwrap();
         let mut fields: Vec<_> = receipt.as_object().unwrap().keys().cloned().collect();
         fields.sort();
         assert_eq!(
@@ -2898,7 +3048,8 @@ mod unit_tests {
             let dest = scratch.join("clone");
             private_dir(&dest).unwrap();
             let directory = read_directory(&dest).unwrap();
-            let mut copy = CopySource::open(&candidate, Instant::now()).unwrap();
+            let began = Instant::now();
+            let mut copy = CopySource::open(&candidate, began, CopyProfile::new(began)).unwrap();
             copy.local_state(&directory).unwrap();
             copy.profile(&directory).unwrap();
             match changed {
@@ -3046,7 +3197,9 @@ mod unit_tests {
         let dest = scratch.join("clone");
         private_dir(&dest).unwrap();
         let directory = read_directory(&dest).unwrap();
-        let (_, receipt) = candidate.copy_to(&dest, &directory).unwrap();
+        let (_, receipt) = candidate
+            .copy_to(&dest, &directory, Instant::now() + OWNED_CLONE_LIMIT)
+            .unwrap();
         for (name, data) in [
             ("Default/Cache-wal", &b"cache-wal"[..]),
             ("Default/Sessions-wal", &b"sessions-wal"[..]),
@@ -3082,7 +3235,10 @@ mod unit_tests {
             let dest = scratch.join("clone");
             private_dir(&dest).unwrap();
             let directory = read_directory(&dest).unwrap();
-            let refused = candidate.copy_to(&dest, &directory).err().map(|e| e.code);
+            let refused = candidate
+                .copy_to(&dest, &directory, Instant::now() + OWNED_CLONE_LIMIT)
+                .err()
+                .map(|e| e.code);
             // A journal is opened without blocking, so what it is decides before anything copies.
             assert_eq!(refused.as_deref(), Some("profile_clone_entry"), "{kind}");
             assert!(!dest.join("Default/Preferences").exists());
@@ -3117,7 +3273,9 @@ mod unit_tests {
             });
             let (_, receipt) = {
                 let _stop = StopStoreChange(change);
-                candidate.copy_to(&dest, &directory).unwrap()
+                candidate
+                    .copy_to(&dest, &directory, Instant::now() + OWNED_CLONE_LIMIT)
+                    .unwrap()
             };
             remove
                 .join()

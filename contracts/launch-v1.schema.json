@@ -23,6 +23,37 @@
       "required": ["kind", "argv"],
       "properties": {"kind": {"const": "program"}, "argv": {"$ref": "#/$defs/Argv"}}
     },
+    "ProgramAccessibility": {
+      "description": "Witnessed Program accessibility readiness, independent of editable focus and visual input.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["ax_readiness", "reason", "next_action"],
+          "properties": {
+            "ax_readiness": {"const": "pending"},
+            "reason": {"$ref": "#/$defs/ProgramAccessibilityReason"},
+            "next_action": {"const": "observe"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["ax_readiness", "reason"],
+          "properties": {
+            "ax_readiness": {"const": "unavailable"},
+            "reason": {"$ref": "#/$defs/ProgramAccessibilityReason"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["ax_readiness"],
+          "properties": {"ax_readiness": {"const": "ready"}}
+        }
+      ]
+    },
+    "ProgramAccessibilityReason": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])"
+    },
     "FreshProfile": {
       "type": "object",
       "additionalProperties": false,

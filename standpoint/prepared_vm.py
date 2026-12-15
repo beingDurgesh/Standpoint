@@ -5,8 +5,9 @@ absolute socket path replaces {console} in the registered launcher arguments.
 The console's directory must already be private to the owner.
 
 A serial record omits the viewer and selects protocol standpoint-line/v1.
-The original QEMU argv contains the executable and the -accel, -kernel and
--initrd pairs in that order. A Firecracker launch sets backend to "firecracker",
+The QEMU argv contains qemu-system-aarch64 or qemu-system-x86_64 and the
+-accel, -kernel and -initrd pairs in that order. These profiles use virt/ttyAMA0
+and q35/ttyS0, respectively. A Firecracker launch sets backend to "firecracker",
 names only the executable in argv and gives absolute kernel and initrd paths.
 Optional drives are absolute paths to pinned read-only images. Optional
 network_interfaces are names of preconfigured host TAP devices. Every image
@@ -17,8 +18,9 @@ Host requests are LF-terminated records containing T, nonce, and line text
 or K, nonce, and a Return, Ctrl+C or Ctrl+D byte, separated by spaces.
 SP-ECHO returns the nonce and the exact typed line. SP-DONE returns the nonce
 and exit status. SP-CLEAR returns the nonce after discarding a line. Exit
-and clear proofs require a subsequent SP-READY. SP-OUT and SP-COUNT carry
-nonce-bound fixture readback. The projection discards unsolicited output.
+and clear proofs require a subsequent SP-READY. Ctrl+D at an empty prompt
+requires the owned launcher to exit cleanly and be reaped. SP-OUT and SP-COUNT
+carry nonce-bound fixture readback. The projection discards unsolicited output.
 On Firecracker close the supervisor sends a private Ctrl+D record to request
 guest poweroff, then uses the launcher identity to stop an unresponsive guest.
 
@@ -61,6 +63,10 @@ _RUNTIME_UNSAFE = "VM_VIEWER_RUNTIME_UNSAFE"
 SERIAL_PROTOCOL = "standpoint-line/v1"
 SERIAL_KEYS = {"enter": b"\r", "return": b"\r", "ctrl+c": b"\x03", "ctrl+d": b"\x04"}
 _SERIAL_TEXT = re.compile(r"(?:echo [0-9a-f]{16,64}|count|true|false)")
+_QEMU_SERIAL_PROFILES = {
+    "qemu-system-aarch64": ("virt", "ttyAMA0"),
+    "qemu-system-x86_64": ("q35", "ttyS0"),
+}
 _SCREEN_LINES = 12
 _SCREEN_BYTES = 448
 _TAP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}")
@@ -267,7 +273,7 @@ def _registration(directory, preparation_id):
             for image in images:
                 _path(image)
         else:
-            _require(Path(argv[0]).name == "qemu-system-aarch64" and len(argv) == 7
+            _require(Path(argv[0]).name in _QEMU_SERIAL_PROFILES and len(argv) == 7
                      and argv[1] == "-accel" and argv[2] in {"kvm", "tcg"}
                      and argv[3::2] == ["-kernel", "-initrd"], "VM_RECORD_INVALID")
             images = argv[4::2]
@@ -437,12 +443,15 @@ def _serial_launch(launch, assets, home, resources):
             stream.write(json_bytes(config))
         return (registered[0], "--no-api", "--config-file", str(config_path)), home
     qemu, _, accel, _, kernel, _, initrd = registered
-    return (qemu, "-no-user-config", "-machine", "virt", "-accel", accel,
+    if accel == "kvm":
+        _require_kvm()
+    machine, console = _QEMU_SERIAL_PROFILES[Path(qemu).name]
+    return (qemu, "-no-user-config", "-machine", machine, "-accel", accel,
             "-cpu", "host" if accel == "kvm" else "max", "-m", "512",
             "-nodefaults", "-display", "none", "-nic", "none", "-monitor", "none",
             "-chardev", "stdio,id=console,signal=off", "-serial", "chardev:console",
             "-kernel", paths[kernel], "-initrd", paths[initrd],
-            "-append", "console=ttyAMA0 quiet rdinit=/init"), home
+            "-append", f"console={console} quiet rdinit=/init"), home
 
 
 def _birth(pid):
@@ -648,6 +657,21 @@ class _SerialConsole:
             except OSError:
                 return False
 
+    def _poweroff_effect(self, nonce, deadline):
+        # The guest can drop its PTY and input grant before the launcher exits.
+        # Once the key has been written, join it to the owned child's exit.
+        while (remaining := deadline - monotonic()) > 0:
+            code = self.proc.poll()
+            if code is not None:
+                if code == 0 and _group_absent(self.proc.pid):
+                    self.sequence += 1
+                    return dict(kind="guest-serial-poweroff", exit_status=code,
+                                nonce=nonce.decode("ascii"), sequence=self.sequence)
+                break
+            self._drain()
+            sleep(min(0.02, remaining))
+        return None
+
     def perform(self, action, generation, sequence, nonce, cancelled):
         with self.lock:
             self._drain()
@@ -676,8 +700,12 @@ class _SerialConsole:
                 return "uncertain", None
             if not typing:
                 self.ready = False
-            proof = {}
             deadline = monotonic() + 3
+            if key == "ctrl+d":
+                proof = self._poweroff_effect(nonce, deadline)
+                self.fenced = True
+                return "delivered", proof
+            proof = {}
             poll = select.poll()
             poll.register(self.master, select.POLLIN)
             while not self.fenced and not cancelled.is_set() and monotonic() < deadline:
@@ -819,7 +847,12 @@ class PreparedVmRegistry:
                         row, path = _registration(directory, preparation_id)
                         console = _private_directory(path.parent, "VM_CONSOLE_UNSAFE") if path else nullcontext()
                         with console, _verify_pins(row):
-                            pass
+                            launch = row["launch"]
+                            argv = launch["argv"]
+                            if launch.get("backend") == "firecracker" or any(
+                                option == "-accel" and value == "kvm" for option, value in zip(argv[1:], argv[2:])
+                            ):
+                                _require_kvm()
                         candidates.append({
                             "preparation_id": preparation_id, "label": row["label"],
                             "revision": row["revision"], "digest": row["digest"],

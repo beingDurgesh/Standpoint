@@ -1,22 +1,17 @@
 mod grounding;
 mod planner_runtime;
 
-use pyo3::{exceptions::PyValueError, ffi, prelude::*};
+use pyo3::{exceptions::PyValueError, ffi, prelude::*, types::PyInt};
 use standpoint_engine::{
     Fault,
     authority::Operation,
+    budget::{Kind, RequestBudget},
     environment, frame,
     ipc::{self, Credit, Received},
-    vision::{BoxPx, Raster, VisualMarks},
+    vision::{BoxPx, OcrBudget, Raster, VisualMarks},
     vm::endpoint,
 };
-use std::{
-    ffi::c_int,
-    path::PathBuf,
-    sync::OnceLock,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{ffi::c_int, path::PathBuf, sync::OnceLock, thread, time::Instant};
 
 pyo3::create_exception!(_native, HostError, PyValueError);
 
@@ -45,6 +40,56 @@ fn decoded<T>(value: Result<T, pythonize::PythonizeError>, code: &str) -> PyResu
 struct Client {
     socket: PathBuf,
     pin: Option<ipc::PeerPin>,
+}
+
+#[pyclass(frozen, name = "RequestBudget", module = "standpoint._native")]
+struct NativeBudget(RequestBudget);
+
+#[pyclass(frozen, name = "OcrBudget", module = "standpoint._native")]
+struct NativeOcrBudget(OcrBudget);
+
+fn timeout_value(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u32>> {
+    value
+        .map(|value| {
+            if value.is_exact_instance_of::<PyInt>()
+                && let Ok(timeout) = value.extract()
+            {
+                return Ok(timeout);
+            }
+            Err(error(Fault::refuse("invalid_timeout_ms")))
+        })
+        .transpose()
+}
+
+#[pymethods]
+impl NativeBudget {
+    #[new]
+    fn new(py: Python<'_>) -> Self {
+        Self(py.detach(|| RequestBudget::current(Kind::Ordinary)))
+    }
+
+    /// Keep one object for the lifetime of a request and its response waits.
+    #[pyo3(signature = (timeout_ms=None))]
+    fn report<'py>(
+        &self,
+        py: Python<'py>,
+        timeout_ms: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let report = self
+            .0
+            .report(timeout_value(timeout_ms)?, None)
+            .map_err(error)?;
+        Ok(pythonize::pythonize(py, &report)?)
+    }
+
+    #[pyo3(signature = (timeout_ms=None))]
+    fn wait_slice_ms(&self, timeout_ms: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
+        let end = self
+            .0
+            .response_deadline(timeout_value(timeout_ms)?)
+            .map_err(error)?;
+        Ok(self.0.wait_slice(end).as_millis() as u64)
+    }
 }
 #[pyclass(frozen, module = "standpoint._native")]
 struct Frame {
@@ -92,6 +137,11 @@ fn crop_box(value: &Bound<'_, PyAny>) -> PyResult<BoxPx> {
 }
 #[pymethods]
 impl Frame {
+    /// Return the frame-bound Program accessibility witness as JSON.
+    ///
+    /// `ax_readiness` describes the receiver. The existing `status` field
+    /// describes the editable alone. Pending witnesses include `next_action`
+    /// and carry no actionable AX targets.
     fn program_editable(&self, py: Python<'_>) -> PyResult<String> {
         let socket = self
             .capture_socket
@@ -124,10 +174,37 @@ impl Frame {
         Ok(pythonize::pythonize(py, &projection)?)
     }
 
+    /// Share the caller's monotonic expiry across this frame's OCR reads.
+    fn ocr_budget(&self, py: Python<'_>, expires_ns: u64) -> NativeOcrBudget {
+        NativeOcrBudget(py.detach(|| OcrBudget::current(Some(expires_ns))))
+    }
+
     /// Project deterministic visual candidates, optionally with untrusted OCR labels.
-    #[pyo3(signature = (*, include_ocr=false))]
-    fn marks<'py>(&self, py: Python<'py>, include_ocr: bool) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, include_ocr=false, languages=None, budget=None))]
+    fn marks<'py>(
+        &self,
+        py: Python<'py>,
+        include_ocr: bool,
+        languages: Option<Vec<String>>,
+        budget: Option<&NativeOcrBudget>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let raster = self.raster()?;
+        if include_ocr && (languages.is_some() || budget.is_some()) {
+            let languages = languages
+                .as_ref()
+                .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
+            let inventory = py
+                .detach(|| {
+                    let budget = budget.map_or_else(|| OcrBudget::current(None), |budget| budget.0);
+                    raster.label_marks_bounded(
+                        self.visual_marks(&raster),
+                        languages.as_deref(),
+                        budget,
+                    )
+                })
+                .map_err(error)?;
+            return Ok(pythonize::pythonize(py, &inventory)?);
+        }
         let inventory = py.detach(|| -> standpoint_engine::Result<&VisualMarks> {
             let marks = self.visual_marks(&raster);
             if include_ocr {
@@ -165,9 +242,23 @@ impl Frame {
     }
 
     /// Read text from the required (x, y, width, height) crop.
-    fn ocr(&self, py: Python<'_>, r#box: &Bound<'_, PyAny>) -> PyResult<String> {
+    #[pyo3(signature = (r#box, *, languages=None, budget=None))]
+    fn ocr(
+        &self,
+        py: Python<'_>,
+        r#box: &Bound<'_, PyAny>,
+        languages: Option<Vec<String>>,
+        budget: Option<&NativeOcrBudget>,
+    ) -> PyResult<String> {
         let crop = self.raster()?.crop(Some(crop_box(r#box)?)).map_err(error)?;
-        py.detach(|| crop.ocr()).map_err(error)
+        let languages = languages
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
+        py.detach(|| {
+            let budget = budget.map_or_else(|| OcrBudget::current(None), |budget| budget.0);
+            crop.ocr_bounded(languages.as_deref(), budget)
+        })
+        .map_err(error)
     }
 
     unsafe fn __getbuffer__(
@@ -323,6 +414,14 @@ impl Client {
         py.detach(|| ipc::identify(&self.socket, self.pin))
             .map_err(error)
     }
+
+    /// Read the resident's own snapshot and admission telemetry from the pinned peer.
+    fn request_budget<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let identity = py
+            .detach(|| ipc::identity(&self.socket, self.pin))
+            .map_err(error)?;
+        Ok(pythonize::pythonize(py, &identity["request_budget"])?)
+    }
     fn session(&self, id: String) -> PyResult<Session> {
         if id.len() != 48 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(error(Fault::refuse("invalid_session")));
@@ -470,11 +569,14 @@ impl Session {
     }
 
     fn editor_input(&self, py: Python<'_>, operation: impl Fn() -> Operation) -> PyResult<String> {
-        let end = Instant::now() + Duration::from_secs(1);
-        let backoff = Duration::from_millis(10);
+        let budget = py.detach(|| RequestBudget::current(Kind::Ordinary));
+        let retry_end = budget.response_deadline(Some(1000)).map_err(error)?;
+        let mut attempt = 0;
         loop {
             let request = operation();
-            let busy = match py.detach(|| ipc::call_pinned(&self.socket, request, self.pin)) {
+            let busy = match py
+                .detach(|| ipc::call_pinned_with_budget(&self.socket, request, self.pin, &budget))
+            {
                 Ok(reply) => return Ok(reply.result.to_string()),
                 Err(fault)
                     if self.pin.is_some() && fault.rc == 2 && fault.code == "session_busy" =>
@@ -485,12 +587,14 @@ impl Session {
             };
             // The pinned resident refused before reaching Binding::act. Keep the same grant.
             py.check_signals()?;
-            if end.saturating_duration_since(Instant::now()) <= backoff {
+            let backoff = RequestBudget::backoff(attempt);
+            if retry_end.saturating_duration_since(Instant::now()) <= backoff {
                 return Err(error(busy));
             }
+            attempt += 1;
             py.detach(|| thread::sleep(backoff));
             py.check_signals()?;
-            if Instant::now() >= end {
+            if Instant::now() >= retry_end {
                 return Err(error(busy));
             }
         }
@@ -726,6 +830,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         build_revision(option_env!("STANDPOINT_BUILD_REVISION")),
     )?;
     m.add_class::<Client>()?;
+    m.add_class::<NativeBudget>()?;
     m.add_class::<Session>()?;
     m.add_class::<Frame>()?;
     m.add_function(wrap_pyfunction!(resolve_program, m)?)?;
@@ -736,6 +841,75 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     grounding::register(m)?;
     planner_runtime::register(m)?;
     Ok(())
+}
+
+#[test]
+fn native_request_budget_reuses_start_and_bounds_response_wait() {
+    use pyo3::types::PyBool;
+    Python::initialize();
+    Python::attach(|py| {
+        let budget = Bound::new(py, NativeBudget::new(py)).unwrap();
+        let report = budget.call_method0("report").unwrap();
+        let calibration = report.get_item("calibration").unwrap();
+        assert_eq!(
+            report.get_item("version").unwrap().extract::<u8>().unwrap(),
+            1
+        );
+        assert_eq!(
+            calibration
+                .get_item("status")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "uncalibrated"
+        );
+        assert_eq!(
+            calibration
+                .get_item("scale")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            2.0
+        );
+        assert!(calibration.get_item("reference").unwrap().is_none());
+        let ns = |row: &Bound<'_, PyAny>, key| row.get_item(key).unwrap().extract::<u64>().unwrap();
+        let started = ns(&report, "started_ns");
+        let zero = budget.call_method1("report", (0,)).unwrap();
+        assert_eq!(ns(&zero, "response_deadline_ns"), started);
+        assert_eq!(ns(&zero, "ipc_deadline_ns"), ns(&report, "ipc_deadline_ns"));
+        assert!(ns(&zero, "elapsed_ns") >= ns(&report, "elapsed_ns"));
+        assert_eq!(
+            zero.get_item("exhausted_phase")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "response"
+        );
+        let max = budget.call_method1("report", (30_000,)).unwrap();
+        assert_eq!(ns(&max, "response_deadline_ns"), started + 30_000_000_000);
+        assert_eq!(
+            budget
+                .call_method1("wait_slice_ms", (0,))
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            0
+        );
+        for value in [-1, 30_001] {
+            assert!(
+                budget
+                    .call_method1("report", (value,))
+                    .unwrap_err()
+                    .is_instance_of::<HostError>(py)
+            );
+        }
+        assert!(
+            budget
+                .call_method1("report", (PyBool::new(py, false),))
+                .unwrap_err()
+                .is_instance_of::<HostError>(py)
+        );
+    });
 }
 
 #[test]
@@ -854,6 +1028,7 @@ fn resident_editor_retries_only_preinput_busy() {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["args"], requests[1]["args"]);
         assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+        assert_eq!(requests[0]["budget"], requests[1]["budget"]);
         assert_eq!(requests[1]["op"], kind);
         assert_eq!(requests[1]["args"][field], value);
         assert_eq!(requests[1]["args"]["frame"], ack["frame_id"]);

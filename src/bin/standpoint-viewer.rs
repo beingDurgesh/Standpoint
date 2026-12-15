@@ -16,6 +16,7 @@ use standpoint_engine::{
         Operation,
         custody::{Input, retryable_delivery, retryable_reconciliation},
     },
+    budget::{Kind, RequestBudget},
     frame::{self, Frame},
     ipc::{self, Control},
     require, token,
@@ -65,8 +66,6 @@ use x11rb::{
 const BAR: u32 = 32;
 /// X11 budget of one paint observation, and of releasing the server after it.
 const OBSERVE: Duration = Duration::from_secs(3);
-/// X11 budget of one update, including any geometry change or focus restore it performs.
-const UPDATE: Duration = Duration::from_secs(12);
 /// Receipt lines that may wait behind a stalled stdout reader.
 const RECEIPT_QUEUE: usize = 1024;
 struct Surface {
@@ -375,13 +374,14 @@ fn poll_step<S, T>(
     s: &mut S,
     arm: impl Fn(Instant),
     witness: impl FnOnce(&mut S, Instant),
-    update: impl FnOnce(&mut S) -> T,
+    update: impl FnOnce(&mut S, &RequestBudget) -> T,
 ) -> T {
     let end = Instant::now() + OBSERVE;
     arm(end);
     witness(s, end);
-    arm(Instant::now() + UPDATE);
-    update(s)
+    let budget = RequestBudget::current(Kind::Ordinary);
+    arm(budget.operation_deadline());
+    update(s, &budget)
 }
 /// Run `work` on the observer's connection, opening it first when there is none. `x11::grabbed`
 /// shuts a connection down when it cannot grab or release the server, and a timed-out request can
@@ -421,13 +421,15 @@ fn text(pixels: &mut [u8], stride: usize, x: usize, y: usize, label: &str) {
     }
 }
 impl Viewer {
-    fn update(&mut self, el: &ActiveEventLoop) -> Result<()> {
+    fn update(&mut self, el: &ActiveEventLoop, budget: &RequestBudget) -> Result<()> {
         let sampled_ns = mono_ns();
-        let mut sample = ipc::call(
+        let mut sample = ipc::call_pinned_with_budget(
             &self.socket,
             Operation::ViewCapture {
                 session: self.session.clone(),
             },
+            None,
+            budget,
         )?;
         let f = sample
             .frame
@@ -850,7 +852,7 @@ impl ApplicationHandler for Viewer {
                 self,
                 x11::deadline,
                 |viewer, end| viewer.witness(end, false),
-                |viewer| viewer.update(el),
+                |viewer, budget| viewer.update(el, budget),
             ) && !matches!(
                 e.code.as_str(),
                 "session_busy" | "late_frame" | "view_credit_exhausted"
@@ -1604,9 +1606,9 @@ fn a_timed_out_witness_leaves_the_update_its_budget() {
             assert_eq!(*arms.borrow(), [end]);
             *witnessed = Some(Instant::now());
         },
-        |_| assert_eq!(arms.borrow().len(), 2),
+        |_, budget| assert_eq!(arms.borrow()[1], budget.operation_deadline()),
     );
-    assert!(arms.into_inner()[1] >= witnessed.unwrap() + UPDATE);
+    assert!(arms.into_inner()[1] >= witnessed.unwrap() + Duration::from_secs(12));
 }
 
 #[test]
@@ -1669,7 +1671,7 @@ fn a_failed_grab_costs_only_the_observer_connection() {
                 reasons.push(paint["reason"].clone());
             },
             // The update that restores focus keeps its own connection.
-            |lab| assert!(lab.focus.get()),
+            |lab, _| assert!(lab.focus.get()),
         );
     }
     // The closed connection was replaced once; a refusal keeps the healthy one.

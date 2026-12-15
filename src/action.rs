@@ -126,6 +126,22 @@ const KEYSYMS: &[(&str, u32)] = &[
     ("v", 0x76),
     ("y", 0x79),
     ("z", 0x7a),
+    ("0", 0x30),
+    ("1", 0x31),
+    ("2", 0x32),
+    ("3", 0x33),
+    ("4", 0x34),
+    ("5", 0x35),
+    ("6", 0x36),
+    ("7", 0x37),
+    ("8", 0x38),
+    ("9", 0x39),
+    ("plus", 0x2b),
+    ("minus", 0x2d),
+    ("asterisk", 0x2a),
+    ("slash", 0x2f),
+    ("equal", 0x3d),
+    ("period", 0x2e),
 ];
 impl Action {
     pub(crate) fn raster(&self) -> bool {
@@ -191,6 +207,10 @@ impl Action {
             .collect::<Option<Vec<_>>>()
             .filter(|syms| {
                 syms.len() <= 8
+                    && (syms.len() == 1
+                        || !syms
+                            .iter()
+                            .any(|sym| matches!(sym, 0x2a..=0x2b | 0x2d..=0x39 | 0x3d)))
                     && (matches!(syms.as_slice(), [0xffe3, 0x63 | 0x76 | 0x79 | 0x7a])
                         || !syms
                             .iter()
@@ -721,6 +741,33 @@ mod tests {
                     .is_err(),
                 "{kind}"
             );
+        }
+    }
+
+    #[test]
+    fn keyx_visual_calculator_and_edit_keys() {
+        for key in ["Ctrl+7", "Shift+plus", "Ctrl+Shift+Z", "Shift+Y", "Alt+F4"] {
+            assert_eq!(
+                refused(visual("key", json!({"keysym":key}))),
+                "unsupported_chord",
+                "{key}"
+            );
+        }
+        for (key, expected) in [
+            ("7", &[0x37][..]),
+            ("Plus", &[0x2b][..]),
+            ("minus", &[0x2d][..]),
+            ("asterisk", &[0x2a][..]),
+            ("slash", &[0x2f][..]),
+            ("equal", &[0x3d][..]),
+            ("period", &[0x2e][..]),
+            ("Ctrl+Y", &[0xffe3, 0x79][..]),
+            ("CTRL+z", &[0xffe3, 0x7a][..]),
+        ] {
+            let region = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":4,"h":4}});
+            let mut p = proposal("key_visible", json!({"keysym":key}), region);
+            p.normalize_visual().unwrap();
+            assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
         }
     }
 

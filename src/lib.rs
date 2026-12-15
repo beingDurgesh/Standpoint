@@ -85,6 +85,749 @@ pub fn require(ok: bool, code: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(Fault::refuse(code)) }
 }
 
+pub mod budget {
+    //! LOAD-compatible measurements and monotonic service budgets for resident requests.
+    use super::{Fault, Result, action::mono_ns, require};
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::unix::{fs::MetadataExt, net::UnixStream},
+        path::Path,
+        sync::{Mutex, OnceLock, RwLock},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    pub const PROBE_VERSION: &str = "standpoint.lab.load/v1";
+    pub const SAMPLE_COUNT: usize = 16;
+    pub const MAX_TIMEOUT_MS: u32 = 30_000;
+    const WAKEUP: Duration = Duration::from_millis(1);
+    const PROBE_LIMIT: Duration = Duration::from_secs(1);
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+    // Populate from a qualified LOAD reference report with matching probe definitions.
+    const LOAD_REFERENCE: Option<ProbeRound> = None;
+
+    #[derive(Debug, Clone, Copy, Serialize)]
+    pub struct ProbeRound {
+        pub version: &'static str,
+        pub sample_count: usize,
+        pub raster_hash_p50_ns: Option<f64>,
+        pub wakeup_p50_ns: Option<f64>,
+        pub wakeup_p90_ns: Option<f64>,
+        pub rtt_p50_ns: Option<f64>,
+    }
+
+    impl ProbeRound {
+        fn positive(self) -> Option<[f64; 4]> {
+            let values = [
+                self.raster_hash_p50_ns?,
+                self.wakeup_p50_ns?,
+                self.wakeup_p90_ns?,
+                self.rtt_p50_ns?,
+            ];
+            (self.version == PROBE_VERSION
+                && self.sample_count == SAMPLE_COUNT
+                && values[2] >= values[1]
+                && values.iter().all(|n| n.is_finite() && *n > 0.0))
+            .then_some(values)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, Serialize)]
+    pub struct CpuCapacity {
+        pub affinity_cpus: Option<u32>,
+        pub quota_cpus: Option<f64>,
+        pub effective_cpus: Option<f64>,
+    }
+
+    impl CpuCapacity {
+        fn read() -> Self {
+            let affinity_cpus = fs::read_to_string("/proc/thread-self/status")
+                .ok()
+                .and_then(|status| {
+                    let cpus = status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+                    cpus.trim().split(',').try_fold(0u32, |count, range| {
+                        let (first, last) = range.split_once('-').unwrap_or((range, range));
+                        let span = last.parse::<u32>().ok()?.checked_sub(first.parse().ok()?)?;
+                        count.checked_add(span.checked_add(1)?)
+                    })
+                });
+            let quota = (|| {
+                let cgroups = fs::read_to_string("/proc/thread-self/cgroup").ok()?;
+                let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
+                cpu_quota(&cgroups, &mounts)
+            })();
+            Self::from_limits(affinity_cpus, quota)
+        }
+
+        fn from_limits(affinity_cpus: Option<u32>, quota: Option<Option<f64>>) -> Self {
+            Self {
+                affinity_cpus,
+                quota_cpus: quota.flatten(),
+                effective_cpus: affinity_cpus.zip(quota).map(|(affinity, quota)| {
+                    quota.map_or(f64::from(affinity), |quota| quota.min(f64::from(affinity)))
+                }),
+            }
+        }
+    }
+
+    // The tightest quota in the visible hierarchy bounds a thread even when its leaf is unlimited.
+    // The outer Option distinguishes an unreadable hierarchy from an unlimited one.
+    fn cpu_quota(cgroups: &str, mounts: &str) -> Option<Option<f64>> {
+        let rows = cgroups.lines().filter_map(|line| {
+            let mut fields = line.splitn(3, ':');
+            fields.next()?;
+            Some((fields.next()?, fields.next()?))
+        });
+        let mut cap: Option<f64> = None;
+        for (controllers, group) in rows {
+            let unified = controllers.is_empty();
+            if !unified && !controllers.split(',').any(|controller| controller == "cpu") {
+                continue;
+            }
+            let group = Path::new(group);
+            let (mount, suffix) = mounts
+                .lines()
+                .filter_map(|line| {
+                    let (mount, details) = line.split_once(" - ")?;
+                    let mut details = details.split_whitespace();
+                    let kind = details.next()?;
+                    details.next()?;
+                    let options = details.next()?;
+                    if (unified && kind != "cgroup2")
+                        || (!unified
+                            && (kind != "cgroup" || !options.split(',').any(|s| s == "cpu")))
+                    {
+                        return None;
+                    }
+                    let mut fields = mount.split_whitespace().skip(3);
+                    let root = fields.next()?;
+                    let path = fields.next()?;
+                    // mountinfo escapes whitespace and backslashes as octal sequences.
+                    let decode = |value: &str| {
+                        value
+                            .replace("\\040", " ")
+                            .replace("\\011", "\t")
+                            .replace("\\012", "\n")
+                            .replace("\\134", "\\")
+                    };
+                    let suffix = group.strip_prefix(decode(root)).ok()?.to_owned();
+                    Some((decode(path), suffix))
+                })
+                .max_by_key(|(_, suffix)| suffix.components().count())?;
+            let mount = Path::new(&mount);
+            let leaf = mount.join(suffix);
+            for path in leaf.ancestors().take_while(|path| path.starts_with(mount)) {
+                let found = if unified {
+                    match fs::read_to_string(path.join("cpu.max")) {
+                        Ok(row) => {
+                            let mut values = row.split_whitespace();
+                            let quota = values.next()?;
+                            let period = values.next()?;
+                            quota_ratio(quota, period, "max")?
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => return None,
+                    }
+                } else {
+                    let quota = fs::read_to_string(path.join("cpu.cfs_quota_us")).ok()?;
+                    let period = fs::read_to_string(path.join("cpu.cfs_period_us")).ok()?;
+                    quota_ratio(quota.trim(), period.trim(), "-1")?
+                };
+                if let Some(found) = found {
+                    cap = Some(cap.map_or(found, |cap| cap.min(found)));
+                }
+            }
+        }
+        Some(cap)
+    }
+
+    fn quota_ratio(quota: &str, period: &str, unlimited: &str) -> Option<Option<f64>> {
+        let period = period.parse::<u64>().ok().filter(|&n| n > 0)?;
+        if quota == unlimited {
+            return Some(None);
+        }
+        let quota = quota.parse::<u64>().ok().filter(|&n| n > 0)?;
+        Some(Some(quota as f64 / period as f64))
+    }
+
+    fn summarize(mut samples: [[u64; SAMPLE_COUNT]; 3]) -> ProbeRound {
+        samples.iter_mut().for_each(|values| values.sort_unstable());
+        let median = |row: usize| {
+            (samples[row][0] > 0).then(|| (samples[row][7] as f64 + samples[row][8] as f64) / 2.0)
+        };
+        ProbeRound {
+            version: PROBE_VERSION,
+            sample_count: SAMPLE_COUNT,
+            raster_hash_p50_ns: median(0),
+            wakeup_p50_ns: median(1),
+            wakeup_p90_ns: (samples[1][0] > 0).then_some(samples[1][14] as f64), // nearest rank
+            rtt_p50_ns: median(2),
+        }
+    }
+
+    fn sample_probes(sleep: impl Fn(Duration), limit: Duration) -> Result<ProbeRound> {
+        let end = Instant::now() + limit;
+        let raster: Vec<u8> = (0..=u8::MAX).cycle().take(1024 * 768 * 3).collect();
+        let (mut client, mut echo) = UnixStream::pair()?;
+        echo.set_write_timeout(Some(limit))?;
+        echo.set_read_timeout(Some(limit))?;
+        thread::scope(|scope| {
+            let worker = thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+                for _ in 0..SAMPLE_COUNT {
+                    let mut byte = [0];
+                    echo.read_exact(&mut byte)?;
+                    echo.write_all(&byte)?;
+                }
+                Ok(())
+            })?;
+            let result = (|| {
+                let [mut hashes, mut wakeups, mut rtts] = [[0; SAMPLE_COUNT]; 3];
+                for ((hash_ns, wakeup_ns), rtt_ns) in
+                    hashes.iter_mut().zip(&mut wakeups).zip(&mut rtts)
+                {
+                    let start = mono_ns();
+                    std::hint::black_box(super::hex(&Sha256::digest(&raster)));
+                    *hash_ns = mono_ns() - start;
+                    let start = mono_ns();
+                    sleep(WAKEUP);
+                    *wakeup_ns = (mono_ns() - start).saturating_sub(WAKEUP.as_nanos() as u64);
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    require(!remaining.is_zero(), "load_probe_deadline")?;
+                    client.set_read_timeout(Some(remaining))?;
+                    client.set_write_timeout(Some(remaining))?;
+                    let start = mono_ns();
+                    client.write_all(b"x")?;
+                    let mut byte = [0];
+                    client.read_exact(&mut byte)?;
+                    require(byte == *b"x", "load_probe_echo")?;
+                    *rtt_ns = mono_ns() - start;
+                    require(Instant::now() < end, "load_probe_deadline")?;
+                }
+                Ok(summarize([hashes, wakeups, rtts]))
+            })();
+            drop(client);
+            let echo = worker
+                .join()
+                .map_err(|_| Fault::runtime("LOAD echo worker failed"))?;
+            result.and_then(|sample| echo.map(|()| sample))
+        })
+    }
+
+    #[derive(Debug, Clone, Copy, Serialize)]
+    pub struct Calibration {
+        pub probe_version: &'static str,
+        pub status: &'static str,
+        pub reason: Option<&'static str>,
+        scale: f64,
+        pub cpu: CpuCapacity,
+        pub reference: Option<ProbeRound>,
+        pub observed: Option<ProbeRound>,
+    }
+
+    impl Calibration {
+        pub fn scale(&self) -> f64 {
+            self.scale
+        }
+
+        /// Take the slowest observed/reference ratio over raster and RTT medians and wakeup
+        /// median and p90. Clamp to [1, 2]. Quota describes capacity, not extra latency.
+        /// A missing or invalid round uses the explicit upper envelope.
+        pub fn from_load(
+            reference: Option<ProbeRound>,
+            observed: Option<ProbeRound>,
+            cpu: CpuCapacity,
+        ) -> Self {
+            let valid = reference
+                .and_then(ProbeRound::positive)
+                .zip(observed.and_then(ProbeRound::positive));
+            let reason = if reference.is_none() {
+                Some("missing_load_reference")
+            } else if reference.and_then(ProbeRound::positive).is_none() {
+                Some("invalid_load_reference")
+            } else if valid.is_none() {
+                Some("incomplete_load_probe")
+            } else {
+                None
+            };
+            Self {
+                probe_version: PROBE_VERSION,
+                status: if reason.is_none() {
+                    "calibrated"
+                } else {
+                    "uncalibrated"
+                },
+                reason,
+                scale: valid.map_or(2.0, |(reference, actual)| {
+                    actual
+                        .into_iter()
+                        .zip(reference)
+                        .map(|(actual, reference)| actual / reference)
+                        .fold(1.0, f64::max)
+                        .min(2.0)
+                }),
+                cpu,
+                reference,
+                observed,
+            }
+        }
+
+        /// Copy the process snapshot. Refreshes can affect only subsequent admissions.
+        pub fn process() -> Self {
+            static SNAPSHOT: OnceLock<RwLock<Calibration>> = OnceLock::new();
+            static REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+            let snapshot = SNAPSHOT.get_or_init(|| RwLock::new(Self::measure()));
+            if let Ok(mut next) = REFRESH.try_lock() {
+                let now = Instant::now();
+                if next.is_some_and(|next| now >= next) {
+                    let cpu = CpuCapacity::read();
+                    let observed = if LOAD_REFERENCE.is_some() {
+                        sample_probes(thread::sleep, PROBE_LIMIT).ok()
+                    } else {
+                        snapshot.read().unwrap_or_else(|e| e.into_inner()).observed
+                    };
+                    *snapshot.write().unwrap_or_else(|e| e.into_inner()) =
+                        Self::from_load(LOAD_REFERENCE, observed, cpu);
+                    *next = Some(Instant::now() + REFRESH_INTERVAL);
+                } else if next.is_none() {
+                    *next = Some(now + REFRESH_INTERVAL);
+                }
+            }
+            *snapshot.read().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn measure() -> Self {
+            Self::from_load(
+                LOAD_REFERENCE,
+                sample_probes(thread::sleep, PROBE_LIMIT).ok(),
+                CpuCapacity::read(),
+            )
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Kind {
+        Ordinary,
+        OwnedOpen,
+        Teardown,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct RequestBudget {
+        started: Instant,
+        started_ns: u64,
+        calibration: Calibration,
+        operation: Duration,
+        ipc: Duration,
+        response: Duration,
+        limit: Option<Duration>,
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct BudgetReport {
+        version: u8,
+        calibration: Calibration,
+        started_ns: u64,
+        operation_deadline_ns: u64,
+        ipc_deadline_ns: u64,
+        response_deadline_ns: u64,
+        connect_ms: u64,
+        wait_slice_ms: u64,
+        elapsed_ns: u64,
+        exhausted_phase: Option<&'static str>,
+    }
+
+    impl RequestBudget {
+        pub fn start(calibration: Calibration, kind: Kind) -> Self {
+            let started_ns = mono_ns();
+            Self::at(Instant::now(), started_ns, calibration, kind)
+        }
+
+        /// Start charging the request before reading or refreshing the process calibration.
+        pub fn current(kind: Kind) -> Self {
+            let started_ns = mono_ns();
+            let started = Instant::now();
+            Self::at(started, started_ns, Calibration::process(), kind)
+        }
+
+        pub(crate) fn at(
+            started: Instant,
+            started_ns: u64,
+            calibration: Calibration,
+            kind: Kind,
+        ) -> Self {
+            let scaled = |seconds: f64| Duration::from_secs_f64(seconds * calibration.scale);
+            let (operation, ipc, response) = match kind {
+                Kind::Ordinary => (scaled(12.0), scaled(13.0), scaled(15.0)),
+                Kind::OwnedOpen => (
+                    Duration::from_secs(115),
+                    Duration::from_secs(120),
+                    Duration::from_secs(125),
+                ),
+                Kind::Teardown => (
+                    Duration::from_secs(12),
+                    Duration::from_secs(12),
+                    Duration::from_secs(12),
+                ),
+            };
+            Self {
+                started,
+                started_ns,
+                calibration,
+                operation,
+                ipc,
+                response,
+                limit: None,
+            }
+        }
+
+        pub(crate) fn limit(mut self, span: Duration) -> Self {
+            self.limit = Some(span.min(self.limit.unwrap_or(self.ipc)));
+            self
+        }
+
+        pub fn calibration(&self) -> Calibration {
+            self.calibration
+        }
+
+        pub fn scaled(&self, seconds: f64) -> Duration {
+            Duration::from_secs_f64(seconds * self.calibration.scale)
+        }
+
+        fn capped(&self, duration: Duration) -> Duration {
+            self.limit.map_or(duration, |limit| limit.min(duration))
+        }
+
+        pub fn connect_deadline(&self) -> Instant {
+            self.started + self.capped(self.scaled(2.5))
+        }
+
+        pub fn operation_deadline(&self) -> Instant {
+            self.started + self.capped(self.operation)
+        }
+
+        pub fn ipc_deadline(&self) -> Instant {
+            self.started + self.capped(self.ipc)
+        }
+
+        pub fn response_deadline(&self, timeout_ms: Option<u32>) -> Result<Instant> {
+            let duration = if let Some(ms) = timeout_ms {
+                require(ms <= MAX_TIMEOUT_MS, "invalid_timeout_ms")?;
+                Duration::from_millis(u64::from(ms))
+            } else {
+                self.response
+            };
+            Ok(self.started + duration)
+        }
+
+        pub fn wait_slice(&self, response_end: Instant) -> Duration {
+            self.scaled(5.0)
+                .min(response_end.saturating_duration_since(Instant::now()))
+        }
+
+        pub fn backoff(attempt: u32) -> Duration {
+            Duration::from_millis((50u64 << attempt.min(4)).min(500))
+        }
+
+        pub fn report(
+            &self,
+            timeout_ms: Option<u32>,
+            phase: Option<&'static str>,
+        ) -> Result<BudgetReport> {
+            let span = |deadline: Instant| deadline.duration_since(self.started).as_nanos() as u64;
+            let response = self.response_deadline(timeout_ms)?;
+            let now = Instant::now();
+            let exhausted_phase = phase.or_else(|| {
+                if now >= response {
+                    Some("response")
+                } else if now >= self.ipc_deadline() {
+                    Some("ipc")
+                } else if now >= self.operation_deadline() {
+                    Some("operation")
+                } else {
+                    None
+                }
+            });
+            Ok(BudgetReport {
+                version: 1,
+                calibration: self.calibration,
+                started_ns: self.started_ns,
+                operation_deadline_ns: self.started_ns + span(self.operation_deadline()),
+                ipc_deadline_ns: self.started_ns + span(self.ipc_deadline()),
+                response_deadline_ns: self.started_ns + span(response),
+                connect_ms: self.capped(self.scaled(2.5)).as_millis() as u64,
+                wait_slice_ms: self.scaled(5.0).as_millis() as u64,
+                elapsed_ns: self.started.elapsed().as_nanos() as u64,
+                exhausted_phase,
+            })
+        }
+
+        pub(crate) fn annotate(&self, mut fault: Fault, phase: &'static str) -> Fault {
+            if fault.code == "deadline"
+                && let Ok(report) = self.report(None, Some(phase))
+                && let Ok(detail) = serde_json::to_string(&report)
+            {
+                fault.detail = detail;
+            }
+            fault
+        }
+
+        pub(crate) fn wire(&self) -> Option<WireBudget> {
+            Some(WireBudget {
+                time_namespace: fs::metadata("/proc/thread-self/ns/time").ok()?.ino(),
+                started_ns: self.started_ns,
+                ipc_ns: self.capped(self.ipc).as_nanos() as u64,
+            })
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct WireBudget {
+        time_namespace: u64,
+        started_ns: u64,
+        ipc_ns: u64,
+    }
+
+    impl WireBudget {
+        pub(crate) fn admit(
+            &self,
+            received: Instant,
+            received_ns: u64,
+            budget: RequestBudget,
+        ) -> RequestBudget {
+            let same_clock = fs::metadata("/proc/thread-self/ns/time")
+                .is_ok_and(|ns| ns.ino() == self.time_namespace);
+            if !same_clock || self.started_ns > received_ns {
+                return budget;
+            }
+            let age = Duration::from_nanos(received_ns - self.started_ns);
+            if age > Duration::from_secs(125) {
+                return budget.limit(Duration::ZERO);
+            }
+            let Some(start) = received.checked_sub(age) else {
+                return budget.limit(Duration::ZERO);
+            };
+            let ipc = budget
+                .capped(budget.ipc)
+                .min(Duration::from_nanos(self.ipc_ns));
+            // Apply the resident's operation-to-IPC ratio to the shared cap so
+            // a tighter client budget still leaves time to reply on the same socket.
+            let operation_ns = ipc.as_nanos() * budget.operation.as_nanos() / budget.ipc.as_nanos();
+            RequestBudget {
+                started: start,
+                started_ns: self.started_ns,
+                operation: Duration::from_nanos(operation_ns as u64),
+                ..budget
+            }
+            .limit(ipc)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wire_budget_expires_when_receive_time_cannot_be_rewound() {
+            let mut received = Instant::now();
+            // Find the lower Instant boundary independently of host uptime.
+            for bit in (0..64).rev() {
+                if let Some(earlier) = received.checked_sub(Duration::from_secs(1 << bit)) {
+                    received = earlier;
+                }
+            }
+            let age = Duration::from_secs(1);
+            assert!(received.checked_sub(age).is_none());
+            let calibration = Calibration::from_load(None, None, CpuCapacity::read());
+            let received_ns = age.as_nanos() as u64;
+            let resident = RequestBudget::at(received, received_ns, calibration, Kind::Ordinary);
+            let wire = RequestBudget::at(received, 0, calibration, Kind::Ordinary)
+                .wire()
+                .unwrap();
+
+            let admitted = wire.admit(received, received_ns, resident);
+            assert_eq!(admitted.operation_deadline(), received);
+            assert_eq!(admitted.ipc_deadline(), received);
+        }
+
+        #[test]
+        fn wire_budget_retains_reply_reserve_with_a_slower_resident() {
+            let received_ns = mono_ns();
+            let received = Instant::now();
+            let cpu = CpuCapacity::read();
+            let round = summarize([[100; SAMPLE_COUNT]; 3]);
+            let fast = Calibration::from_load(Some(round), Some(round), cpu);
+            let slow = Calibration::from_load(None, None, cpu);
+            let client = RequestBudget::at(received, received_ns, fast, Kind::Ordinary);
+            let resident = RequestBudget::at(received, received_ns, slow, Kind::Ordinary);
+            let admitted = client
+                .wire()
+                .unwrap()
+                .admit(received, received_ns, resident);
+
+            assert_eq!(admitted.operation_deadline(), client.operation_deadline());
+            assert_eq!(admitted.ipc_deadline(), client.ipc_deadline());
+            assert_eq!(
+                admitted.ipc_deadline() - admitted.operation_deadline(),
+                Duration::from_secs(1),
+            );
+        }
+
+        #[test]
+        fn load_reference_requires_matching_positive_complete_probes() {
+            let reference = summarize([[100; SAMPLE_COUNT]; 3]);
+            let mut observed = [[100; SAMPLE_COUNT]; 3];
+            observed[1][14..].fill(175);
+            let observed = summarize(observed);
+            assert_eq!(observed.wakeup_p50_ns, Some(100.0));
+            let cpu = CpuCapacity::read();
+            let calibrated = Calibration::from_load(Some(reference), Some(observed), cpu);
+            assert_eq!((calibrated.status, calibrated.scale), ("calibrated", 1.75));
+            assert_eq!(
+                Calibration::from_load(Some(observed), Some(reference), cpu).scale,
+                1.0,
+            );
+            for reference in [
+                None,
+                Some(ProbeRound {
+                    rtt_p50_ns: None,
+                    ..reference
+                }),
+                Some(ProbeRound {
+                    wakeup_p90_ns: Some(0.0),
+                    ..reference
+                }),
+                Some(ProbeRound {
+                    sample_count: 15,
+                    ..reference
+                }),
+                Some(ProbeRound {
+                    version: "unknown",
+                    ..reference
+                }),
+            ] {
+                let result = Calibration::from_load(reference, Some(observed), cpu);
+                assert_eq!((result.status, result.scale), ("uncalibrated", 2.0));
+                assert!(result.reason.is_some());
+            }
+            let slow = summarize([[300; SAMPLE_COUNT]; 3]);
+            assert_eq!(
+                Calibration::from_load(Some(reference), Some(slow), cpu).scale,
+                2.0,
+            );
+            assert_eq!(
+                Calibration::from_load(Some(reference), None, cpu).reason,
+                Some("incomplete_load_probe"),
+            );
+        }
+
+        #[test]
+        fn load_probe_samples_injected_wakeup_delay() {
+            let sample = sample_probes(
+                |requested| thread::sleep(requested + Duration::from_millis(3)),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(
+                (sample.version, sample.sample_count),
+                (PROBE_VERSION, SAMPLE_COUNT)
+            );
+            assert!(sample.wakeup_p90_ns.unwrap() >= 3_000_000.0);
+            assert!(sample.positive().is_some());
+        }
+
+        #[test]
+        fn request_budget_freezes_scale_and_parent_quota() {
+            let root = std::env::temp_dir().join(super::super::token().unwrap());
+            let parent = root.join("parent");
+            let leaf = parent.join("child");
+            fs::create_dir_all(&leaf).unwrap();
+            fs::write(leaf.join("cpu.max"), "max 100000").unwrap();
+            let quota_file = parent.join("cpu.max");
+            fs::write(&quota_file, "150000 100000").unwrap();
+            let mounts = format!("1 0 0:42 / {} rw - cgroup2 cgroup rw", root.display());
+            let read_cpu =
+                || CpuCapacity::from_limits(Some(4), cpu_quota("0::/parent/child\n", &mounts));
+            let reference = summarize([[100; SAMPLE_COUNT]; 3]);
+            let warm = Calibration::from_load(Some(reference), Some(reference), read_cpu());
+            let budget = RequestBudget::start(warm, Kind::Ordinary);
+            let original = budget.report(None, None).unwrap();
+            fs::write(&quota_file, "50000 100000").unwrap();
+            let slower = summarize([[175; SAMPLE_COUNT]; 3]);
+            let next = Calibration::from_load(Some(reference), Some(slower), read_cpu());
+            let next_budget = RequestBudget::start(next, Kind::Ordinary);
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(warm.cpu.effective_cpus, Some(1.5));
+            assert_eq!(next.cpu.effective_cpus, Some(0.5));
+            assert_eq!(budget.calibration().cpu.effective_cpus, Some(1.5));
+            assert_eq!(budget.calibration().scale(), 1.0);
+            let retained = budget.report(None, None).unwrap();
+            assert_eq!(retained.calibration.cpu.effective_cpus, Some(1.5));
+            assert_eq!(retained.calibration.scale, 1.0);
+            assert_eq!(retained.ipc_deadline_ns, original.ipc_deadline_ns);
+            assert_eq!(
+                next_budget.report(None, None).unwrap().calibration.scale,
+                1.75
+            );
+        }
+
+        #[test]
+        fn request_budget_keeps_operation_ipc_and_response_bounds() {
+            let calibration = Calibration::from_load(None, None, CpuCapacity::read());
+            let start = Instant::now() - Duration::from_millis(10);
+            let budget =
+                RequestBudget::at(start, mono_ns() - 10_000_000, calibration, Kind::Ordinary);
+            let report = budget.report(None, None).unwrap();
+            assert_eq!(report.version, 1);
+            assert_eq!(
+                report.operation_deadline_ns - report.started_ns,
+                24_000_000_000
+            );
+            assert_eq!(report.ipc_deadline_ns - report.started_ns, 26_000_000_000);
+            assert_eq!(
+                report.response_deadline_ns - report.started_ns,
+                30_000_000_000
+            );
+            assert_eq!((report.connect_ms, report.wait_slice_ms), (5000, 10000));
+            assert!(report.elapsed_ns >= 10_000_000);
+            let zero = budget.report(Some(0), None).unwrap();
+            assert_eq!(zero.response_deadline_ns, report.started_ns);
+            assert_eq!(zero.exhausted_phase, Some("response"));
+            assert_eq!(budget.wait_slice(start), Duration::ZERO);
+            assert_eq!(
+                budget.response_deadline(Some(30_000)).unwrap(),
+                start + Duration::from_secs(30)
+            );
+            assert_eq!(
+                budget.response_deadline(Some(30_001)).unwrap_err().code,
+                "invalid_timeout_ms"
+            );
+            assert_eq!(
+                [0, 1, 2, 3, 4, u32::MAX].map(|n| RequestBudget::backoff(n).as_millis()),
+                [50, 100, 200, 400, 500, 500]
+            );
+            let owned = RequestBudget::at(start, 0, calibration, Kind::OwnedOpen);
+            assert_eq!(owned.operation_deadline() - start, Duration::from_secs(115));
+            assert_eq!(owned.ipc_deadline() - start, Duration::from_secs(120));
+            assert_eq!(
+                owned.response_deadline(None).unwrap() - start,
+                Duration::from_secs(125)
+            );
+            let teardown = RequestBudget::at(start, 0, calibration, Kind::Teardown);
+            assert_eq!(
+                teardown.operation_deadline() - start,
+                Duration::from_secs(12)
+            );
+            assert_eq!(teardown.ipc_deadline() - start, Duration::from_secs(12));
+        }
+    }
+}
+
 pub mod native {
     use super::{Fault, Result, hex, require};
     use rustix::fs::{self, CWD, Mode, OFlags, ResolveFlags};

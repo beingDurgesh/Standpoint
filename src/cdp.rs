@@ -3,7 +3,7 @@
 use crate::{
     Fault, Result,
     action::{PointerAction, mono_ns},
-    authority::Gesture,
+    authority::{Gesture, child_deadline},
     require, x11,
 };
 use serde::{Deserialize, Serialize};
@@ -222,6 +222,13 @@ impl Transport {
             }
         }
     }
+    fn live(&self) -> Result<()> {
+        let end = match self {
+            Self::Socket(ws) => ws.get_ref().end,
+            Self::Pipe { writer, .. } => writer.end,
+        };
+        require(Instant::now() < end, "child_deadline")
+    }
     fn send(&mut self, mut data: String) -> Result<()> {
         match self {
             Self::Socket(ws) => ws
@@ -236,6 +243,7 @@ impl Transport {
         }
     }
     fn receive(&mut self, owned: bool) -> Result<Message> {
+        self.live()?;
         match self {
             Self::Socket(ws) => {
                 let msg = ws.read().map_err(|_| Fault::refuse("cdp_read_failed"))?;
@@ -401,6 +409,30 @@ struct Port {
     generation: u64,
     owned: bool,
     tabs: Option<OwnedTabs>,
+    dialog_serial: u64,
+    dialog: Option<JavaScriptDialog>,
+    // A renderer reply can arrive after the dialog is handled. Only the exact
+    // interrupted request and its flattened session can be consumed later.
+    interrupted: HashMap<u64, String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct JavaScriptDialog {
+    serial: u64,
+    generation: u64,
+    kind: String,
+    url: String,
+    default_prompt: Option<String>,
+}
+
+impl JavaScriptDialog {
+    pub(crate) fn target(&self, frame: &str) -> String {
+        crate::frame::digest(format!("{frame}:dialog:{}", self.serial).as_bytes())
+    }
+
+    pub(crate) fn kind(&self) -> &str {
+        &self.kind
+    }
 }
 impl Port {
     fn attach(r: &Registration, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -462,6 +494,9 @@ impl Port {
             generation: 0,
             owned: false,
             tabs: None,
+            dialog_serial: 0,
+            dialog: None,
+            interrupted: HashMap::new(),
         }
     }
     fn socket(port: u16, browser_id: &str, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -512,6 +547,7 @@ impl Port {
         Ok(field(&reply, "/sessionId")?.to_owned())
     }
     fn bind_target(&mut self, target: &str, root_only: bool) -> Result<()> {
+        self.dialog = None;
         self.session = Some(self.attach_page(target)?);
         let res = self.call("Target.getTargetInfo", json!({}))?;
         require(
@@ -534,6 +570,15 @@ impl Port {
     }
     fn session_rpc(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         require(self.valid, "attachment_lost")?;
+        self.transport.live()?;
+        if method == "Page.handleJavaScriptDialog" {
+            require(
+                self.dialog.is_some() && session.is_some() && session == self.session.as_deref(),
+                "stale_browser_target",
+            )?;
+        } else {
+            require(session.is_none() || self.dialog.is_none(), "js_dialog_open")?;
+        }
         self.valid = false;
         self.exchange(method, params, session).map_err(|mut fault| {
             if matches!(
@@ -545,6 +590,53 @@ impl Port {
             fault
         })
     }
+
+    fn dialog_event(&mut self, event: &str, res: &Value) -> Result<Option<JavaScriptDialog>> {
+        let params = &res["params"];
+        if !self.owned
+            || self.session.is_none()
+            || res["sessionId"].as_str() != self.session.as_deref()
+            || self.root_frame.is_none()
+            || params["frameId"].as_str() != self.root_frame.as_deref()
+        {
+            return Ok(None);
+        }
+        match event {
+            "Page.javascriptDialogOpening" => {
+                let kind = field(params, "/type")?;
+                require(
+                    matches!(kind, "alert" | "confirm" | "prompt" | "beforeunload")
+                        && self.dialog.is_none(),
+                    "invalid_cdp_reply",
+                )?;
+                self.dialog_serial = self
+                    .dialog_serial
+                    .checked_add(1)
+                    .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
+                let dialog = JavaScriptDialog {
+                    serial: self.dialog_serial,
+                    generation: self.generation,
+                    kind: kind.to_owned(),
+                    url: field(params, "/url")?.to_owned(),
+                    default_prompt: if kind == "prompt" {
+                        Some(
+                            params["defaultPrompt"]
+                                .as_str()
+                                .ok_or_else(|| Fault::refuse("invalid_cdp_reply"))?
+                                .to_owned(),
+                        )
+                    } else {
+                        None
+                    },
+                };
+                self.dialog = Some(dialog);
+                Ok(None)
+            }
+            "Page.javascriptDialogClosed" => Ok(self.dialog.take()),
+            _ => Ok(None),
+        }
+    }
+
     fn exchange(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         self.seq += 1;
         let mut req = json!({"id":self.seq,"method":method,"params":params});
@@ -556,9 +648,16 @@ impl Port {
         } else {
             None
         };
+        let handling = self
+            .dialog
+            .as_ref()
+            .filter(|_| method == "Page.handleJavaScriptDialog")
+            .map(|dialog| dialog.serial);
         self.transport.send(req.to_string())?;
         let mut detached = false;
         let mut detach_confirmed = false;
+        let mut closed = false;
+        let mut acknowledged = None;
         for _ in 0..256 {
             let s = match self.transport.receive(self.owned)? {
                 Message::Text(s) => s,
@@ -586,6 +685,7 @@ impl Port {
                             self.session = None;
                             self.root_frame = None;
                             self.generation += 1;
+                            self.dialog = None;
                         }
                     }
                     continue;
@@ -615,7 +715,48 @@ impl Port {
                         "attachment_lost",
                     )?;
                     self.generation += 1;
+                    self.dialog = None;
                 }
+                if matches!(
+                    event,
+                    "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"
+                ) {
+                    let serial = self.dialog_serial;
+                    if let Some(dialog) = self.dialog_event(event, &res)?
+                        && handling == Some(dialog.serial)
+                    {
+                        require(
+                            req["params"]["accept"] == res["params"]["result"]
+                                && res["params"]["result"].is_boolean(),
+                            "unsettled_browser_input",
+                        )?;
+                        closed = true;
+                        if let Some(result) = acknowledged {
+                            self.valid = true;
+                            return Ok(result);
+                        }
+                    }
+                    if self.dialog_serial != serial
+                        && handling.is_none()
+                        && let Some(session) = session
+                    {
+                        require(self.interrupted.len() < 256, "cdp_event_limit")?;
+                        self.interrupted.insert(self.seq, session.to_owned());
+                        self.valid = true;
+                        return Err(Fault::refuse("js_dialog_open"));
+                    }
+                }
+                continue;
+            }
+            if let Some(id) = res["id"].as_u64()
+                && let Some(interrupted) = self.interrupted.get(&id)
+                && res["sessionId"].as_str() == Some(interrupted.as_str())
+            {
+                require(
+                    valid_cdp_result(&res) || valid_cdp_error(&res),
+                    "foreign_or_failed_reply",
+                )?;
+                self.interrupted.remove(&id);
                 continue;
             }
             require(
@@ -623,13 +764,9 @@ impl Port {
                     && res.get("sessionId").map(Value::as_str) == session.map(Some),
                 "foreign_or_failed_reply",
             )?;
+            require(acknowledged.is_none(), "foreign_or_failed_reply")?;
             if let Some(error) = res.get("error") {
-                require(
-                    res.get("result").is_none()
-                        && error["code"].is_i64()
-                        && error["message"].is_string(),
-                    "foreign_or_failed_reply",
-                )?;
+                require(valid_cdp_error(&res), "foreign_or_failed_reply")?;
                 // A matching event proves that the requested session is already detached.
                 self.valid = detach_confirmed || method != "Target.detachFromTarget";
                 if detached {
@@ -648,7 +785,11 @@ impl Port {
                     "foreign_or_failed_reply"
                 }));
             }
-            require(res["result"].is_object(), "foreign_or_failed_reply")?;
+            require(valid_cdp_result(&res), "foreign_or_failed_reply")?;
+            if handling.is_some() && !closed && !detached {
+                acknowledged = Some(res["result"].take());
+                continue;
+            }
             self.valid = true;
             require(!detached, "stale_target")?;
             return Ok(res["result"].take());
@@ -765,6 +906,16 @@ impl Port {
         require(after == doc, "rotated_document")?;
         Ok((doc, node))
     }
+}
+
+fn valid_cdp_error(reply: &Value) -> bool {
+    reply.get("result").is_none()
+        && reply["error"]["code"].is_i64()
+        && reply["error"]["message"].is_string()
+}
+
+fn valid_cdp_result(reply: &Value) -> bool {
+    reply.get("error").is_none() && reply["result"].is_object()
 }
 
 fn ax_root(nodes: &[Value], frame: &str) -> Result<()> {
@@ -1302,7 +1453,7 @@ impl ProfilePort {
             endpoint.0,
             &endpoint.1,
             w,
-            Instant::now() + Duration::from_secs(2),
+            child_deadline(4.0, Duration::from_secs(2)),
         )?;
         require(p.endpoint()? == endpoint, "invalid_endpoint")?;
         let mut view = Self::new(port, true);
@@ -1506,8 +1657,7 @@ impl ProfilePort {
         w: &x11::Witness,
     ) -> Result<Value> {
         require(self.port.valid, "attachment_lost")?;
-        let end = Instant::now() + Duration::from_secs(2);
-        self.port.transport.deadline(end);
+        let end = self.service_deadline(Duration::from_secs(2));
         let starting = !self.external && self.context.is_none();
         if starting {
             self.command_line(p)?;
@@ -1529,9 +1679,7 @@ impl ProfilePort {
         w: &x11::Witness,
         capture: impl FnOnce() -> Result<T>,
     ) -> Result<(Value, T)> {
-        self.port
-            .transport
-            .deadline(Instant::now() + Duration::from_secs(2));
+        self.service_deadline(Duration::from_secs(2));
         self.bracket(p, x, w, |_, _| capture())
     }
 
@@ -1544,8 +1692,7 @@ impl ProfilePort {
         url: &str,
         title: &str,
     ) -> Result<Value> {
-        let end = Instant::now() + Duration::from_secs(3);
-        self.port.transport.deadline(end);
+        let end = self.service_deadline(Duration::from_secs(3));
         self.command_line(p)?;
         loop {
             match self.bracket(p, x, w, |_, doc| Ok(doc.url == url)) {
@@ -1565,8 +1712,7 @@ impl ProfilePort {
         w: &x11::Witness,
         url: &str,
     ) -> Result<()> {
-        let end = Instant::now() + Duration::from_secs(3);
-        self.port.transport.deadline(end);
+        let end = self.service_deadline(Duration::from_secs(3));
         self.port.owned = true;
         require(self.command_line(p)?, "window_profile_unproved")?;
         loop {
@@ -1591,10 +1737,112 @@ impl ProfilePort {
         }
     }
 
+    fn service_deadline(&mut self, legacy: Duration) -> Instant {
+        let end = child_deadline(4.0, legacy);
+        self.port.transport.deadline(end);
+        end
+    }
+
     pub(crate) fn owned_deadline(&mut self) {
-        self.port
-            .transport
-            .deadline(Instant::now() + Duration::from_secs(2));
+        self.service_deadline(Duration::from_secs(2));
+    }
+
+    fn dialog_for(&self, doc: &OwnedDocument) -> Result<Option<&JavaScriptDialog>> {
+        require(self.port.valid, "attachment_lost")?;
+        let Some(dialog) = &self.port.dialog else {
+            return Ok(None);
+        };
+        let fragment = doc.frames["frameTree"]["frame"]["urlFragment"]
+            .as_str()
+            .unwrap_or_default();
+        let url_matches = dialog.url == doc.root.url
+            || (!fragment.is_empty() && dialog.url == format!("{}{fragment}", doc.root.url));
+        require(
+            self.owned_target.as_ref() == Some(&doc.target)
+                && dialog.generation == doc.root.generation
+                && self.port.generation == doc.root.generation
+                && self.port.root_frame.as_ref() == Some(&doc.root.frame)
+                && doc.tab_selected
+                && url_matches,
+            "stale_browser_target",
+        )?;
+        Ok(Some(dialog))
+    }
+
+    pub(crate) fn dialog_opened(&self, doc: &OwnedDocument) -> Result<Value> {
+        let dialog = self
+            .dialog_for(doc)?
+            .ok_or_else(|| Fault::refuse("js_dialog_open"))?;
+        Ok(json!({"kind":"modal_opened","dialog":dialog.kind()}))
+    }
+
+    pub(crate) fn capture_document(
+        &mut self,
+        surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        previous: Option<&OwnedDocument>,
+    ) -> Result<OwnedDocument> {
+        if self.port.dialog.is_none() {
+            match self.owned_document(surface.0, surface.1, surface.2) {
+                Err(error) if error.code == "js_dialog_open" => {}
+                result => return result,
+            }
+        }
+        previous
+            .cloned()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))
+    }
+
+    pub(crate) fn check_owned_dialog(
+        &mut self,
+        (p, x, w): (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        doc: &OwnedDocument,
+    ) -> Result<Option<JavaScriptDialog>> {
+        let Some(expected) = self.dialog_for(doc)?.cloned() else {
+            return Ok(None);
+        };
+        p.recheck()?;
+        p.confirm(x, w, true)?;
+        // The browser-level request can run while the page renderer is paused.
+        // Consume queued closure and navigation events before granting a key.
+        let reply = self.port.rpc(
+            "Target.getTargetInfo",
+            json!({"targetId":doc.target}),
+            false,
+        )?;
+        let info = &reply["targetInfo"];
+        require(
+            self.dialog_for(doc)? == Some(&expected)
+                && info["type"] == "page"
+                && info["targetId"] == doc.target
+                && info["browserContextId"] == doc.context
+                && info["url"] == expected.url,
+            "stale_browser_target",
+        )?;
+        Ok(Some(expected))
+    }
+
+    pub(crate) fn owned_dialog_input(
+        &mut self,
+        surface: (&crate::profile::Candidate, &x11::X, &x11::Witness),
+        doc: &OwnedDocument,
+        expected: &JavaScriptDialog,
+        accept: bool,
+        attempted: &mut bool,
+    ) -> Result<Value> {
+        require(
+            self.check_owned_dialog(surface, doc)?.as_ref() == Some(expected),
+            "stale_browser_target",
+        )?;
+        self.port.transport.live()?;
+        let mut params = json!({"accept":accept});
+        if accept && let Some(prompt) = &expected.default_prompt {
+            params["promptText"] = json!(prompt);
+        }
+        let before = self.port.seq;
+        let handled = self.port.call("Page.handleJavaScriptDialog", params);
+        *attempted = self.port.seq != before;
+        handled?;
+        Ok(json!({"kind":"modal_closed","dialog":expected.kind(),"accepted":accept}))
     }
 
     pub(crate) fn check_owned_document(
@@ -1623,6 +1871,7 @@ impl ProfilePort {
         w: &x11::Witness,
     ) -> Result<OwnedDocument> {
         require(!self.external, "owned_browser_required")?;
+        require(self.port.dialog.is_none(), "js_dialog_open")?;
         p.recheck()?;
         p.confirm(x, w, true)?;
         let contexts = self.default_contexts()?;
@@ -1647,6 +1896,7 @@ impl ProfilePort {
             self.owned_target = None;
             if let Some(session) = self.port.session.take() {
                 self.port.root_frame = None;
+                self.port.dialog = None;
                 self.port.rpc(
                     "Target.detachFromTarget",
                     json!({"sessionId":session}),
@@ -1658,8 +1908,8 @@ impl ProfilePort {
             self.port.call("DOM.enable", json!({}))?;
             self.port.call("Accessibility.enable", json!({}))?;
         }
-        self.port.root_frame = None;
         let frames = self.port.call("Page.getFrameTree", json!({}))?;
+        self.port.root_frame = None;
         let root = self.port.document_from(&frames, false)?;
         self.port.root_frame = Some(root.frame.clone());
         browser_url(&root.url)?;
@@ -1840,8 +2090,7 @@ impl ProfilePort {
             _ => return Err(Fault::refuse("unsupported_capability")),
         }
 
-        let end = Instant::now() + Duration::from_secs(3);
-        self.port.transport.deadline(end + Duration::from_secs(1));
+        let end = self.service_deadline(Duration::from_secs(4));
         loop {
             match self.owned_document(p, x, w) {
                 Ok(mut after) => {
@@ -2667,6 +2916,7 @@ impl ProfilePort {
                 None,
             ));
         }
+        self.port.transport.live()?;
         *attempted = true;
         match input {
             BrowserInput::Click { .. } => {
@@ -2695,7 +2945,7 @@ impl ProfilePort {
                     "keyUp",
                 ] {
                     let mut event = json!({"type":kind,"key":key.key,"code":key.code,
-                                           "windowsVirtualKeyCode":key.virtual_key,"modifiers":key.modifiers});
+                                       "windowsVirtualKeyCode":key.virtual_key,"modifiers":key.modifiers});
                     if kind == "keyDown" && key.key == "Enter" {
                         event["text"] = json!("\r");
                         event["unmodifiedText"] = json!("\r");
@@ -2744,7 +2994,7 @@ impl ProfilePort {
                 }
                 let effect = if key_readback.is_some() {
                     json!({"kind":"field_key","sha256":crate::frame::digest(after.value.as_bytes()),
-                        "focused":after.focused,"selection":[after.start,after.end]})
+                    "focused":after.focused,"selection":[after.start,after.end]})
                 } else if let Some((value, _)) = wanted {
                     json!({"kind":"field_value","sha256":crate::frame::digest(value.as_bytes())})
                 } else {
@@ -2763,9 +3013,7 @@ impl ProfilePort {
         w: &x11::Witness,
         before: &OwnedDocument,
     ) -> Result<OwnedDocument> {
-        let end = Instant::now() + Duration::from_secs(5);
-        // Let the last in-flight proof finish without invalidating the attachment.
-        self.port.transport.deadline(end + Duration::from_secs(2));
+        let end = self.service_deadline(Duration::from_secs(4));
         let mut previous = None;
         loop {
             match self.owned_document(p, x, w) {
@@ -2815,9 +3063,7 @@ impl ProfilePort {
                 && select.1.is_none_or(|s| hex(s, 128)),
             "invalid_arguments",
         )?;
-        self.port
-            .transport
-            .deadline(Instant::now() + Duration::from_secs(2));
+        self.service_deadline(Duration::from_secs(2));
         let window =
             json!({"id":w.xid.to_string(),"url":entry,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
         self.bracket(p, x, w, |port, doc| {
@@ -2845,9 +3091,7 @@ impl ProfilePort {
         key: &str,
     ) -> Result<(Value, Value)> {
         storage_key(key)?;
-        self.port
-            .transport
-            .deadline(Instant::now() + Duration::from_secs(2));
+        self.service_deadline(Duration::from_secs(2));
         self.bracket(p, x, w, |port, doc| {
             require(doc.url == entry, "wrong_document")?;
             let items = port.call(
@@ -3713,7 +3957,7 @@ pub(crate) struct Grant {
 impl Browser {
     pub(crate) fn open(r: Registration, x: &x11::X, w: &x11::Witness) -> Result<Self> {
         r.criteria.validate()?;
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = child_deadline(4.0, Duration::from_secs(3));
         x11::deadline(end);
         let guard = Foreground::arm(&r, x, w)?;
         let port = Port::attach(&r, w, end)?;
@@ -3726,7 +3970,7 @@ impl Browser {
         })
     }
     fn deadline(&mut self, time: Duration) -> Instant {
-        let end = Instant::now() + time;
+        let end = child_deadline(4.0, time);
         x11::deadline(end);
         self.port.transport.deadline(end);
         end
@@ -4043,6 +4287,181 @@ mod tests {
             },
         });
         (port, peer)
+    }
+
+    fn dialog_pipe() -> (Port, UnixStream) {
+        let (mut port, peer) = test_pipe();
+        port.owned = true;
+        port.session = Some("session".into());
+        port.root_frame = Some("root".into());
+        (port, peer)
+    }
+
+    fn dialog_opening(session: &str, frame: &str) -> Value {
+        json!({"method":"Page.javascriptDialogOpening","sessionId":session,
+            "params":{"frameId":frame,"url":"http://localhost/entry","type":"confirm",
+                      "hasBrowserHandler":true,"message":"fixture"}})
+    }
+
+    #[test]
+    fn owned_dialog_interrupted_mouse_reply_is_drained_once() {
+        for delayed_session in ["session", "foreign"] {
+            let (mut port, mut peer) = dialog_pipe();
+            let open = dialog_opening("session", "root");
+            let closed = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
+                "params":{"frameId":"root","result":false,"userInput":""}});
+            let reply = |id, session| json!({"id":id,"sessionId":session,"result":{}});
+            write!(
+                peer,
+                "{open}\0{}\0{closed}\0{}\0{}\0",
+                reply(2, "session"),
+                reply(1, delayed_session),
+                reply(3, "session"),
+            )
+            .unwrap();
+            assert_eq!(
+                port.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased"}))
+                    .unwrap_err()
+                    .code,
+                "js_dialog_open"
+            );
+            port.call("Page.handleJavaScriptDialog", json!({"accept":false}))
+                .unwrap();
+            let next = port.call("Page.getFrameTree", json!({}));
+            if delayed_session == "session" {
+                next.unwrap();
+                write!(peer, "{}\0", reply(1, "session")).unwrap();
+                assert_eq!(
+                    port.call("Page.getFrameTree", json!({})).unwrap_err().code,
+                    "foreign_or_failed_reply"
+                );
+            } else {
+                assert_eq!(next.unwrap_err().code, "foreign_or_failed_reply");
+            }
+            assert_eq!(
+                port.call("Page.getFrameTree", json!({})).unwrap_err().code,
+                "attachment_lost"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_dialog_foreign_or_stale_events_cannot_authorize_handling() {
+        for (session, frame) in [
+            ("foreign", Some("root")),
+            ("session", Some("retired")),
+            ("session", None),
+        ] {
+            let (mut port, mut peer) = dialog_pipe();
+            let mut open = dialog_opening(session, frame.unwrap_or_default());
+            if frame.is_none() {
+                open["params"].as_object_mut().unwrap().remove("frameId");
+            }
+            let reply = json!({"id":1,"sessionId":"session","result":{}});
+            write!(peer, "{open}\0{reply}\0").unwrap();
+            port.call("DOM.getDocument", json!({})).unwrap();
+            assert_eq!(
+                port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+                    .unwrap_err()
+                    .code,
+                "stale_browser_target"
+            );
+            assert_eq!(port.seq, 1, "handling must not dispatch");
+        }
+    }
+
+    #[test]
+    fn owned_dialog_checks_expiry_and_does_not_revive_a_lost_connection() {
+        let (mut port, mut peer) = dialog_pipe();
+        write!(peer, "{}\0", dialog_opening("session", "root")).unwrap();
+        assert_eq!(
+            port.call("DOM.getDocument", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        port.transport.deadline(Instant::now());
+        assert_eq!(
+            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+                .unwrap_err()
+                .code,
+            "child_deadline"
+        );
+        assert_eq!(port.seq, 1);
+        assert!(port.valid);
+        port.transport
+            .deadline(Instant::now() + Duration::from_secs(2));
+        drop(peer);
+        assert!(
+            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+                .is_err()
+        );
+        assert_eq!(
+            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+                .unwrap_err()
+                .code,
+            "attachment_lost"
+        );
+        assert_eq!(port.seq, 2);
+    }
+
+    #[test]
+    fn owned_dialog_requires_matching_closure_and_retains_a_chained_dialog() {
+        let closed = |session, frame| {
+            json!({"method":"Page.javascriptDialogClosed","sessionId":session,
+            "params":{"frameId":frame,"result":true,"userInput":""}})
+        };
+        let (mut port, mut peer) = dialog_pipe();
+        let open = dialog_opening("session", "root");
+        let ack = json!({"id":2,"sessionId":"session","result":{}});
+        write!(
+            peer,
+            "{open}\0{}\0{}\0{}\0{open}\0{ack}\0",
+            closed("foreign", "root"),
+            closed("session", "retired"),
+            closed("session", "root"),
+        )
+        .unwrap();
+        assert_eq!(
+            port.call("DOM.getDocument", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        let first = port.dialog.as_ref().unwrap().serial;
+        port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+            .unwrap();
+        assert!(port.dialog.as_ref().unwrap().serial > first);
+        assert_eq!(
+            port.call("DOM.getDocument", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        assert_eq!(port.seq, 2);
+    }
+
+    #[test]
+    fn owned_dialog_ack_without_matching_closure_expires() {
+        let (mut port, mut peer) = dialog_pipe();
+        let open = dialog_opening("session", "root");
+        let ack = json!({"id":2,"sessionId":"session","result":{}});
+        let foreign = json!({"method":"Page.javascriptDialogClosed","sessionId":"foreign",
+            "params":{"frameId":"root","result":true}});
+        let stale = json!({"method":"Page.javascriptDialogClosed","sessionId":"session",
+            "params":{"frameId":"retired","result":true}});
+        write!(peer, "{open}\0{ack}\0{foreign}\0{stale}\0").unwrap();
+        assert_eq!(
+            port.call("DOM.getDocument", json!({})).unwrap_err().code,
+            "js_dialog_open"
+        );
+        port.transport
+            .deadline(Instant::now() + Duration::from_millis(100));
+        assert!(
+            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+                .is_err()
+        );
+        assert_eq!(
+            port.call("Page.handleJavaScriptDialog", json!({"accept":true}))
+                .unwrap_err()
+                .code,
+            "attachment_lost"
+        );
+        assert_eq!(port.seq, 2);
     }
 
     #[test]

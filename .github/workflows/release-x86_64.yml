@@ -1,4 +1,4 @@
-name: Publish Standpoint Linux x86_64
+name: Stage and promote Standpoint Linux x86_64
 
 on:
   workflow_dispatch:
@@ -11,16 +11,17 @@ on:
 permissions: {}
 
 jobs:
-  release:
+  stage:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    concurrency:
-      group: release-x86_64-${{ inputs.tag }}
-      cancel-in-progress: false
     permissions:
-      contents: write
-      attestations: write
-      id-token: write
+      contents: read
+    outputs:
+      revision: ${{ steps.checkout.outputs.revision }}
+      tag_object: ${{ steps.checkout.outputs.tag_object }}
+      sums_digest: ${{ steps.seal.outputs.sums_digest }}
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+      artifact_digest: ${{ steps.artifact.outputs.artifact-digest }}
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       GH_REPO: ${{ github.repository }}
@@ -100,6 +101,21 @@ jobs:
           runpy.run_path(".github/standpoint_smoke.py")["retain_diagnostics"](*map(Path, sys.argv[1:]))
           ' "${RUNNER_TEMP}/standpoint-smoke-private" "${RUNNER_TEMP}/standpoint-smoke-diagnostics"
 
+      - name: Print scanned failing cases
+        if: ${{ failure() && steps.diagnostics.outcome == 'success' }}
+        shell: bash
+        run: |
+          /usr/bin/python3 -IB -c '
+          from pathlib import Path
+          import json
+          import runpy
+          import sys
+          summary, temporary = map(Path, sys.argv[1:])
+          lines = runpy.run_path("install/linux/release.py")["_smoke_failure_lines"]
+          for row in lines(summary, temporary):
+              print("smoke failure " + json.dumps(row))
+          ' "${RUNNER_TEMP}/standpoint-smoke-diagnostics/summary.json" "${RUNNER_TEMP}"
+
       - name: Upload scanned smoke diagnostics
         if: ${{ failure() && steps.diagnostics.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -109,6 +125,7 @@ jobs:
           if-no-files-found: error
 
       - name: Scan tested natives and stage checksums
+        id: seal
         shell: bash
         env:
           REVISION: ${{ steps.checkout.outputs.revision }}
@@ -122,17 +139,90 @@ jobs:
           ' "${RUNNER_TEMP}/standpoint-smoke-private" "${RUNNER_TEMP}/standpoint-x86_64" "$REVISION"
           cd "${RUNNER_TEMP}/standpoint-x86_64"
           sha256sum --check --strict SHA256SUMS-x86_64
+          printf 'sums_digest=%s\n' "$(sha256sum SHA256SUMS-x86_64 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Store immutable staged files
+        id: artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: standpoint-x86_64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/standpoint-x86_64/
+          if-no-files-found: error
+
+      - name: Record staging identity
+        shell: bash
+        env:
+          REVISION: ${{ steps.checkout.outputs.revision }}
+          TAG_OBJECT: ${{ steps.checkout.outputs.tag_object }}
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+          SUMS_DIGEST: ${{ steps.seal.outputs.sums_digest }}
+        run: |
+          {
+            printf 'Staged run=%s attempt=%s job=%s artifact=%s\n\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$ARTIFACT_ID"
+            printf 'Tag %s object `%s`. Product `%s`. Lab `%s`.\n\n' \
+              "$RELEASE_TAG" "$TAG_OBJECT" "$REVISION" "$(cat lab.lock)"
+            printf 'Artifact SHA-256 `%s`. SHA256SUMS-x86_64 SHA-256 `%s`.\n' "$ARTIFACT_DIGEST" "$SUMS_DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: stage
+    # Keep both trust roots unset until LV provisions the protected environment
+    # and its per-run signed receipt transport. These vars hold base64 DER keys.
+    if: ${{ vars.STANDPOINT_RELEASE_VM_KEY != '' && vars.STANDPOINT_RELEASE_LV_KEY != '' }}
+    environment: standpoint-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: release-x86_64-${{ inputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_REVISION: ${{ needs.stage.outputs.revision }}
+      RELEASE_TAG_OBJECT: ${{ needs.stage.outputs.tag_object }}
+      RELEASE_ARTIFACT_ID: ${{ needs.stage.outputs.artifact_id }}
+      RELEASE_ARTIFACT_DIGEST: ${{ needs.stage.outputs.artifact_digest }}
+      RELEASE_SUMS_DIGEST: ${{ needs.stage.outputs.sums_digest }}
+      STANDPOINT_RELEASE_VM_KEY: ${{ vars.STANDPOINT_RELEASE_VM_KEY }}
+      STANDPOINT_RELEASE_LV_KEY: ${{ vars.STANDPOINT_RELEASE_LV_KEY }}
+    steps:
+      - name: Check out the staged revision
+        shell: bash
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          test "$RELEASE_REVISION" = "$GITHUB_SHA"
+          git init --template= .
+          auth=$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)
+          git -c credential.helper= -c "http.extraHeader=Authorization: Basic ${auth}" \
+            fetch --depth=1 --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_REVISION"
+          unset auth CHECKOUT_TOKEN
+          git -c core.hooksPath=/dev/null checkout --detach "$RELEASE_REVISION"
+
+      - name: Verify the sealed artifact and authenticated VM and LV receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STANDPOINT_RELEASE_VM_PROOF: ${{ secrets.STANDPOINT_RELEASE_VM_PROOF }}
+        run: |
+          /usr/bin/python3 -IB install/linux/release.py promote-x86 verify "${RUNNER_TEMP}/standpoint-promotion"
 
       - name: Attest the staged files
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
-          subject-path: ${{ runner.temp }}/standpoint-x86_64/*
+          subject-path: ${{ runner.temp }}/standpoint-promotion/assets/*
 
-      - name: Attach assets to the existing GitHub release
+      - name: Reverify and attach assets to the existing GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_OBJECT: ${{ steps.checkout.outputs.tag_object }}
+          STANDPOINT_RELEASE_VM_PROOF: ${{ secrets.STANDPOINT_RELEASE_VM_PROOF }}
         run: |
-          test "$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" --jq '.object.sha')" = "$TAG_OBJECT"
-          gh release upload "$RELEASE_TAG" "${RUNNER_TEMP}/standpoint-x86_64/"*
+          /usr/bin/python3 -IB install/linux/release.py promote-x86 upload "${RUNNER_TEMP}/standpoint-promotion"

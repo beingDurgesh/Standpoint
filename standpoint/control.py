@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from functools import cached_property
 import fcntl
 import hashlib
 import json
@@ -25,8 +26,11 @@ from standpoint.computer_use import (
 )
 from standpoint.decision_source import ExternalDecisionSource, RecordedDecisionSource, SuppliedDecision
 from standpoint.effects import _EffectProof, delivery_evidence, verification_result
-from standpoint.observation import ObservationEvidence, SCHEMA as OBSERVATION_SCHEMA, public_observation, public_target
-from standpoint.protocol import InvalidRequest, OperationRegistry, REPLY, REQUEST, WAIT_VERIFY
+from standpoint.observation import (
+    ObservationEvidence, SCHEMA as OBSERVATION_SCHEMA, observation_expiry, observation_lifetime,
+    observation_remaining_ns, public_observation, public_target,
+)
+from standpoint.protocol import InvalidRequest, OperationRegistry, REPLY, REQUEST, WAIT_VERIFY, remedy
 from standpoint.session import (
     FIXTURE_FILE_LIMIT, FIXTURE_MEMBER_LIMIT, FIXTURE_TOTAL_LIMIT, _input_file, _unique_fields, digest,
     json_bytes, private_directory, program_screen, program_seed_name, require,
@@ -35,7 +39,8 @@ from standpoint.session import (
 
 MAX_LINE = 1024 * 1024
 WAIT_SECONDS = 5
-OBSERVATION_SECONDS = 60
+# Persist the deadline with the reply and strip it at the transport boundary.
+_OBSERVATION_EXPIRY = "_observation_expires_ns"
 
 
 SESSION = "standpoint.session/v1"
@@ -64,6 +69,23 @@ class Outcome:
     result: dict = field(default_factory=dict)
     evidence: tuple = ()
     error_detail: dict | None = None
+    expires_ns: int | None = None
+
+
+def _request_scale():
+    # Source-only callers and older bindings use the ordinary unscaled budget.
+    try:
+        from standpoint._native import RequestBudget
+    except ImportError:
+        return 1.0
+    return RequestBudget().report()["calibration"]["scale"]
+
+
+def _wait_slice(milliseconds):
+    if milliseconds is not None and milliseconds <= WAIT_SECONDS * 1000:
+        return milliseconds / 1000
+    duration = WAIT_SECONDS * _request_scale()
+    return duration if milliseconds is None else min(duration, milliseconds / 1000)
 
 
 def _hold(stage, reason, next_action, *, retry_after_ms=0, result=None, evidence=()):
@@ -129,6 +151,8 @@ def _reply(request, sha, outcome):
     )
     if (not outcome.ok or outcome.code == "HOLD") and outcome.error_detail is not None:
         reply["error_detail"] = outcome.error_detail
+    if outcome.expires_ns is not None:
+        reply[_OBSERVATION_EXPIRY] = outcome.expires_ns
     return json.loads(canonical(_with_hold_detail(reply)))
 
 
@@ -158,8 +182,11 @@ class RequestStore:
             db.execute("CREATE TABLE IF NOT EXISTS observation_claims("
                        "namespace TEXT NOT NULL, session TEXT NOT NULL, observation TEXT NOT NULL,"
                        "request_id TEXT NOT NULL, proposal_id TEXT NOT NULL, request BLOB NOT NULL,"
-                       "decision_digest TEXT NOT NULL, native_body BLOB, native_digest TEXT,"
+                       "decision_digest TEXT NOT NULL, native_body BLOB, native_digest TEXT, expires_ns INTEGER,"
                        "PRIMARY KEY(namespace, session, observation), UNIQUE(namespace, request_id))")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(observation_claims)")}
+            if "expires_ns" not in columns:
+                db.execute("ALTER TABLE observation_claims ADD COLUMN expires_ns INTEGER")
 
     @contextmanager
     def _transaction(self, *, initialize=False):
@@ -223,20 +250,24 @@ class RequestStore:
             db.execute("UPDATE requests SET reply=? WHERE namespace=? AND id=? AND digest=? AND reply=?",
                        (canonical(reply), self.namespace, request_id, sha, canonical(pending)))
 
-    def claim_observation(self, request, proposal_id):
+    def claim_observation(self, request, proposal_id, expires_ns):
         body = canonical(request)
         sha = digest(body)
         request_id = request["request_id"]
         session, observation = (request["context"][key] for key in ("session_id", "observation_id"))
         with self._transaction() as db:
             require(self._find(db, request_id) == (sha, None), "public request claim changed")
+            if observation_remaining_ns(expires_ns) <= 0:
+                return None
             decision = deepcopy(request["args"]["decision"])
             supplied = SuppliedDecision(decision, proposal_id, sha,
                                          lambda body, expected: self._persist_native(request_id, body, expected))
             inserted = db.execute(
-                "INSERT INTO observation_claims VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL) "
+                "INSERT INTO observation_claims "
+                "(namespace, session, observation, request_id, proposal_id, request, decision_digest, expires_ns) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(namespace, session, observation) DO NOTHING",
-                (self.namespace, session, observation, request_id, proposal_id, body, supplied.sha256),
+                (self.namespace, session, observation, request_id, proposal_id, body, supplied.sha256, expires_ns),
             )
         return supplied if inserted.rowcount == 1 else None
 
@@ -272,18 +303,19 @@ class ActionContext:
     binding: dict
     targets: frozenset
     guest_extent: tuple[int, int] | None
-    expires: float
+    expires_ns: int
     spent: bool = False
 
 
 class Dispatcher:
     def __init__(self, requests, *, authority, handlers, serialize=None, replay_unbound=None,
                  replay_observation=None, replay_verification=None, closed=None, observation_image=None,
-                 provisioned=False, external_decisions=False, facade_live=None):
+                 provisioned=False, external_decisions=False, facade_live=None, serialize_request=None):
         self.requests, self.authority, self.handlers, self.serialize = requests, authority, handlers, serialize
         self.replay_unbound = replay_unbound
         self.replay_observation = replay_observation
         self.replay_verification = replay_verification
+        self.serialize_request = serialize_request
         self.closed = closed
         self.observation_image = observation_image
         self.registry = OperationRegistry(handlers, provisioned=provisioned, external_decisions=external_decisions,
@@ -304,32 +336,42 @@ class Dispatcher:
     def dispatch_mcp(self, tool, params, identity):
         resolved = None
 
+        def check_token(context, principal):
+            if (context is None or self._contexts.get(context.token) is not context or context.spent
+                    or context.identity != principal or observation_remaining_ns(context.expires_ns) <= 0):
+                raise self._invalid_context()
+
         def resolve(token, action, principal):
             nonlocal resolved
             with self._contexts_lock:
                 resolved = self._contexts.get(token)
-                if (resolved is None or resolved.spent or resolved.identity != principal
-                        or resolved.expires <= time.monotonic()):
-                    raise self._invalid_context()
-            if self._facade_live is None or not self._facade_live(resolved, True):
+                check_token(resolved, principal)
+            if self._facade_live is None:
                 raise self._invalid_context()
+            status = self._facade_live(resolved, True)
+            if status is not True:
+                with self._contexts_lock:
+                    check_token(resolved, principal)
+                    raise self._invalid_context(retry=status is None and self._facade_live(resolved, False) is not False)
             self._check_action(resolved, action)
             return resolved.binding
 
         request = self.registry.from_mcp(tool, params, identity, resolve_context=resolve)
         if resolved is not None:
             with self._contexts_lock:
-                if (self._contexts.get(resolved.token) is not resolved or resolved.spent
-                        or resolved.expires <= time.monotonic() or not self._facade_live(resolved, False)):
-                    raise self._invalid_context()
+                check_token(resolved, identity)
+                status = self._facade_live(resolved, False)
+                if status is not True:
+                    raise self._invalid_context(retry=status is None)
                 if not request["dry_run"]:
                     resolved.spent = True
         reply = _with_hold_detail(self._dispatch(request, identity))
         return self._finish_context(request, reply, identity, publish=True)
 
     @staticmethod
-    def _invalid_context():
-        return InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
+    def _invalid_context(*, retry=False):
+        return InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again",
+                              retry_after_ms=100 if retry else None)
 
     @staticmethod
     def _check_action(context, action):
@@ -357,16 +399,21 @@ class Dispatcher:
             self._contexts.pop(token, None)
 
     def _finish_context(self, request, reply, identity, *, publish):
-        if self._facade_live is None or not reply["ok"]:
+        if _OBSERVATION_EXPIRY in reply:
+            reply = reply.copy()
+            expires_ns = reply.pop(_OBSERVATION_EXPIRY)
+        else:
+            expires_ns = None
+        if self._facade_live is None or not (reply["ok"] or reply["code"] in {"UNPROVED", "CLEANUP_UNPROVED"}):
             return reply
         op, result = request["op"], reply["result"]
         session_id = request["context"].get("session_id") or request["args"].get("session_id")
         with self._contexts_lock:
             if op in {SESSION_CLOSE, SESSION_RESUME, PROPOSE}:
                 prior = self._contexts.get(self._session_tokens.get(session_id))
-                successor = result.get("context")
+                successor = result.get("context", result.get("next_context"))
                 if prior is not None and (
-                        op == SESSION_CLOSE
+                        (op == SESSION_CLOSE and reply["code"] != "HOLD")
                         or (op == SESSION_RESUME and successor is not None
                             and any(prior.binding[key] != successor[key] for key in BOUND))
                         or (op == PROPOSE and prior.identity == identity
@@ -375,51 +422,63 @@ class Dispatcher:
             if op != OBSERVE or result.get("schema") != OBSERVATION_SCHEMA:
                 return reply
             binding = dict(result["context"], observation_id=result["observation_id"])
-            now = time.monotonic()
             for existing in tuple(self._contexts.values()):
-                if existing.expires <= now:
+                if observation_remaining_ns(existing.expires_ns) <= 0:
                     self._forget_context(existing.binding["session_id"])
             prior = self._contexts.get(self._session_tokens.get(session_id))
             if prior is not None and prior.binding == binding and prior.identity == identity:
-                if publish and not prior.spent and self._facade_live(prior, False):
-                    return reply | {"context": prior.token}
+                if (publish and prior.expires_ns == expires_ns and not prior.spent
+                        and self._facade_live(prior, False) is True):
+                    remaining = observation_remaining_ns(expires_ns)
+                    if remaining > 0:
+                        return reply | {"context": prior.token, "context_ttl_ms": remaining // 1_000_000}
                 return reply
             # A delayed observe reply can finish after a newer publication.
-            if prior is not None and prior.binding != binding and self._facade_live(prior, False):
+            if (prior is not None and prior.binding != binding and not prior.spent
+                    and self._facade_live(prior, False) is not False):
                 return reply
             self._forget_context(session_id)
+            if type(expires_ns) is not int or observation_remaining_ns(expires_ns) <= 0:
+                return reply
             targets = frozenset(target["id"] for target in result["targets"] if "click" in target["actions"])
             capabilities = result["capabilities"]
             extent = (result["frame"]["width"], result["frame"]["height"]) if "guest_click" in capabilities["actions"] else None
-            context = ActionContext(token_urlsafe(32), identity, binding, targets, extent, now + OBSERVATION_SECONDS)
-            if not self._facade_live(context, False):
-                return reply
-            if publish and (capabilities["input"] or extent is not None):
+            context = ActionContext(token_urlsafe(32), identity, binding, targets, extent, expires_ns)
+            if publish and (capabilities["input"] or extent is not None) and self._facade_live(context, False) is True:
+                remaining = observation_remaining_ns(expires_ns)
+                if remaining <= 0:
+                    return reply
                 self._contexts[context.token] = context
                 self._session_tokens[session_id] = context.token
-                return reply | {"context": context.token}
+                return reply | {"context": context.token, "context_ttl_ms": remaining // 1_000_000}
             return reply
 
     def _dynamic_context_live(self, context, check_native):
+        # A retained publication may be temporarily busy. A mismatch is terminal for this token.
         binding = context.binding
 
         def snapshot():
-            with self.lock:
-                actor = self.sessions.get(binding["session_id"])
-                if (context.identity != self.identity or actor is None or actor.busy or actor.input_fenced
-                        or actor.authority_revoked or actor.closing.is_set() or self.stopping.is_set()
-                        or (actor.replay_check is not None and not actor.replay_check.done())):
-                    return None
-                observed, lease = actor.observation, actor.lease
-                if (observed is None or lease is None or observed.identity != binding["observation_id"]
-                        or observed.timer is None or observed.frame is None or observed.expires <= time.monotonic()
-                        or not lease.admits({"context": binding}, context.identity)):
-                    return None
-                return actor, observed, lease
+            actor = self.sessions.get(binding["session_id"])
+            if (context.identity != self.identity or actor is None or actor.input_fenced
+                    or actor.authority_revoked or actor.closing.is_set() or self.stopping.is_set()):
+                return False
+            observed, lease = actor.observation, actor.lease
+            if (observed is None or lease is None or observed.identity != binding["observation_id"]
+                    or observed.timer is None or observed.frame is None or observed.expires_ns != context.expires_ns
+                    or observation_remaining_ns(observed.expires_ns) <= 0
+                    or not lease.admits({"context": binding}, context.identity)):
+                return False
+            if actor.busy or (actor.replay_check is not None and not actor.replay_check.done()):
+                return None
+            return actor, observed, lease
 
-        current = snapshot()
-        if current is None:
-            return False
+        def same(after, before):
+            return after and all(left is right for left, right in zip(after, before, strict=True))
+
+        with self.lock:
+            current = snapshot()
+        if not current:
+            return current
         if not check_native:
             return True
         actor, observed, lease = current
@@ -428,18 +487,33 @@ class Dispatcher:
             returned = status.get("human_return")
             if (status.get("holder") != "ai" or status["control_epoch"] != lease.control_epoch
                     or (isinstance(returned, dict) and wire.positive(returned.get("take_epoch"))
-                        and returned["take_epoch"] > lease.control_epoch)
-                    or not actor._current_observation(observed)):
+                        and returned["take_epoch"] > lease.control_epoch)):
+                with self.lock:
+                    retired = same(snapshot(), current)
+                    if retired:
+                        actor.observation = None
+                if retired:
+                    observed.release()
                 return False
-        except (ValueError, OSError):
-            return False
+            if not actor._current_observation(observed):
+                return False
+        except (OSError, ValueError) as error:
+            # A failed status read is transient only while the same publication is still retained.
+            transient = (isinstance(error, (BlockingIOError, InterruptedError, TimeoutError))
+                         or getattr(error, "code", None) in {"deadline", "session_busy"})
+            if not transient:
+                return False
+            with self.lock:
+                after = snapshot()
+            return None if after is None or same(after, current) else False
         except AttributeError:
             # Close can release the session or allocation during unlocked native I/O.
             if not actor.closing.is_set():
                 raise
             return False
-        after = snapshot()
-        return after is not None and all(before is now for before, now in zip(current, after, strict=True))
+        with self.lock:
+            after = snapshot()
+        return same(after, current)
 
     def _has_lease(self, request, identity, *, saved=None):
         if not isinstance(identity, LaneIdentity) or (request["op"] == SESSION_LIST and not _unbound(request)):
@@ -453,11 +527,15 @@ class Dispatcher:
                     or self.replay_observation(request, saved))
 
     def _dispatch(self, request, identity):
-        with self.serialize() if self.serialize is not None else nullcontext():
-            try:
-                sha = digest(canonical(request))
-            except ValueError:
-                raise InvalidRequest(-32602) from None
+        try:
+            sha = digest(canonical(request))
+        except ValueError:
+            raise InvalidRequest(-32602) from None
+        serialization = (self.serialize_request(request, identity) if self.serialize_request is not None else
+                         self.serialize() if self.serialize is not None else nullcontext())
+        with serialization as available:
+            if isinstance(available, Outcome):
+                return _reply(request, sha, available)
             if not self._has_lease(request, identity):
                 return _reply(request, sha, Outcome(False, "NO_LEASE"))
             request_id, op = request["request_id"], request["op"]
@@ -484,7 +562,8 @@ class Dispatcher:
                 except Exception:
                     outcome = Outcome(False, "UNCERTAIN_OUTCOME")
                 else:
-                    observed = {"result": outcome.result} if op == OBSERVE and outcome.ok else None
+                    observed = ({"result": outcome.result, _OBSERVATION_EXPIRY: outcome.expires_ns}
+                                if op == OBSERVE and outcome.ok else None)
                     if op in {OBSERVE, WAIT_VERIFY} and not self._has_lease(request, identity, saved=observed):
                         outcome = Outcome(False, "NO_LEASE")
             reply = _reply(request, sha, outcome)
@@ -529,6 +608,7 @@ def _removal_proven(receipt):
 class Cycle:
     identity: str = field(default_factory=lambda: uuid4().hex)
     observed: threading.Event = field(default_factory=threading.Event)
+    publication_ready: threading.Event = field(default_factory=threading.Event)
     released: threading.Event = field(default_factory=threading.Event)
     cancelled: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
@@ -544,7 +624,8 @@ class Cycle:
     code: str = "UNCERTAIN_OUTCOME"
     proposed: bool = False
     retired: bool = False
-    expires: float = 0
+    observation_scale: float = 1.0
+    expires_ns: int | None = None
     publishing: bool = False
     published_request: str | None = None
     target_context: dict | None = None
@@ -574,6 +655,7 @@ class _ControlRegistry:
         self.images = ObservationEvidence(self.records, self.identity, directory_identity=self.directory_identity)
         self.dispatcher = Dispatcher(requests, authority=self._authority,
                                      handlers=handlers, serialize=getattr(self, "serialized", None),
+                                     serialize_request=getattr(self, "_serialize_request", None),
                                      replay_unbound=getattr(self, "_replay_unbound", None),
                                      replay_observation=getattr(self, "_replay_observation", None),
                                      replay_verification=getattr(self, "_replay_verification", None),
@@ -586,8 +668,8 @@ class _ControlRegistry:
     def manifest(self):
         return self.dispatcher.manifest
 
-    def _ok(self, result=None, *, evidence=()):
-        return Outcome(True, "OK", result or {}, evidence)
+    def _ok(self, result=None, *, evidence=(), expires_ns=None):
+        return Outcome(True, "OK", result or {}, evidence, expires_ns=expires_ns)
 
     def _closed(self):
         return False
@@ -677,6 +759,7 @@ class BoundControl(_ControlRegistry):
                     and not self.evidence_invalid and not self.authority_revoked and self.closed_lease is None
                     and cycle is not None and not cycle.retired and not cycle.proposed
                     and cycle.observation is not None and cycle.published_request is not None
+                    and cycle.expires_ns == context.expires_ns
                     and cycle.observation.identity == context.binding["observation_id"]
                     and lease is not None and lease.admits(request, context.identity)
                     and (not check_native or self._current(cycle)))
@@ -707,6 +790,7 @@ class BoundControl(_ControlRegistry):
             cycle.retired = True
             cycle.cancelled.set()
             cycle.released.set()
+            cycle.publication_ready.set()
 
     def _grant(self, identity, request):
         if self.stopping:
@@ -769,15 +853,19 @@ class BoundControl(_ControlRegistry):
 
     def _replay_observation(self, request, saved):
         with self.lock:
+            expires_ns = saved.get(_OBSERVATION_EXPIRY)
+            if type(expires_ns) is not int or observation_remaining_ns(expires_ns) <= 0:
+                return False
             if self.input_unsettled:
                 status = self._status()
                 self._track_custody(status)
                 return (not self.authority_revoked and status["holder"] == "ai"
                         and self.fenced_observation == (request["request_id"], saved["result"].get("observation_id"),
-                                                        status["control_epoch"]))
+                                                        status["control_epoch"], expires_ns))
             cycle = self.cycle
             return (cycle is not None and cycle.published_request == request["request_id"]
-                    and not cycle.proposed and not cycle.retired and self._current(cycle))
+                    and cycle.expires_ns == expires_ns and not cycle.proposed and not cycle.retired
+                    and self._current(cycle))
 
     def _replay_unbound(self, identity, request, saved):
         with self.lock:
@@ -1048,11 +1136,21 @@ class BoundControl(_ControlRegistry):
         def receive(observation):
             with self.lock:
                 cycle.observation = observation
-                cycle.expires = time.monotonic() + OBSERVATION_SECONDS
                 cycle.observed.set()
-            if cycle.released.wait(OBSERVATION_SECONDS) and cycle.supplied is not None:
-                return replace(cycle.supplied, decision=deepcopy(cycle.supplied.decision), persist=persist)
-            return None
+            cycle.publication_ready.wait(observation_lifetime(cycle.observation_scale))
+            with self.lock:
+                if cycle.expires_ns is None:
+                    if self.cycle is cycle:
+                        self._retire_unproposed()
+                    return None
+            remaining = max(0, observation_remaining_ns(cycle.expires_ns)) / 1e9
+            cycle.released.wait(remaining)
+            with self.lock:
+                if cycle.supplied is not None:
+                    return replace(cycle.supplied, decision=deepcopy(cycle.supplied.decision), persist=persist)
+                if self.cycle is cycle:
+                    self._retire_unproposed()
+                return None
 
         self.use.on_terminal = lambda trace, capture: self._terminal(cycle, trace, capture=capture)
         result = error = None
@@ -1244,7 +1342,9 @@ class BoundControl(_ControlRegistry):
             status = self._status()
             self._track_custody(status)
             capture = cycle.observation.capture
-            current = (not self.authority_revoked and cycle.expires > time.monotonic() and status["holder"] == "ai"
+            current = (not self.authority_revoked
+                       and (cycle.expires_ns is None or observation_remaining_ns(cycle.expires_ns) > 0)
+                       and status["holder"] == "ai"
                        and status["control_epoch"] == self.expected_epoch
                        == capture.publication.control_epoch
                        and (capture.program is None or self.use.current(capture)))
@@ -1277,7 +1377,7 @@ class BoundControl(_ControlRegistry):
             if self.use.goal_visible:
                 return _hold("observe", "goal_already_visible", "inspect_session")
             if self.cycle is None:
-                cycle = Cycle()
+                cycle = Cycle(observation_scale=_request_scale())
                 self._describe(self._cycle_record(cycle, "observing"))
                 if self.evidence_invalid:
                     return self._deny("HUMAN_NEEDED")
@@ -1313,8 +1413,9 @@ class BoundControl(_ControlRegistry):
             evidence = self._describe(description)
             if self.evidence_invalid:
                 return self._deny("HUMAN_NEEDED")
-            self.fenced_observation = (request["request_id"], result["observation_id"], meta["control_epoch"])
-            return self._ok(result, evidence=evidence)
+            expires_ns = observation_expiry(_request_scale())
+            self.fenced_observation = (request["request_id"], result["observation_id"], meta["control_epoch"], expires_ns)
+            return self._ok(result, evidence=evidence, expires_ns=expires_ns)
         finally:
             cancel_native_frame(self.session, frame, meta)
 
@@ -1362,7 +1463,9 @@ class BoundControl(_ControlRegistry):
                 if not self._current(cycle):
                     return self._deny("STALE_FRAME")
             cycle.published_request = request["request_id"]
-            return self._ok(result, evidence=evidence)
+            cycle.expires_ns = observation_expiry(cycle.observation_scale)
+            cycle.publication_ready.set()
+            return self._ok(result, evidence=evidence, expires_ns=cycle.expires_ns)
 
     def _propose(self, request, identity):
         observation_id = request["context"]["observation_id"]
@@ -1383,7 +1486,7 @@ class BoundControl(_ControlRegistry):
                              evidence=cycle.native_evidence)
             if not self._current(cycle):
                 return self._deny("STALE_FRAME")
-            cycle.supplied = self.dispatcher.requests.claim_observation(request, uuid4().hex)
+            cycle.supplied = self.dispatcher.requests.claim_observation(request, uuid4().hex, cycle.expires_ns)
             if cycle.supplied is None:
                 return self._deny("STALE_FRAME")
             cycle.proposed = True
@@ -1426,7 +1529,9 @@ class BoundControl(_ControlRegistry):
             cycle = self._verification_cycle(request)
             if cycle is None or cycle.retired:
                 return self._deny("STALE_FRAME")
-        timeout = min(WAIT_SECONDS, request.get("args", {}).get("timeout_ms", WAIT_SECONDS * 1000) / 1000)
+        started = time.monotonic()
+        deadline = started + _wait_slice(request["args"].get("timeout_ms"))
+        timeout = max(0, deadline - time.monotonic())
         finished = cycle.finished.wait(timeout)
         with self.lock:
             if not self._matches(identity, request):
@@ -1483,6 +1588,12 @@ def decode_message(line):
     return json.loads(line, parse_constant=invalid_constant, object_pairs_hook=_unique_fields)
 
 
+def project_reply_remedy(reply):
+    """Publish the tool-map remedy alongside the reply's operation-specific hints."""
+    recovery = remedy(reply.get("code"))
+    return reply if recovery is None else reply | recovery
+
+
 def serve_cli(control, source, sink, *, identity=None, cancelled=None):
     """Read one verb and control envelope per line on the provisioned CLI lane."""
     identity = control.identity if identity is None else identity
@@ -1497,7 +1608,8 @@ def serve_cli(control, source, sink, *, identity=None, cancelled=None):
             if (not isinstance(message, dict) or set(message) != {"verb", "request"}
                     or not isinstance(message["verb"], str) or not isinstance(message["request"], dict)):
                 raise InvalidRequest(-32602)
-            encoded = json_bytes(control.dispatcher.dispatch_cli(message["verb"], message["request"], identity))
+            reply = control.dispatcher.dispatch_cli(message["verb"], message["request"], identity)
+            encoded = json_bytes(project_reply_remedy(reply))
         except InvalidRequest as error:
             encoded = json_bytes({"error": error.code if type(error.code) is int else -32602})
         except Exception:
@@ -1645,8 +1757,11 @@ class ResidentControl(_ControlRegistry):
         self._register(directory, provisioned=True, external_decisions=self.program)
         self.db = sqlite3.connect(self.dispatcher.requests.path)
         self.db.execute("CREATE TABLE IF NOT EXISTS lane (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
+        self.verify_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="standpoint-verify")
+        self.verify_flight = None
 
     def close(self):
+        self.verify_pool.shutdown(wait=False, cancel_futures=True)
         self.db.close()
 
     def _read(self, key):
@@ -1658,6 +1773,23 @@ class ResidentControl(_ControlRegistry):
             self.db.executemany("INSERT OR REPLACE INTO lane VALUES (?, ?)",
                                 [(key, json_bytes(value)) for key, value in updates.items()])
 
+    @cached_property
+    def _observation_clock(self):
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            namespace = Path("/proc/self/ns/time").stat()
+            if boot:
+                return {"boot": boot, "dev": namespace.st_dev, "ino": namespace.st_ino}
+        except OSError:
+            pass
+        # A local publication still works when the clock cannot be joined across processes.
+        return {"local": uuid4().hex}
+
+    def _observation_live(self, observed):
+        expires_ns = observed.get("expires_ns")
+        return (not observed.get("retired") and observed.get("clock") == self._observation_clock
+                and type(expires_ns) is int and observation_remaining_ns(expires_ns) > 0)
+
     def _invalidate_evidence(self):
         super()._invalidate_evidence()
         self._save({"evidence_invalid": True})
@@ -1667,18 +1799,43 @@ class ResidentControl(_ControlRegistry):
         return self.evidence_invalid or self._read("evidence_invalid") is True
 
     @contextmanager
-    def serialized(self):
+    def serialized(self, request=None):
         from standpoint.cli import _directory_fd, _require_same_directory
 
+        started = time.monotonic()
+        milliseconds = request["args"].get("timeout_ms") if request and request["op"] == WAIT_VERIFY else None
+        deadline = None if milliseconds is None else started + _wait_slice(milliseconds)
         # Serialize claim, effect and result across the two public transports.
         with _directory_fd(self.records) as directory:
             require(os.path.samestat(self.directory_identity, os.fstat(directory)), "resident lane directory changed")
             flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
             with os.fdopen(os.open("dispatch.lock", flags, 0o600, dir_fd=directory), "wb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                if deadline is None:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                else:
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                yield _hold("verification", "session_busy", "wait_verify", retry_after_ms=50)
+                                return
+                            time.sleep(min(0.01, remaining))
                 _require_same_directory(self.records, directory)
                 self.rejoins = {}
-                yield
+                self.verify_deadline = deadline
+                self.verify_poll = None
+                try:
+                    yield True
+                finally:
+                    self.verify_deadline = self.verify_poll = None
+
+    def _serialize_request(self, request, identity):
+        if identity != self.identity:
+            return nullcontext(self._deny("NO_LEASE"))
+        return self.serialized(request)
 
     def _status(self, binding):
         status = decode_message(self.client.session(binding["session"]).status())
@@ -1708,7 +1865,8 @@ class ResidentControl(_ControlRegistry):
     def _replay_observation(self, request, saved):
         if self._read("pending") and saved["result"].get("capabilities", {}).get("input") is False:
             observed = self._read("fenced_observation")
-            if self._read("closing") or not observed or observed["expires_ns"] <= time.monotonic_ns():
+            if (self._read("closing") or not observed or not self._observation_live(observed)
+                    or observed["expires_ns"] != saved.get(_OBSERVATION_EXPIRY)):
                 return False
             status = self._status(self._read("binding"))
             return (status["holder"] == "ai" and (observed["request_id"], observed["id"], observed["epoch"])
@@ -1716,7 +1874,7 @@ class ResidentControl(_ControlRegistry):
         observed = self._read("observation")
         return (observed is not None and observed["id"] == saved["result"].get("observation_id")
                 and observed["epoch"] == request["context"]["control_epoch"]
-                and observed.get("expires_ns", 0) > time.monotonic_ns()
+                and self._observation_live(observed) and observed["expires_ns"] == saved.get(_OBSERVATION_EXPIRY)
                 and not self._read("closing") and not self._read("claim:" + observed["id"]))
 
     def _opening_attempt(self, binding):
@@ -1761,6 +1919,9 @@ class ResidentControl(_ControlRegistry):
                         or (op == SESSION_CLOSE and not binding)):
             yield None
             return
+        if op == WAIT_VERIFY and getattr(self, "verify_deadline", None) is not None:
+            yield self._poll_grant(request, binding)
+            return
         grant = None
         if self.recovery:
             if op == WAIT_VERIFY:
@@ -1776,12 +1937,12 @@ class ResidentControl(_ControlRegistry):
                 grant = not closed and self.client.verify_peer() == self.config["host"]
             else:
                 status = self._status(binding) if binding and not closed else None
-                if status and (observed := self._read("observation")) and observed.get("expires_ns"):
-                    expired = observed["expires_ns"] <= time.monotonic_ns()
-                    if expired or status["holder"] != "ai" or observed["epoch"] != status["control_epoch"]:
-                        if expired and not self._read("pending"):
+                if status and (observed := self._read("observation")) and not observed.get("retired"):
+                    if (not self._observation_live(observed) or status["holder"] != "ai"
+                            or observed["epoch"] != status["control_epoch"]):
+                        if not self._read("pending"):
                             cancel_frame(self.client.session(binding["session"]), observed["id"])
-                        self._save({"observation": observed | {"expires_ns": 0}})
+                        self._save({"observation": observed | {"retired": True}})
                 if status is None:
                     self.client.verify_peer()
                 if op in UNBOUND_OPS:
@@ -2024,6 +2185,7 @@ class ResidentControl(_ControlRegistry):
 
     def _observe(self, request, identity):
         binding = self._read("binding")
+        scale = _request_scale()
         if self._read("pending"):
             session = self.client.session(binding["session"])
             frame = session.capture()
@@ -2042,14 +2204,15 @@ class ResidentControl(_ControlRegistry):
                 evidence = self._describe(description)
                 if self._evidence_fenced:
                     return self._deny("HUMAN_NEEDED")
+                expires_ns = observation_expiry(scale)
                 self._save({"fenced_observation": {
                     "request_id": request["request_id"], "id": result["observation_id"], "epoch": epoch,
-                    "expires_ns": time.monotonic_ns() + int(OBSERVATION_SECONDS * 1e9)}})
-                return self._ok(result, evidence=evidence)
+                    "expires_ns": expires_ns, "clock": self._observation_clock}})
+                return self._ok(result, evidence=evidence, expires_ns=expires_ns)
             finally:
                 cancel_native_frame(session, frame, meta)
         if self.program:
-            return self._observe_program(binding, request)
+            return self._observe_program(binding, request, scale)
         step = self._read("step") or 0
         if step >= len(self.recording.rows):
             return _hold("observe", "recording_finished", "inspect_session")
@@ -2101,9 +2264,10 @@ class ResidentControl(_ControlRegistry):
                                         limitations=("provisioned_editor_recording_only",))
             # Issue() prepares the one-use editor grant. The provisioned resident
             # retains that grant independently of the ordinary capture credit.
+            expires_ns = observation_expiry(scale)
             self._save({"observation": dict(id=meta["frame_id"], epoch=meta["control_epoch"],
                                             table=table, request=observation,
-                                            expires_ns=time.monotonic_ns() + int(OBSERVATION_SECONDS * 1e9))})
+                                            expires_ns=expires_ns, clock=self._observation_clock)})
             prepared = True
         finally:
             try:
@@ -2111,9 +2275,9 @@ class ResidentControl(_ControlRegistry):
                     cancel_native_frame(session, frame, meta)
             finally:
                 del frame
-        return self._ok(result, evidence=evidence)
+        return self._ok(result, evidence=evidence, expires_ns=expires_ns)
 
-    def _observe_program(self, binding, request):
+    def _observe_program(self, binding, request, scale):
         epoch = request["context"]["control_epoch"]
         if self._program_open_pending(binding):
             return self._deny("NO_LEASE")
@@ -2160,9 +2324,10 @@ class ResidentControl(_ControlRegistry):
                                    "task": self.config["task"], "project_ns": time.monotonic_ns() - started})
         if not evidence or self._evidence_fenced:
             return self._deny("HUMAN_NEEDED")
+        expires_ns = observation_expiry(scale)
         self._save({"observation": {"id": meta["frame_id"], "epoch": epoch, "sequence": meta["sequence"],
-                                    "expires_ns": time.monotonic_ns() + int(OBSERVATION_SECONDS * 1e9)}})
-        return self._ok(result, evidence=evidence)
+                                    "expires_ns": expires_ns, "clock": self._observation_clock}})
+        return self._ok(result, evidence=evidence, expires_ns=expires_ns)
 
     def _propose(self, request, identity):
         observation = self._read("observation")
@@ -2172,7 +2337,7 @@ class ResidentControl(_ControlRegistry):
             return self._deny("STALE_FRAME")
         if self._read("pending") or self._read("claim:" + frame):
             return _hold("propose", "observation_already_claimed", "wait_verify", retry_after_ms=50)
-        if observation.get("expires_ns", 0) <= time.monotonic_ns():
+        if not self._observation_live(observation):
             return self._deny("STALE_FRAME")
         if self.program:
             # Program publication currently exposes no proved focused receiver or target.
@@ -2185,7 +2350,10 @@ class ResidentControl(_ControlRegistry):
         binding = self._read("binding")
         body = dict(run=self.run, proposal_id="step-" + str(step + 1), host=binding["host"],
                     session=binding["session"], frame=frame, target=target["target"], decision=decision)
-        self._save({"pending": frame, "claim:" + frame: {"body": body, "epoch": request["context"]["control_epoch"]}})
+        if not self._observation_live(observation):
+            return self._deny("STALE_FRAME")
+        self._save({"pending": frame, "claim:" + frame: {"body": body, "epoch": request["context"]["control_epoch"],
+                                                       "expires_ns": observation["expires_ns"]}})
         return self._settle(body, False)
 
     def _verify(self, request, identity):
@@ -2193,6 +2361,12 @@ class ResidentControl(_ControlRegistry):
         claim = self._read("claim:" + frame)
         if not claim or not self._matches_resident_claim(request, claim):
             return self._deny("STALE_FRAME")
+        if getattr(self, "verify_deadline", None) is not None:
+            _, record = self.verify_poll
+            if record is None:
+                result = verification_result(claim["body"]["proposal_id"], frame, delivery_evidence(None), pending=True)
+                return _hold("verification", "proposal_pending", "wait_verify", retry_after_ms=50, result=result)
+            return self._settled_outcome(claim["body"], True, record)
         if self.recovery:
             reply = self._recover(claim["body"])
             if reply:
@@ -2200,6 +2374,78 @@ class ResidentControl(_ControlRegistry):
                                              {"native_reply": reply, "proposal": claim["body"]})
             return self._deny("INPUT_UNCERTAIN")
         return self._settle(claim["body"], True)
+
+    def _poll_grant(self, request, binding):
+        if self.verify_poll is not None:
+            return self.verify_poll[0]
+        context = request["context"]
+        claim = self._read("claim:" + context["observation_id"])
+        if not binding or not claim or not self._matches_resident_claim(request, claim):
+            return None
+        body = claim["body"]
+        if (body["host"], body["session"], body["run"]) != (binding["host"], binding["session"], self.run):
+            return None
+        # A matched historical claim can return a pending receipt even without a native response.
+        grant = self._lease(binding, {"holder": "ai", "control_epoch": context["control_epoch"]})
+        if not _admitted(grant, request, self.identity):
+            return None
+        if not self.recovery and self._read("closed"):
+            return None
+        poll = self._poll_record(body, binding)
+        record = None
+        if poll is not None:
+            record, historical = poll
+            if record is None:
+                grant = None
+            elif not self.recovery:
+                status = record["status"]
+                returned = status.get("human_return")
+                take_epoch = returned.get("take_epoch") if isinstance(returned, dict) else None
+                if (status.get("holder") != "ai" or status["control_epoch"] not in (claim["epoch"], claim["epoch"] + 1)
+                        or wire.positive(take_epoch) and take_epoch > claim["epoch"]):
+                    grant, record = None, None
+                elif historical:
+                    # The journal is durable. A status sample from a previous poll cannot publish current authority.
+                    record = {key: value for key, value in record.items() if key != "status"}
+        self.verify_poll = (grant, record)
+        return grant
+
+    def _poll_record(self, body, binding):
+        flight = self.verify_flight
+        historical = flight is not None and flight[0] == body
+        if not historical:
+            if flight is not None and not flight[1].done():
+                return None
+            flight = self.verify_flight = (body, self.verify_pool.submit(self._poll_terminal, body, binding))
+        try:
+            record = flight[1].result(timeout=max(0, self.verify_deadline - time.monotonic()))
+        except TimeoutError:
+            return None
+        self.verify_flight = None
+        return record, historical
+
+    def _poll_terminal(self, body, binding):
+        # The worker reads the native journal. The serialized dispatcher owns all SQLite updates.
+        record = {"proposal_id": body["proposal_id"]}
+        try:
+            reply = decode_message(self.client.proposal(json_bytes(body).decode(), True))
+            if self._reply_matches(reply, body, self.recovery or self.config["host"]):
+                record = {"native_reply": reply, "proposal": body}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            record["native_code"] = getattr(exc, "code", "unknown")
+        if self.recovery:
+            return record if "native_reply" in record else None
+        try:
+            record["status"] = self._status(binding)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return record
+
+    def _replay_verification(self, reply):
+        if self.verify_deadline is not None and "status" not in (self.verify_poll[1] or {}):
+            return dict(reply, result={key: value for key, value in reply["result"].items()
+                                       if key != "next_context"})
+        return reply
 
     @staticmethod
     def _matches_resident_claim(request, claim):
@@ -2300,7 +2546,7 @@ class ResidentControl(_ControlRegistry):
                 return self._deny("INPUT_UNCERTAIN", evidence=evidence)
         if result["status"] not in {"settled", "already_satisfied"}:
             code = "REFUSED" if result["status"] == "refused" else "INPUT_UNCERTAIN"
-            if code == "REFUSED" and current is not None and self._read("pending") == body["frame"]:
+            if code == "REFUSED" and not self.recovery and self._read("pending") == body["frame"]:
                 self._save({"pending": None})
             return Outcome(True, code, result, evidence)
         if rejoin:

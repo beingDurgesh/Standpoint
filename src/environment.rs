@@ -1,5 +1,6 @@
 use crate::{
     Fault, Result,
+    budget::{Kind, RequestBudget},
     frame::digest,
     require, token,
     x11::{self, Witness, X},
@@ -13,13 +14,13 @@ use rustix::{fs as fd, io::Errno};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -31,7 +32,64 @@ use x11rb::protocol::{xproto::*, xtest};
 
 const SYSTEM_BIN: &str = "/usr/bin";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
-const DISPLAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const UNIX_SOCKET_PATH_BYTES: usize = 108;
+const BROWSER_WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
+
+struct ProfileStartup {
+    deadline: Instant,
+    seed_home: Option<PathBuf>,
+}
+
+impl ProfileStartup {
+    fn current(kind: Kind) -> Self {
+        Self {
+            deadline: RequestBudget::current(kind).operation_deadline(),
+            seed_home: std::env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+}
+
+pub(crate) fn startup_span(seconds: f64) -> Duration {
+    Duration::from_secs_f64(seconds * crate::budget::Calibration::process().scale())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OsKind {
+    NotFound,
+    PermissionDenied,
+    InvalidInput,
+    Unsupported,
+    TimedOut,
+    AlreadyExists,
+    StorageFull,
+    Other,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OsCause {
+    kind: OsKind,
+    errno: Option<i32>,
+}
+
+pub(crate) fn startup_io(error: impl Into<io::Error>) -> Fault {
+    let error = error.into();
+    let kind = match error.kind() {
+        io::ErrorKind::NotFound => OsKind::NotFound,
+        io::ErrorKind::PermissionDenied => OsKind::PermissionDenied,
+        io::ErrorKind::InvalidInput => OsKind::InvalidInput,
+        io::ErrorKind::Unsupported => OsKind::Unsupported,
+        io::ErrorKind::TimedOut => OsKind::TimedOut,
+        io::ErrorKind::AlreadyExists => OsKind::AlreadyExists,
+        io::ErrorKind::StorageFull => OsKind::StorageFull,
+        _ => OsKind::Other,
+    };
+    Fault::runtime(json!(OsCause {
+        kind,
+        errno: error.raw_os_error()
+    }))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1005,6 +1063,14 @@ impl Group {
         Ok(self.status()?.is_some())
     }
 
+    fn exit_code(&self) -> Result<Option<i32>> {
+        Ok(self.status()?.and_then(|status| {
+            status
+                .exit_status()
+                .or_else(|| status.terminating_signal().map(|n| -n))
+        }))
+    }
+
     fn check_display_running(&self, display: u16) -> Result<()> {
         if let Some(status) = self.status()? {
             let exit = status
@@ -1020,21 +1086,24 @@ impl Group {
         Ok(())
     }
 
-    fn wait_display(&mut self, display: u16, timeout: Duration) -> Result<()> {
+    fn wait_display(&mut self, display: u16, until: Instant) -> Result<()> {
         let began = Instant::now();
         let mut line = child_first_line(&mut self.child, 16);
         let expected = format!("{display}\n");
         loop {
             self.check_display_running(display)?;
-            let waited = began.elapsed();
-            if waited >= timeout {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(display_fault(
                     "display_not_ready",
                     display,
-                    format!("Xvfb readiness timed out after {} ms", waited.as_millis()),
+                    format!(
+                        "Xvfb readiness timed out after {} ms",
+                        began.elapsed().as_millis()
+                    ),
                 ));
             }
-            let interval = (timeout - waited).min(Duration::from_millis(20));
+            let interval = remaining.min(Duration::from_millis(20));
             if let Some(rx) = &line {
                 match rx.recv_timeout(interval) {
                     Ok(value) if !value.is_empty() => {
@@ -1088,7 +1157,10 @@ impl Group {
         let until = Instant::now() + Duration::from_secs(2);
         loop {
             match waitpgid(self.pgid, WaitOptions::NOHANG) {
-                Ok(Some(_)) | Err(Errno::INTR) => continue,
+                Ok(Some(_)) | Err(Errno::INTR) if Instant::now() < until => continue,
+                Ok(Some(_)) | Err(Errno::INTR) => {
+                    return Err(Fault::cleanup("child group reap timed out"));
+                }
                 Ok(None) | Err(Errno::CHILD) => (),
                 Err(e) => return Err(Fault::cleanup(e)),
             }
@@ -1102,22 +1174,64 @@ impl Group {
 }
 
 pub(crate) fn browser_open_stage(mut error: Fault, stage: &str, exit_status: Option<i32>) -> Fault {
-    error.detail = json!({"stage":stage,"reason":error.code,"exit_status":exit_status}).to_string();
+    if error.code.is_empty()
+        || !error
+            .code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        error.code = "launch_failed".into();
+    }
+    let mut detail = json!({"stage":stage,"reason":error.code,"exit_status":exit_status});
+    if let Ok(cause) = serde_json::from_str::<OsCause>(&error.detail) {
+        detail["cause"] = json!(cause);
+    }
+    if error.code == "browser_window_timeout" {
+        // Existing clients use this code to classify a proved open refusal.
+        error.code = "window_profile_unproved".into();
+    }
+    error.detail = detail.to_string();
     error
 }
 
 fn create_private_directory(path: &Path) -> Result<fs::File> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Fault::refuse("staging_exists")
-            } else {
-                e.into()
-            }
-        })?;
-    crate::profile::read_directory(path)
+    let (parent, name) = path
+        .parent()
+        .zip(path.file_name())
+        .ok_or_else(|| Fault::refuse("staging_parent_unproved"))?;
+    let parent = fd::openat2(
+        fd::CWD,
+        parent,
+        fd::OFlags::PATH | fd::OFlags::DIRECTORY | fd::OFlags::CLOEXEC,
+        fd::Mode::empty(),
+        fd::ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(startup_io)?;
+    let mode = fd::fstat(&parent).map_err(startup_io)?.st_mode & 0o7777;
+    if mode & 0o2000 != 0 {
+        let mut fault = Fault::refuse("staging_parent_unproved");
+        fault.detail = format!("setgid staging parent (mode={mode:04o})");
+        return Err(fault);
+    }
+    fd::mkdirat(
+        &parent,
+        name,
+        fd::Mode::RUSR | fd::Mode::WUSR | fd::Mode::XUSR,
+    )
+    .map_err(|e| match e {
+        Errno::EXIST => Fault::refuse("staging_exists"),
+        _ => startup_io(e),
+    })?;
+    let dir = fd::openat(
+        &parent,
+        name,
+        fd::OFlags::RDONLY | fd::OFlags::DIRECTORY | fd::OFlags::NOFOLLOW | fd::OFlags::CLOEXEC,
+        fd::Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(startup_io)?;
+    check_private_directory(path, &dir)?;
+    Ok(dir)
 }
 
 fn check_private_directory(path: &Path, directory: &fs::File) -> Result<()> {
@@ -1125,6 +1239,7 @@ fn check_private_directory(path: &Path, directory: &fs::File) -> Result<()> {
     let owned = directory.metadata()?;
     require(
         (current.dev(), current.ino()) == (owned.dev(), owned.ino())
+            && current.uid() == getuid().as_raw()
             && current.mode() & 0o7777 == 0o700,
         "staging_replaced",
     )
@@ -1461,14 +1576,17 @@ fn private_bus_owner(
     bus: (u32, u64),
     name: &str,
     owner: (u32, u64),
+    deadline: Instant,
 ) -> Result<String> {
     const UNPROVED: &str = "launcher_bus_owner_unproved";
+    let until = deadline.min(Instant::now() + startup_span(4.0));
+    require(Instant::now() < until, UNPROVED)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime
         .block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout_at(until.into(), async {
                 let stream = tokio::net::UnixStream::connect(socket).await?;
                 let peer = stream.peer_cred()?;
                 require(
@@ -1503,6 +1621,7 @@ fn private_bus_owner(
                                     && x11::start(bus.0)? == bus.1,
                                 UNPROVED,
                             )?;
+                            require(Instant::now() < until, UNPROVED)?;
                             return Ok(unique.to_string());
                         }
                         Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
@@ -1562,6 +1681,120 @@ fn private_env<'a>(
         .env("DBUS_SYSTEM_BUS_ADDRESS", "disabled:")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+}
+
+fn seed_fontconfig_cache(home: &Path, target: &fs::File, deadline: Instant) -> io::Result<()> {
+    const FILES: usize = 64;
+    const BYTES: u64 = 16 * 1024 * 1024;
+    let until = deadline.min(Instant::now() + Duration::from_secs(1));
+    if Instant::now() >= until {
+        return Ok(());
+    }
+    let dir_flags = fd::OFlags::RDONLY | fd::OFlags::DIRECTORY | fd::OFlags::CLOEXEC;
+    let file_flags = fd::OFlags::NOFOLLOW | fd::OFlags::NONBLOCK | fd::OFlags::CLOEXEC;
+    let private = fd::Mode::RUSR | fd::Mode::WUSR;
+    let verified = |m: &fs::Metadata| m.uid() == getuid().as_raw() && m.mode() & 0o022 == 0;
+    if !home.is_absolute()
+        || home
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Ok(());
+    }
+    let source = fs::File::from(fd::openat2(
+        fd::CWD,
+        home.join(".cache/fontconfig"),
+        dir_flags,
+        fd::Mode::empty(),
+        fd::ResolveFlags::NO_SYMLINKS,
+    )?);
+    if !verified(&source.metadata()?) {
+        return Ok(());
+    }
+    let mut target = target.try_clone()?;
+    for name in [c".cache", c"fontconfig"] {
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        match fd::mkdirat(&target, name, private | fd::Mode::XUSR) {
+            Ok(()) | Err(Errno::EXIST) => (),
+            Err(error) => return Err(error.into()),
+        }
+        target = fd::openat(
+            &target,
+            name,
+            dir_flags | fd::OFlags::NOFOLLOW,
+            fd::Mode::empty(),
+        )?
+        .into();
+        if !verified(&target.metadata()?) {
+            return Ok(());
+        }
+    }
+    let (mut files, mut bytes) = (0, 0);
+    for entry in fd::Dir::read_from(&source)?.take(4 * FILES) {
+        if Instant::now() >= until || files == FILES || bytes == BYTES {
+            break;
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .ok()
+            .and_then(|n| n.rsplit_once(".cache-"))
+            .is_some_and(|(stem, suffix)| {
+                !stem.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+            || entry.file_type() != fd::FileType::RegularFile
+        {
+            continue;
+        }
+        let input = match fd::openat(
+            &source,
+            name,
+            fd::OFlags::RDONLY | file_flags,
+            fd::Mode::empty(),
+        ) {
+            Ok(input) => fs::File::from(input),
+            Err(_) => continue,
+        };
+        let before = input.metadata()?;
+        if !before.is_file()
+            || !verified(&before)
+            || before.nlink() != 1
+            || before.len() > BYTES - bytes
+        {
+            continue;
+        }
+        let Ok(output) = fd::openat(
+            &target,
+            name,
+            fd::OFlags::WRONLY | fd::OFlags::CREATE | fd::OFlags::EXCL | file_flags,
+            private,
+        ) else {
+            continue;
+        };
+        files += 1;
+        bytes += before.len();
+        let mut remaining = before.len();
+        let mut output = fs::File::from(output);
+        while remaining > 0 && Instant::now() < until {
+            match io::copy(&mut (&input).take(remaining.min(64 * 1024)), &mut output) {
+                Ok(n) if n > 0 => remaining -= n,
+                _ => break,
+            }
+        }
+        if remaining != 0
+            || Instant::now() >= until
+            || !input.metadata().is_ok_and(|after| {
+                (after.len(), after.ctime(), after.ctime_nsec())
+                    == (before.len(), before.ctime(), before.ctime_nsec())
+            })
+        {
+            fd::unlinkat(&target, name, fd::AtFlags::empty())?;
+        }
+    }
+    Ok(())
 }
 
 fn program_env(cmd: &mut Command, bus: &str, accessibility: bool) {
@@ -1735,6 +1968,7 @@ fn session_bus(address: &str) -> bool {
 struct BusAsk {
     stream: std::os::unix::net::UnixStream,
     serial: u32,
+    until: Instant,
 }
 
 /// One answer of the bus: a body, or the name of an error.
@@ -1746,7 +1980,8 @@ enum Answer {
 const NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
 
 impl BusAsk {
-    fn connect(socket: &Path) -> Result<Self> {
+    fn connect(socket: &Path, until: Instant) -> Result<Self> {
+        Self::remaining(until)?;
         crate::ipc::endpoint(socket)?;
         let m = fs::symlink_metadata(socket)?;
         require(
@@ -1754,8 +1989,9 @@ impl BusAsk {
             "invalid_secrets_socket",
         )?;
         let mut ask = Self {
-            stream: std::os::unix::net::UnixStream::connect(socket)?,
+            stream: crate::ipc::connect_local(socket)?,
             serial: 0,
+            until,
         };
         require(
             getsockopt(&ask.stream, PeerCredentials)
@@ -1764,28 +2000,32 @@ impl BusAsk {
                 == getuid().as_raw(),
             "secrets_peer_mismatch",
         )?;
-        ask.stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        ask.stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         // The bus takes the account of the peer the kernel reports for this connection.
         let uid = getuid().as_raw().to_string();
         let hex: String = uid.bytes().map(|byte| format!("{byte:02x}")).collect();
-        write!(ask.stream, "\0AUTH EXTERNAL {hex}\r\n")?;
-        let consent = ask.line()?;
+        write!(ask, "\0AUTH EXTERNAL {hex}\r\n")?;
+        let consent = ask.line(until)?;
         require(consent.starts_with("OK "), "secrets_bus_refused")?;
         // The bus may follow its consent with its identity before the first message.
-        ask.stream
-            .set_read_timeout(Some(Duration::from_millis(50)))?;
-        let _ = ask.line();
-        ask.stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        write!(ask.stream, "BEGIN\r\n")?;
+        let _ = ask.line(until.min(Instant::now() + Duration::from_millis(50)));
+        ask.write_all(b"BEGIN\r\n")?;
         Ok(ask)
     }
 
-    /// One `\r\n`-ended line, or an empty one when nothing arrives in time.
-    fn line(&mut self) -> Result<String> {
+    fn remaining(until: Instant) -> io::Result<Duration> {
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+
+    /// One authentication line, with its own limit within the bus deadline.
+    fn line(&mut self, until: Instant) -> Result<String> {
         let mut line = Vec::new();
         loop {
             let mut byte = [0u8; 1];
+            self.stream
+                .set_read_timeout(Some(Self::remaining(until)?))?;
             match self.stream.read(&mut byte) {
                 Ok(0) => break,
                 Ok(_) => {}
@@ -1795,9 +2035,8 @@ impl BusAsk {
             if byte[0] == b'\n' {
                 break;
             }
-            if line.len() < 256 {
-                line.push(byte[0]);
-            }
+            require(line.len() < 256, "invalid_bus_message")?;
+            line.push(byte[0]);
         }
         Ok(String::from_utf8_lossy(&line)
             .trim_end_matches('\r')
@@ -1848,7 +2087,7 @@ impl BusAsk {
         // The frame ends with the body the header counts. Padding after it would be read as
         // the start of the next message on the stream.
         message.extend(body);
-        self.stream.write_all(&message)?;
+        self.write_all(&message)?;
         // The bus sends its own signals as well; only the answer to this call is returned.
         let serial = self.serial;
         loop {
@@ -1863,7 +2102,7 @@ impl BusAsk {
     fn answer(&mut self) -> Result<(Option<u32>, Answer)> {
         let invalid = || Fault::refuse("invalid_bus_message");
         let mut message = [0u8; 16].to_vec();
-        self.stream.read_exact(&mut message[..16])?;
+        self.read_exact(&mut message[..16])?;
         let (body_len, fields_len) = (
             word(&message, 4).ok_or_else(invalid)? as usize,
             word(&message, 12).ok_or_else(invalid)? as usize,
@@ -1875,7 +2114,7 @@ impl BusAsk {
         // The header ends on an eight-byte boundary, whatever its fields array says.
         let header = (16 + fields_len).div_ceil(8) * 8;
         message.resize(header + body_len, 0);
-        self.stream.read_exact(&mut message[16..])?;
+        self.read_exact(&mut message[16..])?;
         let (mut at, mut reply, mut error) = (16, None, None);
         while at + 2 < 16 + fields_len && message[at] != 0 {
             let code = message[at];
@@ -1973,6 +2212,26 @@ fn texts(body: &[u8]) -> Result<Vec<String>> {
     Ok(names)
 }
 
+impl Read for BusAsk {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(Self::remaining(self.until)?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for BusAsk {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(Self::remaining(self.until)?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// A body holding the one string `value`.
 fn text_body(value: &str) -> Vec<u8> {
     let mut body = (value.len() as u32).to_le_bytes().to_vec();
@@ -1984,9 +2243,9 @@ fn text_body(value: &str) -> Vec<u8> {
 /// What the bus behind the route answered when asked which names exist: the unique name of
 /// the keyring service's owner, when it has one, and whether the proxy showed the scope's own
 /// names alone. The questions go to the bus daemon; the keyring service is not called.
-fn names_behind(socket: &Path) -> Result<(Option<String>, bool)> {
+fn names_behind(socket: &Path, until: Instant) -> Result<(Option<String>, bool)> {
     let refused = || Fault::refuse("secrets_bus_refused");
-    let mut ask = BusAsk::connect(socket)?;
+    let mut ask = BusAsk::connect(socket, until)?;
     let me = match ask.call("Hello", "", &[])? {
         Answer::Body(body) => text(&body)?,
         Answer::Error(_) => return Err(refused()),
@@ -2209,9 +2468,9 @@ pub struct Owned {
 }
 impl Owned {
     pub fn new(work: &Path, display: u16) -> Result<Self> {
-        crate::profile::sweep_orphan_clones(work);
         let dir = work.join(format!("e-{}", &token()?[..16]));
         let directory = create_private_directory(&dir)?;
+        crate::profile::sweep_orphan_clones(work);
         Ok(Self {
             profile_lease: None,
             profile_child: None,
@@ -2278,30 +2537,33 @@ impl Owned {
         self.spawn(cmd, Stdio::null())
     }
     fn spawn(&mut self, cmd: &mut Command, errors: Stdio) -> Result<(u32, u64)> {
-        let child = cmd.stderr(errors).process_group(0).spawn()?;
+        let child = cmd
+            .stderr(errors)
+            .process_group(0)
+            .spawn()
+            .map_err(startup_io)?;
         let pid = child.id();
         let pgid = Pid::from_child(&child);
-        LAUNCHED
-            .lock()
-            .map_err(Fault::runtime)?
-            .insert(pgid.as_raw_pid());
         self.children.push(Group {
             child,
             pgid,
             since: None,
             reaped: false,
         });
+        LAUNCHED
+            .lock()
+            .map_err(Fault::runtime)?
+            .insert(pgid.as_raw_pid());
         let since = x11::start(pid)?;
         self.children.last_mut().unwrap().since = Some(since);
         Ok((pid, since))
     }
-    /// The first line group `i` prints on its piped stdout within 3 s.
-    fn first_line(&mut self, i: usize, cap: u64) -> Option<String> {
-        child_first_line(&mut self.children[i].child, cap)?
-            .recv_timeout(Duration::from_secs(3))
-            .ok()
-    }
-    fn private_display(&mut self, screen: &str) -> Result<(X, PathBuf, u32, u64, [u8; 16])> {
+    fn private_display(
+        &mut self,
+        screen: &str,
+        deadline: Instant,
+    ) -> Result<(X, PathBuf, u32, u64, [u8; 16])> {
+        let until = deadline.min(Instant::now() + startup_span(6.0));
         let n = self.display;
         let socket = x11::xsocket(n);
         let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
@@ -2310,6 +2572,13 @@ impl Owned {
                 "display_occupied",
                 n,
                 "X11 lock or socket already exists",
+            ));
+        }
+        if Instant::now() >= until {
+            return Err(display_fault(
+                "display_not_ready",
+                n,
+                "Xvfb startup timed out",
             ));
         }
         let binary = Executable::system("Xvfb", "xvfb_unavailable")?;
@@ -2338,10 +2607,17 @@ impl Owned {
             .arg(&auth)
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
+        if Instant::now() >= until {
+            return Err(display_fault(
+                "display_not_ready",
+                n,
+                "Xvfb startup timed out",
+            ));
+        }
         let launched = self.launch(&mut server);
         self.bound_display = !self.children.is_empty();
         let (server_pid, server_start) = launched?;
-        self.children[0].wait_display(n, DISPLAY_READY_TIMEOUT)?;
+        self.children[0].wait_display(n, until)?;
         // Xvfb's displayfd announces listener readiness. Only the authenticated
         // connection and its peer PID establish custody of the socket.
         let connect = || {
@@ -2390,6 +2666,13 @@ impl Owned {
         binary
             .image
             .witness(server_pid, server_start, "display_unproved")?;
+        if Instant::now() >= until {
+            return Err(display_fault(
+                "display_not_ready",
+                n,
+                "Xvfb authentication timed out",
+            ));
+        }
         self.display_image = Some(binary.image);
         Ok((x, auth, server_pid, server_start, secret))
     }
@@ -2402,18 +2685,22 @@ impl Owned {
     }
 
     pub fn open(&mut self, seed: &str) -> Result<(X, Witness, Value)> {
+        let deadline = RequestBudget::current(Kind::Ordinary).operation_deadline();
         let binary = editor()?;
-        let (x, auth, server_pid, server_start, _) = self.private_display("1024x768x24")?;
+        let (x, auth, server_pid, server_start, _) =
+            self.private_display("1024x768x24", deadline)?;
         let display = format!(":{}", self.display);
         xtest::get_version(&x, 2, 2)?.reply()?;
         let output = self.dir.join("note.txt");
         fs::write(&output, seed)?;
         let mut editor = gedit(&binary, &self.dir, &display, &auth, &self.dir)?;
+        let until = deadline.min(Instant::now() + startup_span(6.0));
+        require(Instant::now() < until, "missing_editor_window")?;
         let (pid, since) = self.launch(editor.arg(&output))?;
         let mut dependencies = launch_dependencies();
         dependencies["xvfb"] = self.display_dependency(server_pid, server_start)?;
-        let until = Instant::now() + Duration::from_secs(5);
         loop {
+            require(Instant::now() < until, "missing_editor_window")?;
             require(!self.children[1].exited()?, "editor_exited")?;
             let mut found = Vec::new();
             for id in x.query_tree(x11::root(&x))?.reply()?.children {
@@ -2431,6 +2718,7 @@ impl Owned {
             }
             require(found.len() <= 1, "ambiguous_editor")?;
             if let Some(w) = found.pop() {
+                require(Instant::now() < until, "missing_editor_window")?;
                 dependencies["editor"] =
                     binary
                         .image
@@ -2438,14 +2726,14 @@ impl Owned {
                 x.set_input_focus(InputFocus::PARENT, w.xid, 0u32)?
                     .check()?;
                 let focus = x11::focus(&x, w.xid)?;
+                require(Instant::now() < until, "missing_editor_window")?;
                 return Ok((
                     x,
                     w,
                     json!({"display":display,"xauthority":auth,"output_path":output,"xvfb_pid":server_pid,"xvfb_start":server_start,"focus":focus,"effective_dependencies":dependencies}),
                 ));
             }
-            require(Instant::now() < until, "missing_editor_window")?;
-            thread::sleep(Duration::from_millis(20));
+            crate::authority::retry_poll(until);
         }
     }
     pub(crate) fn is_profile(&self) -> bool {
@@ -2482,6 +2770,7 @@ impl Owned {
         seeds: Option<&SeedRef>,
         expected: Option<&FileIdentity>,
     ) -> Result<(X, Witness, Display, Pid, Value)> {
+        let deadline = RequestBudget::current(Kind::Ordinary).operation_deadline();
         let binary = match (launch, expected) {
             (Launch::Argv { argv }, Some(image)) => Some(pin_program(argv, image)?),
             (_, None) => {
@@ -2506,7 +2795,7 @@ impl Owned {
             binary.as_ref().is_some_and(|b| b.launcher.is_some());
         let x = if fresh {
             let screen = c.screen.clone();
-            let (x, _, pid, start, cookie) = c.server.private_display(&screen)?;
+            let (x, _, pid, start, cookie) = c.server.private_display(&screen, deadline)?;
             (c.cookie, c.pid) = (cookie, (pid, start));
             x
         } else {
@@ -2571,7 +2860,7 @@ impl Owned {
                 (cmd, Some(binary))
             }
             Launch::Argv { argv } => {
-                let (bus, dependency) = self.bus(&display, &auth, binary.is_some())?;
+                let (bus, dependency) = self.bus(&display, &auth, binary.is_some(), deadline)?;
                 let bus_process = self.children.last().unwrap();
                 let identity = (bus_process.child.id(), bus_process.since.unwrap());
                 dependencies["session_bus"] = dependency;
@@ -2606,7 +2895,7 @@ impl Owned {
                     }
                 }
                 if binary.is_some() {
-                    match self.program_registry(&display, &auth, &bus, identity) {
+                    match self.program_registry(&display, &auth, &bus, identity, deadline) {
                         Ok((access, dependency)) => {
                             info["accessibility"] = dependency;
                             self.program_access = Some(access);
@@ -2621,6 +2910,7 @@ impl Owned {
                 (cmd, None)
             }
         };
+        require(Instant::now() < deadline, "deadline")?;
         let (pid, start) = self.launch(&mut cmd)?;
         let group = self.children.last().unwrap().pgid;
         info["app"] = self.last_group();
@@ -2635,7 +2925,7 @@ impl Owned {
             };
             binary.owner.image.witness(pid, start, REPLACED)?;
             let bus = self.dir.join("bus");
-            private_bus_owner(&bus, *bus_pid, name, (pid, start))?;
+            private_bus_owner(&bus, *bus_pid, name, (pid, start), deadline)?;
             binary.check(&argv[0])?;
             let mut client = binary.launcher.as_ref().unwrap().companion.command();
             private_env(&mut client, &self.dir, &display, &auth)
@@ -2646,10 +2936,12 @@ impl Owned {
                 .process_group(group.as_raw_pid())
                 .stderr(Stdio::null());
             program_env(&mut client, address, self.program_access.is_some());
+            require(Instant::now() < deadline, "deadline")?;
             terminal_client = Some(client.spawn()?);
         }
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = deadline.min(Instant::now() + startup_span(10.0));
         let main = loop {
+            require(Instant::now() < until, "window_unproved")?;
             if binary.is_some() {
                 require(!self.children.last().unwrap().exited()?, "launcher_exited")?;
             }
@@ -2710,9 +3002,9 @@ impl Owned {
                 None
             };
             match select_main(found, focus) {
-                Ok(Some(w)) => break w,
+                Ok(Some(w)) if Instant::now() < until => break w,
                 Err(e) if Instant::now() >= until => return Err(e),
-                Ok(None) if Instant::now() >= until => {
+                Ok(_) if Instant::now() >= until => {
                     let exited = self.children.last().unwrap().exited()?;
                     return Err(Fault::refuse(if exited {
                         "launcher_exited"
@@ -2720,7 +3012,9 @@ impl Owned {
                         "window_unproved"
                     }));
                 }
-                _ => thread::sleep(Duration::from_millis(30)),
+                _ => {
+                    crate::authority::retry_poll(until);
+                }
             }
         };
         // The preset fills the task screen from the origin before it is ready.
@@ -2737,14 +3031,15 @@ impl Owned {
                 .width(u32::from(width))
                 .height(u32::from(height));
             x.configure_window(main.xid, &aux)?.check()?;
-            let until = Instant::now() + Duration::from_secs(3);
+            let until = deadline.min(Instant::now() + Duration::from_secs(3));
             loop {
+                require(Instant::now() < until, "geometry_unproved")?;
                 let w = x11::witness_with(&x, main.xid, main.pid, main.start_time, false)?;
+                require(Instant::now() < until, "geometry_unproved")?;
                 if (w.x, w.y, w.width, w.height) == (0, 0, width, height) {
                     break w;
                 }
-                require(Instant::now() < until, "geometry_unproved")?;
-                thread::sleep(Duration::from_millis(20));
+                crate::authority::retry_poll(until);
             }
         } else {
             main
@@ -2775,6 +3070,7 @@ impl Owned {
                         bus_pid,
                         name,
                         (main.pid, main.start_time),
+                        deadline,
                     )?;
                     proof["bus_owner"] = json!({"name":name,"unique_name":owner,"pid":main.pid,"start_time":main.start_time});
                 }
@@ -2793,6 +3089,7 @@ impl Owned {
         };
         info["title"] = json!(title);
         info["effective_dependencies"] = dependencies;
+        require(Instant::now() < deadline, "deadline")?;
         Ok((x, main, d, group, info))
     }
 
@@ -2802,6 +3099,7 @@ impl Owned {
         auth: &Path,
         address: &str,
         bus: (u32, u64),
+        deadline: Instant,
     ) -> Result<(crate::atspi::ProgramAccess, Value)> {
         const UNAVAILABLE: &str = "ax_registry_unavailable";
         let unavailable = |_| Fault::refuse(UNAVAILABLE);
@@ -2817,6 +3115,7 @@ impl Owned {
             .process_group(i32::try_from(bus.0).map_err(|_| Fault::refuse(UNAVAILABLE))?);
         // The bus group's close drains and reaps its registry alongside the
         // bus daemon. The registry must never share the app's X11 custody.
+        require(Instant::now() < deadline, UNAVAILABLE)?;
         let pid = cmd.spawn().map_err(|_| Fault::refuse(UNAVAILABLE))?.id();
         let start = x11::start(pid).map_err(unavailable)?;
         let access = crate::atspi::ProgramAccess {
@@ -2831,9 +3130,28 @@ impl Owned {
     }
 
     /// Start the instance's private session bus in the foreground; return its verified address.
-    fn bus(&mut self, display: &str, auth: &Path, qualified: bool) -> Result<(String, Value)> {
+    fn bus(
+        &mut self,
+        display: &str,
+        auth: &Path,
+        qualified: bool,
+        deadline: Instant,
+    ) -> Result<(String, Value)> {
+        let until = deadline.min(Instant::now() + startup_span(4.0));
+        let socket = self.dir.join("bus");
+        let bytes = socket.as_os_str().as_bytes();
+        if bytes.len() >= UNIX_SOCKET_PATH_BYTES {
+            let mut fault = Fault::refuse("bus_socket_path_too_long");
+            fault.detail = format!(
+                "private bus socket path is {} bytes (maximum {} before the terminator)",
+                bytes.len(),
+                UNIX_SOCKET_PATH_BYTES - 1
+            );
+            return Err(fault);
+        }
+        require(Instant::now() < until, "bus_unproved")?;
         let mut address = String::from("unix:path=");
-        for &b in self.dir.join("bus").as_os_str().as_bytes() {
+        for &b in bytes {
             if b.is_ascii_alphanumeric() || b"-_/.\\*".contains(&b) {
                 address.push(char::from(b));
             } else {
@@ -2872,20 +3190,32 @@ impl Owned {
             .current_dir(&self.dir)
             .stdout(Stdio::piped())
             .args(["--nofork", "--nopidfile", "--print-address=1"]);
+        require(Instant::now() < until, "bus_unproved")?;
         let (pid, start) = self.launch(&mut cmd)?;
-        let line = self
-            .first_line(self.children.len() - 1, 4096)
-            .unwrap_or_default();
+        let group = self.children.last_mut().unwrap();
+        let line = child_first_line(&mut group.child, 4096).and_then(|line| {
+            line.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .ok()
+        });
+        if let Some(status) = group.exit_code()? {
+            let mut fault = Fault::refuse("bus_unproved");
+            fault.detail = format!("private bus exited with status {status}");
+            return Err(fault);
+        }
+        if Instant::now() >= until {
+            let mut fault = Fault::refuse("bus_unproved");
+            fault.detail = "private bus readiness timed out".into();
+            return Err(fault);
+        }
+        let line = line.as_deref().unwrap_or_default();
         let line = line.trim_end();
         require(
-            line.starts_with(&format!("{address},guid="))
-                && !self.children.last().unwrap().exited()?,
+            line.starts_with(&format!("{address},guid=")),
             "bus_unproved",
         )?;
-        Ok((
-            line.into(),
-            binary.image.witnessed(pid, start, "bus_unproved")?,
-        ))
+        let dependency = binary.image.witnessed(pid, start, "bus_unproved")?;
+        require(Instant::now() < until, "bus_unproved")?;
+        Ok((line.into(), dependency))
     }
 
     /// The receipt identity of the group launched last.
@@ -2949,6 +3279,33 @@ impl Owned {
         observer: &mut Option<crate::cdp::ProfilePort>,
         entry: Option<(&str, Option<&str>)>,
     ) -> Result<(X, Witness, Value)> {
+        self.open_profile_until(
+            p,
+            lease,
+            desktop,
+            cdp,
+            observer,
+            entry,
+            ProfileStartup::current(Kind::Ordinary),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_profile_until(
+        &mut self,
+        p: &mut crate::profile::Candidate,
+        lease: Option<fs::File>,
+        desktop: Option<&Path>,
+        cdp: bool,
+        observer: &mut Option<crate::cdp::ProfilePort>,
+        entry: Option<(&str, Option<&str>)>,
+        startup: ProfileStartup,
+    ) -> Result<(X, Witness, Value)> {
+        let ProfileStartup {
+            deadline,
+            seed_home,
+        } = startup;
+        require(Instant::now() < deadline, "deadline")?;
         let mut copy = None;
         self.profile_lease = Some(if let Some(lease) = lease {
             lease
@@ -2956,7 +3313,7 @@ impl Owned {
             // This staging directory is the user-data root, with one custody identity.
             self.profile_cloned = true;
             self.check_staging()?;
-            let (clone, report) = p.copy_to(&self.dir, &self.directory)?;
+            let (clone, report) = p.copy_to(&self.dir, &self.directory, deadline)?;
             self.check_staging()?;
             let lease = clone.lease()?;
             *p = clone;
@@ -2976,7 +3333,7 @@ impl Owned {
                 Some((_, screen)) => screen.unwrap_or("1280x900x24"),
                 None => "1024x768x24",
             };
-            let (x, auth, pid, start, _) = self.private_display(screen)?;
+            let (x, auth, pid, start, _) = self.private_display(screen, deadline)?;
             dependencies["xvfb"] = self.display_dependency(pid, start)?;
             (x, auth)
         };
@@ -2990,6 +3347,10 @@ impl Owned {
         }
         if self.profile_cloned {
             private_env(&mut cmd, &self.dir, &display, &auth).current_dir(&self.dir);
+            if let Some(home) = seed_home {
+                // Chrome can generate a cache when no verified source is available.
+                let _ = seed_fontconfig_cache(&home, &self.directory, deadline);
+            }
             if self.owned_browser {
                 cmd.args([
                     "--ozone-platform=x11",
@@ -2997,13 +3358,15 @@ impl Owned {
                     "--disable-features=Translate",
                 ]);
                 let routed = match self.secrets.upstream.take() {
-                    Some(upstream) => match self.secrets_route(&upstream, &display, &auth)? {
-                        Route::Granted => true,
-                        Route::Failed(reason) => {
-                            self.secrets.reason = Some(reason);
-                            false
+                    Some(upstream) => {
+                        match self.secrets_route(&upstream, &display, &auth, deadline)? {
+                            Route::Granted => true,
+                            Route::Failed(reason) => {
+                                self.secrets.reason = Some(reason);
+                                false
+                            }
                         }
-                    },
+                    }
                     None => false,
                 };
                 // Chrome is told which store holds its keys. Without the route it keeps the
@@ -3041,8 +3404,10 @@ impl Owned {
         if cdp {
             *observer = Some(crate::cdp::ProfilePort::pipe(&mut cmd)?);
         }
-        let w = self.launch_profile(p, &x, cmd)?;
+        let until = deadline.min(Instant::now() + BROWSER_WINDOW_TIMEOUT);
+        let w = self.launch_profile(p, &x, cmd, until)?;
         dependencies["chrome"] = p.witnessed_dependency(&w)?;
+        require(Instant::now() < deadline, "browser_window_timeout")?;
         let mut info =
             json!({"display":display,"xauthority":auth,"effective_dependencies":dependencies});
         if let Some(copy) = copy {
@@ -3058,10 +3423,18 @@ impl Owned {
         url: &str,
         observer: &mut Option<crate::cdp::ProfilePort>,
     ) -> Result<(X, Witness, crate::profile::Candidate, Value)> {
+        let startup = ProfileStartup::current(Kind::Ordinary);
         let mut p = self.fresh_browser_profile()?;
         let lease = p.lease()?;
-        let (x, w, info) =
-            self.open_profile(&mut p, Some(lease), None, true, observer, Some((url, None)))?;
+        let (x, w, info) = self.open_profile_until(
+            &mut p,
+            Some(lease),
+            None,
+            true,
+            observer,
+            Some((url, None)),
+            startup,
+        )?;
         Ok((x, w, p, info))
     }
 
@@ -3103,6 +3476,33 @@ impl Owned {
         secrets_bus: Option<String>,
         seeded: bool,
     ) -> Result<(X, Witness, crate::profile::Candidate, Value, Option<Value>)> {
+        self.open_owned_browser_until(
+            source,
+            url,
+            screen,
+            identity,
+            observer,
+            secrets_access,
+            secrets_bus,
+            seeded,
+            ProfileStartup::current(Kind::OwnedOpen),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_owned_browser_until(
+        &mut self,
+        source: Option<crate::profile::Candidate>,
+        url: &str,
+        screen: &str,
+        identity: &FileIdentity,
+        observer: &mut Option<crate::cdp::ProfilePort>,
+        secrets_access: bool,
+        secrets_bus: Option<String>,
+        seeded: bool,
+        startup: ProfileStartup,
+    ) -> Result<(X, Witness, crate::profile::Candidate, Value, Option<Value>)> {
+        require(Instant::now() < startup.deadline, "deadline")?;
         self.owned_browser = true;
         // The account's keyring is for clones of the account's own profiles alone.
         let account = source.is_some() && !seeded;
@@ -3124,7 +3524,7 @@ impl Owned {
             self.profile_cloned = true;
             self.check_staging()?;
             let (mut clone, receipt, source) = source
-                .copy_owned_to(&self.dir, &self.directory)
+                .copy_owned_to(&self.dir, &self.directory, startup.deadline)
                 .map_err(|e| browser_open_stage(e, "profile_clone", None))?;
             self.source_access = Some(SourceAccess::new(source));
             self.check_staging()?;
@@ -3142,23 +3542,19 @@ impl Owned {
         p.check_browser_image(identity)?;
         let lease = p.lease()?;
         let (x, w, info) = self
-            .open_profile(
+            .open_profile_until(
                 &mut p,
                 Some(lease),
                 None,
                 true,
                 observer,
                 Some((url, Some(screen))),
+                startup,
             )
             .map_err(|e| {
                 let exit_status = self
                     .profile_group()
-                    .and_then(|group| group.status().ok().flatten())
-                    .and_then(|status| {
-                        status
-                            .exit_status()
-                            .or_else(|| status.terminating_signal().map(|n| -n))
-                    });
+                    .and_then(|group| group.exit_code().ok().flatten());
                 browser_open_stage(e, "browser_launch", exit_status)
             })?;
         Ok((x, w, p, info, clone))
@@ -3206,8 +3602,8 @@ impl Owned {
     }
 
     /// Ask the bus behind the route which names exist, keeping what it said of the owner.
-    fn names_behind(&mut self) -> Result<(Option<String>, bool)> {
-        let answer = names_behind(&self.dir.join(SECRETS_SOCKET));
+    fn names_behind(&mut self, until: Instant) -> Result<(Option<String>, bool)> {
+        let answer = names_behind(&self.dir.join(SECRETS_SOCKET), until);
         if let Ok((owner, true)) = &answer {
             self.secrets.owner = Some(owner.is_some());
             if let Ok(mut calls) = self.secrets.calls.lock() {
@@ -3220,13 +3616,23 @@ impl Owned {
     /// Start the route to the caller's session bus and check its scope before the browser sees
     /// it. The browser then opens without the route when the route fails. Nothing here reads a
     /// message the browser or the keyring sends.
-    fn secrets_route(&mut self, upstream: &str, display: &str, auth: &Path) -> Result<Route> {
+    fn secrets_route(
+        &mut self,
+        upstream: &str,
+        display: &str,
+        auth: &Path,
+        deadline: Instant,
+    ) -> Result<Route> {
+        let until = deadline.min(Instant::now() + startup_span(4.0));
         if !session_bus(upstream) {
             return Ok(Route::Failed("bus_unavailable"));
         }
         let socket = self.dir.join(SECRETS_SOCKET);
-        if socket.as_os_str().len() >= 108 {
+        if socket.as_os_str().len() >= UNIX_SOCKET_PATH_BYTES {
             return Ok(Route::Failed("socket_path_unavailable"));
+        }
+        if Instant::now() >= until {
+            return Ok(Route::Failed("bus_unreachable"));
         }
         let Ok(binary) = Executable::system("xdg-dbus-proxy", "secrets_proxy_unavailable") else {
             return Ok(Route::Failed("proxy_unavailable"));
@@ -3240,6 +3646,9 @@ impl Owned {
         private_env(&mut cmd, &self.dir, display, auth)
             .current_dir(&self.dir)
             .stdout(Stdio::piped());
+        if Instant::now() >= until {
+            return Ok(Route::Failed("bus_unreachable"));
+        }
         let Ok((pid, start)) = self.spawn(&mut cmd, Stdio::piped()) else {
             return Ok(Route::Failed("proxy_unavailable"));
         };
@@ -3261,37 +3670,41 @@ impl Owned {
             thread::spawn(move || tally(pipe, calls));
         }
         // The socket exists before the proxy listens on it: ask until the bus answers.
-        let until = Instant::now() + Duration::from_secs(3);
         let mut answer = Err("bus_unreachable");
-        loop {
-            match self.names_behind() {
+        while Instant::now() < until {
+            if self.children.last().unwrap().exited()? {
+                answer = Err("proxy_failed");
+                break;
+            }
+            match self.names_behind(until) {
                 // A service the bus starts on demand may have an owner by now.
-                Ok((_, true)) => {
+                Ok((_, true)) if Instant::now() < until => {
                     self.secrets.proved = true;
                     answer = Ok(());
                     break;
                 }
+                Ok((_, true)) => break,
                 Ok(_) => {
                     answer = Err("scope_unproved");
                     break;
                 }
-                Err(_) if Instant::now() >= until => break,
-                Err(_) if self.children.last().unwrap().exited().unwrap_or(true) => {
-                    answer = Err("proxy_failed");
-                    break;
+                Err(_) => {
+                    crate::authority::retry_poll(until);
                 }
-                Err(_) => thread::sleep(Duration::from_millis(20)),
             }
         }
         self.secrets.proxy = Some((pid, start));
         self.secrets.image = Some(binary.image.clone());
-        let reason = answer.err().or_else(|| {
-            binary
-                .image
-                .witnessed(pid, start, "secrets_proxy_unproved")
-                .err()
-                .map(|_| "proxy_failed")
-        });
+        let reason = answer
+            .err()
+            .or_else(|| {
+                binary
+                    .image
+                    .witnessed(pid, start, "secrets_proxy_unproved")
+                    .err()
+                    .map(|_| "proxy_failed")
+            })
+            .or_else(|| (Instant::now() >= until).then_some("bus_unreachable"));
         match reason {
             None => {
                 self.remember(socket)?;
@@ -3329,7 +3742,7 @@ impl Owned {
         // Only a route that stands is asked again. One that failed its check is gone, and its
         // socket with it: nothing is sent to where it listened.
         if self.secrets.granted {
-            let _ = self.names_behind();
+            let _ = self.names_behind(Instant::now() + startup_span(4.0));
         }
         let secrets = &self.secrets;
         let granted = secrets.granted;
@@ -3398,13 +3811,25 @@ impl Owned {
         p: &mut crate::profile::Candidate,
         x: &X,
         mut cmd: Command,
+        until: Instant,
     ) -> Result<Witness> {
-        self.launch(&mut cmd)?;
+        require(Instant::now() < until, "browser_window_timeout")?;
+        let next = self.children.len();
+        let launched = self.launch(&mut cmd);
+        self.profile_child = self.children.get(next).map(|group| group.pgid);
+        launched?;
         drop(cmd);
         let group = self.children.last().unwrap();
-        self.profile_child = Some(group.pgid);
-        let until = Instant::now() + Duration::from_secs(5);
+        let mut saw_window = false;
         loop {
+            require(!group.exited()?, "launcher_exited")?;
+            if Instant::now() >= until {
+                return Err(Fault::refuse(if saw_window {
+                    "window_profile_unproved"
+                } else {
+                    "browser_window_timeout"
+                }));
+            }
             if let Some(holder) = p.native_owner()? {
                 let pid = holder.pid;
                 let owner = owned_profile_process(pid, group.pgid)?;
@@ -3418,6 +3843,7 @@ impl Owned {
                 }
                 self.owner = Some((owner, birth));
                 let clients = profile_clients(x, pid, birth)?;
+                saw_window |= !clients.is_empty();
                 for w in clients {
                     match p.startup_seal(x, &w) {
                         Ok(seal) => {
@@ -3426,31 +3852,30 @@ impl Owned {
                         Err(e)
                             if matches!(
                                 e.code.as_str(),
-                                "application_mismatch" | "window_profile_unproved" | "stale_target"
+                                "application_mismatch"
+                                    | "profile_uninitialized"
+                                    | "window_profile_unproved"
+                                    | "stale_target"
                             ) => {}
                         Err(e) => return Err(e),
                     }
                 }
                 if let Some((w, seal)) = found {
+                    require(!group.exited()?, "launcher_exited")?;
+                    require(Instant::now() < until, "window_profile_unproved")?;
                     if self.profile_cloned {
                         self.profile_markers = Some(crate::profile::NativeMarkers::witnessed(
                             self.singleton_root(),
                             holder,
                         )?);
                     }
+                    require(Instant::now() < until, "window_profile_unproved")?;
                     p.seal(seal);
                     self.profile = Some(p.clone());
                     return Ok(w);
                 }
             }
-            if Instant::now() >= until {
-                return Err(Fault::refuse(if group.exited()? {
-                    "launcher_exited"
-                } else {
-                    "window_profile_unproved"
-                }));
-            }
-            thread::sleep(Duration::from_millis(30));
+            crate::authority::retry_poll(until);
         }
     }
 
@@ -3546,9 +3971,9 @@ impl Owned {
         self.teardown()
     }
     fn teardown(&mut self) -> Result<Value> {
-        let receipt = self.close();
+        let receipt = self.close()?;
         self.remove_staging()?;
-        receipt
+        Ok(receipt)
     }
     /// Unlink the staging tree by its pinned identity once nothing it holds is outstanding.
     fn remove_staging(&mut self) -> Result<()> {
@@ -3663,7 +4088,10 @@ impl Owned {
         }
         if self.profile_child.is_none() {
             self.profile_lease.take();
-        } else if staging_proved && let Some(p) = &self.profile {
+        } else if !self.owned_browser
+            && staging_proved
+            && let Some(p) = &self.profile
+        {
             // A retained or foreign marker independently blocks a new lease.
             let native = p.native_idle().or_else(|e| {
                 if e.code == "profile_busy"
@@ -3691,14 +4119,20 @@ impl Owned {
         if self.profile_cloned && helpers_gone {
             if staging_proved
                 && !self.staging_removed
-                && self.profile_child.is_none()
+                && (self.profile_child.is_none() || self.owned_browser)
                 && self
                     .resources
                     .iter()
                     .all(|(path, _, _)| !path.starts_with(&self.dir))
             {
                 match remove_private_directory(&self.dir, &self.directory) {
-                    Ok(()) => self.staging_removed = true,
+                    Ok(()) => {
+                        // An owned browser can die before startup observes all its singleton
+                        // symlinks. The drained groups and pinned staging tree prove cleanup.
+                        self.staging_removed = true;
+                        self.profile_child = None;
+                        self.profile_lease.take();
+                    }
                     Err(e) => {
                         first.get_or_insert_with(|| Fault::cleanup(e));
                     }
@@ -3737,17 +4171,416 @@ pub fn attach(display: u16, auth: &Path, xid: u32, pid: u32, since: u64) -> Resu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::{
+        fs::{DirBuilderExt, PermissionsExt, symlink},
+        net::{SocketAddr, UnixListener},
+    };
 
     // Tests that census or spawn share the host's child table.
     static SERIAL: Mutex<()> = Mutex::new(());
+    const FIXTURE_READY: Duration =
+        Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 3 });
+    const STARTUP_ASSERT_LIMIT: Duration =
+        Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn work() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sp-program-{}", &token().unwrap()[..16]));
+        work_at(&std::env::temp_dir().canonicalize().unwrap())
+    }
+
+    fn work_at(root: &Path) -> PathBuf {
+        let dir = root.join(format!("sp-program-{}", &token().unwrap()[..16]));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn natp_bus_rejects_long_raw_path_before_spawn() {
+        let _serial = serial();
+        // The socket needs an exact byte count even when TMPDIR resolves to a long root.
+        let work = work_at(Path::new("/tmp"));
+        let width = UNIX_SOCKET_PATH_BYTES
+            .checked_sub(work.as_os_str().len() + "/e-0123456789abcdef/bus".len() + 1)
+            .expect("short socket fixture root");
+        let parent = work.join("%".repeat(width));
+        fs::create_dir(&parent).unwrap();
+        let mut owned = Owned::new(&parent, 145).unwrap();
+        let socket = owned.dir.join("bus");
+        assert_eq!(socket.as_os_str().len(), UNIX_SOCKET_PATH_BYTES);
+        let result = owned.bus(
+            ":145",
+            &work.join("auth"),
+            true,
+            Instant::now() + FIXTURE_READY,
+        );
+        let spawned = !owned.children.is_empty();
+        let configured = owned.dir.join("session-bus.conf").exists();
+        owned.rollback().unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        let fault = result.unwrap_err();
+        assert_eq!(fault.code, "bus_socket_path_too_long");
+        assert!(!spawned && !configured && !socket.exists());
+        assert!(!fault.detail.contains(work.to_str().unwrap()));
+    }
+
+    #[test]
+    fn natp_setgid_parent_is_refused_without_leaving_staging() {
+        let work = work();
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o2770)).unwrap();
+        let result = Owned::new(&work, 145);
+        let empty = fs::read_dir(&work).unwrap().next().is_none();
+        fs::remove_dir_all(&work).unwrap();
+        let Err(fault) = result else {
+            panic!("a setgid work directory admitted new staging");
+        };
+        assert_eq!(fault.code, "staging_parent_unproved");
+        assert!(fault.detail.contains("2770"));
+        assert!(!fault.detail.contains(work.to_str().unwrap()));
+        assert!(empty);
+    }
+
+    #[test]
+    fn natp_fontconfig_copies_only_verified_entries() {
+        let source = work();
+        let target = work();
+        let cache = source.join(".cache/fontconfig");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache)
+            .unwrap();
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(cache.join("clean.cache-12"))
+            .unwrap()
+            .write_all(b"fixture cache")
+            .unwrap();
+        fs::write(source.join("foreign-cache"), b"foreign").unwrap();
+        symlink(source.join("foreign-cache"), cache.join("linked.cache-12")).unwrap();
+        let oversized = fs::File::create(cache.join("large.cache-12")).unwrap();
+        oversized.set_len(16 * 1024 * 1024 + 1).unwrap();
+        let target_dir = crate::profile::read_directory(&target).unwrap();
+        let seeded = target.join(".cache/fontconfig");
+        seed_fontconfig_cache(&source, &target_dir, Instant::now()).unwrap();
+        assert!(!seeded.exists());
+        seed_fontconfig_cache(&source, &target_dir, Instant::now() + FIXTURE_READY).unwrap();
+        assert_eq!(
+            fs::read(seeded.join("clean.cache-12")).unwrap(),
+            b"fixture cache"
+        );
+        assert_eq!(fs::read_dir(&seeded).unwrap().count(), 1);
+
+        // A link in either directory chain cannot redirect a read or a write.
+        fs::rename(source.join(".cache"), source.join("cache-original")).unwrap();
+        symlink(source.join("cache-original"), source.join(".cache")).unwrap();
+        fs::remove_dir_all(&seeded).unwrap();
+        assert!(
+            seed_fontconfig_cache(&source, &target_dir, Instant::now() + FIXTURE_READY).is_err()
+        );
+        assert!(!seeded.exists());
+        fs::remove_file(source.join(".cache")).unwrap();
+        fs::rename(source.join("cache-original"), source.join(".cache")).unwrap();
+        fs::create_dir(target.join("foreign-dir")).unwrap();
+        symlink(target.join("foreign-dir"), &seeded).unwrap();
+        assert!(
+            seed_fontconfig_cache(&source, &target_dir, Instant::now() + FIXTURE_READY).is_err()
+        );
+        assert_eq!(fs::read_dir(target.join("foreign-dir")).unwrap().count(), 0);
+        assert_eq!(fs::read(source.join("foreign-cache")).unwrap(), b"foreign");
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(target).unwrap();
+    }
+
+    fn natp_display() -> (u16, UnixListener) {
+        (140..150)
+            .find_map(|n| {
+                let address =
+                    SocketAddr::from_abstract_name(format!("standpoint-display-{n}")).unwrap();
+                let reservation = UnixListener::bind_addr(&address).ok()?;
+                (!x11::xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
+                    .then_some((n, reservation))
+            })
+            .expect("free private display")
+    }
+
+    #[test]
+    fn natp_foreign_display_lock_and_socket_survive_refusal() {
+        let _serial = serial();
+        let (display, _reservation) = natp_display();
+        let work = work();
+        let lock = PathBuf::from(format!("/tmp/.X{display}-lock"));
+        fs::File::create_new(&lock)
+            .unwrap()
+            .write_all(b"foreign lock")
+            .unwrap();
+        let mut owned = Owned::new(&work, display).unwrap();
+        let without_lock = owned
+            .private_display("640x480x24", Instant::now() + FIXTURE_READY)
+            .err()
+            .unwrap();
+        let contents = fs::read(&lock).unwrap();
+        fs::remove_file(&lock).unwrap();
+        let socket = x11::xsocket(display);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let without_socket = owned
+            .private_display("640x480x24", Instant::now() + FIXTURE_READY)
+            .err()
+            .unwrap();
+        assert!(owned.children.is_empty());
+        owned.rollback().unwrap();
+        let socket_survived = fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket();
+        drop(listener);
+        fs::remove_file(&socket).unwrap();
+        fs::remove_dir_all(work).unwrap();
+        assert_eq!(without_lock.code, "display_occupied");
+        assert_eq!(without_socket.code, "display_occupied");
+        assert_eq!(contents, b"foreign lock");
+        assert!(socket_survived);
+    }
+
+    #[test]
+    fn natp_browser_stage_redacts_os_cause() {
+        let fault = startup_io(Errno::ACCESS);
+        let staged = browser_open_stage(fault, "profile_clone", None);
+        let detail: Value = serde_json::from_str(&staged.detail).unwrap();
+        assert_eq!(
+            detail["cause"],
+            json!({"kind":"permission_denied","errno":Errno::ACCESS.raw_os_error()})
+        );
+        let fault = Fault::runtime("fixture error at /some/private/path");
+        let staged = browser_open_stage(fault, "browser_launch", Some(37));
+        assert_eq!(
+            serde_json::from_str::<Value>(&staged.detail).unwrap(),
+            json!({"stage":"browser_launch","reason":"runtime","exit_status":37})
+        );
+    }
+
+    #[test]
+    fn natp_expired_parent_prevents_display_bus_and_proxy_spawns() {
+        let _serial = serial();
+        let (display, _reservation) = natp_display();
+        let work = work_at(Path::new("/tmp"));
+        let mut owned = Owned::new(&work, display).unwrap();
+        let deadline = RequestBudget::current(Kind::OwnedOpen)
+            .limit(Duration::ZERO)
+            .operation_deadline();
+        let auth = owned.dir.join("Xauthority");
+        let display_name = format!(":{display}");
+        let bus = owned.dir.join("bus");
+        let upstream = format!("unix:path={}", bus.display());
+
+        let server = owned.private_display("640x480x24", deadline);
+        let address = owned.bus(&display_name, &auth, true, deadline);
+        let route = owned.secrets_route(&upstream, &display_name, &auth, deadline);
+        let spawned = !owned.children.is_empty();
+        let staged = auth.exists() || bus.exists();
+        let removed = owned.rollback();
+        let custody = owned.has_custody(true);
+        let staging_exists = owned.dir.exists();
+        removed.unwrap();
+        fs::remove_dir(&work).unwrap();
+        assert_eq!(server.err().unwrap().code, "display_not_ready");
+        assert_eq!(address.unwrap_err().code, "bus_unproved");
+        assert!(matches!(route.unwrap(), Route::Failed("bus_unreachable")));
+        assert!(!spawned && !staged && !custody && !staging_exists);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
+    fn natp_cold_browser_open_and_rollback() {
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let _serial = serial();
+        rustix::process::set_child_subreaper(Some(Pid::INIT)).unwrap();
+        let (display, _reservation) = natp_display();
+        let work = work();
+        let image = crate::profile::browser_identity("google-chrome").unwrap();
+        let mut owned = Owned::new(&work, display).unwrap();
+        let cold_home = work.join("cold-home");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cold_home)
+            .unwrap();
+        assert!(!owned.dir.join(".cache/fontconfig").exists());
+        let deadline = RequestBudget::current(Kind::OwnedOpen).operation_deadline();
+        x11::deadline(deadline);
+        let mut observer = None;
+        let opened = owned
+            .open_owned_browser_until(
+                None,
+                "about:blank",
+                "640x480x24",
+                &image,
+                &mut observer,
+                false,
+                None,
+                false,
+                ProfileStartup {
+                    deadline,
+                    seed_home: Some(cold_home),
+                },
+            )
+            .and_then(|(x, witness, profile, _, _)| {
+                observer
+                    .as_mut()
+                    .unwrap()
+                    .owned_ready(&profile, &x, &witness, "about:blank")?;
+                let mut foreign_profile = Owned::new(&work, display)?;
+                let other = foreign_profile.fresh_browser_profile()?;
+                let foreign = other.startup_seal(&x, &witness);
+                foreign_profile.rollback()?;
+                require(
+                    foreign.is_err_and(|e| e.code == "window_profile_unproved"),
+                    "foreign window accepted",
+                )?;
+
+                // Preserve the launch nonce only in the modern X11 title property.
+                let name = x11::title(&x, witness.xid)?;
+                let net = x.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+                let utf8 = x.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+                x.delete_property(witness.xid, AtomEnum::WM_NAME.into())?
+                    .check()?;
+                x.change_property8(PropMode::REPLACE, witness.xid, net, utf8, b"wrong nonce")?
+                    .check()?;
+                require(
+                    profile
+                        .startup_seal(&x, &witness)
+                        .is_err_and(|e| e.code == "window_profile_unproved"),
+                    "window with a mismatched nonce accepted",
+                )?;
+                x.change_property8(PropMode::REPLACE, witness.xid, net, utf8, name.as_bytes())?
+                    .check()?;
+                profile.startup_seal(&x, &witness)?;
+                Ok(())
+            });
+        drop(observer);
+        let chrome_tmp = owned.profile_tmp.as_ref().map(|(path, _)| path.clone());
+        let pids: Vec<_> = owned
+            .children
+            .iter()
+            .map(|group| group.child.id())
+            .collect();
+        let copied_seed_marker = owned.dir.join(".cache/fontconfig/clean.cache-12").exists();
+        let removed = owned.rollback();
+        opened.unwrap();
+        assert!(!copied_seed_marker);
+        assert_eq!(removed.unwrap()["outcome"], "closed");
+        assert!(!owned.has_custody(true));
+        assert!(!owned.dir.exists() && !chrome_tmp.unwrap().exists());
+        assert!(
+            !x11::xsocket(display).exists()
+                && !Path::new(&format!("/tmp/.X{display}-lock")).exists()
+        );
+        assert!(
+            pids.into_iter()
+                .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+        );
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
+    fn natp_browser_exit_timeout_and_unproved_cleanup() {
+        let _serial = serial();
+        let display = x11::tests::TestDisplay::new();
+        let x = display.connect();
+        let work = work();
+        let mut expired = Owned::new(&work, display.identity().0).unwrap();
+        let mut profile = expired.fresh_browser_profile().unwrap();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.env_clear().arg("30");
+        let fault = expired
+            .launch_profile(&mut profile, &x, cmd, Instant::now())
+            .unwrap_err();
+        let spawned = !expired.children.is_empty();
+        expired.rollback().unwrap();
+        assert_eq!(fault.code, "browser_window_timeout");
+        assert!(!spawned, "an expired startup spawned a child");
+
+        for (command, budget, reason, exit) in [
+            ("exit 37", FIXTURE_READY, "launcher_exited", Some(37)),
+            (
+                "exec sleep 30",
+                Duration::from_millis(80),
+                "browser_window_timeout",
+                None,
+            ),
+        ] {
+            let mut owned = Owned::new(&work, display.identity().0).unwrap();
+            let mut profile = owned.fresh_browser_profile().unwrap();
+            owned.profile = Some(profile.clone());
+            owned.profile_lease = Some(profile.lease().unwrap());
+            let mut cmd = Command::new("/bin/sh");
+            cmd.env_clear().args(["-c", command]);
+            let started = Instant::now();
+            let fault = owned
+                .launch_profile(&mut profile, &x, cmd, started + budget)
+                .unwrap_err();
+            assert!(started.elapsed() < FIXTURE_READY);
+            let child = owned.profile_group().unwrap();
+            let pid = child.child.id();
+            let detail = browser_open_stage(fault, "browser_launch", child.exit_code().unwrap());
+            let detail: Value = serde_json::from_str(&detail.detail).unwrap();
+            assert_eq!(detail["reason"], reason);
+            assert_eq!(detail["exit_status"], json!(exit));
+
+            let held = work.join("held");
+            fs::rename(&owned.dir, &held).unwrap();
+            fs::create_dir(&owned.dir).unwrap();
+            fs::write(owned.dir.join("foreign"), b"untouched").unwrap();
+            assert_eq!(owned.rollback().unwrap_err().rc, 3);
+            assert!(owned.has_custody(true));
+            assert_eq!(fs::read(owned.dir.join("foreign")).unwrap(), b"untouched");
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+            fs::remove_dir_all(&owned.dir).unwrap();
+            fs::rename(held, &owned.dir).unwrap();
+            owned.rollback().unwrap();
+            assert!(!owned.has_custody(true));
+            assert!(!owned.dir.exists());
+        }
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome for fresh profile preparation"]
+    fn cix_failed_open_drains_unwitnessed_singletons() {
+        let _serial = serial();
+        let work = work();
+        let (display, _reservation) = natp_display();
+        let mut owned = Owned::new(&work, display).unwrap();
+        owned.owned_browser = true;
+        let profile = owned.fresh_browser_profile().unwrap();
+        owned.profile_lease = Some(profile.lease().unwrap());
+        owned.profile = Some(profile.clone());
+        let (pid, _) = owned
+            .launch(&mut Command::new("/bin/sleep").arg("30"))
+            .unwrap();
+        owned.profile_child = Some(Pid::from_raw(pid as i32).unwrap());
+        // Model a browser killed just after publishing its lock, before the startup poll.
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        std::os::unix::fs::symlink(
+            format!("{}-{pid}", hostname.trim_end()),
+            profile.root.join("SingletonLock"),
+        )
+        .unwrap();
+        fs::write(profile.dir.join("Login Data"), b"disposable fixture store").unwrap();
+        let marker = owned.dir.join(".standpoint-clone-owner.json");
+        assert!(marker.is_file());
+        owned.children.last_mut().unwrap().child.kill().unwrap();
+        let removed = owned.rollback();
+        let absent = !owned.dir.exists() && !marker.exists() && !profile.root.exists();
+        let has_custody = owned.has_custody(true);
+        fs::remove_dir_all(work).unwrap();
+        assert_eq!(removed.unwrap()["outcome"], "closed");
+        assert!(absent && !has_custody);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]
@@ -3792,7 +4625,7 @@ pub(crate) mod tests {
             since: None,
             reaped: false,
         };
-        let result = group.wait_display(145, budget);
+        let result = group.wait_display(145, Instant::now() + budget);
         group.close().unwrap();
         result
     }
@@ -3997,7 +4830,14 @@ pub(crate) mod tests {
             let _serial = serial();
             let work = work();
             let mut env = Owned::new(&work, 200).unwrap();
-            let (address, _) = env.bus(":140", &work.join("unused-auth"), true).unwrap();
+            let (address, _) = env
+                .bus(
+                    ":140",
+                    &work.join("unused-auth"),
+                    true,
+                    Instant::now() + FIXTURE_READY,
+                )
+                .unwrap();
             let bus = env.children.last().unwrap();
             let bus = (bus.child.id(), bus.since.unwrap());
             let pid = std::process::id();
@@ -4084,7 +4924,9 @@ pub(crate) mod tests {
                             drop((app, registry));
                         });
                 });
-                start.recv().unwrap();
+                start
+                    .recv_timeout(FIXTURE_READY)
+                    .expect("accessibility fixture readiness");
                 let result = read(access, owned, unregistered);
                 release.send(()).unwrap();
                 result
@@ -4111,7 +4953,10 @@ pub(crate) mod tests {
                 .and_then(|ms| ms.strip_suffix(')'))
                 .and_then(|ms| ms.parse::<u128>().ok())
                 .expect("timed refusal");
-            assert!((BUDGET.as_millis()..1000).contains(&waited_ms), "{error}");
+            assert!(
+                (BUDGET.as_millis()..STARTUP_ASSERT_LIMIT.as_millis()).contains(&waited_ms),
+                "{error}"
+            );
             let later = later
                 .err()
                 .expect("foreign application was adopted on repeat");
@@ -4155,7 +5000,7 @@ pub(crate) mod tests {
                     (began.elapsed(), result)
                 });
                 assert!(
-                    (BUDGET..Duration::from_secs(1)).contains(&elapsed),
+                    (BUDGET..STARTUP_ASSERT_LIMIT).contains(&elapsed),
                     "{elapsed:?}"
                 );
                 let ProgramSnapshot { editable, targets } = snapshot.unwrap();
@@ -4181,7 +5026,14 @@ pub(crate) mod tests {
         let _serial = serial();
         let work = work();
         let mut env = Owned::new(&work, 200).unwrap();
-        let (address, _) = env.bus(":140", &work.join("unused-auth"), true).unwrap();
+        let (address, _) = env
+            .bus(
+                ":140",
+                &work.join("unused-auth"),
+                true,
+                Instant::now() + FIXTURE_READY,
+            )
+            .unwrap();
         let bus = env.children.last().unwrap();
         let bus = (bus.child.id(), bus.since.unwrap());
         let pid = std::process::id();
@@ -4212,7 +5064,9 @@ pub(crate) mod tests {
                         hold.await.unwrap();
                     });
             });
-            start.recv().unwrap();
+            start
+                .recv_timeout(FIXTURE_READY)
+                .expect("registry fixture readiness");
             let ready = access.wait_ready();
             let image = Executable::system("sleep", "unproved").unwrap();
             let mut child = image.command().arg("30").spawn().unwrap();
@@ -4835,9 +5689,15 @@ pub(crate) mod tests {
         // Three calls on one stream. The second carries a body, so the third shows where the
         // second ended.
         let (stream, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(FIXTURE_READY)).unwrap();
+        peer.set_write_timeout(Some(FIXTURE_READY)).unwrap();
         let mut peer = Peer(peer);
         let asked = thread::spawn(move || {
-            let mut ask = BusAsk { stream, serial: 0 };
+            let mut ask = BusAsk {
+                stream,
+                serial: 0,
+                until: Instant::now() + FIXTURE_READY,
+            };
             (
                 ask.call("ListNames", "", &[]).unwrap(),
                 ask.call("GetNameOwner", "s", &text_body(SECRETS)).unwrap(),
@@ -5073,9 +5933,14 @@ pub(crate) mod tests {
             }
         };
         let _ = probe.kill();
-        probe
-            .wait()
-            .expect("could not reap the xdg-dbus-proxy version probe");
+        let reap_by = Instant::now() + FIXTURE_READY;
+        loop {
+            match probe.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if crate::authority::retry_poll(reap_by) => (),
+                result => panic!("could not reap the xdg-dbus-proxy version probe: {result:?}"),
+            }
+        }
         Err(reason)
     }
 
@@ -5100,7 +5965,7 @@ pub(crate) mod tests {
         // The caller's session bus, which is another instance's own private bus here: a
         // browser's instance has the one socket of its route, and no bus of its own.
         let mut caller = Owned::new(&other, 199).unwrap();
-        let (bus, _) = match caller.bus(":199", &auth, false) {
+        let (bus, _) = match caller.bus(":199", &auth, false, Instant::now() + FIXTURE_READY) {
             Ok(bus) => bus,
             Err(error) => {
                 caller.rollback().unwrap();
@@ -5122,7 +5987,9 @@ pub(crate) mod tests {
         ] {
             assert!(
                 matches!(
-                    owned.secrets_route(address, ":200", &auth).unwrap(),
+                    owned
+                        .secrets_route(address, ":200", &auth, Instant::now() + FIXTURE_READY)
+                        .unwrap(),
                     Route::Failed("bus_unavailable")
                 ),
                 "{address}"
@@ -5133,7 +6000,9 @@ pub(crate) mod tests {
         // stopped there and its socket removed at once, as the browser opens without the route.
         let absent = format!("unix:path={}", work.join("absent").display());
         assert!(matches!(
-            owned.secrets_route(&absent, ":200", &auth).unwrap(),
+            owned
+                .secrets_route(&absent, ":200", &auth, Instant::now() + FIXTURE_READY)
+                .unwrap(),
             Route::Failed("bus_unreachable")
         ));
         assert!(owned.children.is_empty() && !socket.exists());
@@ -5183,11 +6052,16 @@ pub(crate) mod tests {
         );
         // A route to a bus that answers stands, and shows the scope's names alone. This bus
         // has no keyring service.
-        let route = owned.secrets_route(&bus, ":200", &auth).unwrap();
+        let route = owned
+            .secrets_route(&bus, ":200", &auth, Instant::now() + FIXTURE_READY)
+            .unwrap();
         assert!(matches!(route, Route::Granted));
         assert!(socket.metadata().unwrap().file_type().is_socket());
         assert!(owned.resources.iter().any(|(path, _, _)| path == &socket));
-        assert_eq!(owned.names_behind().unwrap(), (None, true));
+        assert_eq!(
+            owned.names_behind(Instant::now() + FIXTURE_READY).unwrap(),
+            (None, true)
+        );
         let receipt = owned.secrets_receipt();
         assert_eq!(
             (
@@ -5226,7 +6100,8 @@ pub(crate) mod tests {
         far.owned_browser = true;
         assert!(far.dir.join(SECRETS_SOCKET).as_os_str().len() >= 108);
         assert!(matches!(
-            far.secrets_route(&bus, ":201", &auth).unwrap(),
+            far.secrets_route(&bus, ":201", &auth, Instant::now() + FIXTURE_READY)
+                .unwrap(),
             Route::Failed("socket_path_unavailable")
         ));
         assert!(far.children.is_empty());

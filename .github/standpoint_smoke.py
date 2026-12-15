@@ -615,6 +615,15 @@ def child(*argv, **kwargs):
                 stream.close()
 
 
+def check_cli_usage(entry):
+    # Give argparse a subcommand so it checks the option instead of diagnosing a missing command.
+    option = "--split-unknown-option"
+    refused = subprocess.run([*entry, "tasks", option], cwd=SEAT, capture_output=True, timeout=15,
+                             env={**os.environ, "LC_ALL": "C"})
+    require(refused.returncode == 2 and f"unrecognized arguments: {option}".encode() in refused.stderr,
+            "installed CLI did not refuse the unknown option")
+
+
 def install(inputs, report, row, stack):
     py = [sys.executable, "-IB"]
     pip = ["-m", "pip", "--isolated", "--disable-pip-version-check"]
@@ -652,8 +661,7 @@ def install(inputs, report, row, stack):
     command(app / "bin/python", "-IB", *pip, "check", label="installed dependency check")
     command(*entry, "--help", label="installed help")
     command(*entry, "tasks", label="installed tasks")
-    bad_cli = subprocess.run([*entry, "--split-unknown-option"], cwd=SEAT, stdout=sys.stderr, timeout=15)
-    require(bad_cli.returncode == 2, "installed CLI accepted an unknown option")
+    check_cli_usage(entry)
     doctor = json_command(*entry, "doctor", "--runs", RUNS, label="installed doctor")
     extension = doctor["extension"]
     require(doctor["runtime"] == "available" and extension["revision"] == inputs["revision"],
@@ -766,7 +774,8 @@ def mcp(*argv, expected_exit=0):
             yield Rpc(proc)
         finally:
             proc.stdin.close()
-            require(proc.wait(timeout=25) == expected_exit, "installed transport teardown failed")
+            status = proc.wait(timeout=25)
+            require(status == expected_exit, f"installed transport teardown failed (exit {status})")
 
 
 def native_display_failure(previous_runs):
@@ -790,15 +799,30 @@ def native_display_failure(previous_runs):
     return None
 
 
+def browser_open_diagnostic(reply):
+    detail = reply.get("error_detail")
+    if not isinstance(detail, dict):
+        return {}
+    result = {key: detail[key] for key in ("stage", "reason")
+              if isinstance(detail.get(key), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail[key])}
+    if type(detail.get("exit_status")) is int:
+        result["exit_status"] = detail["exit_status"]
+    return result
+
+
 class Session:
-    def __init__(self, rpc, launch, inputs, **options):
+    def __init__(self, rpc, launch, inputs, *, report_row=None, **options):
         self.rpc = rpc
         display_range = inputs["display_range"]
         previous_runs = set(RUNS.glob("s*"))
         reply, _ = rpc.call("session_open", launch=launch, pace={"min_interval_ms": 0},
                             risk_ceiling="preparar", **options)
         if not reply["ok"] or reply.get("code") != "OK":
-            reason = reply.get("error_detail", {}).get("reason", "launch_failed")
+            diagnostic = browser_open_diagnostic(reply) if launch["kind"] == "browser" else {}
+            if diagnostic and report_row is not None:
+                report_row["browser_open"] = diagnostic
+            reason = diagnostic.get("reason", "launch_failed") if launch["kind"] == "browser" else (
+                reply.get("error_detail", {}).get("reason", "launch_failed"))
             native = native_display_failure(previous_runs)
             raise SmokeError(f"session_open returned {reply.get('code')} in range {display_range} "
                              f"({native or reason})")
@@ -909,7 +933,7 @@ def browser_case(rpc, inputs, report):
         with page() as (url, snapshot):
             row["stage"] = "open"
             session = Session(rpc, dict(kind="browser", executable="google-chrome", url=url,
-                                        profile={"mode": "fresh"}), inputs)
+                                        profile={"mode": "fresh"}), inputs, report_row=row)
             if inputs["inject_failure"]:
                 row["stage"] = "injected-after-open"
                 raise SmokeError("injected failure after browser open")
@@ -1043,7 +1067,7 @@ def visual_case(python, rpc, inputs, report, *, browser=False):
             fixture.write_text(PAINT)
             readback.touch(mode=0o600)
             launch = dict(kind="program", argv=["wish", str(fixture), str(readback)])
-        session = Session(rpc, launch, inputs, ready_include=[])
+        session = Session(rpc, launch, inputs, report_row=row, ready_include=[])
         try:
             if browser:
                 until(lambda: snapshots() or None, "browser canvas did not report readiness")

@@ -4,12 +4,15 @@ use crate::{
     Fault, Result,
     action::{Action, FocusProgram, History, Ledger, PointerAction, Proposal},
     atspi::{
-        Checkbox, ClickTarget, EditSnapshot, Editable, ProgramReader, ProgramSnapshot,
-        Registration as AxRegistration,
+        APP_UNREGISTERED, Checkbox, ClickTarget, EDITABLE_MISSING, EDITABLE_UNAVAILABLE,
+        EditSnapshot, Editable, PROGRAM_READ_BUDGET, PROGRAM_STARTUP_BUDGET, ProgramRead,
+        ProgramReader, ProgramSample, ProgramSnapshot, Registration as AxRegistration,
+        WINDOW_MISMATCH,
     },
+    budget::{Kind, RequestBudget},
     cdp::{
-        Browser, BrowserField, BrowserInput, BrowserRasterReadback, OwnedDocument, ProfilePort,
-        Registration,
+        Browser, BrowserField, BrowserInput, BrowserRasterReadback, JavaScriptDialog,
+        OwnedDocument, ProfilePort, Registration,
     },
     effect::Document,
     environment::{self, Owned},
@@ -22,6 +25,7 @@ use custody::Holder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
@@ -31,6 +35,175 @@ use x11rb::{
     connection::Connection,
     protocol::{Event, xproto::*},
 };
+
+// Keep time for restoring watches and recording a terminal after the last child.
+const COMPLETION_RESERVE_SECONDS: f64 = 0.25;
+const PROGRAM_POST_PROBE_RESERVE: Duration = Duration::from_millis(100);
+const CHILD_DEADLINE: &str = "child_deadline";
+
+#[derive(Clone, Copy)]
+struct AuthorityDeadline {
+    budget: RequestBudget,
+    work_end: Instant,
+    child_end: Option<Instant>,
+    scale_children: bool,
+}
+
+thread_local! {
+    static DEADLINE: Cell<Option<AuthorityDeadline>> = const { Cell::new(None) };
+}
+
+struct DeadlineGuard(Option<AuthorityDeadline>);
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        DEADLINE.set(self.0);
+    }
+}
+
+impl AuthorityDeadline {
+    fn new(budget: RequestBudget, scale_children: bool) -> Self {
+        Self {
+            budget,
+            work_end: Self::before_completion(budget, budget.operation_deadline()),
+            child_end: None,
+            scale_children,
+        }
+    }
+
+    fn before_completion(budget: RequestBudget, end: Instant) -> Instant {
+        end.checked_sub(budget.scaled(COMPLETION_RESERVE_SECONDS))
+            .unwrap_or(end.min(Instant::now()))
+    }
+
+    fn admit(kind: Kind) -> Self {
+        // The legacy call sites can still have an earlier X11 cutoff. Keep their
+        // child caps until the caller passes the budget that governs that cutoff.
+        DEADLINE
+            .get()
+            .unwrap_or_else(|| Self::new(RequestBudget::current(kind), false))
+    }
+
+    fn limit(self, end: Instant) -> Self {
+        Self {
+            work_end: self.work_end.min(end),
+            ..self
+        }
+    }
+
+    fn end(self) -> Instant {
+        self.child_end
+            .map_or(self.work_end, |end| end.min(self.work_end))
+    }
+
+    fn limit_child(self, end: Instant) -> Self {
+        Self {
+            child_end: Some(self.end().min(end)),
+            ..self
+        }
+    }
+
+    fn enter(self) -> DeadlineGuard {
+        DeadlineGuard(DEADLINE.replace(Some(self)))
+    }
+}
+
+/// Run authority work with the budget already admitted by its caller.
+/// The transport still owns its X11, reply and response deadlines.
+pub fn with_request_budget<T>(budget: RequestBudget, work: impl FnOnce() -> T) -> T {
+    let end = budget.operation_deadline();
+    let _scope = DEADLINE
+        .get()
+        .map_or_else(
+            || AuthorityDeadline::new(budget, true),
+            |parent| parent.limit(AuthorityDeadline::before_completion(parent.budget, end)),
+        )
+        .enter();
+    work()
+}
+
+fn authority_live() -> Result<()> {
+    if let Some(deadline) = DEADLINE.get() {
+        let now = Instant::now();
+        require(now < deadline.work_end, "deadline")?;
+        require(now < deadline.end(), CHILD_DEADLINE)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn child_deadline(seconds: f64, original: Duration) -> Instant {
+    let now = Instant::now();
+    DEADLINE.get().map_or(now + original, |d| {
+        let cap = if d.scale_children {
+            d.budget.scaled(seconds)
+        } else {
+            original
+        };
+        (now + cap).min(d.end())
+    })
+}
+
+fn with_child_deadline<T>(end: Instant, work: impl FnOnce() -> T) -> T {
+    let _scope = DEADLINE.get().map(|parent| parent.limit_child(end).enter());
+    work()
+}
+
+fn require_child_room(duration: Duration) -> Result<()> {
+    require(
+        DEADLINE
+            .get()
+            .is_none_or(|d| Instant::now() + duration <= d.work_end),
+        "deadline",
+    )?;
+    authority_live()
+}
+
+fn authority_sleep(duration: Duration) -> Result<()> {
+    require_child_room(duration)?;
+    require(
+        DEADLINE
+            .get()
+            .is_none_or(|d| Instant::now() + duration <= d.end()),
+        CHILD_DEADLINE,
+    )?;
+    std::thread::sleep(duration);
+    authority_live()
+}
+
+fn viewer_observe_cap(registration: &crate::vm::Registration) -> Duration {
+    // Widget lookup and the optional bridge check each have a three-second timeout.
+    Duration::from_secs(if registration.bridge.is_some() { 6 } else { 3 })
+}
+
+fn cleanup_failed_open(owned: &mut Owned, x: &X, w: &Witness, error: &Fault) -> Result<Value> {
+    if error.code == "deadline" || authority_live().is_err() {
+        let _scope = DeadlineGuard(DEADLINE.replace(None));
+        owned.rollback()
+    } else {
+        owned.finish(x, w)
+    }
+}
+
+fn deadline_lock<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    let Some(deadline) = DEADLINE.get() else {
+        return lock.lock().map_err(Fault::runtime);
+    };
+    loop {
+        authority_live()?;
+        match lock.try_lock() {
+            Ok(guard) => {
+                authority_live()?;
+                return Ok(guard);
+            }
+            Err(TryLockError::WouldBlock) => {
+                if !retry_poll(deadline.end()) {
+                    authority_live()?;
+                }
+            }
+            Err(error) => return Err(Fault::runtime(error)),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -336,7 +509,10 @@ impl ProfileView {
             .ok_or_else(|| Fault::refuse("missing_endpoint"))
     }
     fn read(&self, p: &crate::profile::Candidate, x: &X, w: &Witness) -> Result<Value> {
-        self.port()?.lock().map_err(Fault::runtime)?.read(p, x, w)
+        let port = self.port()?;
+        let mut port = deadline_lock(&port)?;
+        require_child_room(Duration::from_secs(2))?;
+        port.read(p, x, w)
     }
     fn invalidate(&self) {
         if let Some(port) = self.reader.as_ref().and_then(Weak::upgrade) {
@@ -383,6 +559,8 @@ struct WatchedWindows {
     transient: Option<Watch>,
     observed: HashMap<u32, WindowState>,
     program: Option<ProgramWindows>,
+    /// Active Program drawable and deferred normal departures into its descendants.
+    child_focus: Option<(u32, u8)>,
 }
 
 struct ProgramWindows {
@@ -562,6 +740,12 @@ impl Program {
             "stale_focus",
         )
     }
+    fn focus_path(&self, x: &X, owned: impl Fn(u32) -> bool) -> Result<x11::FocusPath> {
+        match x11::owned_focus(x, self.main.xid, owned) {
+            Err(e) if matches!(e.code.as_str(), "focus_mismatch" | "foreign_focus") => Ok(vec![]),
+            result => result,
+        }
+    }
     fn pixels(&self, x: &X, w: &Witness, owned: impl Fn(u32) -> bool) -> Result<()> {
         self.focused(x, &owned)?;
         x11::live(x, w, true)?;
@@ -579,17 +763,75 @@ impl Program {
         )?;
         Ok(owners)
     }
+
+    fn refresh_focus(
+        &mut self,
+        x: &X,
+        (before, after): (&Witness, &Witness),
+        (path, stamp): (x11::FocusPath, (u64, u64)),
+        (departures, activated): (u8, bool),
+        (geometry, control, published): (&mut u64, &mut u64, bool),
+    ) {
+        let same_window = before.xid == after.xid && same_target(after, before).is_ok();
+        let path_changed = self.path != path && (published || !self.path.is_empty());
+        let stamp_changed = self.focus.1 != stamp.1 && !(self.path.is_empty() && path.is_empty());
+        let child_moved = same_window
+            && path_changed
+            && (!stamp_changed || activated)
+            && self.same_child_movement(x, after, &path, departures);
+        *control += u64::from(
+            !same_window || !child_moved && (path_changed || stamp_changed || departures > 0),
+        );
+        *geometry += u64::from(same_window && (before != after || child_moved && departures == 0));
+        self.focus = stamp;
+        self.path = path;
+    }
+
+    fn same_child_movement(
+        &self,
+        x: &X,
+        w: &Witness,
+        path: &x11::FocusPath,
+        departures: u8,
+    ) -> bool {
+        // owned_focus appends the exact receiver only when it is below the top-level.
+        let split = |path: &x11::FocusPath| {
+            path.last()
+                .filter(|entry| entry.0 != self.main.xid)
+                .map(|entry| entry.0)
+        };
+        let (old_child, new_child) = (split(&self.path), split(path));
+        let old_chain = &self.path[..self.path.len() - usize::from(old_child.is_some())];
+        let new_chain = &path[..path.len() - usize::from(new_child.is_some())];
+        old_chain.first().is_some_and(|entry| entry.0 == w.xid)
+            && old_chain == new_chain
+            && old_child != new_child
+            // A normal Inferior departure from the drawable is proved by a single
+            // observed top-level-to-child transition. Other histories are ambiguous.
+            && (departures == 0 || departures == 1 && old_child.is_none() && new_child.is_some())
+            && [old_child, new_child].into_iter().flatten().all(|mut id| {
+                for _ in 0..32 {
+                    if id == w.xid {
+                        return true;
+                    }
+                    if x11::client_pid(x, id).ok().flatten() != Some(w.pid) {
+                        return false;
+                    }
+                    let Some(tree) = x.query_tree(id).ok().and_then(|q| q.reply().ok()) else {
+                        return false;
+                    };
+                    id = tree.parent;
+                }
+                false
+            })
+    }
 }
 /// A program's active drawable. Focus outside the instance leaves the main window active.
 fn active(x: &X, p: &Program) -> Result<(Witness, x11::FocusPath)> {
     let main = &p.main;
     require(p.owned(main.pid), "foreign_transient")?;
     require(x11::start(main.pid)? == main.start_time, "stale_process")?;
-    let path = match x11::owned_focus(x, main.xid, |pid| p.owned(pid)) {
-        Ok(path) => path,
-        Err(e) if e.code == "focus_mismatch" => vec![],
-        Err(e) => return Err(e),
-    };
+    let path = p.focus_path(x, |pid| p.owned(pid))?;
     let &(id, pid, _) = path.first().unwrap_or(&(main.xid, main.pid, None));
     let since = if id == main.xid {
         main.start_time
@@ -687,7 +929,63 @@ impl ProgramEditHistory {
 struct ProgramPublication {
     frame: String,
     drawable: Witness,
-    snapshot: ProgramSnapshot,
+    ax: ProgramAx,
+}
+
+enum ProgramAx {
+    Pending(Fault),
+    Joined(Box<ProgramSample>),
+    Unavailable(Fault),
+}
+
+impl ProgramAx {
+    fn failed(error: Fault) -> Self {
+        match error.code.as_str() {
+            APP_UNREGISTERED
+            | WINDOW_MISMATCH
+            | EDITABLE_MISSING
+            | EDITABLE_UNAVAILABLE
+            | "ax_deadline"
+            | "ax_receiver_changed"
+            | "ax_editable_changed" => Self::Pending(error),
+            _ => Self::Unavailable(error),
+        }
+    }
+
+    fn sample(&self) -> Result<&ProgramSample> {
+        match self {
+            Self::Joined(sample) => Ok(sample),
+            Self::Pending(error) | Self::Unavailable(error) => Err(error.clone()),
+        }
+    }
+
+    fn project(&self, reply: &mut Value) {
+        let readiness = match self {
+            Self::Pending(error) => {
+                reply["reason"] = json!(error.code);
+                reply["next_action"] = json!("observe");
+                "pending"
+            }
+            Self::Unavailable(error) => {
+                reply["reason"] = json!(error.code);
+                "unavailable"
+            }
+            Self::Joined(sample) if sample.receiver.tree_complete() => "ready",
+            Self::Joined(_) => "unavailable",
+        };
+        reply["ax_readiness"] = json!(readiness);
+    }
+}
+
+impl ProgramPublication {
+    fn snapshot(&self) -> Result<&ProgramSnapshot> {
+        Ok(&self.ax.sample()?.snapshot)
+    }
+
+    fn unregistered_non_editor(&self, main: u32) -> bool {
+        !ProgramEdit::expects_editor(&self.drawable, main)
+            && matches!(&self.ax, ProgramAx::Pending(error) if error.code == APP_UNREGISTERED)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -697,13 +995,21 @@ enum ProgramTarget<'a> {
 }
 
 struct ProgramEdit {
-    reader: Option<ProgramReader>,
+    reader: Result<ProgramReader>,
+    startup_read: bool,
     raster_access: Option<raster_ax::Access>,
     publication: Option<ProgramPublication>,
     history: Option<ProgramEditHistory>,
 }
 
 impl ProgramEdit {
+    fn opening(&self) -> ProgramAx {
+        match &self.reader {
+            Ok(_) => ProgramAx::Pending(Fault::refuse("ax_registration_pending")),
+            Err(error) => ProgramAx::Unavailable(error.clone()),
+        }
+    }
+
     fn raster_target<'a>(
         snapshot: &'a ProgramSnapshot,
         gesture: &Gesture,
@@ -746,49 +1052,83 @@ impl ProgramEdit {
         Ok(receiver)
     }
 
-    fn read(
+    fn probe(
         &mut self,
         w: &Witness,
         title: Option<&str>,
         main: u32,
         multiple: bool,
-    ) -> ProgramSnapshot {
+        mode: ProgramRead<'_>,
+    ) -> Result<ProgramSample> {
         let modal = w.xid != main;
-        let snapshot = match (&mut self.reader, title) {
-            (Some(reader), Some(title)) => reader
-                .read(w, title, modal, None)
-                .map_err(|error| error.code),
-            (None, _) => Err("ax_bridge_unavailable".into()),
-            (_, None) => Err("ax_window_mismatch".into()),
+        let reader = self.reader.as_mut().map_err(|error| error.clone())?;
+        let title = title.ok_or_else(|| Fault::refuse(WINDOW_MISMATCH))?;
+        let startup = !modal && matches!(mode, ProgramRead::Observe { .. }) && self.startup_read;
+        let mut end = if startup {
+            child_deadline(5.0, PROGRAM_STARTUP_BUDGET)
+        } else {
+            child_deadline(1.5, PROGRAM_READ_BUDGET)
         };
-        let snapshot = snapshot.map(|mut snapshot| {
-            // A successful window join can still lack a single-document editable witness.
-            if multiple
-                && !modal
-                && snapshot
-                    .editable
-                    .as_ref()
-                    .is_err_and(|reason| reason == "ax_ambiguous_window")
-            {
-                snapshot.editable = Err("ax_multiple_program_windows".into());
-            }
-            snapshot
-        });
-        snapshot.unwrap_or_else(|reason| ProgramSnapshot {
-            editable: Err(if modal {
-                "ax_modal_replacement".into()
-            } else {
-                reason
-            }),
-            targets: Vec::new(),
-        })
+        if let Some(parent) = DEADLINE.get() {
+            // Leave room to capture pixels, publish a pending result or refuse input.
+            let parent_end = parent.end();
+            let reserved = parent_end
+                .checked_sub(PROGRAM_POST_PROBE_RESERVE)
+                .unwrap_or_else(|| parent_end.min(Instant::now()));
+            end = end.min(reserved);
+        }
+        let budget = end.saturating_duration_since(Instant::now());
+        require(!budget.is_zero(), "ax_deadline")?;
+        if startup {
+            self.startup_read = false;
+        }
+        let mut sample = reader.probe(w, title, modal, mode, budget)?;
+        // A successful window join can still lack a single-document editable witness.
+        if multiple
+            && !modal
+            && sample
+                .snapshot
+                .editable
+                .as_ref()
+                .is_err_and(|reason| reason == "ax_ambiguous_window")
+        {
+            sample.snapshot.editable = Err("ax_multiple_program_windows".into());
+        }
+        Ok(sample)
+    }
+
+    fn expects_editor(w: &Witness, main: u32) -> bool {
+        w.xid == main && w.executable.file_name().is_some_and(|name| name == "gedit")
+    }
+
+    fn join(
+        before: ProgramSample,
+        mut after: ProgramSample,
+        expects_editor: bool,
+    ) -> Result<ProgramSample> {
+        require(before.receiver == after.receiver, "ax_receiver_changed")?;
+        require(
+            before.snapshot.editable == after.snapshot.editable,
+            "ax_editable_changed",
+        )?;
+        if let Err(reason) = &after.snapshot.editable
+            && expects_editor
+            && matches!(reason.as_str(), EDITABLE_MISSING | EDITABLE_UNAVAILABLE)
+        {
+            return Err(Fault::refuse(reason));
+        }
+        if before.snapshot.targets != after.snapshot.targets {
+            after.snapshot.targets.clear();
+        }
+        Ok(after)
     }
 
     fn published(&self, frame: &str) -> Option<&EditSnapshot> {
-        self.publication
+        let view = self
+            .publication
             .as_ref()
-            .filter(|view| view.frame == frame)
-            .map(|view| &view.snapshot.editable)
+            .filter(|view| view.frame == frame)?;
+        Some(&view.snapshot().ok()?.editable)
     }
 
     fn click(&self, frame: &str, w: &Witness, id: &str) -> Option<&ClickTarget> {
@@ -798,9 +1138,10 @@ impl ProgramEdit {
         }
         let (issued, index) = id.strip_prefix("click-")?.rsplit_once('-')?;
         let target = index.parse::<usize>().ok()?;
-        (issued == frame && index == target.to_string())
-            .then(|| view.snapshot.targets.get(target))
-            .flatten()
+        if issued != frame || index != target.to_string() {
+            return None;
+        }
+        view.snapshot().ok()?.targets.get(target)
     }
 
     fn view(&self, frame: &str) -> Option<Value> {
@@ -808,13 +1149,17 @@ impl ProgramEdit {
             .publication
             .as_ref()
             .filter(|view| view.frame == frame)?;
-        let mut reply = match &view.snapshot.editable {
-            Ok(edit) => edit.view(frame),
-            Err(reason) => json!({"status":"unavailable","frame_id":frame,"reason":reason}),
-        };
-        if !view.snapshot.targets.is_empty() {
-            reply["click_targets"] = view.snapshot.click_views();
+        let mut reply = json!({"status":"unavailable","frame_id":frame});
+        if let Ok(snapshot) = view.snapshot() {
+            match &snapshot.editable {
+                Ok(edit) => reply = edit.view(frame),
+                Err(reason) => reply["reason"] = json!(reason),
+            }
+            if !snapshot.targets.is_empty() {
+                reply["click_targets"] = snapshot.click_views();
+            }
         }
+        view.ax.project(&mut reply);
         Some(reply)
     }
 }
@@ -1337,6 +1682,17 @@ fn drain_observing(
                             | NotifyDetail::VIRTUAL
                     ) =>
             {
+                if e.mode == NotifyMode::NORMAL
+                    && e.detail == NotifyDetail::INFERIOR
+                    && let Some((id, departures)) = &mut windows.child_focus
+                    && *id == e.event
+                {
+                    // Stale grants immediately. Refresh will determine whether the
+                    // receiver stayed inside the same client-owned drawable.
+                    *geometry += 1;
+                    *departures = departures.saturating_add(1);
+                    continue;
+                }
                 // Count direct departures and focus leaving a watched window's descendants.
                 *control += 1;
                 continue;
@@ -1459,6 +1815,7 @@ fn checked_focus_program(
     x11::overlapped(x, w, |id| {
         Ok(x11::client_pid(x, id)?.is_some_and(|pid| members.contains_key(&pid)))
     })?;
+    authority_live()?;
     d.activate()?;
     let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
     let raise = x.configure_window(w.xid, &above)?;
@@ -1466,6 +1823,7 @@ fn checked_focus_program(
     raise.check().map_err(|e| x11::target_error(w.xid, e))?;
     #[cfg(test)]
     require(!tests::FAIL_PROGRAM_RAISE.replace(false), "stale_focus")?;
+    authority_live()?;
     let set = x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?;
     let set_sequence = set.sequence_number() as u16;
     set.check().map_err(|e| x11::target_error(w.xid, e))?;
@@ -1607,6 +1965,9 @@ impl Binding {
     }
     fn refresh_target(&mut self) -> Result<()> {
         require(!self.retired, "retired_session")?;
+        if self.program.is_some() {
+            self.dead.child_focus.get_or_insert((self.w.xid, 0));
+        }
         self.drain()?;
         if self.dead.program.is_some() {
             return self.refresh_program_windows(None);
@@ -1629,7 +1990,7 @@ impl Binding {
         };
         let display = p.display.clone();
         let stamp = {
-            let d = display.lock().map_err(Fault::runtime)?;
+            let d = deadline_lock(&display)?;
             (d.revision, d.focus)
         };
         require(stamp.0 != u64::MAX, "epoch_exhausted")?;
@@ -1641,7 +2002,7 @@ impl Binding {
             same_target(&w, &self.w)?;
         }
         let owners = p.owners(&self.x, &w)?;
-        let d = display.lock().map_err(Fault::runtime)?;
+        let d = deadline_lock(&display)?;
         require((d.revision, d.focus) == stamp, "stale_focus")?;
         let x = &self.x;
         let next = (w.xid != main).then_some(w.xid);
@@ -1654,11 +2015,7 @@ impl Binding {
                 self.activation.as_mut(),
             )?;
             x11::live(x, &w, true)?;
-            let actual = match x11::owned_focus(x, main, |pid| owners.contains_key(&pid)) {
-                Ok(path) => path,
-                Err(e) if e.code == "focus_mismatch" => vec![],
-                Err(e) => return Err(e),
-            };
+            let actual = p.focus_path(x, |pid| owners.contains_key(&pid))?;
             require(
                 actual == path && x.get_input_focus()?.reply()?.focus == at,
                 "stale_focus",
@@ -1673,11 +2030,18 @@ impl Binding {
                 .inspect_err(|_| self.dead.retain_active(main))?;
                 self.dead.retain_active(main);
             }
-            self.control += u64::from(p.focus.1 != stamp.1)
-                + u64::from(w.xid != self.w.xid || (self.sequence != 0 && p.path != path));
-            self.geometry += u64::from(w.xid == self.w.xid && w != self.w);
-            p.focus = stamp;
-            p.path = path;
+            let departures = self
+                .dead
+                .child_focus
+                .replace((w.xid, 0))
+                .map_or(0, |(_, n)| n);
+            p.refresh_focus(
+                x,
+                (&self.w, &w),
+                (path, stamp),
+                (departures, false),
+                (&mut self.geometry, &mut self.control, self.sequence != 0),
+            );
             self.w = w;
             Ok(())
         })
@@ -1688,7 +2052,8 @@ impl Binding {
         let p = self.program.as_mut().unwrap();
         let owned = owners(x, |pid| p.owned(pid))?;
         let owns = |pid| owned.contains_key(&pid);
-        let mut d = p.display.lock().map_err(Fault::runtime)?;
+        let display = p.display.clone();
+        let mut d = deadline_lock(&display)?;
         let root = x11::root(x);
         x11::grabbed(x, || {
             drain_events(
@@ -1731,6 +2096,7 @@ impl Binding {
                     "stale_frame",
                 )?;
                 require(top.is_none() || focused.is_some(), "foreign_focus")?;
+                require(p.focus_path(x, owns)? == p.path, "stale_focus")?;
                 d.idle()?;
                 require(
                     x11::owned_modal(x, base.xid, owns)? == target,
@@ -1779,13 +2145,20 @@ impl Binding {
                 vec![]
             };
             let stamp = (d.revision, d.focus);
-            self.control += u64::from(p.focus.1 != stamp.1)
-                + u64::from(w.xid != self.w.xid || (self.sequence != 0 && p.path != path));
-            self.geometry += u64::from(w.xid == self.w.xid && w != self.w);
-            p.main = base;
-            p.focus = stamp;
             windows.active = path.iter().map(|(id, _, _)| *id).collect();
-            p.path = path;
+            let departures = self
+                .dead
+                .child_focus
+                .replace((w.xid, 0))
+                .map_or(0, |(_, n)| n);
+            p.refresh_focus(
+                x,
+                (&self.w, &w),
+                (path, stamp),
+                (departures, rehome || select.is_some()),
+                (&mut self.geometry, &mut self.control, self.sequence != 0),
+            );
+            p.main = base;
             self.w = w;
             Ok(())
         })
@@ -1853,6 +2226,7 @@ impl Binding {
             viewer.epoch == (self.geometry, self.control),
             "viewer_geometry_changed",
         )?;
+        require_child_room(viewer_observe_cap(&viewer.registration))?;
         viewer.observe(&self.x, &self.w)
     }
     fn project(&self) -> Result<Value> {
@@ -1888,7 +2262,27 @@ impl Binding {
             .as_mut()
             .filter(|at| at.frame == id)
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
-        b.port.owned_deadline();
+        owned_cdp_deadline(&mut b.port)?;
+        let surface = (&b.profile, &self.x, &self.w);
+        if let Some(dialog) = &at.dialog {
+            require(
+                b.port.check_owned_dialog(surface, &at.document)?.as_ref() == Some(dialog),
+                "stale_browser_target",
+            )?;
+            let projection = json!({
+                "publication":id,"sequence":self.sequence,"document_id":at.document_id,
+                "modal":true,"limitations":["js_dialog_open"],
+                "targets":[{
+                    "id":dialog.target(id),"role":"dialog","name":dialog.kind(),
+                    "box":[0,0,self.w.width,self.w.height],"enabled":true,
+                    "focused":true,"editable":false,"actions":if b.key { vec!["key"] } else { vec![] }
+                }]
+            });
+            at.dialog_observed = true;
+            self.browser_publication(id)?;
+            authority_live()?;
+            return Ok(projection);
+        }
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
         let fields = if at.document.tab_selected {
@@ -1924,6 +2318,7 @@ impl Binding {
         let document_id = at.document_id.clone();
         let mut projection = b.port.tab_projection(&at.document, b.key, b.type_text);
         self.browser_publication(id)?;
+        authority_live()?;
         // Join the existing credit without offering another credit on this reply.
         projection["publication"] = json!(id);
         projection["sequence"] = json!(self.sequence);
@@ -1935,6 +2330,42 @@ impl Binding {
     fn browser_input(&mut self, id: &str, input: BrowserInput) -> Result<Output> {
         self.browser_publication(id)?;
         self.owned.as_mut().unwrap().sample_source_access();
+        let b = self.owned_browser.as_ref().unwrap();
+        let at = b
+            .publication
+            .as_ref()
+            .filter(|at| at.frame == id)
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        let tab = matches!(
+            input,
+            BrowserInput::TabKey { .. } | BrowserInput::TabUrl { .. }
+        );
+        let modal_key = if let Some(dialog) = &at.dialog {
+            require(
+                at.dialog_observed && dialog.target(id) == input.target(),
+                "stale_browser_target",
+            )?;
+            require(b.key, "unsupported_capability")?;
+            Some(match &input {
+                BrowserInput::Key { keysym, .. }
+                    if keysym.eq_ignore_ascii_case("return")
+                        || keysym.eq_ignore_ascii_case("enter") =>
+                {
+                    true
+                }
+                BrowserInput::Key { keysym, .. } if keysym.eq_ignore_ascii_case("escape") => false,
+                _ => return Err(Fault::refuse("unsupported_capability")),
+            })
+        } else {
+            None
+        };
+        let field = if tab || modal_key.is_some() {
+            None
+        } else {
+            Some(at.field(input.target())?)
+        };
+        let room = modal_key.map_or_else(|| browser_input_cap(&input, field), |_| Duration::ZERO);
+        require_child_room(room)?;
         let epoch = (self.geometry, self.control);
         let next = self
             .control
@@ -1949,12 +2380,18 @@ impl Binding {
                 .take()
                 .filter(|at| at.frame == id)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            b.port.owned_deadline();
+            owned_cdp_deadline(&mut b.port)?;
             let surface = (&b.profile, &self.x, &self.w);
-            let (mut effect, successor) = if matches!(
-                input,
-                BrowserInput::TabKey { .. } | BrowserInput::TabUrl { .. }
-            ) {
+            let (mut effect, successor) = if let Some(accept) = modal_key {
+                let effect = b.port.owned_dialog_input(
+                    surface,
+                    &at.document,
+                    at.dialog.as_ref().expect("published dialog"),
+                    accept,
+                    &mut attempted,
+                )?;
+                (effect, None)
+            } else if tab {
                 require(input.target() == at.document_id, "stale_target")?;
                 require(
                     match input {
@@ -1972,11 +2409,7 @@ impl Binding {
                 b.port
                     .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
                 require(at.document.tab_selected, "unsupported_capability")?;
-                let field = at
-                    .fields
-                    .as_ref()
-                    .and_then(|fields| fields.iter().find(|f| f.row["id"] == input.target()))
-                    .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+                let field = at.field(input.target())?;
                 require(
                     input.kind() != "click"
                         || !at
@@ -1997,8 +2430,15 @@ impl Binding {
                     .port
                     .owned_fields(&at.document, &self.w, id, self.sequence)?;
                 require(current.iter().any(|f| f == field), "stale_browser_target")?;
-                b.port
-                    .owned_input(surface, &at.document, field, &input, next, &mut attempted)?
+                match b
+                    .port
+                    .owned_input(surface, &at.document, field, &input, next, &mut attempted)
+                {
+                    Err(error) if attempted && error.code == "js_dialog_open" => {
+                        (b.port.dialog_opened(&at.document)?, None)
+                    }
+                    result => result?,
+                }
             };
             if let Some(successor) = successor {
                 let after_id = b.document_id(&successor)?;
@@ -2008,6 +2448,7 @@ impl Binding {
             }
             self.refresh()?;
             require((self.geometry, self.control) == epoch, "stale_frame")?;
+            authority_live()?;
             self.control = next;
             Ok((
                 json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
@@ -2024,6 +2465,7 @@ impl Binding {
     }
     /// Read the fixture entry for the current visual publication; it issues no credit or grant.
     fn fixture_read(&mut self, frame: u64, read: &FixtureRead) -> Result<Value> {
+        require_child_room(Duration::from_secs(2))?;
         require(!self.retired, "retired_session")?;
         require(!self.uncertain, "delivery_uncertain")?;
         self.refresh()?;
@@ -2074,6 +2516,16 @@ impl Binding {
     }
     fn capture(&mut self, session: &str, host: &str) -> Result<Output> {
         require(self.credits.len() < 2, "frame_credit_exhausted")?;
+        // A settlement poll without room for AX leaves the last joined frame intact.
+        if self.visual.is_none() && self.program_edit.is_some() {
+            require(
+                DEADLINE.get().is_none_or(|parent| {
+                    parent.end().saturating_duration_since(Instant::now())
+                        > PROGRAM_POST_PROBE_RESERVE
+                }),
+                CHILD_DEADLINE,
+            )?;
+        }
         let out = self.sample(session, host, false)?;
         self.credits
             .insert(out.0["frame_id"].as_str().unwrap().into());
@@ -2177,6 +2629,7 @@ impl Binding {
         result
     }
     fn sample_frame(&mut self, session: &str, host: &str, passive: bool) -> Result<Output> {
+        authority_live()?;
         if self.owned_browser.is_some()
             && let Some(owned) = &mut self.owned
         {
@@ -2188,9 +2641,18 @@ impl Binding {
         let w = self.w.clone();
         let main = self.main();
         let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
+        let expects_editor = ProgramEdit::expects_editor(&w, main);
         let edit_before = if !passive && let Some(editor) = &mut self.program_edit {
             let title = x11::title(&self.x, w.xid)?;
-            Some(editor.read(&w, Some(&title), main, multiple))
+            // Settlement already polls for a successor frame with Visual taken.
+            let mode = if self.visual.is_some() {
+                ProgramRead::Observe { expects_editor }
+            } else {
+                ProgramRead::Recheck(None)
+            };
+            let result = editor.probe(&w, Some(&title), main, multiple, mode);
+            authority_live()?;
+            Some(result)
         } else {
             None
         };
@@ -2201,11 +2663,7 @@ impl Binding {
             .map(|p| p.owners(&self.x, &w))
             .transpose()?;
         let display = self.program.as_ref().map(|p| p.display.clone());
-        let d = display
-            .as_ref()
-            .map(|d| d.lock())
-            .transpose()
-            .map_err(Fault::runtime)?;
+        let d = display.as_deref().map(deadline_lock).transpose()?;
         let mut window = None;
         let capture = || {
             x11::unobscured(&self.x, &w)?;
@@ -2245,31 +2703,51 @@ impl Binding {
         };
         let mut document = None;
         let mut owned_document = None;
+        let mut browser_dialog = None;
         let mut browser_popups = Vec::new();
         let result = match (&self.profile, &mut self.fixture) {
-            (Some(p), _) if self.view.reader.is_some() => self
-                .view
-                .port()?
-                .lock()
-                .map_err(Fault::runtime)?
-                .during_capture(p, &self.x, &w, pixels)
-                .map(|(_, frame)| frame),
+            (Some(p), _) if self.view.reader.is_some() => {
+                let port = self.view.port()?;
+                let mut port = deadline_lock(&port)?;
+                require_child_room(Duration::from_secs(2))?;
+                port.during_capture(p, &self.x, &w, pixels)
+                    .map(|(_, frame)| frame)
+            }
             // Settle polls inside `Visual::execute` run with `visual` taken and bind no document.
-            (None, Some(f)) if !passive && self.visual.is_some() => f
-                .port
-                .during_capture(&f.profile, &self.x, &w, pixels)
-                .map(|(proof, frame)| {
-                    document = Some(loaded(&proof));
-                    frame
-                }),
+            (None, Some(f)) if !passive && self.visual.is_some() => {
+                require_child_room(Duration::from_secs(2))?;
+                f.port
+                    .during_capture(&f.profile, &self.x, &w, pixels)
+                    .map(|(proof, frame)| {
+                        document = Some(loaded(&proof));
+                        frame
+                    })
+            }
             _ => match &mut self.owned_browser {
                 Some(b) if !passive => {
                     b.publication = None;
-                    b.port.owned_deadline();
-                    let before = b.port.owned_document(&b.profile, &self.x, &w)?;
+                    if self.visual.is_none() {
+                        // Visual settlement has already spent the grant and
+                        // retains its minimum budget for the successor proof.
+                        require_child_room(Duration::from_secs(2))?;
+                    }
+                    owned_cdp_deadline(&mut b.port)?;
+                    let surface = (&b.profile, &self.x, &w);
+                    let before = b
+                        .port
+                        .capture_document(surface, b.current_document.as_ref())?;
+                    let dialog = b.port.check_owned_dialog(surface, &before)?;
                     let result = x11::capture_browser(&self.x, &w, &mut browser_popups)?;
-                    b.port
-                        .check_owned_document(&b.profile, &self.x, &w, &before)?;
+                    if let Some(dialog) = dialog {
+                        require(
+                            b.port.check_owned_dialog(surface, &before)?.as_ref() == Some(&dialog),
+                            "stale_browser_target",
+                        )?;
+                        browser_dialog = Some(dialog);
+                    } else {
+                        b.port
+                            .check_owned_document(surface.0, surface.1, surface.2, &before)?;
+                    }
                     owned_document = Some(before);
                     Ok(result)
                 }
@@ -2286,30 +2764,31 @@ impl Binding {
         let (rgb, bpp, capture_ns, normalize_ns) = result?;
         same_publication((g, c), (self.geometry, self.control))?;
         drop(d);
-        let program_snapshot = edit_before.map(|before| {
-            let title = window.as_ref().map(|(_, _, title, _)| title.as_str());
-            let after = self
-                .program_edit
-                .as_mut()
-                .unwrap()
-                .read(&w, title, main, multiple);
-            let editable = match (before.editable, after.editable) {
-                (Ok(first), Ok(second)) if first == second => Ok(second),
-                (Err(reason), _) | (_, Err(reason)) => Err(reason),
-                _ => Err("ax_editable_changed".into()),
-            };
-            let targets = if before.targets == after.targets {
-                after.targets
-            } else {
-                Vec::new()
-            };
-            ProgramSnapshot { editable, targets }
-        });
+        let program_ax = if let Some(before) = edit_before {
+            let joined = before.and_then(|before| {
+                let title = window.as_ref().map(|(_, _, title, _)| title.as_str());
+                let after = self.program_edit.as_mut().unwrap().probe(
+                    &w,
+                    title,
+                    main,
+                    multiple,
+                    ProgramRead::Recheck(None),
+                )?;
+                ProgramEdit::join(before, after, expects_editor)
+            });
+            authority_live()?;
+            Some(joined.map_or_else(ProgramAx::failed, |sample| {
+                ProgramAx::Joined(Box::new(sample))
+            }))
+        } else {
+            None
+        };
         let t = Instant::now();
         let sha256 = frame::digest(&rgb);
         let hash_ns = ns(t);
         let visual_rgb = (!passive
             && self.visual.is_some()
+            && browser_dialog.is_none()
             && (self.owned_browser.is_none() || owned_document.is_some()))
         .then(|| rgb.clone());
         #[cfg(test)]
@@ -2321,10 +2800,7 @@ impl Binding {
             let current = p.owners(&self.x, &w)?;
             owners.retain(|pid, birth| current.get(pid) == Some(birth));
         }
-        let d = display
-            .as_ref()
-            .map(|d| d.lock().map_err(Fault::runtime))
-            .transpose()?;
+        let d = display.as_deref().map(deadline_lock).transpose()?;
         if let (Some(p), Some(d), Some(owners)) = (&mut self.program, &d, &owners) {
             require((d.revision, d.focus) == p.focus, "late_frame")?;
             if !passive {
@@ -2350,9 +2826,7 @@ impl Binding {
                 let owned = |pid| owners.contains_key(&pid);
                 p.pixels(x, &w, owned)?;
                 x11::unobscured(x, &w)?;
-                if program_snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot.editable.is_ok() || !snapshot.targets.is_empty()
-                }) {
+                if matches!(program_ax, Some(ProgramAx::Joined(_))) {
                     require(
                         window.as_ref().is_some_and(|(_, _, title, _)| {
                             x11::title(x, w.xid).is_ok_and(|current| current == *title)
@@ -2363,6 +2837,7 @@ impl Binding {
                 require(x.get_input_focus()?.reply()?.focus == focus, "late_frame")
             })?;
         }
+        authority_live()?;
         let sequence = if passive {
             &mut self.view_sequence
         } else {
@@ -2413,16 +2888,18 @@ impl Binding {
             b.publication = Some(BrowserPublication {
                 frame: f.frame_id.clone(),
                 document,
+                dialog: browser_dialog,
+                dialog_observed: false,
                 document_id,
                 popups: browser_popups,
                 fields: None,
             });
         }
-        if let Some(snapshot) = program_snapshot {
+        if let Some(ax) = program_ax {
             self.program_edit.as_mut().unwrap().publication = Some(ProgramPublication {
                 frame: f.frame_id.clone(),
                 drawable: w.clone(),
-                snapshot,
+                ax,
             });
         }
         if !passive && let Some(editor) = &mut self.editor {
@@ -2451,6 +2928,7 @@ impl Binding {
         program_target: Option<ProgramTarget<'_>>,
         raster: Option<&RasterProof>,
     ) -> Result<Output> {
+        authority_live()?;
         self.holder.ai()?;
         require(self.owned.is_some(), "borrowed_read_only")?;
         require(self.profile.is_none(), "observation_only")?;
@@ -2490,7 +2968,19 @@ impl Binding {
                 result => result?,
             },
             Gesture::Save => x11::strokes(&self.x, None)?,
-            Gesture::Chord(keysyms) => vec![x11::chord(&self.x, keysyms)?],
+            Gesture::Chord(keysyms) => {
+                let stroke = x11::chord(&self.x, keysyms).or_else(|error| {
+                    // Plus and asterisk may be shifted on the primary keymap.
+                    // Their unshifted keypad equivalents preserve a single key pair.
+                    let keypad = match (keysyms.as_slice(), error.code.as_str()) {
+                        ([0x2b], "unsupported_key") => 0xffab,
+                        ([0x2a], "unsupported_key") => 0xffaa,
+                        _ => return Err(error),
+                    };
+                    x11::chord(&self.x, &[keypad])
+                })?;
+                vec![stroke]
+            }
             Gesture::Paste(text) => {
                 transfer = Some(text.as_str());
                 vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
@@ -2505,10 +2995,7 @@ impl Binding {
         let display = self.program.as_ref().map(|p| p.display.clone());
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_DISPATCH_CUSTODY);
-        let d = display
-            .as_ref()
-            .map(|d| d.lock().map_err(Fault::runtime))
-            .transpose()?;
+        let d = display.as_deref().map(deadline_lock).transpose()?;
         if let (Some(d), Some(p)) = (&d, &self.program) {
             d.idle()?;
             if (d.revision, d.focus) != p.focus {
@@ -2540,7 +3027,7 @@ impl Binding {
             owned.sample_source_access();
             // CDP can need the browser's own X connection. Finish this check
             // before grabbing X, then validate the live receiver and pixels.
-            browser.port.owned_deadline();
+            owned_cdp_deadline(&mut browser.port)?;
             browser
                 .port
                 .check_owned_document(&browser.profile, &self.x, &self.w, &at.document)?;
@@ -2568,18 +3055,58 @@ impl Binding {
             )?;
         }
         if program_target.is_some() || raster.is_some() && self.program_edit.is_some() {
+            let end = child_deadline(1.5, PROGRAM_READ_BUDGET);
+            let _scope = DEADLINE.get().map(|parent| parent.limit_child(end).enter());
             let main = self.main();
             let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
             let title = x11::title(&self.x, self.w.xid)?;
             let reader = self.program_edit.as_mut().expect("issued Program target");
-            if let Some(proof) = raster {
-                let current = reader.read(&self.w, Some(&title), main, multiple);
+            let click = match (raster, program_target) {
+                (None, Some(ProgramTarget::Click(target))) => Some(target),
+                _ => None,
+            };
+            let current = reader.probe(
+                &self.w,
+                Some(&title),
+                main,
+                multiple,
+                ProgramRead::Recheck(click),
+            );
+            let issued = reader
+                .publication
+                .as_ref()
+                .filter(|view| view.frame == frame && view.drawable == self.w)
+                .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
+            let current = if raster.is_some()
+                && program_target.is_none()
+                && !matches!(g, Gesture::Copy | Gesture::Paste(_))
+                && issued.unregistered_non_editor(main)
+            {
+                match current {
+                    Err(error) if error.code == APP_UNREGISTERED => None,
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(Fault::refuse("ax_receiver_changed")),
+                }
+            } else {
+                let current = current?;
+                let issued = issued.ax.sample()?;
+                require(current.receiver == issued.receiver, "ax_receiver_changed")?;
+                if let Some(ProgramTarget::Editable(edit)) = program_target {
+                    require(
+                        current.snapshot.editable.as_ref() == Ok(edit),
+                        "ax_editable_changed",
+                    )?;
+                }
+                Some(current)
+            };
+            if let (Some(proof), Some(current)) = (raster, &current) {
+                let current = &current.snapshot;
                 require(
-                    ProgramEdit::raster_target(&current, g)? == program_target,
+                    ProgramEdit::raster_target(current, g)? == program_target,
                     "ax_target_changed",
                 )?;
                 if let Some(target) = program_target {
-                    let view = RasterTargetView::from(target, &current)?;
+                    let view = RasterTargetView::from(target, current)?;
                     let receiver = reader
                         .raster_access
                         .as_ref()
@@ -2615,21 +3142,7 @@ impl Binding {
                     return Err(Fault::refuse("ax_ambiguous_target"));
                 }
             }
-            match program_target {
-                Some(ProgramTarget::Editable(edit)) if raster.is_none() => {
-                    let current = reader.read(&self.w, Some(&title), main, multiple);
-                    require(current.editable.as_ref() == Ok(edit), "ax_editable_changed")?;
-                }
-                Some(ProgramTarget::Click(target)) if raster.is_none() => {
-                    reader.reader.as_mut().expect("issued click reader").read(
-                        &self.w,
-                        &title,
-                        self.w.xid != main,
-                        Some(target),
-                    )?;
-                }
-                _ => {}
-            }
+            authority_live()?;
         }
         // The observer must round-trip on its own X connection before the server grab.
         let mut recording = focus
@@ -2821,6 +3334,7 @@ impl Binding {
                 )?;
                 x11::clipboard_vacant(&self.x)?;
             }
+            authority_live()?;
             if stage_click && positioned.is_none() {
                 let pos = hit.expect("witnessed raster click");
                 x11::inject(&self.x, MOTION_NOTIFY_EVENT, 0, pos)?;
@@ -2830,6 +3344,7 @@ impl Binding {
                 .take()
                 .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
+            authority_live()?;
             self.grant.take();
             attempted = browser_insert.is_none();
             if browser_insert.is_some() {
@@ -2862,7 +3377,7 @@ impl Binding {
                     .as_ref()
                     .filter(|at| at.frame == frame)
                     .ok_or_else(|| Fault::refuse("stale_frame"))?;
-                browser.port.owned_deadline();
+                owned_cdp_deadline(&mut browser.port)?;
                 browser.port.check_owned_document(
                     &browser.profile,
                     &self.x,
@@ -2878,7 +3393,7 @@ impl Binding {
             if let Some(position) = position {
                 // GetImage omits the server cursor. Let the client repaint
                 // after motion so its own cursor is in the pre-button sample.
-                std::thread::sleep(RASTER_STABILITY);
+                authority_sleep(RASTER_STABILITY)?;
                 #[cfg(test)]
                 tests::interpose(&tests::AFTER_RASTER_HOVER);
                 dispatch(Some(position)).map(|(delivery, _)| delivery)
@@ -2888,6 +3403,7 @@ impl Binding {
         });
         let outcome = outcome.and_then(|outcome| {
             if let Some(text) = browser_insert {
+                authority_live()?;
                 let browser = self.owned_browser.as_mut().expect("owned browser");
                 let readback = raster.expect("raster browser").browser_readback.borrow();
                 browser.port.insert_raster_text(
@@ -2977,7 +3493,7 @@ impl Binding {
         self.holder.ai()?;
         let p = self.program.as_mut().unwrap();
         let a = self.activation.as_mut().unwrap();
-        let mut d = p.display.lock().map_err(Fault::runtime)?;
+        let mut d = deadline_lock(&p.display)?;
         d.idle()?;
         require((d.revision, d.focus) == a.stamp, "unjoined_effect")?;
         let x = &self.x;
@@ -3036,6 +3552,7 @@ impl Binding {
         self.control += 1 + u64::from(w.xid != self.w.xid || p.path != path);
         p.focus = (d.revision, d.focus);
         p.path = path;
+        self.dead.child_focus = Some((w.xid, 0));
         self.w = w;
         Ok(true)
     }
@@ -3175,7 +3692,7 @@ impl Binding {
         require(self.control == epoch, "stale_focus")?;
         let (x, p) = (&self.x, self.program.as_mut().unwrap());
         let display = p.display.clone();
-        let mut d = display.lock().map_err(Fault::runtime)?;
+        let mut d = deadline_lock(&display)?;
         d.idle()?;
         require((d.revision, d.focus) == p.focus, "stale_focus")?;
         let root = x11::root(x);
@@ -3197,6 +3714,10 @@ impl Binding {
             )?;
             require(
                 (self.geometry, self.control) == (geometry, epoch),
+                "stale_focus",
+            )?;
+            require(
+                p.focus_path(x, |pid| owned.contains_key(&pid))? == p.path,
                 "stale_focus",
             )?;
             let target = x11::owned_modal(x, main, |pid| owned.contains_key(&pid))?;
@@ -3269,11 +3790,18 @@ impl Binding {
             self.dead.transient = watch;
             self.dead.retain_active(main);
             let stamp = (d.revision, d.focus);
-            self.control += u64::from(p.focus.1 != stamp.1)
-                + u64::from(target != self.w.xid || (self.sequence != 0 && p.path != path));
-            self.geometry += u64::from(target == self.w.xid && w != self.w);
-            p.focus = stamp;
-            p.path = path;
+            let departures = self
+                .dead
+                .child_focus
+                .replace((w.xid, 0))
+                .map_or(0, |(_, n)| n);
+            p.refresh_focus(
+                x,
+                (&self.w, &w),
+                (path, stamp),
+                (departures, true),
+                (&mut self.geometry, &mut self.control, self.sequence != 0),
+            );
             if let Some(windows) = &mut self.dead.program {
                 windows.active = p.path.iter().map(|(id, _, _)| *id).collect();
             }
@@ -3286,7 +3814,7 @@ impl Binding {
         let p = self.program.as_mut().unwrap();
         let w = &self.w;
         let after = p.owners(&self.x, w)?;
-        let d = display.lock().map_err(Fault::runtime)?;
+        let d = deadline_lock(&display)?;
         d.idle()?;
         let x = &self.x;
         x11::grabbed(x, || {
@@ -3322,7 +3850,7 @@ impl Binding {
             .program
             .as_ref()
             .ok_or_else(|| Fault::refuse("not_program"))?;
-        let d = p.display.lock().map_err(Fault::runtime)?;
+        let d = deadline_lock(&p.display)?;
         let at = (self.geometry, self.control, self.w.xid);
         let (_, _, window) = self
             .visual
@@ -3351,7 +3879,10 @@ impl Binding {
             .program_edit
             .as_ref()
             .and_then(|edit| edit.view(frame))
-            .unwrap_or_else(|| json!({"status":"unavailable","frame_id":frame,"reason":"ax_bridge_unavailable"}));
+            .unwrap_or_else(|| {
+                json!({"status":"unavailable","frame_id":frame,
+                "ax_readiness":"unavailable","reason":"ax_bridge_unavailable"})
+            });
         Ok((view, vec![]))
     }
 }
@@ -3504,6 +4035,7 @@ impl Service {
                     require(clients.len() <= 1, "ambiguous_window")?;
                     require(clients.first() == Some(&w), "window_profile_unproved")?;
                     let seal = p.native_seal(&w)?;
+                    require_child_room(Duration::from_secs(2))?;
                     let mut port = ProfilePort::connect(&p, &w).map_err(|e| {
                         if !cdp
                             && matches!(
@@ -3516,6 +4048,7 @@ impl Service {
                             e
                         }
                     })?;
+                    require_child_room(Duration::from_secs(2))?;
                     let proof = port.read(&p, &x, &w)?;
                     if cdp {
                         info["cdp"] = proof;
@@ -3526,6 +4059,7 @@ impl Service {
                     info["cdp"] = view.read(&p, &x, &w)?;
                 }
                 p.confirm(&x, &w, !known || cdp)?;
+                authority_live()?;
                 (x, w, info, None)
             }
             "launch" => {
@@ -3563,11 +4097,15 @@ impl Service {
                                 view = ProfileView::own(port);
                                 info["cdp"] = view.read(&p, &x, &w)?;
                             }
-                            p.confirm(&x, &w, cdp)
+                            p.confirm(&x, &w, cdp)?;
+                            authority_live()
                         })();
                         match check {
                             Ok(()) => Ok((x, w, info)),
-                            Err(e) => Err((e, owned.finish(&x, &w))),
+                            Err(e) => {
+                                let cleanup = cleanup_failed_open(&mut owned, &x, &w, &e);
+                                Err((e, cleanup))
+                            }
                         }
                     }
                 };
@@ -3668,10 +4206,12 @@ impl Service {
             Ok((x, w, profile, mut info, mut clone)) => {
                 let check = (|| {
                     watch(&x, w.xid)?;
+                    require_child_room(Duration::from_secs(3))?;
                     x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?
                         .check()?;
                     let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
                     port.owned_ready(&profile, &x, &w, &q.initial_url)?;
+                    authority_live()?;
                     Ok(port)
                 })();
                 match check {
@@ -3708,10 +4248,13 @@ impl Service {
                             },
                         ))
                     }
-                    Err(e) => Err((
-                        environment::browser_open_stage(e, "cdp_attach", None),
-                        owned.finish(&x, &w),
-                    )),
+                    Err(e) => {
+                        let cleanup = cleanup_failed_open(&mut owned, &x, &w, &e);
+                        Err((
+                            environment::browser_open_stage(e, "cdp_attach", None),
+                            cleanup,
+                        ))
+                    }
                 }
             }
         };
@@ -3823,9 +4366,10 @@ impl Service {
                     dead.program = Some(ProgramWindows::start(x, main)?);
                     dead.enroll(x, main.xid)?;
                 }
+                authority_live()?;
                 Ok((opened, dead, process_root))
             });
-        let ((x, main, display, group, info), dead, process_root) = match opened {
+        let ((x, main, display, group, mut info), dead, process_root) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 return match owned.rollback() {
@@ -3842,12 +4386,25 @@ impl Service {
             let raster_access = access
                 .as_ref()
                 .and_then(|service| raster_ax::Access::new(service).ok());
-            ProgramEdit {
-                reader: access.and_then(|service| ProgramReader::new(service).ok()),
+            let reader = access.map_or_else(
+                || {
+                    Err(Fault::refuse(
+                        info["accessibility"]["reason"]
+                            .as_str()
+                            .unwrap_or("ax_bridge_unavailable"),
+                    ))
+                },
+                ProgramReader::new,
+            );
+            let edit = ProgramEdit {
+                reader,
+                startup_read: true,
                 raster_access,
                 publication: None,
                 history: None,
-            }
+            };
+            edit.opening().project(&mut info);
+            edit
         });
         let mut b = Binding::new(x, main.clone(), Some(owned));
         b.dead = dead;
@@ -3870,7 +4427,7 @@ impl Service {
         });
         let mut out = self.publish(n, b, info, id.clone());
         out.0["instance"] = json!(id);
-        if let Err(e) = self.start_run(&q.run, &id) {
+        if let Err(e) = authority_live().and_then(|()| self.start_run(&q.run, &id)) {
             self.close(&id, true, None).map_err(Fault::cleanup)?;
             return Err(e);
         }
@@ -3946,9 +4503,16 @@ impl Service {
         let receiver = browser.is_some() || ax.is_some() || viewer.is_some();
         self.admit_attachment(n, &w, provider.is_some(), receiver)?;
         let id = token()?;
-        let mut ax = ax.map(|r| Checkbox::new(*r, &x, &w)).transpose()?;
+        let mut ax = ax
+            .map(|r| {
+                require_child_room(Duration::from_secs(3))?;
+                Checkbox::new(*r, &x, &w)
+            })
+            .transpose()?;
         let (browser, mut info) = if let Some(registration) = browser {
+            require_child_room(Duration::from_secs(3))?;
             let browser = Browser::open(*registration, &x, &w)?;
+            authority_live()?;
             self.start_run(&browser.run, &id)?;
             (
                 Some(browser),
@@ -3967,9 +4531,11 @@ impl Service {
         if let Some(viewer) = viewer {
             b.refresh()?;
             let epoch = (b.geometry, b.control);
+            require_child_room(viewer_observe_cap(&viewer))?;
             let viewer = crate::vm::Viewer::new(viewer, &b.x, &b.w, epoch)?;
             b.refresh()?;
             same_publication(epoch, (b.geometry, b.control))?;
+            authority_live()?;
             self.start_run(&viewer.registration.run, &id)?;
             b.viewer = Some(viewer);
             info["receiver"] = json!("remote_viewer");
@@ -3978,12 +4544,14 @@ impl Service {
             if let Some(agreement) = &mut provider {
                 b.refresh()?;
                 let epoch = (b.geometry, b.control);
+                require_child_room(Duration::from_secs(3))?;
                 let proof = ax.observe(&b.x, &b.w, epoch)?;
                 ax.revoke();
                 b.refresh()?;
                 same_publication(epoch, (b.geometry, b.control))?;
                 agreement.check_action(proof["node"]["action"].is_number())?;
             }
+            authority_live()?;
             self.start_run(&ax.registration.run, &id)?;
         }
         if let Some(agreement) = provider {
@@ -3996,6 +4564,13 @@ impl Service {
     }
     pub fn request(&mut self, op: Operation) -> Result<Output> {
         use Operation::*;
+        let _deadline = match &op {
+            Close { session } => return self.close(session, true, None),
+            Detach { session } => return self.close(session, false, None),
+            OpenOwnedBrowser(_) => AuthorityDeadline::admit(Kind::OwnedOpen).enter(),
+            _ => AuthorityDeadline::admit(Kind::Ordinary).enter(),
+        };
+        authority_live()?;
         match op {
             Profiles { app, user_data_dir } => Ok((
                 crate::profile::discover(app.as_deref(), user_data_dir.as_deref())?,
@@ -4023,6 +4598,7 @@ impl Service {
                     .as_str()
                     .ok_or_else(|| Fault::runtime("missing session"))?;
                 let setup = (|| -> Result<()> {
+                    authority_live()?;
                     if visual {
                         self.start_run(&run, id)?;
                         self.binding(id)?.visual = Some(Visual {
@@ -4078,13 +4654,18 @@ impl Service {
                             watch(&x, w.xid)?;
                             let mut port =
                                 port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
+                            require_child_room(Duration::from_secs(3))?;
                             info["cdp"] = port.ready(&profile, &x, &w, &url, &title)?;
                             profile.confirm(&x, &w, true)?;
+                            authority_live()?;
                             Ok(port)
                         })();
                         match check {
                             Ok(port) => Ok((x, w, info, profile, port)),
-                            Err(e) => Err((e, owned.finish(&x, &w))),
+                            Err(e) => {
+                                let cleanup = cleanup_failed_open(&mut owned, &x, &w, &e);
+                                Err((e, cleanup))
+                            }
                         }
                     }
                 };
@@ -4109,7 +4690,7 @@ impl Service {
                     document: None,
                 });
                 let out = self.publish(n, b, info, id.clone());
-                if let Err(e) = self.start_run(&run, &id) {
+                if let Err(e) = authority_live().and_then(|()| self.start_run(&run, &id)) {
                     self.close(&id, true, None).map_err(Fault::cleanup)?;
                     return Err(e);
                 }
@@ -4137,6 +4718,7 @@ impl Service {
                 let mut owned = Owned::new(&self.work, n)?;
                 match owned.open(&seed).and_then(|(x, w, v)| {
                     watch(&x, w.xid)?;
+                    authority_live()?;
                     Ok((x, w, v))
                 }) {
                     Ok((x, w, info)) => {
@@ -4289,8 +4871,7 @@ impl Service {
                 require(chord == "ctrl+s", "unsupported_chord")?;
                 self.input(&session, &frame, Gesture::Save)
             }
-            Close { session } => self.close(&session, true, None),
-            Detach { session } => self.close(&session, false, None),
+            Close { .. } | Detach { .. } => unreachable!(),
             Cancel { session, frame } => {
                 let mut b = self.binding(&session)?;
                 require(
@@ -4314,27 +4895,21 @@ impl Service {
             .map(|e| e.binding.clone())
             .ok_or_else(|| Fault::refuse("retired_session"))?;
         let host = self.incarnation.clone();
-        Ok(move |end| {
+        let deadline = AuthorityDeadline::admit(Kind::Ordinary);
+        Ok(move |end: Option<Instant>| {
+            let deadline = end.map_or(deadline, |end| {
+                deadline.limit(AuthorityDeadline::before_completion(deadline.budget, end))
+            });
+            let _scope = deadline.enter();
             let mut b = if kind == Observation::View {
                 binding.try_lock().map_err(|error| match error {
                     TryLockError::WouldBlock => Fault::refuse("session_busy"),
                     error => Fault::runtime(error),
                 })?
-            } else if let Some(end) = end {
-                loop {
-                    require(Instant::now() < end, "deadline")?;
-                    match binding.try_lock() {
-                        Ok(guard) => break guard,
-                        Err(TryLockError::WouldBlock) => require(retry_poll(end), "deadline")?,
-                        Err(error) => return Err(Fault::runtime(error)),
-                    }
-                }
             } else {
-                binding.lock().map_err(Fault::runtime)?
+                deadline_lock(&binding)?
             };
-            if let Some(end) = end {
-                require(Instant::now() < end, "deadline")?;
-            }
+            authority_live()?;
             if let Some(provider) = &b.provider {
                 let capability = match kind {
                     Observation::View | Observation::Frame => Capability::PackedRgb,
@@ -4359,7 +4934,9 @@ impl Service {
                 return b.ground_publication(id).map(|v| (v, vec![]));
             }
             if let Observation::Fixture(frame, read) = &kind {
-                return b.fixture_read(*frame, read).map(|v| (v, vec![]));
+                let view = b.fixture_read(*frame, read)?;
+                authority_live()?;
+                return Ok((view, vec![]));
             }
             if let Observation::OwnedBrowser(frame) = &kind {
                 return b.browser_observe(frame).map(|v| (v, vec![]));
@@ -4376,11 +4953,16 @@ impl Service {
             if matches!(kind, Observation::ViewerWidget | Observation::Guest) {
                 require(!b.retired, "retired_session")?;
                 require(!b.uncertain, "delivery_uncertain")?;
-                require(b.viewer.is_some(), "viewer_required")?;
+                let viewer = b
+                    .viewer
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("viewer_required"))?;
                 if kind == Observation::Guest {
                     require(b.credits.len() < 2, "frame_credit_exhausted")?;
                 }
-                let result = (|| {
+                require_child_room(viewer_observe_cap(&viewer.registration))?;
+                let mut published_sequence = None;
+                let result: Result<Output> = (|| {
                     let widget = b.viewer_guard()?;
                     let Binding {
                         w,
@@ -4393,29 +4975,38 @@ impl Service {
                         .as_mut()
                         .ok_or_else(|| Fault::refuse("viewer_required"))?;
                     let out = if kind == Observation::Guest {
-                        *sequence = sequence
+                        let next = sequence
                             .checked_add(1)
                             .ok_or_else(|| Fault::refuse("sequence_exhausted"))?;
-                        viewer.publish(
+                        require_child_room(Duration::from_secs(3))?;
+                        let out = viewer.publish(
                             &session,
                             &host,
                             w,
-                            *sequence,
+                            next,
                             provider
                                 .as_ref()
                                 .is_some_and(|p| p.allows(Capability::GuestGesture)),
-                        )?
+                        )?;
+                        published_sequence = Some(next);
+                        out
                     } else {
                         (widget, vec![])
                     };
                     b.viewer_guard()?;
-                    if kind == Observation::Guest {
+                    authority_live()?;
+                    if let Some(next) = published_sequence {
+                        b.sequence = next;
                         b.credits.insert(out.0["frame_id"].as_str().unwrap().into());
                     }
                     Ok(out)
                 })();
-                if result.is_err() {
-                    b.retire();
+                if let Err(e) = &result {
+                    if e.code != "deadline" {
+                        b.retire();
+                    } else if published_sequence.is_some() {
+                        b.viewer.as_mut().unwrap().revoke();
+                    }
                 }
                 return result;
             }
@@ -4426,18 +5017,22 @@ impl Service {
                 let projection = b.project()?;
                 b.refresh()?;
                 same_publication(before, (b.geometry, b.control))?;
+                authority_live()?;
                 return Ok((projection, vec![]));
             }
             if kind == Observation::Checkbox {
                 b.refresh()?;
                 let epoch = (b.geometry, b.control);
+                require_child_room(Duration::from_secs(3))?;
                 let Binding { x, w, ax, .. } = &mut *b;
                 let mut view = ax
                     .as_mut()
                     .ok_or_else(|| Fault::refuse("ax_required"))?
                     .observe(x, w, epoch)?;
                 b.refresh()?;
-                if let Err(e) = same_publication(epoch, (b.geometry, b.control)) {
+                if let Err(e) =
+                    same_publication(epoch, (b.geometry, b.control)).and_then(|()| authority_live())
+                {
                     b.revoke();
                     return Err(e);
                 }
@@ -4459,7 +5054,9 @@ impl Service {
             let browser = browser
                 .as_mut()
                 .ok_or_else(|| Fault::refuse("browser_required"))?;
+            require_child_room(Duration::from_secs(2))?;
             let view = browser.observe(x, w)?;
+            authority_live()?;
             Ok((view, vec![]))
         })
     }
@@ -4501,6 +5098,7 @@ impl Service {
             ledger: self.ledger.clone(),
             binding: self.live.get(&p.session).map(|e| e.binding.clone()),
             host: self.incarnation.clone(),
+            deadline: AuthorityDeadline::admit(Kind::Ordinary),
         }
     }
     fn input(&mut self, s: &str, f: &str, g: Gesture) -> Result<Output> {
@@ -4555,6 +5153,10 @@ impl Service {
         require(epoch_at_close == epoch, "stale_lease")
     }
     pub(crate) fn close(&mut self, s: &str, owned: bool, epoch: Option<u64>) -> Result<Output> {
+        // Custody recovery and a checked close outlive an ordinary work cutoff.
+        // In that case avoid graceful profile notification on the expiring X11 lane.
+        let expired = authority_live().is_err();
+        let _scope = DeadlineGuard(DEADLINE.replace(None));
         if let Some(epoch) = epoch {
             self.check_close(s, owned, epoch)?;
         }
@@ -4590,7 +5192,11 @@ impl Service {
         let owned_browser = b.owned_browser.take();
         b.retire();
         let result = if let Some(mut env) = b.owned.take() {
-            let result = env.finish(&b.x, &b.w);
+            let result = if expired && env.is_profile() {
+                env.rollback()
+            } else {
+                env.finish(&b.x, &b.w)
+            };
             result.map_err(|e| (env, e))
         } else {
             Ok(json!({"detached":b.w, "control_epoch":b.control}))
@@ -4652,9 +5258,11 @@ impl Service {
     }
 
     fn admit_owned(&mut self) -> Result<()> {
+        authority_live()?;
         if self.live.len() + self.pending.len() >= 8 {
             let _ = self.retry_rollback();
         }
+        authority_live()?;
         require(self.live.len() + self.pending.len() < 8, "session_limit")
     }
 
@@ -4714,37 +5322,47 @@ impl Binding {
         if self.editor.is_none() {
             return self.capture(session, host);
         }
-        let until = Instant::now() + Duration::from_secs(2);
-        loop {
-            let out = self.capture(session, host)?;
-            let editor = self.editor.as_mut().expect("owned editor");
-            let f = editor
-                .publication
-                .as_ref()
-                .expect("captured editor publication");
-            if let Some(proof) = &mut editor.projection
-                && proof["sha256"] == f.sha256
-                && proof["geometry_epoch"] == f.geometry_epoch
-                && proof["text"] == editor.doc.expected.trim_end_matches('\n')
-            {
-                proof["frame_id"] = json!(f.frame_id);
-                proof["sequence"] = json!(f.sequence);
-                return Ok(out);
-            }
-            match buffer(f, &out.1, &editor.doc.expected) {
-                Ok(proof) => {
-                    editor.projection = Some(proof);
+        let until = child_deadline(4.0, Duration::from_secs(2));
+        let out = with_child_deadline(until, || {
+            loop {
+                authority_live()?;
+                let out = self.capture(session, host)?;
+                let editor = self.editor.as_mut().expect("owned editor");
+                let f = editor
+                    .publication
+                    .as_ref()
+                    .expect("captured editor publication");
+                if let Some(proof) = &mut editor.projection
+                    && proof["sha256"] == f.sha256
+                    && proof["geometry_epoch"] == f.geometry_epoch
+                    && proof["text"] == editor.doc.expected.trim_end_matches('\n')
+                {
+                    proof["frame_id"] = json!(f.frame_id);
+                    proof["sequence"] = json!(f.sequence);
                     return Ok(out);
                 }
-                Err(e) => {
-                    release(&mut self.credits, &f.frame_id)?;
-                    self.grant.take();
-                    if e.code != "buffer_mismatch" || !retry_poll(until) {
-                        return Err(e);
+                match buffer(f, &out.1, &editor.doc.expected) {
+                    Ok(proof) => {
+                        editor.projection = Some(proof);
+                        return Ok(out);
+                    }
+                    Err(e) => {
+                        release(&mut self.credits, &f.frame_id)?;
+                        self.grant.take();
+                        if e.code != "buffer_mismatch" || !retry_poll(until) {
+                            return Err(e);
+                        }
                     }
                 }
             }
-        }
+        });
+        out.map_err(|error| {
+            if error.code == CHILD_DEADLINE {
+                Fault::refuse("buffer_mismatch")
+            } else {
+                error
+            }
+        })
     }
     fn issue(&mut self, frame: &str) -> Result<Output> {
         self.holder.ai()?;
@@ -4777,6 +5395,7 @@ pub(crate) struct Job {
     ledger: Arc<Ledger>,
     binding: Option<Arc<Mutex<Binding>>>,
     host: String,
+    deadline: AuthorityDeadline,
 }
 
 fn bound_editable_reply(reply: &mut Value) -> Result<()> {
@@ -4827,13 +5446,11 @@ impl Job {
     }
 
     pub(crate) fn run(self, mut p: Proposal, rejoin: bool) -> Result<Output> {
+        let _scope = self.deadline.enter();
+        authority_live()?;
         let click = p.decision.action.kind == "click";
         let raster = p.decision.action.raster();
-        let mut guard = self
-            .binding
-            .as_ref()
-            .map(|b| b.lock().map_err(Fault::runtime))
-            .transpose()?;
+        let mut guard = self.binding.as_deref().map(deadline_lock).transpose()?;
         let browser = guard.as_ref().map(|b| b.owned_browser.is_some());
         require(
             raster || browser != Some(true),
@@ -4864,6 +5481,7 @@ impl Job {
             return Ok((answer(t)?, vec![]));
         }
         require(!rejoin, "unknown_proposal")?;
+        authority_live()?;
         require(
             h.host == p.host && p.host == self.host && h.session == p.session,
             "foreign_proposal",
@@ -4922,15 +5540,13 @@ impl Job {
         let guest_intent = if guest {
             h.settled()?;
             require(!binding.uncertain, "delivery_uncertain")?;
-            if let Err(e) = binding.viewer_guard() {
+            let result = binding.viewer_guard().and_then(|_| {
+                require_child_room(Duration::from_secs(3))?;
+                let w = binding.w.clone();
+                binding.viewer.as_mut().unwrap().prepare(&p, &w)
+            });
+            if result.as_ref().is_err_and(|e| e.code != "deadline") {
                 binding.retire();
-                return Err(e);
-            }
-            let w = binding.w.clone();
-            let result = binding.viewer.as_mut().unwrap().prepare(&p, &w);
-            if let Err(e) = result {
-                binding.retire();
-                return Err(e);
             }
             Some(result?)
         } else {
@@ -4938,15 +5554,21 @@ impl Job {
         };
         h.admit(&p, &digest)?;
         require(!binding.uncertain, "delivery_uncertain")?;
+        authority_live()?;
         let start = Instant::now();
         self.ledger.write(&h, create)?;
         let sync_ns = ns(start);
         let mut observation = json!({"dispatch_count":0,"journal_sync_ns":sync_ns,"admitted_mono_ns":crate::action::mono_ns()});
-        let result = if let Some(intent) = guest_intent {
+        let result = if let Err(expired) = authority_live() {
+            Err(expired)
+        } else if let Some(intent) = guest_intent {
             let w = binding.w.clone();
             let result = binding
                 .viewer_guard()
                 .and_then(|_| {
+                    // Gesture has three seconds, followed by a two-second poll
+                    // window whose last raster call can run for three seconds.
+                    require_child_room(Duration::from_secs(8))?;
                     binding
                         .viewer
                         .as_ref()
@@ -4954,7 +5576,7 @@ impl Job {
                         .deliver(&p, &w, intent, &mut observation)
                 })
                 .and_then(|_| binding.viewer_guard().map(drop));
-            if result.is_err() {
+            if result.as_ref().is_err_and(|e| e.code != "deadline") {
                 binding.retire();
             }
             result
@@ -4966,23 +5588,29 @@ impl Job {
             let result = editor.execute(binding, &p, &mut observation);
             binding.editor = Some(editor);
             result
-        } else if let Some(mut ax) = binding.ax.take() {
-            binding.grant = None;
-            let result = ax.execute(&p, &mut observation, binding.w.pid, |r| {
-                binding.refresh()?;
-                r.window(&binding.x, &binding.w)?;
-                Ok((binding.geometry, binding.control))
-            });
-            binding.ax = Some(ax);
-            result
+        } else if binding.ax.is_some() {
+            require_child_room(Duration::from_secs(3)).and_then(|()| {
+                let mut ax = binding.ax.take().unwrap();
+                binding.grant = None;
+                let result = ax.execute(&p, &mut observation, binding.w.pid, |r| {
+                    binding.refresh()?;
+                    r.window(&binding.x, &binding.w)?;
+                    authority_live()?;
+                    Ok((binding.geometry, binding.control))
+                });
+                binding.ax = Some(ax);
+                result
+            })
         } else {
             let Binding { x, w, browser, .. } = &mut **binding;
-            browser
-                .as_mut()
-                .ok_or_else(|| Fault::refuse("browser_required"))?
-                .execute(x, w, &p, &mut observation)
+            require_child_room(Duration::from_secs(3)).and_then(|()| {
+                browser
+                    .as_mut()
+                    .ok_or_else(|| Fault::refuse("browser_required"))?
+                    .execute(x, w, &p, &mut observation)
+            })
         };
-        match result {
+        match result.and_then(|()| authority_live()) {
             Ok(()) if observation["status"] == "unproved" => {}
             Ok(()) => observation["status"] = json!("settled"),
             Err(e) => {
@@ -5010,10 +5638,25 @@ impl Job {
     }
 }
 pub(crate) fn retry_poll(until: Instant) -> bool {
-    let remaining = until.saturating_duration_since(Instant::now());
+    let until = DEADLINE.get().map_or(until, |d| until.min(d.end()));
+    let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+        return false;
+    };
     std::thread::sleep(remaining.min(Duration::from_millis(25)));
     Instant::now() < until
 }
+
+fn settle_retry(until: Instant) -> Result<bool> {
+    let retry = retry_poll(until);
+    if !retry {
+        match authority_live() {
+            Err(error) if error.code != CHILD_DEADLINE => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(retry)
+}
+
 impl Editor {
     fn execute(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
         let a = &p.decision.action;
@@ -5047,7 +5690,7 @@ impl Editor {
         match a.kind.as_str() {
             "wait" | "done" => {
                 if a.kind == "wait" {
-                    std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(0).into()));
+                    authority_sleep(Duration::from_millis(a.ms.unwrap_or(0).into()))?;
                 } else {
                     let (bytes, proof) = self.doc.read()?;
                     require(
@@ -5102,10 +5745,12 @@ impl Editor {
         }
         record["ack"] = ack?.0;
         let start = Instant::now();
-        let until = start + Duration::from_secs(2);
+        let until = child_deadline(4.0, Duration::from_secs(2));
         let mut polls = 0;
-        let effect = (|| -> Result<Value> {
+        let mut last_probe_failure = None;
+        let effect = with_child_deadline(until, || -> Result<Value> {
             loop {
+                authority_live()?;
                 polls += 1;
                 let (meta, bytes) = b.capture(&p.session, &p.host)?;
                 b.grant.take();
@@ -5132,6 +5777,7 @@ impl Editor {
                     Ok(v) => {
                         b.refresh()?;
                         x11::focus(&b.x, b.w.xid)?;
+                        authority_live()?;
                         require(
                             b.geometry == f.geometry_epoch && b.control == f.control_epoch,
                             "unjoined_effect",
@@ -5143,15 +5789,24 @@ impl Editor {
                         if matches!(
                             e.code.as_str(),
                             "buffer_mismatch" | "saved_bytes_missing" | "unstable_document"
-                        ) && retry_poll(until) => {}
+                        ) && settle_retry(until)? =>
+                    {
+                        last_probe_failure = Some(e);
+                    }
                     Err(e) => break Err(e),
                 }
             }
-        })();
+        });
         record["effect_wait_ns"] = json!(ns(start));
         record["settle_end_mono_ns"] = json!(crate::action::mono_ns());
         record["polls"] = json!(polls);
-        let proof = effect?;
+        let proof = effect.map_err(|error| {
+            if error.code == CHILD_DEADLINE {
+                last_probe_failure.unwrap_or_else(|| Fault::refuse("deadline"))
+            } else {
+                error
+            }
+        })?;
         self.doc.expected = wanted;
         self.doc.saved = if a.kind == "key" {
             self.disk = self.doc.expected.clone();
@@ -5183,6 +5838,12 @@ struct OwnedBrowser {
     identity: String,
     serial: u64,
     current_document: Option<OwnedDocument>,
+}
+
+fn owned_cdp_deadline(port: &mut ProfilePort) -> Result<()> {
+    authority_live()?;
+    port.owned_deadline();
+    Ok(())
 }
 
 impl OwnedBrowser {
@@ -5220,9 +5881,38 @@ impl OwnedBrowser {
 struct BrowserPublication {
     frame: String,
     document: OwnedDocument,
+    dialog: Option<JavaScriptDialog>,
+    dialog_observed: bool,
     document_id: String,
     popups: Vec<x11::SurfaceRect>,
     fields: Option<Vec<BrowserField>>,
+}
+
+impl BrowserPublication {
+    fn field(&self, id: &str) -> Result<&BrowserField> {
+        self.fields
+            .as_ref()
+            .and_then(|fields| fields.iter().find(|field| field.row["id"] == id))
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))
+    }
+}
+
+fn browser_input_cap(input: &BrowserInput, field: Option<&BrowserField>) -> Duration {
+    // Reserve room for the dispatch and its successor proof before spending
+    // the publication. Each phase separately clamps its CDP calls.
+    let seconds = match input {
+        BrowserInput::TabKey { .. } | BrowserInput::TabUrl { .. } => 6,
+        BrowserInput::Click { .. } if field.is_some_and(|field| !field.editable()) => 9,
+        BrowserInput::Key { keysym, .. }
+            if field.is_some_and(BrowserField::enters)
+                && (keysym.eq_ignore_ascii_case("enter")
+                    || keysym.eq_ignore_ascii_case("return")) =>
+        {
+            9
+        }
+        _ => 4,
+    };
+    Duration::from_secs(seconds)
 }
 
 fn check_browser_raster_surface(
@@ -5369,7 +6059,7 @@ mod raster_ax {
         ipc,
     };
     use atspi_common::{CoordType, ObjectRefOwned, Role, State, StateSet};
-    use std::{path::PathBuf, time::Duration};
+    use std::path::PathBuf;
     use tokio::{
         net::UnixStream,
         runtime::{Builder, Runtime},
@@ -5544,7 +6234,10 @@ mod raster_ax {
                 ) => (x.into(), y.into()),
                 _ => (left + width / 2, top + height / 2),
             };
-            atspi::bounded_for(&self.runtime, Duration::from_millis(650), async {
+            let until = super::child_deadline(1.5, super::PROGRAM_READ_BUDGET);
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            require(!left.is_zero(), "deadline")?;
+            atspi::bounded_for(&self.runtime, left, async {
                 require(x11::start(self.bus.0)? == self.bus.1, CHANGED)?;
                 self.image
                     .witness(self.registry.0, self.registry.1, CHANGED)?;
@@ -5921,7 +6614,9 @@ fn raster_readback(
     let Ok(title) = x11::title(&b.x, b.w.xid) else {
         return false;
     };
-    let snapshot = &publication.snapshot;
+    let Ok(snapshot) = publication.snapshot() else {
+        return false;
+    };
     let (observed, after_edit) = if let Some(before) = before {
         let Ok(after) = &snapshot.editable else {
             return false;
@@ -6054,8 +6749,9 @@ fn visual_gesture(a: &Action) -> Result<Gesture> {
 }
 impl Visual {
     fn execute(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
-        if p.focus_program.is_none() {
-            let result = self.execute_visual(b, p, record);
+        let focus = p.focus_program.or_else(|| save_as_focus(b, p));
+        if focus.is_none() {
+            let result = self.execute_visual(b, p, record, focus);
             if p.decision.action.program_click_id().is_some()
                 && let Err(error) = &result
             {
@@ -6064,7 +6760,7 @@ impl Visual {
             return result;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.execute_visual(b, p, record)
+            self.execute_visual(b, p, record, focus)
         }));
         let cleanup = b.finish_activation(None);
         match result {
@@ -6077,7 +6773,13 @@ impl Visual {
         }
     }
 
-    fn execute_visual(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
+    fn execute_visual(
+        &mut self,
+        b: &mut Binding,
+        p: &Proposal,
+        record: &mut Value,
+        focus: Option<FocusProgram>,
+    ) -> Result<()> {
         let a = &p.decision.action;
         let (before, pixels, _) = self
             .publication
@@ -6115,7 +6817,7 @@ impl Visual {
             .transpose()?;
         let (source, revision) = (b.w.clone(), b.program.as_ref().map(|p| p.focus.0));
         record["before"] = json!(before);
-        let save = a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
+        let save = focus.is_none() && a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
         require(
             a.kind == "type"
                 || save
@@ -6126,7 +6828,7 @@ impl Visual {
                 || b.program_edit.is_none(),
             "invalid_editable_target",
         )?;
-        let mut editable = if (a.kind == "type" && a.element_id.is_some()
+        let mut editable = if (a.kind == "type"
             || save
                 && a.element_id
                     .as_deref()
@@ -6135,13 +6837,20 @@ impl Visual {
         {
             require(
                 a.element_id.as_deref() == Some(&Editable::element_id(&p.frame))
-                    && p.focus_program.is_none()
+                    && focus.is_none()
                     && (save || a.text.as_ref().is_some_and(|text| !text.contains('\n'))),
                 "invalid_editable_target",
             )?;
-            let issued = editor
-                .published(&p.frame)
-                .and_then(|view| view.as_ref().ok())
+            let publication = editor
+                .publication
+                .as_ref()
+                .filter(|view| view.frame == p.frame && view.drawable == source)
+                .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
+            let issued = publication
+                .snapshot()?
+                .editable
+                .as_ref()
+                .ok()
                 .filter(|target| {
                     if save {
                         target.focused
@@ -6172,7 +6881,7 @@ impl Visual {
             match a.kind.as_str() {
                 "wait" | "done" => {
                     if a.kind == "wait" {
-                        std::thread::sleep(Duration::from_millis(a.ms.unwrap_or(0).into()));
+                        authority_sleep(Duration::from_millis(a.ms.unwrap_or(0).into()))?;
                     } else {
                         record["effect"] = json!({});
                     }
@@ -6208,11 +6917,26 @@ impl Visual {
                 view.frame == p.frame && view.drawable == source,
                 "ax_target_not_issued",
             )?;
-            match ProgramEdit::raster_target(&view.snapshot, &gesture)? {
-                Some(ProgramTarget::Click(target)) => click = Some(target.clone()),
-                Some(ProgramTarget::Editable(target)) => editable = Some(target.clone()),
-                None => {}
+            if clipboard
+                || click.is_some()
+                || editable.is_some()
+                || !view.unregistered_non_editor(b.main())
+            {
+                match ProgramEdit::raster_target(view.snapshot()?, &gesture)? {
+                    Some(ProgramTarget::Click(target)) => click = Some(target.clone()),
+                    Some(ProgramTarget::Editable(target)) => editable = Some(target.clone()),
+                    None => {}
+                }
             }
+        }
+        if matches!(gesture, Gesture::VisualText(_))
+            && ProgramEdit::expects_editor(&source, b.main())
+            && b.program_edit.is_some()
+        {
+            require(
+                editable.as_ref().is_some_and(|edit| edit.focused),
+                "ax_editable_unavailable",
+            )?;
         }
         let dispatch = Instant::now();
         let program_target = click
@@ -6231,7 +6955,7 @@ impl Visual {
                 .as_ref()
                 .filter(|view| view.frame == p.frame && view.drawable == b.w)
                 .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
-            let view = RasterTargetView::from(target, &publication.snapshot)?;
+            let view = RasterTargetView::from(target, publication.snapshot()?)?;
             let access = edit
                 .raster_access
                 .as_ref()
@@ -6247,13 +6971,7 @@ impl Visual {
         } else {
             None
         };
-        let ack = b.dispatch(
-            &p.frame,
-            &gesture,
-            p.focus_program,
-            program_target,
-            raster.as_ref(),
-        );
+        let ack = b.dispatch(&p.frame, &gesture, focus, program_target, raster.as_ref());
         let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
         let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
             || (ns(dispatch), crate::action::mono_ns()),
@@ -6286,7 +7004,7 @@ impl Visual {
         {
             edit.history = None;
         }
-        if p.focus_program.is_some() && !delivery.is_some_and(|d| d.proved) {
+        if focus.is_some() && !delivery.is_some_and(|d| d.proved) {
             b.uncertain = true;
             b.revoke();
             return Err(Fault::refuse("delivery_uncertain"));
@@ -6296,20 +7014,26 @@ impl Visual {
         let expected = p.expected_change(before.width, before.height);
         let region = expected.unwrap_or((0, 0, before.width, before.height));
         let start = Instant::now();
-        let until = start + Duration::from_secs(2);
+        let legacy_cap = if b.owned_browser.is_some() { 4 } else { 2 };
+        let until = child_deadline(4.0, Duration::from_secs(legacy_cap));
         let mut polls = 0;
         let mut candidate: Option<(String, String, Instant)> = None;
-        let effect = (|| -> Result<Option<Frame>> {
-            let modal = p.focus_program.is_some();
+        let effect = with_child_deadline(until, || -> Result<Option<Frame>> {
+            let modal = focus.is_some();
             let mut active = false;
             loop {
+                authority_live()?;
                 polls += 1;
                 if modal && !active {
-                    active = b
-                        .advance_activation()
-                        .map_err(|_| Fault::refuse("unjoined_effect"))?;
+                    active = b.advance_activation().map_err(|error| {
+                        if matches!(error.code.as_str(), "deadline" | CHILD_DEADLINE) {
+                            error
+                        } else {
+                            Fault::refuse("unjoined_effect")
+                        }
+                    })?;
                     if !active {
-                        require(retry_poll(until), "unjoined_effect")?;
+                        require(settle_retry(until)?, "unjoined_effect")?;
                         continue;
                     }
                 }
@@ -6323,6 +7047,9 @@ impl Visual {
                 };
                 let (meta, bytes) = match capture {
                     Ok(frame) => frame,
+                    Err(e) if matches!(e.code.as_str(), "deadline" | CHILD_DEADLINE) => {
+                        return Err(e);
+                    }
                     Err(e) => {
                         if e.code == "stale_target"
                             && !b.dead.main_lost
@@ -6362,14 +7089,18 @@ impl Visual {
                                 && record["ack"]["control_epoch"].as_u64() == Some(b.control)
                         };
                         let custody = if let Some(q) = &b.program {
-                            let d = q.display.lock().map_err(Fault::runtime)?;
+                            let d = deadline_lock(&q.display)?;
                             d.idle().is_ok()
                                 && (d.revision, d.focus) == q.focus
                                 && (modal || revision == Some(d.revision))
                         } else {
                             true
                         };
-                        if coherent && custody && !b.dead.main_lost && pending && retry_poll(until)
+                        if coherent
+                            && custody
+                            && !b.dead.main_lost
+                            && pending
+                            && settle_retry(until)?
                         {
                             continue;
                         }
@@ -6441,6 +7172,7 @@ impl Visual {
                                             .proves_raster(&b.x, &b.w, &f.frame_id, readback)
                                     })?
                                 {
+                                    authority_live()?;
                                     if let (Some(before), Some(after)) =
                                         (&before_document, after_document)
                                     {
@@ -6499,7 +7231,7 @@ impl Visual {
                     } else {
                         candidate = None;
                     }
-                    if !retry_poll(until) {
+                    if !settle_retry(until)? {
                         record["status"] = json!("unproved");
                         record["reason"] = json!("region_change_unproved");
                         return Ok(None);
@@ -6521,23 +7253,25 @@ impl Visual {
                             .publication
                             .as_ref()
                             .filter(|view| view.frame == f.frame_id)
-                        && let Ok(after) = &view.snapshot.editable
+                        && let Ok(snapshot) = view.snapshot()
+                        && let Ok(after) = &snapshot.editable
                         && after.focused
                         && let Some(access) = &edit.raster_access
                         && let Ok(target) =
-                            RasterTargetView::from(ProgramTarget::Editable(after), &view.snapshot)
+                            RasterTargetView::from(ProgramTarget::Editable(after), snapshot)
                         && let Ok(current) =
                             access.receiver(&b.w, &x11::title(&b.x, b.w.xid)?, &target, &gesture)
                         && receiver.same_object(&current)
                         && serde_json::from_value::<RasterEditable>(issued.view(""))?
                             .proves_replacement(&serde_json::from_value(after.view(""))?, text)
                     {
+                        authority_live()?;
                         edit.history = ProgramEditHistory::from_edit(current, issued, after);
                         record["effect"]["kind"] = json!("private-clipboard-paste");
                         record["effect"]["sha256"] = json!(frame::digest(text.as_bytes()));
                         return Ok(None);
                     }
-                    require(retry_poll(until), "ax_edit_unproved")?;
+                    require(settle_retry(until)?, "ax_edit_unproved")?;
                     continue;
                 }
                 if let Some(issued) = editable.as_ref().filter(|_| !save) {
@@ -6546,7 +7280,8 @@ impl Visual {
                             .publication
                             .as_ref()
                             .filter(|view| view.frame == f.frame_id && view.drawable == b.w)
-                        && let Ok(after) = &view.snapshot.editable
+                        && let Ok(snapshot) = view.snapshot()
+                        && let Ok(after) = &snapshot.editable
                         && issued.proves_insert(after, a.text.as_deref().unwrap_or_default())
                     {
                         record["effect"]["kind"] = json!("visible-buffer-insert");
@@ -6554,28 +7289,46 @@ impl Visual {
                         edit.history = semantic_edit.as_ref().and_then(|prior| {
                             let access = edit.raster_access.as_ref()?;
                             let title = x11::title(&b.x, b.w.xid).ok()?;
-                            let target = RasterTargetView::from(
-                                ProgramTarget::Editable(after),
-                                &view.snapshot,
-                            )
-                            .ok()?;
+                            let target =
+                                RasterTargetView::from(ProgramTarget::Editable(after), snapshot)
+                                    .ok()?;
                             let receiver = access.receiver(&b.w, &title, &target, &gesture).ok()?;
                             if !prior.same_object(&receiver) {
                                 return None;
                             }
                             ProgramEditHistory::from_edit(receiver, issued, after)
                         });
+                        authority_live()?;
                         return Ok(None);
                     }
-                    require(retry_poll(until), "ax_edit_unproved")?;
+                    require(settle_retry(until)?, "ax_edit_unproved")?;
                     continue;
                 }
-                if changed || expected.is_none() || !retry_poll(until) {
+                if changed || expected.is_none() || !settle_retry(until)? {
                     return Ok(None);
                 }
             }
-        })();
-        let effect = if p.focus_program.is_some() {
+        });
+        let effect = match effect {
+            Err(error) if error.code == CHILD_DEADLINE => {
+                if raster.is_some() {
+                    record["status"] = json!("unproved");
+                    record["reason"] = json!("region_change_unproved");
+                    Ok(None)
+                } else if focus.is_some() {
+                    Err(Fault::refuse("unjoined_effect"))
+                } else if clipboard || editable.is_some() && !save {
+                    Err(Fault::refuse("ax_edit_unproved"))
+                } else if record["effect"]["after"].is_object() {
+                    // The last joined frame is still the result of an ordinary change poll.
+                    Ok(None)
+                } else {
+                    Err(Fault::refuse("unjoined_effect"))
+                }
+            }
+            other => other,
+        };
+        let effect = if focus.is_some() {
             let receipt = b.finish_activation(effect.as_ref().ok().and_then(Option::as_ref));
             effect.and_then(|frame| {
                 let activation = receipt
@@ -6591,6 +7344,32 @@ impl Visual {
         record["settle_end_mono_ns"] = json!(crate::action::mono_ns());
         record["polls"] = json!(polls);
         effect
+    }
+}
+
+fn save_as_focus(b: &Binding, p: &Proposal) -> Option<FocusProgram> {
+    let action = &p.decision.action;
+    if b.program_edit.is_none()
+        || b.program.is_none()
+        || b.w.executable.file_name()?.to_str()? != "gedit"
+        || action.kind != "key"
+        || action.element_id.is_some()
+        || !p.expects_state_change()
+    {
+        return None;
+    }
+    let title = x11::title(&b.x, b.w.xid).ok()?;
+    match (action.keysym.as_deref(), b.w.xid == b.main()) {
+        (Some("ctrl+shift+s"), true) => Some(FocusProgram::Dialog),
+        (Some("ctrl+s"), true)
+            if title
+                .trim_start_matches('*')
+                .starts_with("Untitled Document ") =>
+        {
+            Some(FocusProgram::Dialog)
+        }
+        (Some("return" | "escape"), false) if title == "Save As" => Some(FocusProgram::Main),
+        _ => None,
     }
 }
 #[cfg(test)]
@@ -6818,6 +7597,905 @@ mod tests {
         assert_eq!(binding.lock().unwrap().credits, before.1);
     }
 
+    #[test]
+    fn authority_queue_expiry_refuses_without_delivery_and_replays() {
+        use crate::budget::{Calibration, Kind, RequestBudget};
+        use std::{sync::mpsc, thread};
+
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut service = Service::new(&display.work).unwrap();
+        service.incarnation = "h".into();
+        service.start_run("run-1", "s").unwrap();
+        let mut b = program_fixture(&display, &actor);
+        actor
+            .change_window_attributes(
+                b.w.xid,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let frame = b.capture("s", "h").unwrap().0;
+        service.publish(display.identity().0, b, json!({}), "s".into());
+        let binding = &service.live["s"].binding;
+        let held = binding.lock().unwrap();
+        let mut body = modal_proposal(&frame, "queued", "");
+        body["decision"]["expectation"] = json!({"kind":"none","region":null});
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        let budget = RequestBudget::start(Calibration::process(), Kind::Ordinary)
+            .limit(Duration::from_millis(650));
+        let job = with_request_budget(budget, || service.job(&proposal));
+        let queued = proposal.clone();
+        let (send, receive) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            x11::deadline(budget.operation_deadline());
+            send.send(job.run(queued, false)).unwrap();
+        });
+        let expired = receive.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(
+            expired
+                .expect("budget must bound the binding queue")
+                .unwrap_err()
+                .code,
+            "deadline"
+        );
+        assert!(service.ledger.read("run-1").unwrap().entries.is_empty());
+        assert_eq!(
+            binding.lock().unwrap().grant.as_ref().unwrap().0,
+            frame["frame_id"]
+        );
+        assert!(raster_events(&actor).is_empty());
+
+        let mut delayed = proposal.clone();
+        delayed.proposal_id = "delayed-after-admission".into();
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(1));
+        let job = with_request_budget(budget, || service.job(&delayed));
+        let work_end = job.deadline.work_end;
+        BEFORE_DISPATCH_CUSTODY.set(Some(Box::new(move || {
+            thread::sleep(work_end.saturating_duration_since(Instant::now()));
+        })));
+        let refused = job.run(delayed.clone(), false).unwrap().0;
+        assert_eq!(refused["terminal"]["status"], "refused");
+        assert_eq!(refused["terminal"]["reason"], "deadline");
+        assert_eq!(refused["terminal"]["dispatch_count"], 0);
+        assert!(raster_events(&actor).is_empty());
+        assert_eq!(service.job(&delayed).run(delayed, true).unwrap().0, refused);
+        let first = service
+            .job(&proposal)
+            .run(proposal.clone(), false)
+            .unwrap()
+            .0;
+        assert_eq!(first["terminal"]["status"], "settled", "{first}");
+        assert_eq!(first["terminal"]["dispatch_count"], 1);
+        assert_eq!(raster_events(&actor).len(), 2);
+        let replay = service.job(&proposal).run(proposal, true).unwrap().0;
+        assert_eq!(replay, first);
+    }
+
+    #[test]
+    fn authority_child_clamps_retries_and_rejects_zero_reference() {
+        use crate::budget::{Calibration, PROBE_VERSION, ProbeRound, SAMPLE_COUNT};
+
+        let valid = ProbeRound {
+            version: PROBE_VERSION,
+            sample_count: SAMPLE_COUNT,
+            raster_hash_p50_ns: Some(1.0),
+            wakeup_p50_ns: Some(1.0),
+            wakeup_p90_ns: Some(1.0),
+            rtt_p50_ns: Some(1.0),
+        };
+        let zero = ProbeRound {
+            rtt_p50_ns: Some(0.0),
+            ..valid
+        };
+        let cpu = Calibration::process().cpu;
+        let calibrated = Calibration::from_load(Some(valid), Some(valid), cpu);
+        let uncalibrated = Calibration::from_load(Some(zero), Some(valid), cpu);
+        assert_eq!(uncalibrated.status, "uncalibrated");
+        assert_eq!(uncalibrated.reason, Some("invalid_load_reference"));
+        assert!(uncalibrated.scale() > calibrated.scale());
+
+        let queued = Duration::from_millis(150);
+        let started = Instant::now() - queued;
+        let budget = RequestBudget::at(started, 0, uncalibrated, Kind::Ordinary)
+            .limit(Duration::from_secs(1));
+        let parent_end = budget.operation_deadline();
+        let reserved = budget.scaled(COMPLETION_RESERVE_SECONDS);
+        with_request_budget(budget, || {
+            let end = child_deadline(4.0, Duration::from_secs(2));
+            assert_eq!(end, parent_end - reserved);
+            assert!(
+                end.saturating_duration_since(Instant::now())
+                    <= Duration::from_secs(1) - queued - reserved
+            );
+            let short = child_deadline(0.025, Duration::from_secs(2));
+            assert!(short < end);
+            with_child_deadline(short, || {
+                assert_eq!(child_deadline(4.0, Duration::from_secs(2)), short);
+            });
+            let mut attempts = 0;
+            while retry_poll(parent_end) {
+                attempts += 1;
+                assert_eq!(child_deadline(4.0, Duration::from_secs(2)), end);
+            }
+            assert!(attempts > 0);
+            assert!(Instant::now() < parent_end);
+            assert_eq!(authority_live().unwrap_err().code, "deadline");
+        });
+        assert!(authority_live().is_ok());
+    }
+
+    #[test]
+    fn authority_teardown_retains_custody_until_removal_is_proved() {
+        use std::fs;
+
+        let display = TestDisplay::new();
+        let mut service = Service::new(&display.work).unwrap();
+        let staging = display.work.join("owned");
+        fs::create_dir(&staging).unwrap();
+        let env = Owned::new(&staging, display.identity().0).unwrap();
+        let path = fs::read_dir(&staging)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original = staging.join("held");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(service.keep_custody("lost".into(), env, true, Some(7)));
+        let expired = RequestBudget::current(Kind::Ordinary).limit(Duration::ZERO);
+        with_request_budget(expired, || {
+            assert_eq!(authority_live().unwrap_err().code, "deadline");
+            let failure = service.close("lost", true, Some(7)).unwrap_err();
+            assert_eq!(failure.code, "cleanup_unproved");
+            assert!(service.pending.contains_key("lost") && service.retired.is_empty());
+            assert!(path.is_dir() && original.is_dir());
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&original, &path).unwrap();
+            let receipt = service.close("lost", true, Some(7)).unwrap().0;
+            assert_eq!(receipt["display_clean"], true);
+            assert!(!path.exists() && service.pending.is_empty());
+            assert_eq!(service.close("lost", true, Some(7)).unwrap().0, receipt);
+            assert_eq!(authority_live().unwrap_err().code, "deadline");
+        });
+    }
+
+    #[test]
+    fn program_ax_pending_does_not_issue_targets_and_reader_fault_survives() {
+        let f = RasterFixture::new();
+        let init = Fault {
+            detail: "runtime initialization failed".into(),
+            ..Fault::refuse("ax_reader_init")
+        };
+        let mut editor = ProgramEdit {
+            reader: Err(init.clone()),
+            publication: None,
+            raster_access: None,
+            history: None,
+            startup_read: true,
+        };
+        let mut opening = json!({});
+        editor.opening().project(&mut opening);
+        assert_eq!(
+            opening,
+            json!({"ax_readiness":"unavailable","reason":init.code})
+        );
+        assert_eq!(editor.reader.as_ref().err().unwrap().detail, init.detail);
+        let drawable = f.binding.lock().unwrap().w.clone();
+        for reason in [APP_UNREGISTERED, EDITABLE_MISSING] {
+            editor.publication = Some(ProgramPublication {
+                frame: "issued".into(),
+                drawable: drawable.clone(),
+                ax: ProgramAx::failed(Fault::refuse(reason)),
+            });
+            let view = editor.view("issued").unwrap();
+            assert_eq!(
+                view,
+                json!({"frame_id":"issued","status":"unavailable",
+                "ax_readiness":"pending","reason":reason,"next_action":"observe"})
+            );
+            assert!(editor.published("issued").is_none());
+            assert!(
+                editor
+                    .click("issued", &drawable, "click-issued-0")
+                    .is_none()
+            );
+        }
+        f.binding.lock().unwrap().program_edit = Some(editor);
+        let frame = f.frame();
+        let id = frame["frame_id"].as_str().unwrap();
+        let observed = f.binding.lock().unwrap().program_editable(id).unwrap().0;
+        assert_eq!(observed["ax_readiness"], "unavailable");
+        assert_eq!(observed["reason"], init.code);
+    }
+
+    #[test]
+    fn program_ax_missing_bus_preserves_cause_and_refuses_unwitnessed_edit() {
+        let f = RasterFixture::new();
+        let (image, _) = environment::FileIdentity::open(
+            Path::new("/usr/bin/Xvfb"),
+            Path::new("/usr"),
+            "fixture_image",
+        )
+        .unwrap();
+        let pid = std::process::id();
+        f.binding.lock().unwrap().program_edit = Some(ProgramEdit {
+            reader: ProgramReader::new(crate::atspi::ProgramAccess {
+                socket: f._display.work.join("missing-accessibility-socket"),
+                bus: (pid, x11::start(pid).unwrap()),
+                registry: f._display.identity().2,
+                image,
+            }),
+            publication: None,
+            raster_access: None,
+            history: None,
+            startup_read: true,
+        });
+        let frame = f.frame();
+        let id = frame["frame_id"].as_str().unwrap();
+        let view = f.binding.lock().unwrap().program_editable(id).unwrap().0;
+        let mut proposal = modal_proposal(&frame, "unwitnessed", "");
+        proposal["decision"]["action"] = json!(action(
+            "type",
+            json!({"element_id":Editable::element_id(id),"text":"never delivered"}),
+        ));
+        let reply = f.run(&proposal, false).unwrap();
+        assert_eq!(reply["terminal"]["status"], "refused", "{reply}");
+        assert_eq!(reply["terminal"]["dispatch_count"], 0, "{reply}");
+        assert!(raster_events(&f.actor).is_empty());
+        assert_eq!(view["ax_readiness"], "unavailable", "{view}");
+        assert_eq!(view["reason"], "ax_bus_unavailable", "{view}");
+        let frame = f.frame();
+        let reply = f
+            .run(&f.click(&frame, "missing-bus-raster"), false)
+            .unwrap();
+        assert_eq!(reply["terminal"]["reason"], "ax_bus_unavailable", "{reply}");
+        assert_eq!(reply["terminal"]["dispatch_count"], 0, "{reply}");
+        assert!(raster_events(&f.actor).is_empty());
+    }
+
+    #[test]
+    fn authority_program_read_refuses_before_raster_delivery_or_publication() {
+        let f = RasterFixture::new();
+        let frame = f.frame();
+        let (image, _) = environment::FileIdentity::open(
+            Path::new("/usr/bin/Xvfb"),
+            Path::new("/usr"),
+            "fixture_image",
+        )
+        .unwrap();
+        f.binding.lock().unwrap().program_edit = Some(ProgramEdit {
+            reader: ProgramReader::new(crate::atspi::ProgramAccess {
+                socket: f._display.work.join("missing-accessibility-socket"),
+                bus: (0, 0),
+                registry: (0, 0),
+                image,
+            }),
+            publication: None,
+            raster_access: None,
+            history: None,
+            startup_read: true,
+        });
+        let before = frame["sequence"].as_u64().unwrap();
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::ZERO);
+        let proposal = f.click(&frame, "short-program");
+        let failure = with_request_budget(budget, || f.run(&proposal, false)).unwrap_err();
+        assert_eq!(failure.code, "deadline");
+        assert!(raster_events(&f.actor).is_empty());
+        with_request_budget(budget, || {
+            let mut b = f.binding.lock().unwrap();
+            let failure = b
+                .capture("s", "h")
+                .err()
+                .expect("capture exceeded parent room");
+            assert_eq!(failure.code, "deadline");
+            assert_eq!(b.sequence, before);
+            assert!(b.program_edit.as_ref().unwrap().startup_read);
+        });
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(2));
+        let pending = with_request_budget(budget, || {
+            with_child_deadline(Instant::now() + Duration::from_millis(80), || {
+                authority_live().unwrap();
+                f.frame()
+            })
+        });
+        let id = pending["frame_id"].as_str().unwrap();
+        {
+            let mut b = f.binding.lock().unwrap();
+            let view = b.program_editable(id).unwrap().0;
+            assert_eq!(
+                view,
+                json!({"frame_id":id,"status":"unavailable","ax_readiness":"pending",
+                       "reason":"ax_deadline","next_action":"observe"})
+            );
+            let editor = b.program_edit.as_ref().unwrap();
+            assert!(editor.startup_read);
+            assert!(editor.published(id).is_none());
+        }
+        with_request_budget(budget, || {
+            with_child_deadline(Instant::now() + Duration::from_millis(80), || {
+                let mut b = f.binding.lock().unwrap();
+                let visual = b.visual.take();
+                let capture = b.capture("s", "h");
+                b.visual = visual;
+                assert_eq!(capture.unwrap_err().code, CHILD_DEADLINE);
+                assert_eq!(b.sequence, pending["sequence"].as_u64().unwrap());
+                assert_eq!(
+                    b.program_edit
+                        .as_ref()
+                        .unwrap()
+                        .publication
+                        .as_ref()
+                        .unwrap()
+                        .frame,
+                    id
+                );
+            });
+        });
+        let reply = f.run(&f.click(&pending, "ax-reserve"), false).unwrap();
+        assert_eq!(reply["terminal"]["reason"], "ax_deadline", "{reply}");
+        assert_eq!(reply["terminal"]["dispatch_count"], 0, "{reply}");
+        assert!(raster_events(&f.actor).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires system PyGObject, GTK3 and the private AT-SPI registry"]
+    fn program_ax_late_registration_and_dispatch_rechecks() {
+        let display = TestDisplay::raster();
+        let control = display.work.join("ax-control");
+        let code = r#"
+import ctypes
+import os
+import pathlib
+import sys
+os.environ["NO_AT_BRIDGE"] = "1"
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+control = pathlib.Path(sys.argv[1])
+window = Gtk.Window(title="Program readiness fixture")
+window.set_default_size(360, 240)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+window.add(box)
+button = Gtk.Button(label="Before")
+button.connect("clicked", lambda b: b.set_label("After"))
+box.pack_start(button, True, True, 0)
+window.show_all()
+
+entry = Gtk.Entry(text="before")
+last = None
+def update():
+    global last
+    if not control.exists():
+        return True
+    command = control.read_text()
+    if command == last:
+        return True
+    if command == "register":
+        del os.environ["NO_AT_BRIDGE"]
+        bridge = ctypes.CDLL("libatk-bridge-2.0.so.0")
+        bridge.atk_bridge_adaptor_init(None, None)
+    elif command == "edit":
+        box.pack_start(entry, False, False, 0)
+        entry.show()
+        entry.grab_focus()
+        entry.set_position(-1)
+    elif command == "change-text":
+        entry.set_text("changed")
+        entry.set_position(-1)
+    elif command == "change-focus":
+        button.grab_focus()
+    else:
+        return True
+    last = command
+    control.with_suffix(".ack").write_text(last)
+    return True
+
+GLib.timeout_add(20, update)
+window.connect("destroy", Gtk.main_quit)
+Gtk.main()
+"#;
+        let argv = vec![
+            "/usr/bin/python3".into(),
+            "-IBc".into(),
+            code.into(),
+            control.to_str().unwrap().into(),
+        ];
+        let fixture = AxTestProgram::open(&display, argv);
+        let service = &fixture.service;
+        let opened = &fixture.opened;
+        assert_eq!(opened["ax_readiness"], "pending", "{opened}");
+        assert_eq!(opened["reason"], "ax_registration_pending", "{opened}");
+        let session = opened["session"].as_str().unwrap();
+        let frame = || {
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(2));
+            with_request_budget(budget, || {
+                with_child_deadline(Instant::now() + Duration::from_millis(350), || {
+                    let mut b = service.binding(session).unwrap();
+                    let (frame, _) = b.capture(session, &service.incarnation).unwrap();
+                    authority_live().unwrap();
+                    let id = frame["frame_id"].as_str().unwrap();
+                    release(&mut b.credits, id).unwrap();
+                    let view = b.program_editable(id).unwrap().0;
+                    (frame, view)
+                })
+            })
+        };
+        let command = |name| {
+            std::fs::write(&control, name).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while std::fs::read_to_string(control.with_extension("ack"))
+                .as_deref()
+                .ok()
+                != Some(name)
+            {
+                assert!(retry_poll(end), "fixture did not acknowledge {name}");
+            }
+        };
+        let (pending, view) = frame();
+        assert_eq!(view["ax_readiness"], "pending", "{view}");
+        assert_eq!(view["reason"], APP_UNREGISTERED, "{view}");
+        assert_eq!(view["next_action"], "observe", "{view}");
+        assert!(view.get("click_targets").is_none());
+        assert!(
+            !service
+                .binding(session)
+                .unwrap()
+                .program_edit
+                .as_ref()
+                .unwrap()
+                .startup_read
+        );
+        let click = |before: &Value, id| {
+            run_ax_test_action(
+                service,
+                session,
+                before,
+                id,
+                "click_at",
+                json!({"x":before["width"].as_u64().unwrap() / 2,
+                       "y":before["height"].as_u64().unwrap() / 2}),
+            )
+        };
+        let terminal = click(&pending, "unregistered-visual");
+        assert_eq!(terminal["status"], "settled", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+
+        let pid = std::process::id();
+        let birth = x11::start(pid).unwrap();
+        for (bus, reason) in [
+            ((pid, birth), "ax_bus_unavailable"),
+            ((pid, birth + 1), "ax_bus_mismatch"),
+        ] {
+            let (pending, view) = frame();
+            assert_eq!(view["reason"], APP_UNREGISTERED, "{view}");
+            let (image, _) = environment::FileIdentity::open(
+                Path::new("/usr/bin/Xvfb"),
+                Path::new("/usr"),
+                "fixture_image",
+            )
+            .unwrap();
+            let replacement = ProgramReader::new(crate::atspi::ProgramAccess {
+                socket: display.work.join("missing-accessibility-socket"),
+                bus,
+                registry: display.identity().2,
+                image,
+            });
+            let original = {
+                let mut b = service.binding(session).unwrap();
+                std::mem::replace(&mut b.program_edit.as_mut().unwrap().reader, replacement)
+            };
+            let terminal = click(&pending, reason);
+            service
+                .binding(session)
+                .unwrap()
+                .program_edit
+                .as_mut()
+                .unwrap()
+                .reader = original;
+            assert_eq!(terminal["reason"], reason, "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+        }
+
+        let (pending, view) = frame();
+        assert_eq!(view["reason"], APP_UNREGISTERED, "{view}");
+        command("register");
+        {
+            let mut b = service.binding(session).unwrap();
+            let w = b.w.clone();
+            let limit = Instant::now() + Duration::from_secs(3);
+            let title = x11::title(&b.x, w.xid).unwrap();
+            let editor = b.program_edit.as_mut().unwrap();
+            loop {
+                if editor
+                    .probe(&w, Some(&title), w.xid, false, ProgramRead::Recheck(None))
+                    .is_ok()
+                {
+                    break;
+                }
+                assert!(retry_poll(limit), "app did not register");
+            }
+        }
+        let terminal = click(&pending, "registration-changed");
+        assert_eq!(terminal["reason"], "ax_receiver_changed", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+        let (_, ready) = frame();
+        assert_eq!(ready["ax_readiness"], "ready", "{ready}");
+        assert_eq!(ready["status"], "unavailable", "{ready}");
+        assert_eq!(ready["reason"], EDITABLE_MISSING, "{ready}");
+        assert!(ready.get("next_action").is_none());
+
+        command("edit");
+        for (mutation, reason) in [
+            ("change-text", "ax_editable_changed"),
+            ("change-focus", "ax_receiver_changed"),
+        ] {
+            let (before, editable) = frame();
+            assert_eq!(editable["ax_readiness"], "ready", "{editable}");
+            assert_eq!(editable["status"], "available", "{editable}");
+            assert_eq!(editable["focused"], true, "{editable}");
+            assert!(editable["selection"].is_null(), "{editable}");
+            command(mutation);
+            let terminal = run_ax_test_action(
+                service,
+                session,
+                &before,
+                mutation,
+                "type",
+                json!({"text":"never delivered","element_id":Editable::element_id(before["frame_id"].as_str().unwrap())}),
+            );
+            assert_eq!(terminal["reason"], reason, "{terminal}");
+            assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+        }
+        let (_, editable) = frame();
+        assert_eq!(editable["text"], "changed", "{editable}");
+        assert_eq!(editable["focused"], false, "{editable}");
+    }
+
+    #[test]
+    #[ignore = "requires gedit and the private AT-SPI registry"]
+    fn program_ax_gedit_requires_an_editable_witness_for_both_type_routes() {
+        let display = TestDisplay::raster();
+        let fixture = AxTestProgram::open(&display, vec!["gedit".into()]);
+        let service = &fixture.service;
+        let opened = &fixture.opened;
+        let session = opened["session"].as_str().unwrap();
+        let frame = |pending| {
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            let mut b = service.binding(session).unwrap();
+            assert!(ProgramEdit::expects_editor(&b.w, b.main()));
+            let (frame, _) = b.capture(session, &service.incarnation).unwrap();
+            let id = frame["frame_id"].as_str().unwrap();
+            release(&mut b.credits, id).unwrap();
+            if let Some(reason) = pending {
+                b.program_edit
+                    .as_mut()
+                    .unwrap()
+                    .publication
+                    .as_mut()
+                    .unwrap()
+                    .ax = ProgramAx::failed(Fault::refuse(reason));
+            }
+            let view = b.program_editable(id).unwrap().0;
+            (frame, view)
+        };
+        for reason in [APP_UNREGISTERED, EDITABLE_MISSING] {
+            for kind in ["type", "type_visible"] {
+                let (before, pending) = frame(Some(reason));
+                assert_eq!(pending["ax_readiness"], "pending", "{pending}");
+                assert_eq!(pending["reason"], reason, "{pending}");
+                assert!(pending.get("element_id").is_none());
+                let fields = if kind == "type" {
+                    json!({"text":"never delivered","element_id":Editable::element_id(before["frame_id"].as_str().unwrap())})
+                } else {
+                    json!({"text":"never delivered"})
+                };
+                let terminal = run_ax_test_action(
+                    service,
+                    session,
+                    &before,
+                    &format!("{reason}-{kind}"),
+                    kind,
+                    fields,
+                );
+                assert_eq!(terminal["reason"], reason, "{terminal}");
+                assert_eq!(terminal["dispatch_count"], 0, "{terminal}");
+            }
+        }
+        let (before, ready) = frame(None);
+        assert_eq!(ready["ax_readiness"], "ready", "{ready}");
+        assert_eq!(ready["status"], "available", "{ready}");
+        assert_eq!(ready["text"], "", "{ready}");
+        let terminal = run_ax_test_action(
+            service,
+            session,
+            &before,
+            "witnessed-edit",
+            "type",
+            json!({"text":"witnessed","element_id":ready["element_id"]}),
+        );
+        assert_eq!(terminal["status"], "settled", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+        assert_eq!(frame(None).1["text"], "witnessed");
+    }
+
+    struct AxTestProgram {
+        service: Service,
+        opened: Value,
+    }
+
+    impl AxTestProgram {
+        fn open(display: &TestDisplay, argv: Vec<String>) -> Self {
+            let number = (150..=155).find(|&n| !x11::xsocket(n).exists()).unwrap();
+            x11::deadline(Instant::now() + Duration::from_secs(15));
+            let image = environment::resolve_program(&argv).unwrap();
+            let mut service = Service::new(&display.work).unwrap();
+            let (opened, _) = service
+                .open_program(ProgramOpen {
+                    run: "run-1".into(),
+                    placement: Placement::New {
+                        display: format!(":{number}"),
+                        screen: "1280x900x24".into(),
+                    },
+                    launch: environment::Launch::Argv { argv },
+                    executable_identity: Some(image),
+                    seeds: None,
+                })
+                .unwrap();
+            Self { service, opened }
+        }
+    }
+
+    impl Drop for AxTestProgram {
+        fn drop(&mut self) {
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            let session = self.opened["session"].as_str().unwrap();
+            let receipt = self.service.close(session, true, None);
+            if !std::thread::panicking() {
+                assert_eq!(receipt.unwrap().0["display_clean"], true);
+            }
+        }
+    }
+
+    fn run_ax_test_action(
+        service: &Service,
+        session: &str,
+        before: &Value,
+        id: &str,
+        kind: &str,
+        fields: Value,
+    ) -> Value {
+        let mut body = modal_proposal(before, id, "");
+        body["host"] = json!(service.incarnation);
+        body["session"] = json!(session);
+        body["decision"]["action"] = json!(action(kind, fields));
+        if matches!(kind, "click_at" | "type_visible") {
+            body["decision"]["expectation"] = json!({"kind":"changed_region","region":{
+                "x":0,"y":0,"w":before["width"],"h":before["height"]
+            }});
+        }
+        x11::deadline(Instant::now() + Duration::from_secs(8));
+        let job = Job {
+            ledger: service.ledger.clone(),
+            binding: Some(service.live[session].binding.clone()),
+            host: service.incarnation.clone(),
+            deadline: AuthorityDeadline::admit(Kind::Ordinary),
+        };
+        job.run(*Proposal::decode(&body.to_string()).unwrap(), false)
+            .unwrap()
+            .0["terminal"]
+            .clone()
+    }
+
+    #[test]
+    fn authority_child_poll_cutoff_preserves_parent_adapter_room() {
+        let parent = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(5));
+        with_request_budget(parent, || {
+            let until = Instant::now() + Duration::from_millis(100);
+            with_child_deadline(until, || {
+                assert!(require_child_room(Duration::from_secs(2)).is_ok());
+                assert_eq!(
+                    require_child_room(Duration::from_secs(5)).unwrap_err().code,
+                    "deadline",
+                );
+                while retry_poll(parent.operation_deadline()) {}
+                assert_eq!(authority_live().unwrap_err().code, CHILD_DEADLINE);
+            });
+            assert!(authority_live().is_ok());
+        });
+    }
+
+    #[test]
+    fn authority_viewer_attach_checks_room_before_native_setup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let display = TestDisplay::new();
+        let auth = display.work.join("auth");
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let actor = display.connect();
+        let xid = window(&actor, x11::root(&actor), 10, WindowClass::INPUT_OUTPUT);
+        actor
+            .change_property8(
+                PropMode::REPLACE,
+                xid,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"fixture\0Fixture\0",
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut service = Service::new(&display.work).unwrap();
+        let mut attach = || {
+            service
+                .attach(
+                    Surface {
+                        display: format!(":{}", display.identity().0),
+                        xauthority: auth.clone(),
+                        xid,
+                        pid: std::process::id(),
+                        start_time: x11::start(std::process::id()).unwrap(),
+                    },
+                    None,
+                    None,
+                    None,
+                    Some(
+                        serde_json::from_value(json!({
+                            "run": "viewer",
+                            "socket": display.work.join("missing-widget-bus"),
+                            "bus_id": "0".repeat(32),
+                            "app": ":1.1",
+                            "executable_sha256": "0".repeat(64),
+                            "protocol": "vnc",
+                        }))
+                        .unwrap(),
+                    ),
+                )
+                .err()
+                .unwrap()
+                .code
+        };
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(2));
+        assert_eq!(with_request_budget(budget, &mut attach), "deadline");
+        assert_eq!(attach(), "viewer_identity_mismatch");
+        assert!(service.live.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn authority_visual_parent_room_failure_fences_delivered_input() {
+        let f = BrowserRasterFixture::new();
+        let p = Proposal::decode(&f.proposal().to_string()).unwrap();
+        let queued = Duration::from_secs(2);
+        let budget = RequestBudget::at(
+            Instant::now() - queued,
+            0,
+            crate::budget::Calibration::process(),
+            Kind::Ordinary,
+        )
+        .limit(Duration::from_secs(8));
+        let job = with_request_budget(budget, || f.service.job(&p));
+        let work_end = job.deadline.work_end;
+        x11::deadline(budget.operation_deadline());
+        BEFORE_SETTLE.set(Some(Box::new(move || {
+            std::thread::sleep(
+                (work_end - Duration::from_millis(900)).saturating_duration_since(Instant::now()),
+            );
+        })));
+        let reply = job.run(*p.clone(), false).unwrap().0;
+        let terminal = &reply["terminal"];
+        assert_eq!(terminal["status"], "unknown", "{terminal}");
+        assert_eq!(terminal["reason"], "deadline", "{terminal}");
+        assert_eq!(terminal["dispatch_count"], 1, "{terminal}");
+        assert!(
+            terminal.get("effect").is_none_or(Value::is_null),
+            "{terminal}"
+        );
+        assert!(Instant::now() < work_end);
+        assert!(f.service.binding(&f.session).unwrap().uncertain);
+        assert_eq!(f.service.job(&p).run(*p, true).unwrap().0, reply);
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn authority_browser_navigation_room_preserves_publication() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(
+            r#"document.body.insertAdjacentHTML('beforeend',
+            '<a href="/navigated">Navigate</a><input aria-label="Editor" value="ab">')"#,
+        );
+        f.recapture();
+        let targets = f.targets();
+        let link = targets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["editable"] == false)
+            .unwrap();
+        let frame = f.frame["frame_id"].as_str().unwrap();
+        let click = BrowserInput::Click {
+            target: link["id"].as_str().unwrap().into(),
+        };
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(6));
+        with_request_budget(budget, || {
+            let mut b = f.service.binding(&f.session).unwrap();
+            let failure = b
+                .browser_input(frame, click)
+                .err()
+                .expect("navigation exceeded parent room");
+            assert_eq!(failure.code, "deadline");
+            assert_eq!(b.grant.as_ref().unwrap().0, frame);
+            assert_eq!(
+                b.owned_browser
+                    .as_ref()
+                    .unwrap()
+                    .publication
+                    .as_ref()
+                    .unwrap()
+                    .frame,
+                frame
+            );
+        });
+        assert_eq!(f.script("location.pathname"), "/canvas");
+
+        f.script("document.querySelector('input').focus(); document.activeElement.setSelectionRange(2, 2)");
+        f.recapture();
+        let targets = f.targets();
+        let field = targets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["editable"] == true)
+            .unwrap();
+        let frame = f.frame["frame_id"].as_str().unwrap();
+        let key = BrowserInput::Key {
+            target: field["id"].as_str().unwrap().into(),
+            keysym: "BackSpace".into(),
+        };
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_secs(6));
+        with_request_budget(budget, || {
+            f.service
+                .binding(&f.session)
+                .unwrap()
+                .browser_input(frame, key)
+                .unwrap();
+        });
+        assert_eq!(f.script("document.activeElement.value"), "a");
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn authority_expired_profile_rollback_bypasses_the_x11_lane() {
+        let f = BrowserRasterFixture::new();
+        let receipt = {
+            let mut binding = f.service.binding(&f.session).unwrap();
+            let mut owned = binding.owned.take().unwrap();
+            let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::ZERO);
+            x11::deadline(budget.operation_deadline());
+            let receipt = with_request_budget(budget, || {
+                let receipt = cleanup_failed_open(
+                    &mut owned,
+                    &binding.x,
+                    &binding.w,
+                    &Fault::refuse("deadline"),
+                );
+                assert_eq!(authority_live().unwrap_err().code, "deadline");
+                receipt
+            });
+            binding.owned = Some(owned);
+            receipt.unwrap()
+        };
+        assert_eq!(receipt["display_clean"], true, "{receipt}");
+        assert!(!x11::xsocket(f.display).exists());
+    }
+
     fn program_fixture(display: &TestDisplay, actor: &X) -> Binding {
         let main = window(actor, x11::root(actor), 10, WindowClass::INPUT_OUTPUT);
         actor
@@ -6906,6 +8584,86 @@ mod tests {
         b.dead.program = Some(ProgramWindows::start(&b.x, &b.w).unwrap());
         b.dead.enroll(&b.x, b.w.xid).unwrap();
         b
+    }
+
+    #[test]
+    fn keyx_child_focus_preserves_control_and_spends_frame() {
+        for managed in [false, true] {
+            let display = TestDisplay::new();
+            let actor = display.connect();
+            let mut b = if managed {
+                mw1_binding(&display, &actor)
+            } else {
+                program_fixture(&display, &actor)
+            };
+            let main = b.main();
+            let first = window(&actor, main, 0, WindowClass::INPUT_OUTPUT);
+            let second = window(&actor, main, 10, WindowClass::INPUT_OUTPUT);
+            let (frame, _) = b.capture("s", "h").unwrap();
+            let id = frame["frame_id"].as_str().unwrap();
+            let (geometry, control) = (b.geometry, b.control);
+            focus_window(&actor, first);
+            b.refresh().unwrap();
+            assert_eq!(
+                (b.geometry, b.control),
+                (geometry + 1, control),
+                "managed={managed}"
+            );
+            assert_eq!(
+                b.dispatch(id, &Gesture::Chord(vec![0xff0d]), None, None, None)
+                    .unwrap_err()
+                    .code,
+                "invalid_grant"
+            );
+            release(&mut b.credits, id).unwrap();
+            focus_window(&actor, second);
+            b.refresh().unwrap();
+            assert_eq!((b.geometry, b.control), (geometry + 2, control));
+            assert_eq!(b.focus_program_at(control).unwrap().0["focus"], main);
+            assert_eq!((b.geometry, b.control), (geometry + 3, control));
+        }
+    }
+
+    #[test]
+    fn keyx_focus_loss_invalidates_control_and_empty_focus_is_stable() {
+        for managed in [false, true] {
+            let display = TestDisplay::new();
+            let actor = display.connect();
+            let mut service = Service::new(&display.work).unwrap();
+            let session = "s".to_owned();
+            let mut b = if managed {
+                mw1_binding(&display, &actor)
+            } else {
+                program_fixture(&display, &actor)
+            };
+            let (frame, _) = b.capture(&session, &service.incarnation).unwrap();
+            let id = frame["frame_id"].as_str().unwrap();
+            let control = b.control;
+            service.publish(display.identity().0, b, json!({}), session.clone());
+            let status_epoch = |service: &mut Service| {
+                let (status, _) = service
+                    .request(Operation::ViewStatus {
+                        session: session.clone(),
+                    })
+                    .unwrap();
+                status["control_epoch"].as_u64().unwrap()
+            };
+            focus_window(&actor, x11::root(&actor));
+            let lost = status_epoch(&mut service);
+            assert!(lost > control, "managed={managed}");
+            {
+                let mut b = service.binding(&session).unwrap();
+                assert!(b.program.as_ref().unwrap().path.is_empty());
+                assert_eq!(
+                    b.dispatch(id, &Gesture::Chord(vec![0xff0d]), None, None, None)
+                        .unwrap_err()
+                        .code,
+                    "invalid_grant"
+                );
+            }
+            assert_eq!(status_epoch(&mut service), lost);
+            assert_eq!(status_epoch(&mut service), lost);
+        }
     }
 
     #[test]
@@ -7367,6 +9125,135 @@ canvas.addEventListener("click", () => { window.clicks++; fill("#653412"); });
                 std::fs::remove_dir_all(&self.service.work).unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires installed Google Chrome and private Xvfb"]
+    fn owned_browser_javascript_dialogs_settle_on_the_same_session() {
+        let mut f = BrowserRasterFixture::new();
+        f.script(
+            r#"document.body.insertAdjacentHTML('afterbegin',
+                '<button id="dialog">Open dialog</button>');
+                window.results = [];
+                document.querySelector('#dialog').onclick = () => {
+                    switch (window.results.length) {
+                    case 0: alert('alert'); window.results.push('alert closed'); break;
+                    case 1: window.results.push(confirm('confirm')); break;
+                    case 2: window.results.push(confirm('confirm')); break;
+                    case 3: window.results.push(prompt('prompt', 'default')); break;
+                    case 4: window.results.push(prompt('prompt', 'dismissed')); break;
+                    default: alert('dismiss alert'); window.results.push('alert dismissed');
+                    }
+                }"#,
+        );
+        let mut longest = Duration::ZERO;
+        for (kind, keysym) in [
+            ("alert", "Return"),
+            ("confirm", "Escape"),
+            ("confirm", "Enter"),
+            ("prompt", "Return"),
+            ("prompt", "Escape"),
+            ("alert", "Escape"),
+        ] {
+            f.recapture();
+            let page = f.frame["frame_id"].as_str().unwrap().to_owned();
+            let targets = f.targets();
+            let button = targets
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "Open dialog")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut dispatch = |f: &BrowserRasterFixture, frame: &str, input| {
+                let budget = RequestBudget::current(Kind::Ordinary);
+                let started = Instant::now();
+                let result = with_request_budget(budget, || {
+                    f.service
+                        .binding(&f.session)
+                        .unwrap()
+                        .browser_input(frame, input)
+                });
+                let elapsed = started.elapsed();
+                longest = longest.max(elapsed);
+                assert!(elapsed < budget.scaled(4.0));
+                result
+            };
+            let click = || BrowserInput::Click {
+                target: button.clone(),
+            };
+            let opened = dispatch(&f, &page, click()).unwrap().0;
+            assert_eq!(opened["effect"]["kind"], "modal_opened", "{opened}");
+            assert_eq!(opened["effect"]["dialog"], kind);
+            assert_eq!(
+                opened["control_epoch"],
+                f.frame["control_epoch"].as_u64().unwrap() + 1
+            );
+            assert_eq!(
+                dispatch(&f, &page, click()).unwrap_err().code,
+                "stale_frame"
+            );
+
+            f.recapture();
+            let targets = f.targets();
+            let targets = targets.as_array().unwrap();
+            assert_eq!(targets.len(), 1);
+            let target = &targets[0];
+            assert_eq!(target["role"], "dialog");
+            assert_eq!(target["focused"], true);
+            assert_eq!(target["actions"], json!(["key"]));
+            let frame = f.frame["frame_id"].as_str().unwrap();
+            let key = |target: &str| BrowserInput::Key {
+                target: target.into(),
+                keysym: keysym.into(),
+            };
+            let expired = RequestBudget::current(Kind::Ordinary).limit(Duration::ZERO);
+            with_request_budget(expired, || {
+                let mut b = f.service.binding(&f.session).unwrap();
+                let failure = b.browser_input(frame, key(target["id"].as_str().unwrap()));
+                assert_eq!(failure.unwrap_err().code, "deadline");
+                assert_eq!(b.grant.as_ref().unwrap().0, frame);
+            });
+            assert_eq!(
+                dispatch(&f, frame, key(&button)).unwrap_err().code,
+                "stale_browser_target"
+            );
+            assert_eq!(
+                dispatch(&f, frame, click()).unwrap_err().code,
+                "stale_browser_target"
+            );
+            let closed = dispatch(&f, frame, key(target["id"].as_str().unwrap()))
+                .unwrap()
+                .0;
+            assert_eq!(closed["effect"]["kind"], "modal_closed", "{closed}");
+            assert_eq!(closed["effect"]["accepted"], keysym != "Escape");
+            assert_eq!(
+                closed["control_epoch"],
+                opened["control_epoch"].as_u64().unwrap() + 1
+            );
+        }
+        assert_eq!(
+            f.script("window.results"),
+            json!([
+                "alert closed",
+                false,
+                true,
+                "default",
+                null,
+                "alert dismissed"
+            ])
+        );
+        f.recapture();
+        assert!(
+            f.targets()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "Open dialog")
+        );
+        eprintln!("Longest dialog input request: {longest:?}");
     }
 
     #[test]
@@ -8677,6 +10564,7 @@ Gtk.main()
                         ledger: service.ledger.clone(),
                         binding: Some(service.live[session].binding.clone()),
                         host: service.incarnation.clone(),
+                        deadline: AuthorityDeadline::admit(Kind::Ordinary),
                     };
                     job.run(*Proposal::decode(&body.to_string()).unwrap(), false)
                         .unwrap()
@@ -8694,22 +10582,21 @@ Gtk.main()
             };
             let snapshot = || {
                 let binding = service.binding(session).unwrap();
-                let snapshot = &binding
-                    .program_edit
-                    .as_ref()
-                    .unwrap()
-                    .publication
-                    .as_ref()
-                    .unwrap()
-                    .snapshot;
-                (
-                    snapshot
-                        .editable
-                        .as_ref()
-                        .map(|edit| edit.view(""))
-                        .map_err(Clone::clone),
-                    snapshot.click_views(),
-                )
+                let Some(publication) = binding.program_edit.as_ref().unwrap().publication.as_ref()
+                else {
+                    return (Err("missing_publication".into()), json!([]));
+                };
+                match publication.snapshot() {
+                    Ok(snapshot) => (
+                        snapshot
+                            .editable
+                            .as_ref()
+                            .map(|edit| edit.view(""))
+                            .map_err(Clone::clone),
+                        snapshot.click_views(),
+                    ),
+                    Err(error) => (Err(error.code), json!([])),
+                }
             };
             let ready = Instant::now() + Duration::from_secs(3);
             let mut last_digest = Value::Null;
@@ -9440,6 +11327,7 @@ Gtk.main()
             ledger: ledger.clone(),
             binding: binding.cloned(),
             host: "h".into(),
+            deadline: AuthorityDeadline::admit(Kind::Ordinary),
         }
     }
 
@@ -11092,6 +12980,7 @@ Gtk.main()
                 ledger: ledger.clone(),
                 binding,
                 host: host.clone(),
+                deadline: AuthorityDeadline::admit(Kind::Ordinary),
             }
             .run(p.clone(), rejoin)
             .unwrap()

@@ -82,7 +82,8 @@ struct Release {
     files: Vec<Member>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Receipt {
     schema: String,
     revision: String,
@@ -547,6 +548,30 @@ fn reopen(
         runtime_manifest_sha256: digest,
         files: snapshot.files,
     })
+}
+
+fn reopen_verified(
+    generation_fd: &File,
+    path: &Path,
+    pin: Option<&str>,
+    python: Option<&Interpreter>,
+) -> Result<Receipt> {
+    let read = || -> Result<Receipt> {
+        let file = open_at(generation_fd, RECEIPT, READ, Mode::empty())?;
+        let info = file.metadata()?;
+        require(
+            info.is_file()
+                && info.uid() == rustix::process::geteuid().as_raw()
+                && info.nlink() == 1
+                && info.mode() & 0o7000 == 0,
+            "unsafe_installed_file",
+        )?;
+        Ok(serde_json::from_slice(&input_bytes(file, 16 << 20)?)?)
+    };
+    let actual = read().map_err(|error| mismatch("install_receipt_invalid", error))?;
+    let expected = reopen(generation_fd, path, pin, python)?;
+    require(actual == expected, "install_receipt_mismatch")?;
+    Ok(expected)
 }
 
 fn selection(prefix: &File) -> Result<Option<String>> {
@@ -1276,7 +1301,7 @@ fn install(
 ) -> Result<Receipt> {
     let previous = selection(prefix)?;
     if let Some(name) = &previous {
-        reopen(
+        reopen_verified(
             &open_at(prefix, name, READ | DIR, Mode::empty())?,
             &path.join(name),
             None,
@@ -1803,7 +1828,7 @@ fn run() -> Result<()> {
         let name = selection(&prefix)?.ok_or_else(|| Fault::refuse("missing_activation"))?;
         let generation_fd = open_at(&prefix, &name, READ | DIR, Mode::empty())?;
         let generation = path.join(name);
-        reopen(&generation_fd, &generation, Some(*pin), python.as_ref())?
+        reopen_verified(&generation_fd, &generation, Some(*pin), python.as_ref())?
     };
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", serde_json::json!({"revision": receipt.revision, "generation": receipt.prefix,
