@@ -369,6 +369,18 @@ class BrowserSettlementFrame:
             cancel_native_frame(self.session, frame, self.metadata)
 
 
+@dataclass(frozen=True)
+class _ScopedProgramProjection:
+    frame: object
+    witness: str
+
+    def program_editable(self):
+        return self.witness
+
+    def __getattr__(self, name):
+        return getattr(self.frame, name)
+
+
 @dataclass
 class Proposal:
     identity: str
@@ -1764,16 +1776,21 @@ class SessionActor:
                         binding["binding"][key] == metadata[key] for key in ("xid", "pid", "start_time")))
                     raster = raster and (browser_tabs is None or browser_tabs["tab_selected"])
             controls = None
+            projection_frame = frame
             if readback is not None and window is not None and can_execute:
                 read_ax = getattr(frame, "program_editable", None)
                 try:
-                    native_ax = json.loads(read_ax()) if callable(read_ax) else {}
+                    witness = read_ax() if callable(read_ax) else None
+                    native_ax = json.loads(witness) if witness is not None else {}
                 except (OSError, ValueError, TypeError):
                     native_ax = {}
                 # The native frame has already scoped this read. A second tree walk can
                 # make Calc enumerate the virtual sheet and block the following proposal.
-                if not (isinstance(native_ax, dict) and native_ax.get("frame_id") == metadata["frame_id"]
+                if (isinstance(native_ax, dict) and native_ax.get("frame_id") == metadata["frame_id"]
                         and native_ax.get("ax_scope") in ("spreadsheet", "window")):
+                    # Projection immediately follows the scoped read on this publication.
+                    projection_frame = _ScopedProgramProjection(frame, witness)
+                else:
                     scale = getattr(request, "scale", None)
                     if scale is None:
                         controls = readback.read(window)
@@ -1786,7 +1803,7 @@ class SessionActor:
 
             retained_targets = []
             ocr_deadline = getattr(request, "deadline", deadline)
-            result = public_observation(_context(self.lease), identity, metadata, frame, self.images,
+            result = public_observation(_context(self.lease), identity, metadata, projection_frame, self.images,
                                         kind=self.kind, modal=browser_modal or (window is not None and window.dialog),
                                         include=include, input_available=can_execute,
                                         targets=targets, source=source, limitations=limitations,

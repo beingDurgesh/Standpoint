@@ -6,7 +6,7 @@ Standpoint provides MCP tools for isolated Linux application sessions. This pre-
 
 ## Support
 
-Version 0.0.10 adds calibrated request budgets, MCP stage timings and prebuilt support for verified Ubuntu CPython patches. Hosted Linux `x86_64` qualification is pending. [Release notes](CHANGELOG.md#0010--2026-12-15)
+Version 0.0.11 adds fixture-tested reuse of authenticated Program accessibility connections and same-frame reads. The Lab adds installed issue regression coverage. Hosted Linux `x86_64` qualification is pending. [Release notes](CHANGELOG.md#0011--2026-12-15)
 
 | Surface | Evidence |
 |---|---|

@@ -256,16 +256,47 @@ impl ProgramAccess {
         check_program_bus(self)?;
         connect_peer(&self.socket, Some(self.bus.0))
             .await
-            .map_err(|error| {
-                if error.code == "runtime" {
-                    Fault {
-                        code: "ax_bus_unavailable".into(),
-                        ..error
-                    }
-                } else {
-                    error
-                }
-            })
+            .map_err(program_bus_connect_error)
+    }
+
+    async fn probe_connection(
+        &self,
+        retained: &mut Option<ProgramConnection>,
+    ) -> Result<(Connection, String)> {
+        check_program_bus(self)?;
+        let socket = ax_socket_identity(&self.socket).map_err(program_bus_connect_error)?;
+        if let Some(connection) = retained {
+            require(socket == connection.socket, "ax_bus_mismatch")?;
+            // A failed call can precede zbus marking the socket closed.
+            if !connection.bus.is_closed()
+                && let Ok(id) = call(&connection.bus, DB, DB_PATH, DB, "GetId", &()).await
+            {
+                return Ok((connection.bus.clone(), id));
+            }
+        }
+        *retained = None;
+        let bus = self.connect().await?;
+        let id = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
+        require(
+            ax_socket_identity(&self.socket).map_err(program_bus_connect_error)? == socket,
+            "ax_bus_mismatch",
+        )?;
+        *retained = Some(ProgramConnection {
+            bus: bus.clone(),
+            socket,
+        });
+        Ok((bus, id))
+    }
+}
+
+fn program_bus_connect_error(error: Fault) -> Fault {
+    if error.code == "runtime" {
+        Fault {
+            code: "ax_bus_unavailable".into(),
+            ..error
+        }
+    } else {
+        error
     }
 }
 
@@ -276,10 +307,16 @@ fn program_reader_init(error: std::io::Error) -> Fault {
     }
 }
 
+struct ProgramConnection {
+    bus: Connection,
+    socket: (u64, u64),
+}
+
 pub(crate) struct ProgramReader {
     service: ProgramAccess,
-    runtime: Runtime,
+    connection: Option<ProgramConnection>,
     bus_id: Option<String>,
+    runtime: Runtime,
     #[cfg(test)]
     startup_budget: Duration,
 }
@@ -292,8 +329,9 @@ impl ProgramReader {
             .map_err(program_reader_init)?;
         Ok(Self {
             service,
-            runtime,
+            connection: None,
             bus_id: None,
+            runtime,
             #[cfg(test)]
             startup_budget: PROGRAM_STARTUP_BUDGET,
         })
@@ -345,19 +383,20 @@ impl ProgramReader {
         budget: Duration,
     ) -> Result<ProgramSample> {
         let service = &self.service;
+        let connection = &mut self.connection;
         let bus_id = &mut self.bus_id;
         let observing = matches!(mode, ProgramRead::Observe { .. });
         let started = Instant::now();
         let end = started + budget;
         let mut pending = None;
         let result = bounded_for(&self.runtime, budget, async {
-            let bus = service.connect().await?;
+            // Only the authenticated transport survives this probe.
+            let (bus, id) = service.probe_connection(connection).await?;
             service.image.witness(
                 service.registry.0,
                 service.registry.1,
                 "ax_registry_mismatch",
             )?;
-            let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
             require(bus_id.get_or_insert(id.clone()) == &id, "ax_bus_mismatch")?;
             let registry: String = call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
             identity(&bus, &id, &registry, service.registry.0).await?;
@@ -436,6 +475,16 @@ impl ProgramReader {
                 sleep(PROGRAM_POLL_INTERVAL).await;
             }
         });
+        if connection
+            .as_ref()
+            .is_some_and(|cached| cached.bus.is_closed())
+        {
+            pending = None;
+            *connection = None;
+        }
+        if result.is_err() {
+            *connection = None;
+        }
         match result {
             Err(error) if observing && error.code == AX_DEADLINE => {
                 let (mut error, snapshot) = pending.unwrap_or((error, None));
@@ -448,6 +497,192 @@ impl ProgramReader {
             }
             result => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod program_connection_tests {
+    use super::*;
+    use std::{
+        future::poll_fn,
+        net::Shutdown,
+        os::unix::{
+            fs::DirBuilderExt,
+            net::{UnixListener as StdListener, UnixStream as StdStream},
+        },
+        pin::Pin,
+        sync::Arc,
+    };
+    use tokio::{net::UnixListener, task::JoinHandle};
+    use zbus::{MessageStream, export::futures_core::Stream};
+
+    struct PrivateDir(PathBuf);
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn reader() -> (PrivateDir, ProgramReader, Arc<UnixListener>, Witness) {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(token().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir = PrivateDir(dir);
+        let socket = dir.0.join("bus");
+        let pid = std::process::id();
+        let start = x11::start(pid).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let image = fs::metadata(&executable).unwrap();
+        let image = serde_json::from_value(json!({
+            "path": executable,
+            "dev": image.dev(),
+            "ino": image.ino(),
+            "bytes": image.len(),
+            "ctime": [image.ctime(), image.ctime_nsec()],
+        }))
+        .unwrap();
+        let reader = ProgramReader::new(ProgramAccess {
+            socket,
+            bus: (pid, start),
+            registry: (pid, start),
+            image,
+        })
+        .unwrap();
+        let listener = {
+            let _runtime = reader.runtime.enter();
+            Arc::new(UnixListener::bind(&reader.service.socket).unwrap())
+        };
+        // These transport refusals occur before the probe uses the window.
+        let witness = Witness {
+            xid: 0,
+            pid,
+            start_time: start,
+            executable,
+            class: String::new(),
+            parent: 0,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            visual: 0,
+        };
+        (dir, reader, listener, witness)
+    }
+
+    fn serve_id(
+        runtime: &Runtime,
+        listener: &Arc<UnixListener>,
+        id: &'static str,
+    ) -> JoinHandle<(Connection, StdStream)> {
+        let listener = Arc::clone(listener);
+        runtime.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = stream.into_std().unwrap();
+            let peer = stream.try_clone().unwrap();
+            let server =
+                zbus::connection::Builder::unix_stream(UnixStream::from_std(stream).unwrap())
+                    .server(zbus::Guid::generate())
+                    .unwrap()
+                    .p2p()
+                    .auth_mechanism(AuthMechanism::External)
+                    .build()
+                    .await
+                    .unwrap();
+            let mut messages = MessageStream::from(&server);
+            for (method, body) in [("Hello", ":1.1"), ("GetId", id)] {
+                let message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let header = message.header();
+                assert_eq!(header.member().unwrap().as_str(), method);
+                server.reply(&header, &body).await.unwrap();
+            }
+            (server, peer)
+        })
+    }
+
+    fn connect_id(
+        reader: &mut ProgramReader,
+        listener: &Arc<UnixListener>,
+        id: &'static str,
+    ) -> (Connection, StdStream) {
+        let server = serve_id(&reader.runtime, listener, id);
+        let (_, actual_id) = bounded_for(
+            &reader.runtime,
+            PROGRAM_READ_BUDGET,
+            reader.service.probe_connection(&mut reader.connection),
+        )
+        .unwrap();
+        assert_eq!(actual_id, id);
+        assert!(reader.connection.is_some());
+        finish_server(&reader.runtime, server)
+    }
+
+    fn finish_server(
+        runtime: &Runtime,
+        server: JoinHandle<(Connection, StdStream)>,
+    ) -> (Connection, StdStream) {
+        runtime.block_on(async { timeout(PROGRAM_READ_BUDGET, server).await.unwrap().unwrap() })
+    }
+
+    fn disconnect(reader: &ProgramReader, (server, peer): (Connection, StdStream)) {
+        peer.shutdown(Shutdown::Both).unwrap();
+        drop((server, peer));
+        // The current-thread reader has not observed EOF when the next probe writes.
+        assert!(!reader.connection.as_ref().unwrap().bus.is_closed());
+    }
+
+    fn refused_probe(reader: &mut ProgramReader, witness: &Witness) {
+        let error = reader
+            .probe(
+                witness,
+                "",
+                false,
+                ProgramRead::Recheck(None),
+                PROGRAM_READ_BUDGET,
+            )
+            .err()
+            .expect("drift must refuse the probe");
+        assert_eq!(error.code, "ax_bus_mismatch", "{error:?}");
+        assert!(reader.connection.is_none());
+    }
+
+    #[test]
+    fn perf6_reauthenticates_after_peer_disconnect_and_refuses_changed_bus_id() {
+        let (_dir, mut reader, listener, witness) = reader();
+        let peer = connect_id(&mut reader, &listener, "original");
+        reader.bus_id = Some("original".into());
+        disconnect(&reader, peer);
+        let peer = connect_id(&mut reader, &listener, "original");
+        disconnect(&reader, peer);
+
+        let server = serve_id(&reader.runtime, &listener, "replacement");
+        refused_probe(&mut reader, &witness);
+        assert_eq!(reader.bus_id.as_deref(), Some("original"));
+        drop(finish_server(&reader.runtime, server));
+    }
+
+    #[test]
+    fn perf6_refuses_replaced_socket_inode_without_reconnecting() {
+        let (dir, mut reader, listener, witness) = reader();
+        let _peer = connect_id(&mut reader, &listener, "original");
+        let socket = &reader.service.socket;
+        let original = ax_socket_identity(socket).unwrap();
+        fs::rename(socket, dir.0.join("old-bus")).unwrap();
+        let replacement = StdListener::bind(socket).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        assert_ne!(ax_socket_identity(socket).unwrap(), original);
+
+        refused_probe(&mut reader, &witness);
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 
@@ -1121,13 +1356,18 @@ pub(crate) async fn connect(socket: &Path) -> Result<Connection> {
     connect_peer(socket, None).await
 }
 
-async fn connect_peer(socket: &Path, pid: Option<u32>) -> Result<Connection> {
+fn ax_socket_identity(socket: &Path) -> Result<(u64, u64)> {
     ipc::endpoint(socket)?;
     let m = fs::symlink_metadata(socket)?;
     require(
         m.file_type().is_socket() && m.uid() == getuid().as_raw(),
         "invalid_ax_socket",
     )?;
+    Ok((m.dev(), m.ino()))
+}
+
+async fn connect_peer(socket: &Path, pid: Option<u32>) -> Result<Connection> {
+    ax_socket_identity(socket)?;
     let stream = UnixStream::connect(socket).await?;
     let peer = stream.peer_cred()?;
     require(
