@@ -2729,7 +2729,7 @@ impl Binding {
                     phase = "pre_hover";
                     // OwnedBrowser is admitted only by open_owned_browser with Placement::New.
                     b.port.hover_control(&at.document, &self.w, field, || {
-                        x11::owned_hover_motion(&self.x, &self.w, field.center(), authority_live)
+                        hover_browser_field(&self.x, &self.w, field)
                     })?;
                     phase = "pre_reproject";
                     owned_cdp_deadline(&mut b.port)?;
@@ -3646,11 +3646,11 @@ impl Binding {
         let mut pointer_events = None;
         let (main, target) = (self.main(), self.w.xid);
         let program_click = self.program.as_ref().and_then(|_| raster?.program_click(g));
-        let early_hover = matches!(g, Gesture::Click(..))
+        let unbound_raster_click = matches!(g, Gesture::Click(..))
             && raster.is_some_and(|proof| {
                 proof.receiver.borrow().is_none() && proof.browser_readback.borrow().is_none()
             });
-        let stage_click = focus.is_none() && (program_click.is_some() || early_hover);
+        let stage_click = focus.is_none() && (program_click.is_some() || unbound_raster_click);
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
         let moved = Cell::new(false);
@@ -3866,21 +3866,22 @@ impl Binding {
                     px.checked_sub(left).is_some_and(|x| x < width)
                         && py.checked_sub(top).is_some_and(|y| y < height)
                 });
-                let probe =
-                    if let (Some(run), Some(pixel)) = (run_hover, pixel.filter(|_| early_hover)) {
-                        x11::HoverQualification::arm(
-                            &self.x,
-                            &self.w,
-                            pixel,
-                            owned,
-                            hover_events
-                                .take()
-                                .ok_or_else(|| Fault::refuse("already_dispatched"))?,
-                            run.window,
-                        )?
-                    } else {
-                        None
-                    };
+                let probe = if let (Some(run), Some(pixel)) =
+                    (run_hover, pixel.filter(|_| unbound_raster_click))
+                {
+                    x11::HoverQualification::arm(
+                        &self.x,
+                        &self.w,
+                        pixel,
+                        owned,
+                        hover_events
+                            .take()
+                            .ok_or_else(|| Fault::refuse("already_dispatched"))?,
+                        run.window,
+                    )?
+                } else {
+                    None
+                };
                 let wake = wake.as_deref_mut().expect("staged raster wake");
                 if probe.is_none()
                     && pixel.is_some()
@@ -5173,6 +5174,21 @@ impl Service {
         b.ax = ax;
         Ok(self.publish(n, b, info, id))
     }
+    #[cfg(test)]
+    pub(crate) fn browser_fixture<T>(
+        &self,
+        id: &str,
+        work: impl FnOnce(&mut ProfilePort) -> T,
+    ) -> Result<(T, bool, bool)> {
+        let mut b = self.binding(id)?;
+        let port = &mut b
+            .owned_browser
+            .as_mut()
+            .expect("owned browser fixture")
+            .port;
+        Ok((work(port), b.uncertain, b.grant.is_some()))
+    }
+
     pub fn request(&mut self, op: Operation) -> Result<Output> {
         use Operation::*;
         let _deadline = match &op {
@@ -6568,6 +6584,36 @@ impl BrowserPublication {
     }
 }
 
+fn hover_browser_field(x: &X, w: &Witness, field: &BrowserField) -> Result<x11::HoverMotion> {
+    let center = field.center();
+    let motion = x11::owned_hover_motion(x, w, center, authority_live)?;
+    if motion == x11::HoverMotion::X11
+        || x.extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)?
+            .is_none()
+    {
+        return Ok(motion);
+    }
+
+    // XTEST needs a position change to wake the armed pointer listener.
+    // Stay inside the field and clear of any owned popup on the way back.
+    let [cx, cy] = center;
+    let adjacent = x11::grabbed(x, || {
+        let popups = x11::browser_surface(x, w)?;
+        Ok([[cx + 1, cy], [cx - 1, cy], [cx, cy + 1], [cx, cy - 1]]
+            .into_iter()
+            .find(|&point| {
+                x11::covers(field.bounds(), point)
+                    && !popups.iter().any(|&popup| x11::covers(popup, point))
+            }))
+    })?;
+    if let Some(point) = adjacent {
+        x11::owned_hover_motion(x, w, point, authority_live)?;
+        x11::owned_hover_motion(x, w, center, authority_live)
+    } else {
+        Ok(motion)
+    }
+}
+
 fn browser_input_cap(input: &BrowserInput, field: Option<&BrowserField>) -> Duration {
     // Reserve room for the dispatch and its successor proof before spending
     // the publication. Each phase separately clamps its CDP calls.
@@ -7381,6 +7427,7 @@ impl<'a> StagedRasterClick<'a> {
                 })?;
             }
         } else if first && !self.early {
+            // A Damage wake or an unchanged image gives no bound on future hover paint.
             authority_sleep(RASTER_STABILITY)?;
         }
         while !self.early && Instant::now() < until {

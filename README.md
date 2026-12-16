@@ -4,9 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
+The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Lab holds integration fixtures and qualification evidence. The internal `standpoint_run` groundwork is unavailable over MCP. [Architecture and evidence](MAP.md)
+
 ## Support
 
-Version 0.0.15 restores Linux `x86_64` release assets to the release plan after the hosted Browser click fix. Hosted Linux `x86_64` qualification is pending. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0015--2026-12-16)
+Version 0.0.16 improves owned Browser click and redirect handling and reports cleanup phases for verified Browser closes. Hosted Linux `x86_64` qualification is pending. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0016--2026-12-16)
 
 | Surface | Evidence |
 |---|---|

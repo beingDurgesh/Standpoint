@@ -1558,15 +1558,42 @@ fn gedit(
     Ok(editor)
 }
 
-fn wait_idle(profile: &crate::profile::Candidate, timeout: Duration) -> bool {
-    let end = Instant::now() + timeout;
-    while profile.native_idle().is_err() {
-        if Instant::now() >= end {
-            return false;
+#[derive(Serialize)]
+struct ClosePhase {
+    elapsed_ns: u128,
+    outcome: &'static str,
+}
+
+impl ClosePhase {
+    fn waited(started: Instant, reached: bool, success: &'static str) -> Self {
+        Self {
+            elapsed_ns: started.elapsed().as_nanos(),
+            outcome: if reached { success } else { "expired" },
         }
-        thread::sleep(Duration::from_millis(25));
     }
-    true
+}
+
+#[derive(Default, Serialize)]
+struct BrowserClosePhases {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_idle_after_notify: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_idle_after_owner_term: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_term_grace: Option<ClosePhase>,
+}
+
+fn wait_idle(profile: &crate::profile::Candidate, timeout: Duration) -> ClosePhase {
+    let started = Instant::now();
+    let end = started + timeout;
+    while profile.native_idle().is_err() {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ClosePhase::waited(started, false, "idle");
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    ClosePhase::waited(started, true, "idle")
 }
 
 fn server_time(x: &X) -> Result<u32> {
@@ -2203,6 +2230,10 @@ impl Group {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.close_with_term_grace(&mut None)
+    }
+
+    fn close_with_term_grace(&mut self, term_grace: &mut Option<ClosePhase>) -> Result<()> {
         if !self.reaped {
             // The unreaped direct child pins the process group ID through the last signal.
             require(
@@ -2224,11 +2255,13 @@ impl Group {
                 Err(e) => Err(Fault::cleanup(e)),
             };
             signal(Signal::TERM)?;
-            self.wait_exit(
+            let started = Instant::now();
+            let exited = self.wait_exit(
                 handle.as_ref(),
-                Instant::now() + Duration::from_secs(2),
+                started + Duration::from_secs(2),
                 Duration::from_millis(10),
             )?;
+            term_grace.get_or_insert_with(|| ClosePhase::waited(started, exited, "exited"));
             // Descendants can outlive a leader that exited during TERM grace.
             signal(Signal::KILL)?;
             if !self.wait_exit(
@@ -3881,6 +3914,7 @@ pub struct Owned {
     fixture_root: Option<(PathBuf, fs::File)>,
     staging_removed: bool,
     notified: bool,
+    close_phases: BrowserClosePhases,
     owner: Option<(Pid, u64)>,
     directory: fs::File,
     bound_display: bool,
@@ -3911,6 +3945,7 @@ impl Owned {
             fixture_root: None,
             staging_removed: false,
             notified: false,
+            close_phases: BrowserClosePhases::default(),
             owner: None,
             directory,
             dir,
@@ -5220,7 +5255,12 @@ impl Owned {
 
     /// Only release the group and record its receipt after proving disappearance.
     fn reap_group(&mut self, index: usize) -> Result<()> {
-        self.children[index].close()?;
+        let group = &mut self.children[index];
+        if self.owned_browser && self.profile_child == Some(group.pgid) {
+            group.close_with_term_grace(&mut self.close_phases.group_term_grace)?;
+        } else {
+            group.close()?;
+        }
         let group = self.children.remove(index);
         if let Ok(mut launched) = LAUNCHED.lock() {
             launched.remove(&group.pgid.as_raw_pid());
@@ -5462,8 +5502,12 @@ impl Owned {
             Ok(false)
         };
         after_notify();
-        self.notified =
-            matches!(notification, Ok(true)) && wait_idle(profile, Duration::from_secs(3));
+        self.notified = false;
+        if matches!(notification, Ok(true)) {
+            let phase = wait_idle(profile, Duration::from_secs(3));
+            self.notified = phase.outcome == "idle";
+            self.close_phases.profile_idle_after_notify = Some(phase);
+        }
         match (notification, self.rollback()) {
             (Err(first), Err(residual)) => Err(Fault::cleanup(format!("{first}; {residual}"))),
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -5523,7 +5567,8 @@ impl Owned {
                     if let Some(profile) = &self.profile
                         && (!self.profile_cloned || self.check_profile_roots().is_ok())
                     {
-                        wait_idle(profile, Duration::from_secs(2));
+                        self.close_phases.profile_idle_after_owner_term =
+                            Some(wait_idle(profile, Duration::from_secs(2)));
                     }
                 }
                 Err(Errno::SRCH) => (),
@@ -5641,6 +5686,7 @@ impl Owned {
         let mut receipt = json!({"reaped":self.reaped,"display_clean":true,"close_method":if self.notified {"graceful"} else {"group_drain"}});
         if self.owned_browser {
             receipt["outcome"] = json!("closed");
+            receipt["close_phases"] = json!(self.close_phases);
             if let Some(access) = &self.source_access {
                 receipt["source_access"] = access.receipt();
             }

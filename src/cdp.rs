@@ -5,7 +5,7 @@ use crate::{
     action::{PointerAction, mono_ns},
     authority::{Gesture, browser_click_focus_deadline, child_deadline},
     require,
-    run_reactor::{AppLiveness, HoverQualifier, Input, Stamp, StepWindow},
+    run_reactor::{AppLiveness, HoverQualifier, Input, InputTransport, Stamp, StepWindow},
     x11,
 };
 use serde::{Deserialize, Serialize};
@@ -644,11 +644,16 @@ enum LifecycleWatch {
         session: String,
         frame: String,
         old_loader: String,
-        url: Option<String>,
+        wake: NavigationWake,
         committed: Option<String>,
         pending: bool,
         phase: u8,
     },
+}
+
+enum NavigationWake {
+    ExactUrl(Option<String>),
+    ReplyLoader,
 }
 
 impl LifecycleWatch {
@@ -661,12 +666,12 @@ impl LifecycleWatch {
         }
     }
 
-    fn navigation(session: &str, frame: &str, old_loader: &str, url: Option<&str>) -> Self {
+    fn navigation(session: &str, frame: &str, old_loader: &str, wake: NavigationWake) -> Self {
         Self::Navigation {
             session: session.into(),
             frame: frame.into(),
             old_loader: old_loader.into(),
-            url: url.map(str::to_owned),
+            wake,
             committed: None,
             pending: false,
             phase: 0,
@@ -709,7 +714,7 @@ impl LifecycleWatch {
                 session,
                 frame,
                 old_loader,
-                url,
+                wake,
                 committed,
                 pending,
                 phase,
@@ -722,11 +727,18 @@ impl LifecycleWatch {
                             !loader.is_empty()
                                 && *loader != old_loader
                                 && root["id"] == frame.as_str()
-                                && url.as_ref().is_some_and(|url| {
-                                    root["url"].as_str().is_some_and(|base| {
-                                        url.strip_prefix(base)
-                                            == Some(root["urlFragment"].as_str().unwrap_or(""))
-                                    })
+                                && root["url"].as_str().is_some_and(|base| {
+                                    let fragment = root["urlFragment"].as_str().unwrap_or("");
+                                    match wake {
+                                        NavigationWake::ExactUrl(url) => {
+                                            url.as_ref().is_some_and(|url| {
+                                                url.strip_prefix(base) == Some(fragment)
+                                            })
+                                        }
+                                        NavigationWake::ReplyLoader => {
+                                            http_navigation_url(&format!("{base}{fragment}"))
+                                        }
+                                    }
                                 })
                         })
                         .map(str::to_owned);
@@ -778,9 +790,16 @@ impl LifecycleWatch {
         match self {
             Self::Startup { pending, .. } => std::mem::take(pending),
             Self::Navigation {
-                committed, pending, ..
+                wake,
+                committed,
+                pending,
+                ..
             } => {
-                std::mem::take(pending) && loader.is_none_or(|id| committed.as_deref() == Some(id))
+                // A tab URL can commit at a different URL. Accept its wake
+                // only after Page.navigate supplies the matching loader.
+                (!matches!(wake, NavigationWake::ReplyLoader) || loader.is_some())
+                    && std::mem::take(pending)
+                    && loader.is_none_or(|id| committed.as_deref() == Some(id))
             }
         }
     }
@@ -1027,24 +1046,20 @@ impl Port {
         Ok(context)
     }
 
-    fn dispatch_click(&mut self, [x, y]: [i64; 2], attempted: &mut bool) -> Result<()> {
+    fn click_params([x, y]: [i64; 2]) -> [Value; 2] {
+        ["mousePressed", "mouseReleased"]
+            .map(|kind| json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}))
+    }
+
+    fn dispatch_click(&mut self, point: [i64; 2], attempted: &mut bool) -> Result<()> {
         let before = self.seq;
         let result = (|| {
-            for kind in ["mousePressed", "mouseReleased"] {
-                self.call(
-                    "Input.dispatchMouseEvent",
-                    json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}),
-                )
-                .map_err(|fault| {
-                    click_fault(
-                        if kind == "mousePressed" {
-                            "press"
-                        } else {
-                            "release"
-                        },
-                        fault,
-                    )
-                })?;
+            for (phase, params) in ["press", "release"]
+                .into_iter()
+                .zip(Self::click_params(point))
+            {
+                self.call("Input.dispatchMouseEvent", params)
+                    .map_err(|fault| click_fault(phase, fault))?;
             }
             Ok(())
         })();
@@ -1348,6 +1363,25 @@ impl Port {
         writer
             .records(&records)
             .map_err(|fault| trace_fault(fault, false))?;
+        self.drain_replies(
+            &session,
+            reads.map(ReadQuery::page_bound),
+            trace_fault,
+            #[cfg(test)]
+            trace_start,
+        )
+    }
+
+    // Both read batches and a run edit have a single reader. Modal interrupts
+    // retire only the still outstanding IDs, including a late button ACK.
+    fn drain_replies<const N: usize>(
+        &mut self,
+        session: &str,
+        page_bound: [bool; N],
+        trace_fault: impl Fn(Fault, bool) -> Fault,
+        #[cfg(test)] trace_start: Option<usize>,
+    ) -> Result<[Value; N]> {
+        let first = self.seq - N as u64 + 1;
         let mut results = [const { Value::Null }; N];
         let mut remaining = N;
         let mut failure = None;
@@ -1364,12 +1398,10 @@ impl Port {
                 self.receive_event(field(&reply, "/method")?, &reply)?;
                 if self.dialog.is_some() {
                     require(self.interrupted.len() + remaining <= 256, "cdp_event_limit")?;
-                    for (i, read) in reads.iter().enumerate() {
+                    for (i, &bound) in page_bound.iter().enumerate() {
                         if results[i].is_null() {
-                            self.interrupted.insert(
-                                first + i as u64,
-                                read.session(&session).map(str::to_owned),
-                            );
+                            self.interrupted
+                                .insert(first + i as u64, bound.then(|| session.to_owned()));
                         }
                     }
                     self.valid = true;
@@ -1386,7 +1418,7 @@ impl Port {
                 .filter(|&i| i < N as u64)
                 .ok_or_else(|| Fault::refuse("foreign_or_failed_reply"))?
                 as usize;
-            let expected = reads[index].session(&session);
+            let expected = page_bound[index].then_some(session);
             require(
                 results[index].is_null()
                     && reply.get("sessionId").map(Value::as_str) == expected.map(Some),
@@ -1413,7 +1445,7 @@ impl Port {
             remaining -= 1;
             if remaining == 0 {
                 self.valid = true;
-                require(self.session.as_ref() == Some(&session), "stale_target")?;
+                require(self.session.as_deref() == Some(session), "stale_target")?;
                 self.transport.live()?;
                 return match failure {
                     Some(code) => Err(Fault::refuse(code)),
@@ -1809,6 +1841,10 @@ fn browser_origin(url: &str) -> String {
     String::new()
 }
 
+fn http_navigation_url(url: &str) -> bool {
+    url != "about:blank" && browser_url(url).is_ok()
+}
+
 fn canonical_navigation_url(url: &str) -> String {
     let origin = browser_origin(url);
     let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
@@ -1852,6 +1888,13 @@ impl OwnedDocument {
             && self.context == other.context
             && self.target == other.target
             && self.root.frame == other.root.frame
+    }
+
+    fn proves_tab_navigation(&self, before: &Self, loader: &str, url: &str) -> bool {
+        self.tab_selected
+            && self.same_page(before)
+            && self.root.loader == loader
+            && http_navigation_url(url)
     }
 }
 
@@ -2212,6 +2255,129 @@ impl EditSurface for OwnedSurface<'_> {
     }
 }
 
+// A run click is one handoff of two ordered records. Neither serialization
+// nor waiting for the renderer belongs in the reactor's owner critical section.
+struct EditTransport<'a, const N: usize> {
+    port: &'a mut Port,
+    attempted: &'a mut bool,
+    method: &'static str,
+    params: [Value; N],
+}
+
+struct PreparedEdit<'a, const N: usize> {
+    port: &'a mut Port,
+    attempted: &'a mut bool,
+    session: String,
+    records: [String; N],
+    #[cfg(test)]
+    begin: u64,
+}
+
+impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
+    type Prepared = PreparedEdit<'a, N>;
+    type Sent = io::Result<usize>;
+
+    fn prepare(self, deadline: Instant) -> Result<Self::Prepared> {
+        let port = self.port;
+        require(port.valid, "attachment_lost")?;
+        require(port.dialog.is_none(), "js_dialog_open")?;
+        require(
+            port.owned && matches!(port.transport, Transport::Pipe { .. }),
+            "owned_browser_required",
+        )?;
+        let session = port
+            .session
+            .clone()
+            .ok_or_else(|| Fault::refuse("stale_target"))?;
+        let end = deadline.min(port.transport.end());
+        port.transport.deadline(end);
+        port.transport.live()?;
+        let mut id = port.seq;
+        require(id.checked_add(N as u64).is_some(), "event_overflow")?;
+        let records = self.params.map(|params| {
+            id += 1;
+            let mut record =
+                json!({"id":id,"sessionId":session,"method":self.method,"params":params})
+                    .to_string();
+            record.push('\0');
+            record
+        });
+        Ok(PreparedEdit {
+            port,
+            attempted: self.attempted,
+            session,
+            records,
+            #[cfg(test)]
+            begin: mono_ns(),
+        })
+    }
+
+    fn write(ready: &mut Self::Prepared, _: Instant) -> Result<Self::Sent> {
+        let Transport::Pipe { writer, .. } = &mut ready.port.transport else {
+            unreachable!("prepared owned pipe")
+        };
+        // ProfilePort::pipe makes this endpoint nonblocking. Bypass Timed::io
+        // here: even waiting for POLLOUT would block cancellation.
+        let parts = ready.records.each_ref().map(|s| IoSlice::new(s.as_bytes()));
+        if Instant::now() >= writer.end {
+            return Ok(Err(io::ErrorKind::TimedOut.into()));
+        }
+        let written = writer.stream.write_vectored(&parts);
+        if matches!(written, Ok(n) if n > 0) {
+            *ready.attempted = true;
+            ready.port.valid = false;
+            ready.port.seq += N as u64;
+        }
+        Ok(written)
+    }
+
+    fn finish(ready: Self::Prepared, written: Self::Sent) -> Result<Result<()>> {
+        // Zero bytes is known non-delivery. A short write may include the
+        // press. Leave the pipe invalid and fence the binding without retry.
+        let n = match written {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Ok(Err(Fault::refuse("child_deadline")));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(Err(Fault::refuse("cdp_send_failed")));
+            }
+            Err(_) | Ok(0) => {
+                ready.port.valid = false;
+                return Ok(Err(Fault::refuse("cdp_send_failed")));
+            }
+            Ok(n) => n,
+        };
+        require(
+            n == ready.records.iter().map(String::len).sum::<usize>(),
+            "cdp_send_failed",
+        )?;
+        let port = ready.port;
+        #[cfg(test)]
+        let trace_start = port.trace.as_mut().map(|trace| {
+            let start = trace.len();
+            for record in &ready.records {
+                let query: Value = serde_json::from_str(record.trim_end_matches('\0')).unwrap();
+                let op = query["params"].get("type").unwrap_or(&query["method"]);
+                trace.push(json!({"id":query["id"],"method":op,"begin":ready.begin,"ack":null}));
+            }
+            start
+        });
+        port.drain_replies(
+            &ready.session,
+            [true; N],
+            port.trace_rpc("other"),
+            #[cfg(test)]
+            trace_start,
+        )?;
+        Ok(Ok(()))
+    }
+}
+
 // Keep delivery separate from proof. In particular a lost release reply
 // fences the writer, whereas a lost effect after both replies is unproved.
 struct Delivery<'a, 'b> {
@@ -2233,18 +2399,41 @@ impl<'a, 'b> Delivery<'a, 'b> {
         }
     }
 
-    fn send(&mut self, send: impl FnOnce(&mut bool) -> Result<()>) -> Result<()> {
+    fn click(&mut self, port: &mut Port, point: [i64; 2]) -> Result<()> {
         if let Some(window) = &mut self.window {
-            window.dispatch(Input::Browser, |_| {
-                let result = send(self.attempted);
-                if *self.attempted {
-                    result.map(Ok)
-                } else {
-                    Ok(result)
-                }
-            })??;
+            window.dispatch(
+                Input::Browser,
+                EditTransport {
+                    port,
+                    attempted: self.attempted,
+                    method: "Input.dispatchMouseEvent",
+                    params: Port::click_params(point),
+                },
+            )??;
         } else {
-            send(self.attempted)?;
+            port.dispatch_click(point, self.attempted)?;
+        }
+        self.acknowledged = true;
+        Ok(())
+    }
+
+    fn insert(&mut self, port: &mut Port, text: &str) -> Result<()> {
+        let params = json!({"text":text});
+        if let Some(window) = &mut self.window {
+            window.dispatch(
+                Input::Browser,
+                EditTransport {
+                    port,
+                    attempted: self.attempted,
+                    method: "Input.insertText",
+                    params: [params],
+                },
+            )??;
+        } else {
+            let before = port.seq;
+            let result = port.call("Input.insertText", params);
+            *self.attempted = port.seq != before;
+            result?;
         }
         self.acknowledged = true;
         Ok(())
@@ -2259,6 +2448,52 @@ impl<'a, 'b> Delivery<'a, 'b> {
 
 #[derive(Clone, Copy)]
 struct FeedbackRegion(u16, u16, u16, u16);
+
+// Two identical captures can be the same frame of a stepped animation. Watch
+// the actual crop in the isolated world across dispatch, paint and readback.
+// In particular the focus margin can contain a sibling outside the input.
+const WATCH_PAINT: &str = r#"(([l,t,r,b], point, token, timeout) => {
+    const key = Symbol.for("standpoint.owned.paint");
+    globalThis[key]?.stop();
+    const field = document.elementFromPoint(...point);
+    if (!field) return false;
+    const affects = node => {
+        if (!(node instanceof Element) || node.contains(field) || field.contains(node)) return true;
+        const rect = node.getBoundingClientRect();
+        return rect.left < r && rect.right > l && rect.top < b && rect.bottom > t;
+    };
+    const quiet = () => !document.getAnimations().some(a =>
+        (a.pending || a.playState === "running") && affects(a.effect?.target));
+    if (!quiet()) return false;
+    const listeners = new AbortController();
+    let frame, timer;
+    const stop = () => {
+        listeners.abort();
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        delete globalThis[key];
+    };
+    const sample = () => {
+        try {
+            if (quiet()) {
+                frame = requestAnimationFrame(sample);
+                return;
+            }
+        } catch { /* An incomplete sample cannot establish a quiet crop. */ }
+        stop();
+    };
+    const started = e => { if (affects(e.target)) stop(); };
+    for (const name of ["animationstart", "transitionrun"])
+        addEventListener(name, started, {capture:true, signal:listeners.signal});
+    globalThis[key] = {stop, finish: id => {
+        stop();
+        return id === token && quiet();
+    }};
+    // Aborted edits and lost replies must not leave a permanent observer.
+    timer = setTimeout(stop, timeout);
+    frame = requestAnimationFrame(sample);
+    return true;
+})"#;
 
 impl FeedbackRegion {
     fn for_field(field: &BrowserField, w: &x11::Witness, click: bool) -> Result<Self> {
@@ -2288,6 +2523,43 @@ impl FeedbackRegion {
             &[[l.into(), t.into(), (l + width).into(), (t + height).into()]],
         )?;
         x11::captured_region(x, w, (l, t, width, height))
+    }
+
+    fn watch(self, port: &mut Port, doc: &OwnedDocument, field: &BrowserField) -> Result<u64> {
+        // Project the clipped X11 crop back to the same viewport as the hit.
+        let [cx, cy] = field.center();
+        let left = i64::from(self.0) + field.point[0] - cx;
+        let top = i64::from(self.1) + field.point[1] - cy;
+        let bounds = [left, top, left + i64::from(self.2), top + i64::from(self.3)];
+        let timeout = port
+            .transport
+            .end()
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        require(timeout > 0, "child_deadline")?;
+        let token = port.seq;
+        let expression = format!(
+            r#"{WATCH_PAINT}({},{},"{token}",{timeout})"#,
+            json!(bounds),
+            json!(field.point)
+        );
+        Self::check_paint(port, doc, &expression)?;
+        Ok(token)
+    }
+
+    fn check_paint(port: &mut Port, doc: &OwnedDocument, expression: &str) -> Result<()> {
+        let answer = port.evaluate_in(doc.world, expression)?;
+        require(
+            answer.get("exceptionDetails").is_none() && answer["result"]["value"] == true,
+            "visible_effect_unproved",
+        )
+    }
+
+    fn finish(port: &mut Port, doc: &OwnedDocument, token: u64) -> Result<()> {
+        let expression = format!(
+            r#"globalThis[Symbol.for("standpoint.owned.paint")]?.finish("{token}") === true"#
+        );
+        Self::check_paint(port, doc, &expression)
     }
 
     fn verify(
@@ -3242,7 +3514,7 @@ impl ProfilePort {
     fn navigation_lifecycle(
         &self,
         doc: &OwnedDocument,
-        url: Option<&str>,
+        wake: NavigationWake,
     ) -> Option<LifecycleWatch> {
         let session = self.port.session.as_deref()?;
         // The attachment was checked against the target, context and root
@@ -3251,7 +3523,7 @@ impl ProfilePort {
             session,
             &doc.root.frame,
             &doc.root.loader,
-            url,
+            wake,
         ))
     }
 
@@ -3847,17 +4119,25 @@ impl ProfilePort {
             )
         })?;
         let watch = match input {
-            BrowserInput::TabUrl { url, .. } => {
-                self.navigation_lifecycle(doc, Some(&canonical_navigation_url(url)))
+            BrowserInput::TabUrl { .. } => {
+                self.navigation_lifecycle(doc, NavigationWake::ReplyLoader)
             }
-            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+left") => doc
-                .history_back
-                .as_ref()
-                .and_then(|entry| self.navigation_lifecycle(doc, Some(&entry.url))),
-            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+right") => doc
-                .history_forward
-                .as_ref()
-                .and_then(|entry| self.navigation_lifecycle(doc, Some(&entry.url))),
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+left") => {
+                doc.history_back.as_ref().and_then(|entry| {
+                    self.navigation_lifecycle(
+                        doc,
+                        NavigationWake::ExactUrl(Some(entry.url.clone())),
+                    )
+                })
+            }
+            BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+right") => {
+                doc.history_forward.as_ref().and_then(|entry| {
+                    self.navigation_lifecycle(
+                        doc,
+                        NavigationWake::ExactUrl(Some(entry.url.clone())),
+                    )
+                })
+            }
             _ => None,
         };
         self.with_lifecycle(watch, |this| {
@@ -3937,9 +4217,8 @@ impl ProfilePort {
                 history = Some((operation, entry_id));
             }
             BrowserInput::TabUrl { url, .. } => {
-                let origin = browser_origin(url);
                 require(
-                    doc.tab_selected && doc.root.url == "about:blank" && !origin.is_empty(),
+                    doc.tab_selected && doc.root.url == "about:blank" && http_navigation_url(url),
                     "unsupported_capability",
                 )?;
                 *attempted = true;
@@ -3952,8 +4231,9 @@ impl ProfilePort {
                         && reply["isDownload"] != true,
                     "unsettled_browser_input",
                 )?;
-                let expected = canonical_navigation_url(url);
-                navigation = Some((field(&reply, "/loaderId")?.to_owned(), expected));
+                let loader = field(&reply, "/loaderId")?;
+                require(loader != doc.root.loader, "unsettled_browser_input")?;
+                navigation = Some(loader.to_owned());
             }
             _ => return Err(Fault::refuse("unsupported_capability")),
         }
@@ -3979,11 +4259,8 @@ impl ProfilePort {
                             && after.same_page(doc)
                             && after.history_entry == Some(entry_id))
                         .then_some(operation)
-                    } else if let Some((loader, url)) = &navigation {
-                        (ids == before
-                            && after.same_page(doc)
-                            && &after.root.loader == loader
-                            && &actual == url)
+                    } else if let Some(loader) = &navigation {
+                        (ids == before && after.proves_tab_navigation(doc, loader, &actual))
                             .then_some("navigate")
                     } else if next.is_none() {
                         (added == 0
@@ -4021,9 +4298,8 @@ impl ProfilePort {
                     ) => {}
                 Err(e) => return Err(e),
             }
-            let loader = navigation.as_ref().map(|(loader, _)| loader.as_str());
             require(
-                self.port.wait_lifecycle(end, loader)?,
+                self.port.wait_lifecycle(end, navigation.as_deref())?,
                 "unsettled_browser_input",
             )?;
         }
@@ -4295,7 +4571,7 @@ impl ProfilePort {
         doc: &OwnedDocument,
         w: &x11::Witness,
         control: &BrowserField,
-        window: Option<&StepWindow<'_>>,
+        mut window: Option<&mut StepWindow<'_>>,
         send_motion: impl FnOnce() -> Result<x11::HoverMotion>,
     ) -> Result<Stamp> {
         require(self.pending_hover.is_none(), "stale_probe")?;
@@ -4309,8 +4585,8 @@ impl ProfilePort {
             .clone()
             .ok_or_else(|| Fault::refuse("stale_target"))?;
         let revision = self.port.world_revision;
-        if let Some(window) = window {
-            window.check()?;
+        if let Some(window) = window.as_deref_mut() {
+            window.prepare_input(Input::Browser)?;
         }
         let [x, y] = control.point;
         let [cx, cy] = control.center();
@@ -4318,20 +4594,28 @@ impl ProfilePort {
         let result = (|| {
             let id = self.resolve_control(doc, control.node.backend)?;
             let end = self.port.transport.end();
-            let timeout = window
+            let budget = window
+                .as_deref()
                 .map_or(end, |w| end.min(w.deadline()))
                 .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(1000) as u64;
+                .as_millis() as u64;
+            let timeout = if window.is_some() {
+                budget.min(1000)
+            } else {
+                // Allow for CDP arming, renderer timer delay, and reply and release.
+                budget.saturating_sub(300)
+            };
             require(timeout > 0, "child_deadline")?;
             let armed = self.port.call("Runtime.callFunctionOn", json!({
                 "objectId":id, "objectGroup":"standpoint-owned-control",
-                "arguments":[{"value":x},{"value":y},{"value":timeout},{"value":window.is_some()}],
-                "functionDeclaration":r#"function(x, y, timeout, run) {
+                "arguments":[{"value":x},{"value":y},{"value":timeout},{"value":window.is_some()},
+                             {"value":screen[0]},{"value":screen[1]}],
+                "functionDeclaration":r#"function(x, y, timeout, run, sx, sy) {
                     if (!this.isConnected || this.ownerDocument !== document ||
                         !this.contains(document.elementFromPoint(x, y))) return null;
                     return new Promise(resolve => {
                         let frame, previous;
+                        let landed = false, wrongPoint = false;
                         const finish = value => {
                             removeEventListener("pointermove", moved, true);
                             cancelAnimationFrame(frame);
@@ -4340,7 +4624,22 @@ impl ProfilePort {
                         };
                         const moved = e => {
                             if (!e.isTrusted || e.pointerType !== "mouse" || e.buttons !== 0) return;
-                            removeEventListener("pointermove", moved, true);
+                            const {clientX, clientY, screenX, screenY} = e;
+                            if (run) {
+                                removeEventListener("pointermove", moved, true);
+                            } else {
+                                // An intermediate move can arrive before the checked X11
+                                // landing. A move away also invalidates a pending sample.
+                                if (clientX !== x || clientY !== y || screenX !== sx || screenY !== sy) {
+                                    cancelAnimationFrame(frame);
+                                    previous = null;
+                                    landed = false;
+                                    wrongPoint = true;
+                                    return;
+                                }
+                                if (landed) return;
+                                landed = true;
+                            }
                             const sample = () => {
                                 const rect = this.getBoundingClientRect();
                                 let hit = this.isConnected && document.hasFocus() &&
@@ -4354,7 +4653,6 @@ impl ProfilePort {
                                 }
                                 if (hit && previous && rect.x === previous.x && rect.y === previous.y &&
                                     rect.width === previous.width && rect.height === previous.height) {
-                                    const {clientX, clientY, screenX, screenY} = e;
                                     globalThis[Symbol.for("standpoint.owned.hover")] = new WeakSet([this]);
                                     finish({clientX, clientY, screenX, screenY});
                                     return;
@@ -4364,7 +4662,9 @@ impl ProfilePort {
                             };
                             frame = requestAnimationFrame(sample);
                         };
-                        const timer = setTimeout(() => finish(null), timeout);
+                        const timer = setTimeout(() => {
+                            finish(!run && !landed ? {timeout: wrongPoint ? "point" : "motion"} : null);
+                        }, timeout);
                         addEventListener("pointermove", moved, true);
                     });
                 }"#
@@ -4383,8 +4683,10 @@ impl ProfilePort {
                     && self.port.session.as_ref() == Some(&session),
                 "rotated_document",
             )?;
+            // Arming the listener waited on CDP. Check again at the trusted
+            // motion without consuming the later press/release handoff.
             if let Some(window) = window {
-                window.check()?;
+                window.prepare_input(Input::Browser)?;
             }
             self.motion = self
                 .motion
@@ -4454,6 +4756,21 @@ impl ProfilePort {
                 "stale_browser_target",
             )
             .map_err(|fault| click_fault("pre_hover_stability", fault))?;
+            match sample["timeout"].as_str() {
+                Some("motion") => {
+                    return Err(click_fault(
+                        "pre_hover_motion_timeout",
+                        Fault::refuse("stale_browser_target"),
+                    ));
+                }
+                Some("point") => {
+                    return Err(click_fault(
+                        "pre_hover_point",
+                        Fault::refuse("stale_geometry"),
+                    ));
+                }
+                _ => {}
+            }
             check_click_point(sample, target.point, pending.screen)
                 .map_err(|fault| click_fault("pre_hover_point", fault))
         })();
@@ -5187,7 +5504,8 @@ impl ProfilePort {
                         "stale_browser_target",
                     )?;
                 }
-                window.check()?;
+                window.prepare_input(Input::Browser)?;
+                let paint = region.watch(&mut this.port, doc, field)?;
                 let mut delivery = Delivery::new(attempted, Some(window));
                 let effect =
                     this.deliver_input(surface, doc, field, input, sequence, &mut delivery);
@@ -5228,6 +5546,7 @@ impl ProfilePort {
                     )?;
                     surface.check_document(this, doc)?;
                     window.check()?;
+                    FeedbackRegion::finish(&mut this.port, doc, paint)?;
                     // The renderer can undo the paint while the final CDP
                     // queries are in flight. Join the same crop across them.
                     require(
@@ -5433,7 +5752,10 @@ impl ProfilePort {
         }
         self.port.transport.live()?;
         let watch = if navigates {
-            self.navigation_lifecycle(doc, field.node.activation["url"].as_str())
+            self.navigation_lifecycle(
+                doc,
+                NavigationWake::ExactUrl(field.node.activation["url"].as_str().map(str::to_owned)),
+            )
         } else {
             None
         };
@@ -5441,7 +5763,7 @@ impl ProfilePort {
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
             return self.with_lifecycle(watch, |this| {
-                delivery.send(|attempted| this.port.dispatch_click(field.point, attempted))?;
+                delivery.click(&mut this.port, field.point)?;
                 // Both mouse commands were acknowledged. Missing effect evidence must
                 // not erase known delivery or trigger a second dispatch.
                 let result = if let Some(before) = before.as_ref() {
@@ -5478,14 +5800,7 @@ impl ProfilePort {
         }
         match input {
             _ if insertion.is_some() => {
-                delivery.send(|attempted| {
-                    let before = self.port.seq;
-                    let result = self
-                        .port
-                        .call("Input.insertText", json!({"text":insertion.unwrap()}));
-                    *attempted = self.port.seq != before;
-                    result.map(drop)
-                })?;
+                delivery.insert(&mut self.port, insertion.as_deref().unwrap())?;
             }
             BrowserInput::Key { .. } => {
                 *delivery.attempted = true;
@@ -6907,7 +7222,12 @@ mod tests {
     #[test]
     fn lifecycle_rejects_foreign_replaced_and_wrong_url_progress() {
         let url = "https://example.test/next";
-        let mut watch = LifecycleWatch::navigation("session", "frame", "old", Some(url));
+        let mut watch = LifecycleWatch::navigation(
+            "session",
+            "frame",
+            "old",
+            NavigationWake::ExactUrl(Some(url.into())),
+        );
         let commit = |session: &str, frame: &str, loader: &str, url: &str| {
             json!({"method":"Page.frameNavigated","sessionId":session,
                    "params":{"frame":{"id":frame,"loaderId":loader,"url":url}}})
@@ -6938,6 +7258,82 @@ mod tests {
                             "params":{"sessionId":"session"}}));
         watch.event(&lifecycle("next"));
         assert!(!watch.take(Some("next")));
+    }
+
+    #[test]
+    fn iss45_redirect_lifecycle_requires_the_reply_loader_and_owned_root() {
+        let url = "https://example.test/final";
+        let mut watch =
+            LifecycleWatch::navigation("session", "frame", "old", NavigationWake::ReplyLoader);
+        let commit = |session: &str, frame: &str, loader: &str, url: &str| {
+            json!({"method":"Page.frameNavigated","sessionId":session,
+                   "params":{"frame":{"id":frame,"loaderId":loader,"url":url,"urlFragment":"#part"}}})
+        };
+        for event in [
+            commit("foreign", "frame", "next", url),
+            commit("session", "child", "next", url),
+            commit("session", "frame", "old", url),
+            commit("session", "frame", "replacement", url),
+            commit("session", "frame", "next", "file:///final"),
+        ] {
+            watch.event(&event);
+            assert!(!watch.take(Some("next")), "{event}");
+        }
+        watch.event(&commit("session", "frame", "next", url));
+        assert!(!watch.take(None));
+        assert!(watch.take(Some("next")));
+        assert!(!watch.take(Some("next")));
+        let loaded = |loader: &str| {
+            json!({"method":"Page.lifecycleEvent","sessionId":"session",
+                   "params":{"frameId":"frame","loaderId":loader,"name":"load"}})
+        };
+        watch.event(&loaded("replacement"));
+        assert!(!watch.take(Some("next")));
+        watch.event(&loaded("next"));
+        assert!(watch.take(Some("next")));
+    }
+
+    #[test]
+    fn iss45_redirect_proof_requires_the_selected_tab_root_and_loader() {
+        let before = OwnedDocument {
+            target: "target".into(),
+            window: 1,
+            context: "context".into(),
+            root: Document {
+                generation: 1,
+                frame: "frame".into(),
+                loader: "old".into(),
+                url: "about:blank".into(),
+            },
+            frames: json!({}),
+            world: 1,
+            visibility: 0,
+            tab_selected: true,
+            history_entry: None,
+            history_back: None,
+            history_forward: None,
+        };
+        let url = "https://example.test/final";
+        let mut after = before.clone();
+        after.root.loader = "navigation".into();
+        after.root.url = url.into();
+        let proves =
+            |after: &OwnedDocument| after.proves_tab_navigation(&before, "navigation", url);
+        assert!(proves(&after));
+        let mut foreign_tab = after.clone();
+        foreign_tab.target = "foreign".into();
+        assert!(!proves(&foreign_tab));
+        let mut foreign_root = after.clone();
+        foreign_root.root.frame = "foreign".into();
+        assert!(!proves(&foreign_root));
+        let mut replacement = after.clone();
+        replacement.root.loader = "replacement".into();
+        assert!(!proves(&replacement));
+        let mut unselected = after.clone();
+        unselected.tab_selected = false;
+        assert!(!proves(&unselected));
+        assert!(!after.proves_tab_navigation(&before, "navigation", "about:blank"));
+        assert!(!after.proves_tab_navigation(&before, "navigation", "https://"));
     }
 
     #[test]
@@ -7065,18 +7461,41 @@ mod tests {
             (
                 Some(HoverMotion::X11),
                 json!({"clientX":100,"clientY":100,"screenX":121,"screenY":150}),
-                Some("stale_geometry_pre_hover_point"),
+                Some(("stale_geometry", "stale_geometry_pre_hover_point")),
             ),
             (
                 Some(HoverMotion::X11),
                 Value::Null,
-                Some("stale_browser_target_pre_hover_stability"),
+                Some((
+                    "stale_browser_target",
+                    "stale_browser_target_pre_hover_stability",
+                )),
             ),
-            (None, Value::Null, Some("stale_focus_pre_hover")),
+            (
+                Some(HoverMotion::X11),
+                json!({"timeout":"motion"}),
+                Some((
+                    "stale_browser_target",
+                    "stale_browser_target_pre_hover_motion_timeout",
+                )),
+            ),
+            (
+                Some(HoverMotion::X11),
+                json!({"timeout":"point"}),
+                Some(("stale_geometry", "stale_geometry_pre_hover_point")),
+            ),
+            (
+                None,
+                Value::Null,
+                Some(("stale_focus", "stale_focus_pre_hover")),
+            ),
             (
                 Some(HoverMotion::Cdp),
                 Value::Null,
-                Some("cdp_read_failed_pre_hover_mouse_move_ack_timeout"),
+                Some((
+                    "cdp_read_failed",
+                    "cdp_read_failed_pre_hover_mouse_move_ack_timeout",
+                )),
             ),
         ] {
             let (mut port, mut replies, requests) =
@@ -7156,8 +7575,9 @@ mod tests {
                 peer.join().unwrap();
                 assert_eq!(attempted, failure.is_none());
                 assert_eq!(profile.port.valid, route != Some(HoverMotion::Cdp));
-                if let Some(reason) = failure {
+                if let Some((code, reason)) = failure {
                     let fault = result.unwrap_err();
+                    assert_eq!(fault.code, code);
                     if route == Some(HoverMotion::Cdp) {
                         assert!(fault.detail.starts_with(reason), "{fault}");
                     } else {

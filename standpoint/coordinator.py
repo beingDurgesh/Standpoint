@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
 from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -43,7 +44,7 @@ from standpoint.discovery import BrowserInventory, PreparedVmInventory, ProgramI
 from standpoint.prepared_vm import PreparedVmError, _SerialConsole, _registration, serial_action_allowed
 from standpoint.program import (
     LaunchUnavailable, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS, _editor_startup_limitation,
-    _editor_startup_unready, _process_stat,
+    _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat,
     _execute_edit, open_program, program_interaction,
     program_reply, program_window, program_window_key, select_program_window,
 )
@@ -580,19 +581,25 @@ class BrowserActionRefused(Exception):
         self.delivery_reason = delivery_reason
 
 
-def _native_click_detail(error):
-    detail = getattr(error, "detail", None)
-    code = getattr(error, "code", None)
-    if (getattr(error, "rc", None) != 2 or not isinstance(detail, str)
-            or not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
-            or (code != "delivery_uncertain" and not detail.startswith(f"{code}_"))
-            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail)):
-        return None
+def _is_native_refusal(error):
+    if getattr(error, "rc", None) != 2:
+        return False
     try:
         from standpoint._native import HostError
     except ImportError:
+        return False
+    return isinstance(error, HostError)
+
+
+def _native_click_detail(error):
+    detail = getattr(error, "detail", None)
+    code = getattr(error, "code", None)
+    if (not isinstance(detail, str) or not isinstance(code, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+            or (code != "delivery_uncertain" and not detail.startswith(f"{code}_"))
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail)):
         return None
-    return detail if isinstance(error, HostError) else None
+    return detail if _is_native_refusal(error) else None
 
 
 def _native_click_prepress(error):
@@ -624,6 +631,30 @@ def _observe_refusal(error):
 _SECRETS = ("secrets_grant", "session_bus", "scope", "route", "proxy_identity", "reason", "password_store_requested",
              "service_owner", "scope_proved", "browser_calls", "keyring_reachability", "diagnosis", "site_decision")
 _SECRETS_REMOVAL = ("proxy", "proxy_lifecycle", "socket_absent", "removal_proved")
+
+
+def _browser_close_summary(native, host):
+    method = native.get("close_method")
+    if method not in ("graceful", "group_drain"):
+        return {}
+    summary = {"close_method": method}
+    phases = {}
+    reported = native.get("close_phases")
+    if not isinstance(reported, dict):
+        reported = {}
+    for name, phase, success in (
+        ("profile_idle_after_notify", reported.get("profile_idle_after_notify"), "idle"),
+        ("profile_idle_after_owner_term", reported.get("profile_idle_after_owner_term"), "idle"),
+        ("group_term_grace", reported.get("group_term_grace"), "exited"),
+        ("resident_exit", host.get("exit_wait"), "exited"),
+    ):
+        if isinstance(phase, dict):
+            elapsed, outcome = phase.get("elapsed_ns"), phase.get("outcome")
+            if type(elapsed) is int and 0 <= elapsed < 2**64 and outcome in (success, "expired"):
+                phases[name] = {"elapsed_ns": elapsed, "outcome": outcome}
+    if phases:
+        summary["close_phases"] = phases
+    return summary
 
 
 def session_bus():
@@ -959,6 +990,10 @@ class OwnedBrowser:
             prepress = _native_click_prepress(exc) if kind == "click" else None
             if code == "custody_unavailable":
                 raise BrowserActionRefused("CANCELLED") from exc
+            if kind == "type" and code == "unproved_browser_popup" and _is_native_refusal(exc):
+                # The native popup guard runs before insertion. Faults after
+                # an attempted insert arrive as delivery_uncertain.
+                raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code) from exc
             if code == "cdp_read_failed" and prepress:
                 raise BrowserActionRefused("REFUSED", reason=prepress, delivery_reason=prepress) from exc
             if code in _BROWSER_INPUT_STALE:
@@ -1236,7 +1271,8 @@ class SessionActor:
 
     def _probe_program(self, proposal, *, document=None, readback=None, deadline=None,
                        control=False, retain=None):
-        frame = self.session.capture()
+        with _dispatch_span("discarded_capture"):
+            frame = self.session.capture()
         meta = None
         try:
             meta, _, _ = describe_native_frame(frame)
@@ -1445,7 +1481,8 @@ class SessionActor:
         retry_until = time.monotonic() + 0.9 if program_key and caret is None else None
         previous = native_after
         while True:
-            frame = self.session.capture()
+            with _dispatch_span("discarded_capture", enabled=self.kind == "program"):
+                frame = self.session.capture()
             meta = None
             try:
                 meta, rgb, _ = describe_native_frame(frame)
@@ -1746,16 +1783,24 @@ class SessionActor:
         scale = getattr(request, "scale", None) or 1
         deadline = time.monotonic() + _EDITOR_STARTUP_SECONDS * scale
         # A known failure survives a timeout while capture or frame retirement drains.
-        progress = SimpleNamespace(failure=None)
+        trace = _dispatch_trace.get()
+        progress = SimpleNamespace(failure=None, captures=[] if trace is not None else None)
         future = self._capture_worker().submit(
-            _editor_startup_limitation, self.session, binding, deadline,
+            copy_context().run, _editor_startup_limitation, self.session, binding, deadline,
             lambda: self.stopping.is_set() or self.closing.is_set(), progress)
+        timeout_ns = None
         try:
             return future.result(timeout=max(0, deadline - time.monotonic()))
         except TimeoutError:
+            timeout_ns = time.monotonic_ns()
             if not future.cancel():
                 self.startup_capture = future
             return _editor_startup_unready(progress.failure)
+        finally:
+            if trace is not None:
+                cutoff = time.monotonic_ns() if timeout_ns is None else timeout_ns
+                trace.extend(("discarded_capture", begin, cutoff if end is None else min(end, cutoff))
+                             for begin, end in tuple(progress.captures) if begin < cutoff)
 
     def _with_view(self, outcome, include, request, settlement_frame=None):
         if self.kind == "vm":
@@ -1768,18 +1813,19 @@ class SessionActor:
         view.scale = getattr(request, "scale", None)
         view.settlement_frame = settlement_frame
         fallback = {"next_action": "observe"} | outcome.result
-        try:
-            observed = self.observe(view)
-        except Exception:
-            return replace(outcome, result=fallback)
-        if not observed.ok:
-            return replace(outcome, result=fallback)
-        result, observation = outcome.result, observed.result
-        binding = observation.get("next_context")
-        if binding is not None and binding == result.get("next_context", result.get("context")):
-            observation = {key: value for key, value in observation.items() if key != "next_context"}
-        return replace(outcome, result=result | {"observation": observation},
-                       evidence=(*outcome.evidence, *observed.evidence), expires_ns=observed.expires_ns)
+        with _dispatch_span("successor_projection", enabled=self.kind == "program"):
+            try:
+                observed = self.observe(view)
+            except Exception:
+                return replace(outcome, result=fallback)
+            if not observed.ok:
+                return replace(outcome, result=fallback)
+            result, observation = outcome.result, observed.result
+            binding = observation.get("next_context")
+            if binding is not None and binding == result.get("next_context", result.get("context")):
+                observation = {key: value for key, value in observation.items() if key != "next_context"}
+            return replace(outcome, result=result | {"observation": observation},
+                           evidence=(*outcome.evidence, *observed.evidence), expires_ns=observed.expires_ns)
 
     @staticmethod
     def _discard_capture(session, capture):
@@ -1794,7 +1840,7 @@ class SessionActor:
             self.capture_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="standpoint-capture")
         return self.capture_pool
 
-    def _capture_view(self, request):
+    def _capture_view(self, request, capture_frame=None, *, capture_spans=()):
         # A native capture can outlive the response. Only the actor can adopt
         # its frame. Expired captures are drained by frame ID off the actor.
         deadline = request.view_deadline
@@ -1804,19 +1850,29 @@ class SessionActor:
                 or (self.capture_flight is not None and not self.capture_flight.done())):
             return None
         session = self.session
-        capture = self._capture_worker().submit(session.capture)
+        worker = self._capture_worker()
+        trace = _dispatch_trace.get() if self.kind == "program" else None
+        submitted_ns = time.monotonic_ns() if trace is not None else None
+        capture = worker.submit(session.capture if capture_frame is None else capture_frame)
+        discarded = True
         try:
-            frame = capture.result(timeout=max(0, deadline - time.monotonic()))
-        except TimeoutError:
-            pass
-        else:
-            with self.capture_lock:
-                if time.monotonic() < deadline:
-                    self.view_capture = None
-                    return frame
-        if not capture.cancel():
-            self.capture_flight = self.capture_pool.submit(self._discard_capture, session, capture)
-        return None
+            try:
+                frame = capture.result(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                if trace is not None:
+                    capture_spans = (("discarded_capture", submitted_ns, time.monotonic_ns()),)
+            else:
+                with self.capture_lock:
+                    if time.monotonic() < deadline:
+                        self.view_capture = None
+                        discarded = frame is None
+                        return frame
+            if not capture.cancel():
+                self.capture_flight = self.capture_pool.submit(self._discard_capture, session, capture)
+            return None
+        finally:
+            if discarded and trace is not None:
+                trace.extend(capture_spans)
 
     def close(self):
         if self.state == "CLOSED":
@@ -1846,13 +1902,17 @@ class SessionActor:
         }
         self.proposal = self.replay_check = self.program_image = None
         closed = self.snapshot()
-        if browser is not None and browser.removal is not None:
-            # The route's end as the native receipt recorded it: its proxy gone and its socket removed.
-            name, keys = browser.removal
-            stop = getattr(allocation, "receipt", {}).get("stop", {})
+        if browser is not None:
+            receipt = getattr(allocation, "receipt", {})
+            stop = receipt.get("stop", {})
             native = stop.get("native") if isinstance(stop, dict) else None
-            if isinstance(native, dict) and isinstance(native.get(name), dict):
-                closed[name] = {key: deepcopy(native[name][key]) for key in keys if key in native[name]}
+            if isinstance(native, dict):
+                if stop.get("removed_verified") is True and native.get("outcome") == "closed":
+                    closed.update(_browser_close_summary(native, receipt.get("resources", {}).get("host", {})))
+                if browser.removal is not None:
+                    name, keys = browser.removal
+                    if isinstance(native.get(name), dict):
+                        closed[name] = {key: deepcopy(native[name][key]) for key in keys if key in native[name]}
         return Outcome(True, "OK", closed)
 
     def observe(self, request):
@@ -1903,10 +1963,28 @@ class SessionActor:
         if self.startup_capture is not None and not self.startup_capture.done():
             return _hold("observe", "capture_unavailable", "observe", retry_after_ms=50)
         deadline = getattr(request, "view_deadline", None)
+        trace = _dispatch_trace.get() if self.kind == "program" and retained is None else None
+        capture_spans = []
         if retained is not None:
             frame = retained.take()
         else:
-            frame = self._capture_view(request) if deadline is not None else self.session.capture()
+            native_capture = self.session.capture
+
+            def capture():
+                if trace is None:
+                    return native_capture()
+                with _dispatch_span("discarded_capture", spans=capture_spans):
+                    return native_capture()
+
+            if deadline is not None:
+                frame = self._capture_view(request, capture, capture_spans=capture_spans)
+            else:
+                frame = None
+                try:
+                    frame = capture()
+                finally:
+                    if frame is None and trace is not None:
+                        trace.extend(capture_spans)
         if frame is None:
             return _hold("observe", "capture_unavailable", "observe", retry_after_ms=50)
         metadata = None
@@ -2081,6 +2159,8 @@ class SessionActor:
         finally:
             try:
                 if self.observation is None:
+                    if trace is not None:
+                        trace.extend(capture_spans)
                     cancel_native_frame(self.session, frame, metadata)
             finally:
                 del frame
@@ -2589,7 +2669,7 @@ class SerialVmActor(SessionActor):
         serial = getattr(self.allocation, "serial", None)
         return serial if isinstance(serial, _SerialConsole) else None
 
-    def _observe(self, request):
+    def _observe(self, request, retained=None):
         serial = self._serial()
         if serial is None:
             return super()._observe(request)
@@ -3187,7 +3267,7 @@ class TransportCoordinator(Dispatcher):
                         if actor.busy:
                             return pending
                         actor.pending_jobs += 1
-                        future = actor.pool.submit(self._recover_proposal, actor, proposal)
+                        future = actor.pool.submit(copy_context().run, self._recover_proposal, actor, proposal)
                         proposal.recovery = (request["request_id"], future)
             if pair is not None:
                 if future is not None:
@@ -3308,7 +3388,7 @@ class TransportCoordinator(Dispatcher):
                         request, sha, _hold("verification", "session_busy", "wait_verify", retry_after_ms=50))
                 actor.pending_jobs += 1
                 self.flights[request_id] = actor
-                future = actor.pool.submit(self._run, actor, request, sha, pending=saved)
+                future = actor.pool.submit(copy_context().run, self._run, actor, request, sha, pending=saved)
                 self.responses[request_id] = (op, future)
             elif isinstance(saved, dict):
                 if not saved["ok"] and not (op in {PROPOSE, WAIT_VERIFY} and saved["code"] == "UNPROVED"):
@@ -3375,7 +3455,7 @@ class TransportCoordinator(Dispatcher):
                                                                retry_after_ms=50))
                     actor.pending_jobs += 1
                     self.flights[request_id] = actor
-                    future = actor.pool.submit(self._run, actor, request, sha)
+                    future = actor.pool.submit(copy_context().run, self._run, actor, request, sha)
                     self.responses[request_id] = (op, future)
         if isinstance(saved, dict) and not polling:
             return self._check_replay(request, sha, saved, actor, targets, checks, historical, deadline)

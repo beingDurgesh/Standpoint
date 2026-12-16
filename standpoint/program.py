@@ -9,11 +9,29 @@ import struct
 import subprocess
 import time
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+
+
+_dispatch_trace = ContextVar("program_dispatch_trace", default=None)
+
+
+@contextmanager
+def _dispatch_span(name, *, enabled=True, spans=None):
+    if spans is None and enabled:
+        spans = _dispatch_trace.get()
+    if spans is None:
+        yield
+        return
+    begin = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        spans.append((name, begin, time.monotonic_ns()))
 
 
 class LaunchUnavailable(Exception):
@@ -463,7 +481,8 @@ class ProgramReadback:
         if window is None:
             return None
         try:
-            return self._read(window, deadline=deadline)
+            with _dispatch_span("program_readback"):
+                return self._read(window, deadline=deadline)
         except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
             return None
 
@@ -813,7 +832,8 @@ class _GeditSaveAs:
     def _modal_readback(self, source, after, opening):
         from standpoint.computer_use import cancel_native_frame, describe_native_frame
 
-        frame = self.readback.session.capture()
+        with _dispatch_span("discarded_capture"):
+            frame = self.readback.session.capture()
         meta = None
         try:
             meta, _, _ = describe_native_frame(frame)
@@ -961,6 +981,23 @@ def _editor_startup_unready(failure):
     return {"ax_readiness": "pending", "reason": "ax_deadline", "next_action": "observe"}, "ax_deadline"
 
 
+@contextmanager
+def _startup_capture_span(progress):
+    captures = getattr(progress, "captures", None)
+    if captures is None:
+        with _dispatch_span("discarded_capture"):
+            yield
+        return
+    # Publish the start before calling capture. The waiter can snapshot this
+    # interval at its deadline while the worker still owns the frame.
+    interval = [time.monotonic_ns(), None]
+    captures.append(interval)
+    try:
+        yield
+    finally:
+        interval[1] = time.monotonic_ns()
+
+
 def _editor_startup_limitation(session, binding, deadline, stopping, progress):
     from standpoint.computer_use import cancel_native_frame
     from standpoint.observation import _edit_witness, _program_witness
@@ -969,7 +1006,8 @@ def _editor_startup_limitation(session, binding, deadline, stopping, progress):
     while not stopping() and time.monotonic() < deadline:
         frame = meta = None
         try:
-            frame = session.capture()
+            with _startup_capture_span(progress):
+                frame = session.capture()
             meta = json.loads(frame.metadata)
             if (meta["host"] != binding["host"] or meta["session"] != session.id
                     or any(meta[key] != binding["binding"][key] for key in ("xid", "pid", "start_time"))):

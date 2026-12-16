@@ -1421,13 +1421,20 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
     finally:
         if proc.poll() is None:
             proc.terminate()
+        wait_started = time.monotonic_ns()
+        outcome = "exited"
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
+            elapsed_ns = time.monotonic_ns() - wait_started
+            outcome = "expired"
             proc.kill()
             proc.wait()
+        else:
+            elapsed_ns = time.monotonic_ns() - wait_started
         if evidence is not None:
             evidence["returncode"] = proc.returncode
+            evidence["exit_wait"] = {"elapsed_ns": elapsed_ns, "outcome": outcome}
 
 
 def _program_group(group):

@@ -2,6 +2,8 @@
 
 Start the installed entry point with `mcp` and no task argument. Keep the same stdio connection for the sessions it owns. The client initializes MCP and reads `tools/list`. Use the advertised argument schema. The first text content item from `tools/call` is a JSON reply with `ok`, `code`, `result` and `evidence`. An observation can also carry PNG content. Inspect `code` and the result's delivery and effect fields even when `ok` is true. [MCP and CLI rows](../MAP.md#promises) · [Wire schema](../contracts/control-v2.schema.json)
 
+`standpoint_run` is unavailable over MCP. Use the advertised observe, propose and wait/verify tools for multi-step work. [Internal run groundwork](../MAP.md#internal-run-groundwork)
+
 ## Browser and Program sessions
 
 Chrome singleton sockets and relocated private endpoints use the MCP process's `TMPDIR` (`/tmp` when unset or empty). When a trusted `TMPDIR` is too long for Chrome's singleton socket, Chrome uses a private directory under the MCP process's `XDG_RUNTIME_DIR` when set and trusted, or under trusted `/tmp`. The launch receipt records `chrome_tmpdir`, which is removed with the session. Missing or unusable temporary roots return `tmpdir_unusable` with the configured path. The temporary root and its ancestors can be group- or world-writable only if they are root-owned and sticky.

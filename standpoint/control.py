@@ -14,6 +14,7 @@ import select
 from secrets import token_urlsafe
 import sqlite3
 import stat
+from sys import float_info
 import threading
 import time
 from pathlib import Path
@@ -72,6 +73,17 @@ class Outcome:
     expires_ns: int | None = None
 
 
+def _calibration_probe(round_):
+    if not isinstance(round_, dict):
+        return None
+    fields = ("raster_hash_p50_ns", "wakeup_p50_ns", "wakeup_p90_ns", "rtt_p50_ns")
+    values = {field: round_.get(field) for field in fields}
+    if (all(type(value) in (int, float) and 0 < value <= float_info.max for value in values.values())
+            and values["wakeup_p50_ns"] <= values["wakeup_p90_ns"]):
+        return values
+    return None
+
+
 def _host_calibration():
     fallback = dict(status="uncalibrated", reason="incomplete_native_calibration", scale=2.0,
                     probe_ms=None, reference_id=None)
@@ -95,7 +107,12 @@ def _host_calibration():
     scale = calibration.get("scale")
     if (status == "calibrated" and reason is None and type(scale) in (int, float) and 1.0 <= scale <= 2.0
             and valid_probe and valid_reference):
-        return dict(status=status, reason=reason, scale=scale, probe_ms=probe_ms, reference_id=reference_id)
+        public = dict(status=status, reason=reason, scale=scale, probe_ms=probe_ms, reference_id=reference_id)
+        observed = _calibration_probe(calibration.get("observed"))
+        reference = _calibration_probe(calibration.get("reference"))
+        if observed is not None and reference is not None:
+            public.update(observed=observed, reference=reference)
+        return public
     return fallback
 
 

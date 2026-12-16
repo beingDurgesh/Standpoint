@@ -6,7 +6,7 @@ import re
 import stat
 import time
 
-from standpoint.program import _CALCULATOR_BUTTONS
+from standpoint.program import _CALCULATOR_BUTTONS, _dispatch_span
 from standpoint.protocol import program_ax_state
 from standpoint.session import digest, json_bytes, require
 
@@ -377,8 +377,12 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None)):
         if budget := getattr(frame, "ocr_budget", None):
             ocr_options["budget"] = budget(ocr_expires_ns)
-    semantic_boxes = [target["box"] for target in targets if target["actions"]] if scan_marks else ()
-    visual, raw_limits, geometry = (_visual_targets(frame, meta, semantic_boxes) if scan_marks else ([], None, ()))
+    if scan_marks:
+        with _dispatch_span("marks", enabled=kind == "program"):
+            semantic_boxes = [target["box"] for target in targets if target["actions"]]
+            visual, raw_limits, geometry = _visual_targets(frame, meta, semantic_boxes)
+    else:
+        visual, raw_limits, geometry = [], None, ()
     mark_limits = raw_limits.copy() if raw_limits is not None else None
     if mark_limits is not None and kind == "program":
         mark_limits["omitted"] += len(geometry) - len(visual)
@@ -425,8 +429,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             inventory = inventory[:limit]
             if mark_limits is not None:
                 mark_limits["limit"] = min(mark_limits["limit"], limit)
-    ocr_reasons = (_label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options)
-                   if label_marks and visual else set())
+    ocr_reasons = set()
+    if label_marks and visual:
+        with _dispatch_span("marks", enabled=kind == "program"):
+            ocr_reasons = _label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options)
     if mark_limits is not None:
         retained_marks = sum(row["source"] == "visual" for row in inventory)
         if labels_on_request and retained_marks:

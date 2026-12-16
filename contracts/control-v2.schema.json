@@ -505,6 +505,7 @@
     "Reply": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": {"dispatch_breakdown": ["timing"]},
       "required": [
         "schema",
         "request_id",
@@ -526,6 +527,19 @@
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
         "timing": {"$ref": "timing-v1.schema.json"},
+        "dispatch_breakdown": {
+          "description": "Optional MCP Program timing in milliseconds. Components partition the displayed v1 dispatch stage. Native residual with unknown placement is unattributed.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["program_readback", "discarded_capture", "marks", "successor_projection", "unattributed"],
+          "properties": {
+            "program_readback": {"type": "number", "minimum": 0},
+            "discarded_capture": {"type": "number", "minimum": 0},
+            "marks": {"type": "number", "minimum": 0},
+            "successor_projection": {"type": "number", "minimum": 0},
+            "unattributed": {"type": "number", "minimum": 0}
+          }
+        },
         "result": {
           "type": "object",
           "properties": {"observation": {"$ref": "#/$defs/AccessibilityResult"}}

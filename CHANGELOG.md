@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.0.16 — 2026-12-16
+
+### MCP and CLI behavior
+
+- **ISS37** [Fixture/test] Structured Browser typing into a native datalist popup now returns `REFUSED` with `unproved_browser_popup` and delivery `not_sent`. Fresh observations remain usable. Custom DOM autocomplete still settles, and uncertain delivery after attempted input still fences the session. Measured before/after AUSENTE (Product `723957e`, Lab `7a884e5`). [#37](https://github.com/oguirado/Standpoint/issues/37)
+- **VMSIG1** [Fixture/test] `SerialVmActor._observe` accepts the retained-frame argument and reads a fresh serial snapshot. Lab adds override-signature checks and regressions for serial observation and prepared-VM settlement with `exit_wake`. The settlement signature fix (`6162b8c`) already shipped in the published 0.0.15 release as `1681f66`. Measured before/after AUSENTE (Product `7e7b340`, Lab `66a7986`).
+- **ISS31** [Fixture/test] `standpoint_capabilities` and `standpoint doctor` expose validated observed and reference timings on calibrated hosts so clients can identify the limiting probe. Measured before/after AUSENTE (Product `26bd796`, Lab `bc94f48`). [#31](https://github.com/oguirado/Standpoint/issues/31)
+- **ISS41** [Fixture/test] Visual mark OCR reuses labels for identical crops within the same session and epochs while regenerating frame-specific mark IDs and rechecking OCR dependencies. This addresses repeated OCR on matching crops. Measured before/after AUSENTE (Product `b3f16a4`, Lab `a266ae2`). [#41](https://github.com/oguirado/Standpoint/issues/41)
+- **ISS46** [Fixture/test] Timed Program replies can include `dispatch_breakdown` for readback, discarded captures, visual marks, successor projection and unattributed time. The existing timing schema is preserved. Measured before/after AUSENTE (Product `705a271`, Lab `dbf3b19`). [#46](https://github.com/oguirado/Standpoint/issues/46)
+- **ISS45** [Fixture/test] Browser tab navigation through `type_visible` can verify HTTP redirects by joining the navigation loader, owned tab and root frame. The reply hashes the committed URL. Measured before/after AUSENTE (Product `b00e2f6`, Lab `1e83c0c`). [#45](https://github.com/oguirado/Standpoint/issues/45)
+- **ISS29** [Fixture/test] Verified owned Browser closes report `close_method` and bounded `close_phases`. Incomplete cleanup retains custody and still reports `CLEANUP_UNPROVED`. Measured before/after AUSENTE (Product `50201b5`, Lab `0831a48`). [#29](https://github.com/oguirado/Standpoint/issues/29)
+- **X86D** [Fixture/test] The owned Browser click waits for trusted pointer motion at the intended client and screen coordinates, with time reserved for CDP cleanup. The fixtures cover a delayed matching move that settles and a missing move that returns `STALE_FRAME`, `not_sent` and zero page clicks [CITED]. Measured timing before/after and hosted release smoke AUSENTE (Product `f7bb86e`, Lab `5ac5aab`).
+
+**Known issue from 0.0.15 (Linux `x86_64`).** The published 0.0.15 release still lacks prebuilt `x86_64` assets. Its hosted Browser click returned `STALE_FRAME` with `stale_browser_target_pre_hover_stability` and delivery `not_sent`. X86D is integrated in this cut. Hosted `release-x86_64` qualification and asset publication for this cut are AUSENTE. [0.0.15 release](https://github.com/oguirado/Standpoint/releases/tag/v0.0.15)
+
+### Audit fixes and internal run groundwork
+
+`standpoint_run` remains internal and unavailable over MCP.
+
+- **AUDP9R** [Fixture/test] P9R fixed false settlement during multi-frame hover fades. The earlier silent release could still credit an inert visual click when hover paint first appeared between 325 and 450 ms [CITED]. R10 supplied the full post-`UngrabServer` dwell in the 0.0.15 snapshot. This cut includes AUDP9R's delayed-paint regressions, which expect `UNPROVED` for inert public visual clicks, and retains event-driven hover qualification for the internal run path. Certified timing and installed qualification AUSENTE (Product `ad4330b`, Lab `eda1460`).
+- **AUDR07** [Fixture/test] Internal CDP edits recheck input authority before hover or write, wait for acknowledgments outside the reactor lock and recheck paint and readback after input. Chrome fixtures reject ambient and input-started animations as edit proof. Measured before/after AUSENTE (Product `b93292b`, Lab `5bd3948`).
+- **AUDR06** [Fixture/test] Internal X11 hover qualification rechecks pointer, stacking and geometry after event drains and refuses early release after additional paint or target changes. PING cleanup also respects expired deadlines. Measured before/after AUSENTE (Product `7ff2072`, Lab `f689f17`).
+- **AUDGR08** [Lab fixture/test] R08 accessibility cases now run under a dedicated qualification phase with roster enforcement, pinned fixtures and negative coverage for owner, window, text and registry changes. The accepted receipt records 40/40 stress cases and 3/3 live GTK and Calculator cases [MEASURED]. Matched before/after and installed-pair qualification AUSENTE (Lab `2d7c444`).
+- **AUDGX86C** [Fixture/test] Repeat Browser clicks can use a custody-checked X11 step-off and return when the pointer is already on target. Fixtures distinguish bad landing and pre-press acknowledgment loss from post-press uncertainty. Measured before/after and hosted qualification AUSENTE (Product `37aa67c`, Lab `223fa42`).
+
+### Lab, documentation and source inventory
+
+- **RUN2** [Lab fixture/test] Lab qualification requires the X11 and environment prerequisites used by its Rust fixtures. Missing `xmessage` now fails in strict mode and emits a visible skip in permissive mode. Measured before/after AUSENTE (Product `7f32b8e`, Lab `cd7232f`). [#12](https://github.com/oguirado/Standpoint/issues/12)
+- **MAP2** [Documentation/fixture] The truth map now links internal run components to source and evidence. The Lab catalogue's validation problems fell from 187 to 0 [MEASURED]. The receipt records +996 Product and +5,187 Lab o200k tokens [MEASURED]. Installed run qualification and throughput AUSENTE (Product `a260a5b`, Lab `9b94d90`).
+- [Source] Added the GitHub Proposals, Questions and Announcements discussion forms and listed them as source-only in the wheel inventory. Measured before/after AUSENTE (`f39b5ad`, `f338515`).
+
+**Inherited compaction and packaging.** WHL1 synced the wheel inventory after the planner retirement and is recorded in 0.0.15 (Product `ecba49f`, Lab `6363d63`). The earlier Product compaction census fell from 860,048 to approximately 766,000 o200k tokens [MEASURED, snapshot `6f7b390`]. A new compaction census for this cut is AUSENTE.
+
 ## 0.0.15 — 2026-12-16
 
 - **X86C** [Fixture/test] Linux `x86_64` assets return to the release plan. The 0.0.14 hosted Xvfb Browser click stalled on the pre-hover CDP motion acknowledgment at approximately 1992 ms [MEASURED] and returned `INPUT_UNCERTAIN` with unknown delivery and 0 page clicks [MEASURED]. Owned Browser pre-hover now uses custody-checked X11 motion. Pre-press CDP read timeouts return `REFUSED` with delivery `not_sent`, while faults after an attempted press or release still fence input. Candidate hosted timing, hosted CI rerun and installed release smoke AUSENTE (`fc5b3d6`, Lab `c84d9b8`).

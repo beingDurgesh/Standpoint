@@ -6,6 +6,8 @@ Use the [standalone guide](docs/AGENT_INSTALL.md) to install Standpoint, connect
 
 Start with [MAP.md](MAP.md). Trace the public entry point to the code that owns the effect. Keep the CLI and MCP on their shared Rust-backed control path. Declare the files you own before editing, and check `SOURCE_FILES` and `SOURCE_ONLY` in `install/linux/wheel_backend.py` when adding or moving a tracked file.
 
+Use the registered MCP tools for client workflows. `standpoint_run` is unavailable over MCP. Read the internal run contract and its owners when changing run groundwork. [Internal run groundwork](MAP.md#internal-run-groundwork)
+
 ## Prove the effect
 
 - Run the same case against the parent and record the failure that the candidate fixes. A changed environment or an unexecuted case supplies no comparison.
@@ -13,7 +15,7 @@ Start with [MAP.md](MAP.md). Trace the public entry point to the code that owns 
 - Run a refusal or no-op case and independently verify that the affected resource stayed unchanged. Record the observed dispatch count where the surface exposes it.
 - Read the effect through a channel independent of the action reply, such as saved bytes, page state or guest state. Record the revision, commands, case IDs, terminal statuses and relevant digests.
 
-Apply `GENERATION_WIRE_BOUND` before dispatch. In planner runs, use one action per fresh observation through `ComputerUse.step`. Fence further input when delivery remains uncertain. Preserve passive viewer focus and retain custody until teardown is independently proved.
+Apply `GENERATION_WIRE_BOUND` before dispatch. Bind each proposal to its fresh observation and verify its effect before choosing the next input. Fence further input when delivery remains uncertain. Preserve passive viewer focus and retain custody until teardown is independently proved.
 
 ## Own the session
 
@@ -21,4 +23,4 @@ Use private Xvfb displays, private homes and browser profiles, and owned scratch
 
 ## Verify the change
 
-Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check projections with `python3 -IB tools/tool_map.py --check`. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.
+Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check generated projections and truth-map coordinates with `python3 -IB tools/tool_map.py --check`. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.

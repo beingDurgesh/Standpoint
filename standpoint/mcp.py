@@ -1,7 +1,7 @@
 """Serve the bound registry over the parent process's private stdio lane."""
 
 from base64 import b64encode
-from collections import deque
+from collections import Counter, deque
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache
@@ -20,6 +20,7 @@ from standpoint.control import (
     decode_message, project_reply_remedy, stdio_lines,
 )
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA, observation_remaining_ns
+from standpoint.program import _dispatch_trace
 from standpoint.protocol import endpoint_tools, mcp_input_schema, validate
 from standpoint.session import digest, json_bytes
 
@@ -28,6 +29,7 @@ VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 _NATIVE_WORK = {"atspi", "cdp", "dispatch_input", "launch", "observe_capture", "settle_probe"}
 _NATIVE_WAIT = {"poll_wait", "queue_wait", "settle_wait"}
 _NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
+_DISPATCH_COMPONENTS = ("program_readback", "discarded_capture", "marks", "successor_projection")
 _MAX_PENDING = 16
 _TIMED_TOOLS = {"standpoint_propose", "standpoint_wait_verify", "standpoint_run"}
 _EOF_QUERIES = {"standpoint_capabilities", "standpoint_launch_list", "standpoint_session_list", "endpoint_status"}
@@ -537,16 +539,22 @@ def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, c
     admitted = monotonic_ns()
     if call is not None and (reason := call.refusal(admitted)) is not None:
         return _transport_error(message_id, reason)
-    if cooperative is not None:
-        reply = cooperative(name, arguments, identity, call)
-    elif call is not None:
-        dispatch = getattr(dispatcher, "dispatch_mcp", None)
-        if getattr(dispatch, "__func__", None) is not Dispatcher.dispatch_mcp:
-            return _transport_error(message_id, "unsupported_dispatcher")
-        reply = _dispatch_bound_call(dispatcher, name, arguments, identity, call)
-    else:
-        reply = dispatcher.dispatch_mcp(name, arguments, identity)
+    trace = []
+    token = _dispatch_trace.set(trace)
+    try:
+        if cooperative is not None:
+            reply = cooperative(name, arguments, identity, call)
+        elif call is not None:
+            dispatch = getattr(dispatcher, "dispatch_mcp", None)
+            if getattr(dispatch, "__func__", None) is not Dispatcher.dispatch_mcp:
+                return _transport_error(message_id, "unsupported_dispatcher")
+            reply = _dispatch_bound_call(dispatcher, name, arguments, identity, call)
+        else:
+            reply = dispatcher.dispatch_mcp(name, arguments, identity)
+    finally:
+        _dispatch_trace.reset(token)
     dispatched = monotonic_ns()
+    dispatch_spans = tuple(trace)
     spans = _native_reply_spans(dispatcher, identity, reply)
     image = reply.get("_endpoint_image")
     result = reply.get("result")
@@ -569,8 +577,13 @@ def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, c
     image_content = b"," + json_bytes(image) if image is not None else b""
     finished = monotonic_ns()
     queue_wait = call.dequeued_ns - call.queued_ns if call is not None and call.dequeued_ns is not None else 0
-    timing = _tool_timing(started, admitted, dispatched, projected, finished, spans, queue_wait=queue_wait)
-    timing_text = json_bytes(json_bytes({"timing": timing}).decode())
+    timing_args = (started, admitted, dispatched, projected, finished, spans)
+    timing = _tool_timing(*timing_args, queue_wait=queue_wait)
+    timings = {"timing": timing}
+    if dispatch_spans and any(stage["name"] == "dispatch" for stage in timing["stages"]):
+        timings["dispatch_breakdown"] = _tool_dispatch_breakdown(
+            *timing_args, queue_wait=queue_wait, dispatch_spans=dispatch_spans)
+    timing_text = json_bytes(json_bytes(timings).decode())
     # Both strings enclose JSON objects. Append the escaped timing member inside the reply object.
     return b"".join((prefix, is_error, b',"content":[{"type":"text","text":', text[:-2], b",",
                      timing_text[2:], b"}", image_content, b"]}}"))
@@ -667,7 +680,30 @@ def _native_window(record, admitted, dispatched):
     return None
 
 
-def _tool_timing(started, admitted, dispatched, projected, finished, spans, *, queue_wait=0):
+def _dispatch_components(spans, native_exclusions, admitted, dispatched):
+    # Mixed native windows compact repeated slices. Their first timestamps
+    # cannot locate the native residual within the window.
+    events = [(point, "native", change) for begin, end in native_exclusions
+              for point, change in ((begin, 1), (end, -1))]
+    for name, begin, end in spans:
+        if (name in _DISPATCH_COMPONENTS and type(begin) is int and type(end) is int
+                and admitted <= begin < end <= dispatched):
+            events.extend(((begin, name, 1), (end, name, -1)))
+
+    active, elapsed = Counter(), Counter()
+    previous = admitted
+    for point, name, change in sorted(events):
+        if not active["native"]:
+            # Readback, capture and marks take precedence over their enclosing
+            # successor projection. Multiple live spans of one name count once.
+            if component := next((component for component in _DISPATCH_COMPONENTS if active[component]), None):
+                elapsed[component] += point - previous
+        active[name] += change
+        previous = point
+    return elapsed
+
+
+def _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait):
     elapsed = {}
 
     def add(name, duration):
@@ -677,6 +713,7 @@ def _tool_timing(started, admitted, dispatched, projected, finished, spans, *, q
     add("queue_wait", queue_wait)
     add("admit", admitted - started - queue_wait)
     native = [window for record in spans if (window := _native_window(record, admitted, dispatched))]
+    native_exclusions = []
     cursor = admitted
     for begin, end, breakdown in sorted(native, key=lambda window: window[:2]):
         if begin < cursor:
@@ -684,21 +721,48 @@ def _tool_timing(started, admitted, dispatched, projected, finished, spans, *, q
         add("dispatch", begin - cursor)
         for name, duration in breakdown.items():
             add(name, duration)
+        if "dispatch" not in breakdown or len(breakdown) > 1:
+            native_exclusions.append((begin, end))
         cursor = end
     add("dispatch", dispatched - cursor)
     add("project", projected - dispatched)
     add("serialize", finished - projected)
-    stages = []
-    cumulative = previous = 0
+    return elapsed, native_exclusions
+
+
+def _timing_ms(offset, duration):
+    # Round cumulative endpoints so the displayed stage totals conserve total_ms.
+    return (round((offset + duration) / 1000) - round(offset / 1000)) / 1000
+
+
+def _timing_stages(elapsed):
+    offset = 0
     for name, duration in elapsed.items():
-        cumulative += duration
-        # Round cumulative endpoints so the displayed stage totals conserve total_ms.
-        rounded = round(cumulative / 1000)
-        if rounded > previous:
-            stages.append({"name": name, "ms": (rounded - previous) / 1000,
-                           "kind": "wait" if name in _NATIVE_WAIT else "work"})
-        previous = rounded
-    return {"total_ms": round((finished - started) / 1000) / 1000, "stages": stages}
+        ms = _timing_ms(offset, duration)
+        if ms > 0:
+            yield name, offset, duration, ms
+        offset += duration
+
+
+def _tool_timing(started, admitted, dispatched, projected, finished, spans, *, queue_wait=0):
+    elapsed, _ = _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait)
+    stages = [{"name": name, "ms": ms, "kind": "wait" if name in _NATIVE_WAIT else "work"}
+              for name, _, _, ms in _timing_stages(elapsed)]
+    return {"total_ms": _timing_ms(0, finished - started), "stages": stages}
+
+
+def _tool_dispatch_breakdown(started, admitted, dispatched, projected, finished, spans, *, queue_wait, dispatch_spans):
+    elapsed, native_exclusions = _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait)
+    offset, duration = next((offset, duration) for name, offset, duration, _ in _timing_stages(elapsed)
+                            if name == "dispatch")
+    components = _dispatch_components(dispatch_spans, native_exclusions, admitted, dispatched)
+    components["unattributed"] = duration - sum(components.values())
+    breakdown = {}
+    for component in (*_DISPATCH_COMPONENTS, "unattributed"):
+        part = components[component]
+        breakdown[component] = _timing_ms(offset, part)
+        offset += part
+    return breakdown
 
 
 def _observation_content(reply, dispatcher, identity):

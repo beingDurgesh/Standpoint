@@ -1447,6 +1447,58 @@ impl<'a> HoverQualification<'a> {
         window.check()?;
         Ok(matches)
     }
+
+    /// The receiver, its stacking and the pointer are those of the armed hit.
+    fn validate_hit(&self) -> Result<()> {
+        let x = self.damage.x;
+        live_identity(x, self.witness)?;
+        let hit = hit_path(x, self.witness, self.pixel.0, self.pixel.1)?;
+        let pointer = x.query_pointer(root(x))?.reply()?;
+        require(
+            hit == self.hit
+                && hit.geometry(x)? == self.geometry
+                && pointer.same_screen
+                && (pointer.root_x, pointer.root_y) == self.hit.point,
+            "stale_geometry",
+        )
+    }
+
+    /// Keep the receiver's ordered events in the same queue. True when a later
+    /// paint on the hit drawable or interference calls for the full dwell.
+    fn drain(&mut self, window: &StepWindow<'_>) -> Result<bool> {
+        let mut more_paint = false;
+        loop {
+            window.check()?;
+            require(self.pending.len() < MAX_PENDING_X_EVENTS, "event_overflow")?;
+            let Some((event, _)) = self.damage.x.poll_for_event_with_sequence()? else {
+                break;
+            };
+            if self.damage.own_damage(&event).is_some() {
+                // Any own Damage after the capture is more paint, on or off
+                // the point. A recapture alone would miss paint that reverted.
+                more_paint = true;
+            } else {
+                self.pending.push(event);
+            }
+        }
+        let interference = self.pending.iter().any(|event| match event {
+            Event::Unknown(bytes) => bytes
+                .first()
+                .is_some_and(|ty| ty & 0x7f == self.damage.event_type),
+            Event::CirculateNotify(_)
+            | Event::ConfigureNotify(_)
+            | Event::CreateNotify(_)
+            | Event::DestroyNotify(_)
+            | Event::GravityNotify(_)
+            | Event::MapNotify(_)
+            | Event::ReparentNotify(_)
+            | Event::UnmapNotify(_)
+            | Event::FocusIn(_)
+            | Event::FocusOut(_) => true,
+            _ => false,
+        });
+        Ok(more_paint || interference)
+    }
 }
 
 impl<'a> HoverQualifier for HoverQualification<'a> {
@@ -1490,44 +1542,24 @@ impl<'a> HoverQualifier for HoverQualification<'a> {
             window.check()?;
             return Ok(false);
         }
-        window.check()?;
-        live_identity(x, self.witness)?;
-        let hit = hit_path(x, self.witness, self.pixel.0, self.pixel.1)?;
-        let pointer = x.query_pointer(root(x))?.reply()?;
-        require(
-            hit == self.hit
-                && hit.geometry(x)? == self.geometry
-                && pointer.same_screen
-                && (pointer.root_x, pointer.root_y) == self.hit.point,
-            "stale_geometry",
-        )?;
 
-        // A probe can buffer newer invalidations. Keep the receiver's ordered
-        // events in the same queue and veto early release on interference.
-        let mut more_paint = false;
-        loop {
+        // The capture is one sample. A probe can buffer a later paint on the
+        // hit drawable, and the validation replies can buffer a restacking of
+        // the receiver. Revalidate after each drain: the second pass covers the
+        // events buffered by the first pass's replies. The terminal is not
+        // repeated, and only both clean passes release the hover early.
+        for _ in 0..2 {
             window.check()?;
-            require(self.pending.len() < MAX_PENDING_X_EVENTS, "event_overflow")?;
-            let Some((event, sequence)) = x.poll_for_event_with_sequence()? else {
-                break;
-            };
-            more_paint |= self.damage.retain_or_wake(event, sequence, self.pending);
+            self.validate_hit()?;
+            if self.drain(window)? {
+                window.check()?;
+                return Ok(false);
+            }
+            #[cfg(test)]
+            tests::hover_after_drain(x)?;
         }
-        let interference = self.pending.iter().any(|event| match event {
-            Event::Unknown(bytes) => bytes
-                .first()
-                .is_some_and(|ty| ty & 0x7f == self.damage.event_type),
-            Event::ConfigureNotify(_)
-            | Event::DestroyNotify(_)
-            | Event::UnmapNotify(_)
-            | Event::MapNotify(_)
-            | Event::ReparentNotify(_)
-            | Event::FocusIn(_)
-            | Event::FocusOut(_) => true,
-            _ => false,
-        });
         window.check()?;
-        Ok(!more_paint && !interference && Instant::now() < cutoff)
+        Ok(Instant::now() < cutoff)
     }
 }
 
@@ -2112,7 +2144,18 @@ impl<F: FnMut() -> Result<X>> WmPing<'_, F> {
         window.check()?;
         require(Instant::now() < wait_until, "deadline")?;
         let observer = self.observer()?;
-        let stamp = ping_timestamp(&observer, self.last_stamp, wait_until, window)?;
+        // The timestamp caps its own create and sample. Its marker is removed
+        // under the caller's deadline, which still holds the cleanup reserve.
+        drop(work_deadline);
+        let stamp = ping_timestamp(&observer, self.last_stamp, wait_until, window);
+        // Recheck the step and the time, then reapply the work cap.
+        let resumed = stamp.and_then(|stamp| {
+            window.check()?;
+            require(Instant::now() < wait_until, "deadline")?;
+            Ok(stamp)
+        });
+        let work_deadline = XDeadline::cap(wait_until);
+        let stamp = resumed?;
         self.last_stamp = Some(stamp);
 
         observer
@@ -2134,7 +2177,20 @@ impl<F: FnMut() -> Result<X>> WmPing<'_, F> {
         window.check()?;
         require(Instant::now() < wait_until, "deadline")?;
         let recorder = self.observer()?;
-        let record = PingRecord::start(&recorder, host, owner)?;
+        let record = match PingRecord::context(&recorder, host, owner) {
+            Err(primary) => {
+                drop(work_deadline);
+                return Err(primary);
+            }
+            Ok(mut record) => match record.create().and_then(|()| record.enable()) {
+                Ok(()) => record,
+                Err(primary) => {
+                    drop(work_deadline);
+                    record.abandon(x);
+                    return Err(primary);
+                }
+            },
+        };
         let words = [ping, stamp, w.xid, 0, 0];
         let message = ClientMessageEvent::new(32, w.xid, protocols, words);
         let echoed = (|| {
@@ -2188,6 +2244,12 @@ fn ping_receiver_live(event: &Event, xid: u32) -> Result<()> {
     require(!changed, "stale_geometry")
 }
 
+/// Whether an X request can still leave. A send that fails on the deadline
+/// consumes a sequence number the server never sees.
+fn cleanup_room() -> bool {
+    END.get().is_none_or(|end| Instant::now() < end)
+}
+
 fn ping_timestamp(
     x: &X,
     previous: Option<u32>,
@@ -2197,20 +2259,38 @@ fn ping_timestamp(
     window.check()?;
     require(Instant::now() < until, "ping_unproved")?;
     let id = x.generate_id().map_err(Fault::runtime)?;
-    x.create_window(
-        0,
-        id,
-        root(x),
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-    )?
-    .check()?;
+    // Only the create and the sample are capped by `until`. The caller's
+    // deadline covers the marker's removal as well.
+    let sample = XDeadline::cap(until);
+    let created = x
+        .create_window(
+            0,
+            id,
+            root(x),
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .map_err(ReplyError::from)
+        .and_then(|created| created.check())
+        .map_err(Fault::from);
+    if let Err(primary) = created {
+        drop(sample);
+        // The request may have reached the server before its reply was lost.
+        // A void request waits for a flush; its error is not this one's.
+        if cleanup_room()
+            && let Ok(destroy) = x.destroy_window(id)
+        {
+            destroy.ignore_error();
+            let _ = x.flush();
+        }
+        return Err(primary);
+    }
     let stamp = ping_stamp_loop(
         previous,
         until,
@@ -2244,9 +2324,20 @@ fn ping_timestamp(
             )?;
             Ok(e.time)
         },
-    )?;
-    x.destroy_window(id)?.check()?;
+    );
+    drop(sample);
+    let removed = remove_marker(x, id);
+    let stamp = stamp?;
+    removed?;
     Ok(stamp)
+}
+
+/// Remove the marker while the caller's deadline has room.
+fn remove_marker(x: &X, id: u32) -> Result<()> {
+    if !cleanup_room() {
+        return Err(Fault::refuse("deadline"));
+    }
+    x.destroy_window(id)?.check().map_err(Fault::from)
 }
 
 fn ping_stamp_loop(
@@ -2296,43 +2387,83 @@ struct PingRecord<'a> {
     opcode: u8,
     context: u32,
     sequence: SequenceNumber,
+    /// The enable request left this client, so the server may have started it.
+    enabling: bool,
 }
 
 impl<'a> PingRecord<'a> {
-    fn start(observer: &'a X, host: u32, owner: u32) -> Result<Self> {
+    /// Identify the context. Nothing exists on the server before `create`.
+    fn context(observer: &'a X, host: u32, owner: u32) -> Result<Self> {
         let opcode = record_opcode(observer)?;
         let context = observer.generate_id().map_err(Fault::runtime)?;
-        let mut create = extension_request::<52>(opcode, 1);
-        create[4..8].copy_from_slice(&context.to_ne_bytes());
-        create[12..16].copy_from_slice(&2u32.to_ne_bytes());
-        create[16..20].copy_from_slice(&1u32.to_ne_bytes());
-        create[20..24].copy_from_slice(&host.to_ne_bytes());
-        create[24..28].copy_from_slice(&owner.to_ne_bytes());
-        create[28..30].fill(SEND_EVENT_REQUEST);
-        observer
-            .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
-            .check()?;
-        let mut enable = extension_request::<8>(opcode, 5);
-        enable[4..8].copy_from_slice(&context.to_ne_bytes());
-        let enabled =
-            observer.send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
-        let sequence = enabled.sequence_number();
-        let start = enabled.raw_reply()?;
-        require(
-            record_payload(&start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
-            "record_unavailable",
-        )?;
+        #[cfg(test)]
+        tests::ping_context(context);
         Ok(Self {
             observer,
             host,
             owner,
             opcode,
             context,
-            sequence,
+            sequence: 0,
+            enabling: false,
         })
     }
 
+    fn create(&self) -> Result<()> {
+        let mut create = extension_request::<52>(self.opcode, 1);
+        create[4..8].copy_from_slice(&self.context.to_ne_bytes());
+        create[12..16].copy_from_slice(&2u32.to_ne_bytes());
+        create[16..20].copy_from_slice(&1u32.to_ne_bytes());
+        create[20..24].copy_from_slice(&self.host.to_ne_bytes());
+        create[24..28].copy_from_slice(&self.owner.to_ne_bytes());
+        create[28..30].fill(SEND_EVENT_REQUEST);
+        self.observer
+            .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
+            .check()
+            .map_err(Fault::from)
+    }
+
+    /// Enable recording, then require the server's RECORD_START reply.
+    fn enable(&mut self) -> Result<()> {
+        let mut enable = extension_request::<8>(self.opcode, 5);
+        enable[4..8].copy_from_slice(&self.context.to_ne_bytes());
+        #[cfg(test)]
+        if tests::ping_enable_unsent() {
+            return Err(Fault::refuse("record_unavailable"));
+        }
+        let enabled = self
+            .observer
+            .send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
+        self.sequence = enabled.sequence_number();
+        self.enabling = true;
+        let start = enabled.raw_reply()?;
+        #[cfg(test)]
+        let start = tests::ping_start(start);
+        require(
+            record_payload(&start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
+            "record_unavailable",
+        )
+    }
+
+    /// Release a context whose startup failed. Cleanup is best effort under
+    /// the caller's deadline and never replaces the startup error.
+    fn abandon(&self, x: &X) {
+        if !cleanup_room() {
+            return;
+        }
+        if self.enabling {
+            let _ = self.control(x, 6);
+        }
+        let _ = self.control(x, 7);
+    }
+
+    /// Release or free the context. A send on a spent deadline fails on the
+    /// stream and only spends a sequence number the server never sees, so
+    /// it is refused before it reaches the connection.
     fn control(&self, x: &X, request: u8) -> Result<()> {
+        if !cleanup_room() {
+            return Err(Fault::refuse("deadline"));
+        }
         let mut command = extension_request::<8>(self.opcode, request);
         command[4..8].copy_from_slice(&self.context.to_ne_bytes());
         x.send_request_without_reply(&[io::IoSlice::new(&command)], vec![])?
@@ -3116,23 +3247,77 @@ pub(crate) mod tests {
     pub(crate) const XMESSAGE: &str = "/usr/bin/xmessage";
 
     pub(crate) fn require_xmessage(test: &str) -> bool {
-        if Path::new(XMESSAGE).is_file() {
+        use rustix::fs::{Access, access};
+        use std::io::Write;
+
+        let strict = std::env::var_os("STANDPOINT_REQUIRE_ENV_TESTS").is_some();
+        let installed = Path::new(XMESSAGE).is_file() && access(XMESSAGE, Access::EXEC_OK).is_ok();
+        // The fixture launches the pinned binary. Qualification also respects PATH omissions.
+        let visible_on_path = || {
+            std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| {
+                    let candidate = dir.join("xmessage");
+                    candidate.is_file() && access(candidate, Access::EXEC_OK).is_ok()
+                })
+            })
+        };
+        if installed && (!strict || visible_on_path()) {
             return true;
         }
         assert!(
-            std::env::var_os("STANDPOINT_REQUIRE_ENV_TESTS").is_none(),
+            !strict,
             "{test}: {XMESSAGE} is required when STANDPOINT_REQUIRE_ENV_TESTS is set"
         );
-        eprintln!("SKIP {test}: {XMESSAGE} unavailable");
+        // Write directly to stderr so libtest exposes the skip on successful tests.
+        writeln!(std::io::stderr(), "SKIP {test}: {XMESSAGE} unavailable")
+            .expect("could not report the xmessage prerequisite skip");
         false
     }
 
     thread_local! {
         pub(super) static FAIL_DRAG_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static HOVER_AFTER_DRAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PING_CONTEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static PING_BAD_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PING_ENABLE_UNSENT: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
 
     pub(crate) fn fail_next_drag_move() {
         FAIL_DRAG_MOVE.set(true);
+    }
+    pub(crate) fn fail_next_hover_after_drain() {
+        HOVER_AFTER_DRAIN.set(true);
+    }
+    pub(crate) fn fail_next_ping_start() {
+        PING_BAD_START.set(true);
+    }
+    pub(crate) fn fail_next_ping_enable() {
+        PING_ENABLE_UNSENT.set(true);
+    }
+    pub(crate) fn ping_context_id() -> u32 {
+        PING_CONTEXT.with(|id| id.get())
+    }
+    /// Move the pointer off the receiver after a clean drain.
+    pub(super) fn hover_after_drain(x: &X) -> Result<()> {
+        if HOVER_AFTER_DRAIN.replace(false) {
+            inject(x, MOTION_NOTIFY_EVENT, 0, (210, 210))?;
+        }
+        Ok(())
+    }
+    pub(super) fn ping_context(context: u32) {
+        PING_CONTEXT.with(|id| id.set(context));
+    }
+    /// Refuse the enable before it leaves this client.
+    pub(super) fn ping_enable_unsent() -> bool {
+        PING_ENABLE_UNSENT.replace(false)
+    }
+    /// Corrupt a real RECORD_START reply so that its validation refuses.
+    pub(super) fn ping_start(mut start: Vec<u8>) -> Vec<u8> {
+        if PING_BAD_START.replace(false) && !start.is_empty() {
+            start[1] = 0;
+        }
+        start
     }
     pub(crate) struct TestDisplay {
         pub(crate) work: PathBuf,
