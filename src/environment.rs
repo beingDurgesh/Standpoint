@@ -1,6 +1,6 @@
 use crate::{
     Fault, Result,
-    authority::{authority_live, deadline_display_lock},
+    authority::{authority_live, deadline_display_lock, open_deadline},
     budget::{Kind, RequestBudget},
     frame::digest,
     require, token,
@@ -179,7 +179,8 @@ struct ProfileStartup {
 impl ProfileStartup {
     fn current(kind: Kind) -> Self {
         Self {
-            deadline: RequestBudget::current(kind).operation_deadline(),
+            deadline: open_deadline()
+                .unwrap_or_else(|| RequestBudget::current(kind).operation_deadline()),
             seed_home: std::env::var_os("HOME").map(PathBuf::from),
         }
     }
@@ -2624,7 +2625,10 @@ fn launch_stage_detail(error: &mut Fault, stage: &str, exit_status: Option<i32>)
     let mut detail = json!({"stage":stage,"reason":error.code,"exit_status":exit_status});
     if let Ok(cause) = serde_json::from_str::<OsCause>(&error.detail) {
         detail["cause"] = json!(cause);
-    } else if error.code == "socket_path_too_long" {
+    } else if matches!(
+        error.code.as_str(),
+        "socket_path_too_long" | "invalid_message"
+    ) {
         detail["detail"] = json!(error.detail);
     } else if stage == "browser_launch"
         && let Ok(diagnostic) = serde_json::from_str::<ChromeTempDiagnostic>(&error.detail)
@@ -2654,8 +2658,7 @@ fn with_launch_stderr(mut error: Fault, stage: &str, group: Option<&Group>) -> F
     let mut detail = launch_stage_detail(&mut error, stage, exit_status);
     detail["child_stderr_tail"] = json!(tail);
     if tail.is_none() {
-        detail["launch_reason"] = detail["reason"].take();
-        detail["reason"] = json!("not_captured");
+        detail["launch_reason"] = detail["reason"].clone();
     }
     error.detail = detail.to_string();
     error
@@ -4416,6 +4419,9 @@ impl Owned {
         launch_stderr: Option<LaunchStderr>,
     ) -> Result<(u32, u64)> {
         let mut launched = LAUNCHED.lock().map_err(Fault::runtime)?;
+        if let Some(end) = open_deadline() {
+            require(Instant::now() < end, "deadline")?;
+        }
         let child = cmd
             .stderr(errors)
             .process_group(0)
@@ -4487,6 +4493,10 @@ impl Owned {
             .arg(&auth)
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
+        #[cfg(test)]
+        if let Some(wait) = BEFORE_STARTUP_DISPLAY_SPAWN.take() {
+            wait(deadline, &self.dir);
+        }
         check_startup_deadline()?;
         let launched = self.launch(&mut server);
         self.bound_display = !self.children.is_empty();
@@ -4668,7 +4678,8 @@ impl Owned {
         expected: Option<&FileIdentity>,
         application: &mut Option<usize>,
     ) -> Result<(X, Witness, Display, Pid, Value)> {
-        let deadline = RequestBudget::current(Kind::Ordinary).operation_deadline();
+        let deadline = open_deadline()
+            .unwrap_or_else(|| RequestBudget::current(Kind::Ordinary).operation_deadline());
         let binary = match (launch, expected) {
             (Launch::Argv { argv }, Some(image)) => Some(pin_program(argv, image)?),
             (_, None) => {
@@ -5752,7 +5763,8 @@ impl Owned {
         // Only a route that stands is asked again. One that failed its check is gone, and its
         // socket with it: nothing is sent to where it listened.
         if self.secrets.granted {
-            let _ = self.names_behind(Instant::now() + startup_span(4.0));
+            let until = Instant::now() + startup_span(4.0);
+            let _ = self.names_behind(open_deadline().map_or(until, |end| until.min(end)));
         }
         let secrets = &self.secrets;
         let granted = secrets.granted;
@@ -6251,6 +6263,27 @@ pub(crate) mod tests {
         let dir = root.join(format!("sp-program-{}", &token().unwrap()[..16]));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn gtcx_uncaptured_stderr_keeps_native_launch_reason() {
+        for stage in ["browser_launch", "program_open"] {
+            let error = with_launch_stderr(Fault::refuse("launcher_exited"), stage, None);
+            let detail: Value = serde_json::from_str(&error.detail).unwrap();
+            assert_eq!(detail["reason"], "launcher_exited");
+            assert_eq!(detail["child_stderr_tail"], Value::Null);
+        }
+        let parse = serde_json::from_str::<Value>("!").unwrap_err();
+        let error = browser_open_stage(parse.into(), "cdp_attach", None);
+        let detail: Value = serde_json::from_str(&error.detail).unwrap();
+        assert_eq!(error.code, "invalid_message");
+        assert_eq!(detail["reason"], error.code);
+        assert!(
+            detail["detail"]
+                .as_str()
+                .unwrap()
+                .contains("expected value")
+        );
     }
 
     #[test]
@@ -7607,7 +7640,11 @@ os.waitpid(child, 0)
 }
 
 #[cfg(test)]
+type StartupDisplayBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(Instant, &Path)>>>;
+
+#[cfg(test)]
 thread_local! {
+    pub(crate) static BEFORE_STARTUP_DISPLAY_SPAWN: StartupDisplayBarrier = const { std::cell::RefCell::new(None) };
     static GTE_GROUP_BIRTH_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GTE_CENSUS_READ_ERROR: std::cell::Cell<Option<(u32, Errno)>> = const { std::cell::Cell::new(None) };
     static GTE_PROGRAM_WINDOW: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };

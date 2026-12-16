@@ -21,6 +21,7 @@ from tools.check_pins import contained_file, digest, read_json
 
 _MODULE = "standpoint._native"
 _HOST = "bin/standpoint-host"
+RUNTIME_MANIFEST = "runtime/runtime-manifest.json"
 _ABI = {
     "Client": ("verify_peer", "open_fixture", "open_program", "proposal"),
     "Session": ("capture", "status", "program_window", "elements", "storage", "close_owned", "close"),
@@ -32,10 +33,15 @@ _ABI_FIELDS = {"Session": ("id", "metadata"), "Frame": ("metadata",)}
 class NativeRuntimeError(WireError):
     """The selected native artifacts or their runtime origin differ."""
 
+    def __init__(self, reason=None, *, code=None):
+        super().__init__(code or reason)
+        if code is not None:
+            self.code = code
 
-def _require(condition, reason):
+
+def _require(condition, reason, *, code=None):
     if not condition:
-        raise NativeRuntimeError(reason)
+        raise NativeRuntimeError(reason, code=code)
 
 
 def _signature(info):
@@ -85,19 +91,19 @@ def _record(root):
         return list(csv.reader(stream, strict=True))
 
 
-def _check_record(root, record, artifact, kind):
+def _check_record(root, record, artifact, kind, *, code=None):
     relative = os.path.relpath(artifact.path, root)
     entries = [row for row in record if row and os.path.normpath(root / row[0]) == str(artifact.path)]
     seal = urlsafe_b64encode(bytes.fromhex(artifact.sha256)).decode("ascii").rstrip("=")
     _require(entries == [[relative, "sha256=" + seal, str(artifact.info.st_size)]],
-             f"installed native {kind} RECORD differs")
+             f"installed native {kind} RECORD differs", code=code)
 
 
-def _check_selected(artifact, expected, kind):
+def _check_selected(artifact, expected, kind, *, code=None):
     # Pip applies the installer's umask when it writes a wheel member.
     _require(expected.get("sha256") == artifact.sha256 and type(expected.get("bytes")) is int
              and expected["bytes"] == artifact.info.st_size,
-             f"native {kind} differs from selected release")
+             f"native {kind} differs from selected release", code=code)
 
 
 def _extension_path():
@@ -177,6 +183,32 @@ def _release_row(release, path):
     return rows[0]
 
 
+def _selected_native_rows(app, root, release, extension):
+    if release is None:
+        try:
+            path = app.parent / RUNTIME_MANIFEST
+            path.lstat()
+        except FileNotFoundError as exc:
+            raise NativeRuntimeError(code="missing_runtime_manifest") from exc
+        except OSError as exc:
+            raise NativeRuntimeError(code="invalid_runtime_manifest") from exc
+    try:
+        if release is None:
+            release = read_json(contained_file(app.parent, RUNTIME_MANIFEST))
+        revision = release["revision"]
+        abi = release["abi"]
+        _require(release["schema"] == "standpoint.native-release/v1" and digest(revision, 40),
+                 "selected native release revision unavailable or malformed")
+        platlib = Path(abi["platlib"])
+        _require(not platlib.is_absolute() and ".." not in platlib.parts and bool(platlib.parts)
+                 and root.is_relative_to(app) and (app / platlib).resolve(strict=True) == root
+                 and abi["ext_suffix"] == sysconfig.get_config_var("EXT_SUFFIX")
+                 and abi["soabi"] == sysconfig.get_config_var("SOABI"), "selected native release layout or ABI differs")
+        return revision, _release_row(release, _HOST), _release_row(release, (platlib / extension).as_posix())
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+        raise NativeRuntimeError(code="invalid_runtime_manifest") from exc
+
+
 def admit_native_runtime(root, host_path, *, selected_release=None):
     """Join the installer-selected release, installed RECORD and executable artifacts.
 
@@ -189,29 +221,16 @@ def admit_native_runtime(root, host_path, *, selected_release=None):
         app = host_path.parent.parent.resolve(strict=True)
         _require(host_path.name == Path(_HOST).name and host_path.parent.name == "bin",
                  "foreign standpoint-host installation path")
-        release = selected_release
-        if release is None:
-            path = contained_file(app.parent, "runtime/runtime-manifest.json")
-            release = read_json(path)
-        revision = release["revision"]
-        abi = release["abi"]
-        _require(release["schema"] == "standpoint.native-release/v1" and digest(revision, 40),
-                 "selected native release revision unavailable or malformed")
-        platlib = Path(abi["platlib"])
-        _require(not platlib.is_absolute() and ".." not in platlib.parts and bool(platlib.parts)
-                 and root.is_relative_to(app) and (app / platlib).resolve(strict=True) == root
-                 and abi["ext_suffix"] == sysconfig.get_config_var("EXT_SUFFIX")
-                 and abi["soabi"] == sysconfig.get_config_var("SOABI"), "selected native release layout or ABI differs")
+        relative = _extension_path()
+        revision, host_row, extension_row = _selected_native_rows(app, root, selected_release, relative)
         record = _record(root)
         host = _artifact(contained_file(app, _HOST))
         _require(host.info.st_mode & 0o111, "selected standpoint-host is not executable")
-        _check_record(root, record, host, "host")
-        _check_selected(host, _release_row(release, _HOST), "host")
-        relative = _extension_path()
-        expected = _release_row(release, (platlib / relative).as_posix())
-        module, extension = _extension(root, relative, record, revision, expected)
+        _check_record(root, record, host, "host", code="host_record_mismatch")
+        _check_selected(host, host_row, "host", code="host_manifest_mismatch")
+        module, extension = _extension(root, relative, record, revision, extension_row)
         return NativeRuntime(module, extension, host)
     except NativeRuntimeError:
         raise
     except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError, csv.Error) as exc:
-        raise NativeRuntimeError(f"selected native runtime unavailable: {exc}") from exc
+        raise NativeRuntimeError("selected native runtime unavailable") from exc

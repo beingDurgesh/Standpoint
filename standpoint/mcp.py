@@ -21,7 +21,7 @@ from standpoint.control import (
 )
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA, observation_remaining_ns
 from standpoint.program import _dispatch_trace
-from standpoint.protocol import endpoint_tools, mcp_input_schema, validate
+from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, validate
 from standpoint.session import digest, json_bytes
 
 
@@ -32,7 +32,10 @@ _NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
 _DISPATCH_COMPONENTS = ("program_readback", "discarded_capture", "marks", "successor_projection")
 _MAX_PENDING = 16
 _MAX_OVERFLOW_REPLIES = _MAX_PENDING
-_TIMED_TOOLS = {"standpoint_propose", "standpoint_wait_verify", "standpoint_run"}
+_TIMED_TOOLS = {
+    "standpoint_session_open", "standpoint_observe", "standpoint_propose",
+    "standpoint_wait_verify", "standpoint_session_close", "standpoint_session_resume", RUN_TOOL,
+}
 _EOF_QUERIES = {"standpoint_capabilities", "standpoint_launch_list", "standpoint_session_list", "endpoint_status"}
 
 
@@ -150,6 +153,11 @@ class _Call:
         if reason is not None:
             self._wake(control, reason)()
 
+    def bind_input(self):
+        gate = _InputGate(self)
+        self.bind_control(gate)
+        return gate
+
     def interrupt(self, reason, when):
         # Record early interrupts before the dispatcher attaches an owner. The
         # returned wake must run outside both the call and the transport lock.
@@ -179,6 +187,22 @@ class _Call:
             if self._owner is None:
                 self._control = None
             return self._owner
+
+
+class _InputGate:
+    def __init__(self, call):
+        self.call = call
+        self.reason = None
+
+    def cancel(self):
+        self.reason = "cancelled"
+
+    def disconnect(self):
+        self.reason = "disconnected"
+
+    def refusal(self):
+        # Admission also sees an interrupt latched before its wake runs.
+        return self.reason or self.call.admit()
 
 
 def _frame(line):
@@ -410,6 +434,9 @@ class _McpSession:
             version = params.get("protocolVersion")
             if self.initialized or not isinstance(version, str):
                 raise InvalidRequest(-32602, "/protocolVersion", "invalid", "protocol version at initialization")
+            enable_run = getattr(type(self.control), "enable_mcp_run", None)
+            if enable_run is not None:
+                enable_run(self.control)
             result = {"protocolVersion": version if version in VERSIONS else "2025-06-18",
                       "serverInfo": _server_info(), "capabilities": {"tools": {}}}
             self.initialized = True
@@ -439,19 +466,26 @@ def _reply(message_id, **body):
 
 def _interrupted_reply(request, sha, reason):
     code = "REFUSED" if reason == "deadline" else "CANCELLED"
-    result = {"reason": reason}
-    if request["op"] == PROPOSE:
-        result.update(status="REFUSED" if reason == "deadline" else "CANCELLED_BEFORE_INPUT", dispatch_count=0)
-    reply = control_reply(request, sha, Outcome(code == "CANCELLED", code))
-    return reply | {"result": result}
+    if request["op"] == PROPOSE and code == "CANCELLED":
+        outcome = Outcome(True, code, {"status": "CANCELLED_BEFORE_INPUT", "dispatch_count": 0, "reason": reason})
+    else:
+        result = {"status": "REFUSED", "dispatch_count": 0, "reason": reason} if code == "REFUSED" else {}
+        outcome = Outcome(False, code, result, error_detail={"stage": request["op"], "reason": reason})
+    return control_reply(request, sha, outcome)
 
 
 def _pre_input_terminal(request, sha, saved):
     if not isinstance(saved, dict):
-        return False
-    reason = saved["result"].get("reason")
-    return (reason in ("cancelled", "disconnected", "deadline")
-            and saved == _interrupted_reply(request, sha, reason))
+        return None
+    reason = saved["result"].get("reason") or saved.get("error_detail", {}).get("reason")
+    if reason in ("cancelled", "disconnected", "deadline"):
+        reply = _interrupted_reply(request, sha, reason)
+        if saved == reply:
+            return reply
+        if reason == "deadline":
+            if saved == reply | {"result": {}} or saved == {
+                    key: value for key, value in reply.items() if key != "error_detail"}:
+                return reply
 
 
 def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
@@ -465,7 +499,7 @@ def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
         if prior is not None:
             # A competing claim belongs to the normal dispatcher. It must
             # revalidate its own result, never report a second terminal.
-            return prior if _pre_input_terminal(request, sha, prior) else None
+            return _pre_input_terminal(request, sha, prior)
         reply = _interrupted_reply(request, sha, reason)
         dispatcher.requests.complete(key, sha, reply)
         return reply
@@ -490,6 +524,7 @@ def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
 def _dispatch_bound_call(dispatcher, tool, params, identity, call):
     """Use the production registry and recheck transport control at context spend."""
     resolved = None
+    denied = False
 
     def check_context(entry, principal):
         if (entry is None or dispatcher._contexts.get(entry.token) is not entry or entry.spent
@@ -497,7 +532,7 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
             raise dispatcher._invalid_context()
 
     def resolve(token, action, principal):
-        nonlocal resolved
+        nonlocal resolved, denied
         with dispatcher._contexts_lock:
             entry = dispatcher._contexts.get(token)
             if action is None:
@@ -514,7 +549,7 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
                 check_context(resolved, principal)
                 raise dispatcher._invalid_context(retry=status is None
                                                   and dispatcher._facade_live(resolved, False) is not False)
-        dispatcher._check_action(resolved, action)
+        denied = dispatcher._check_action(resolved, action) is False
         return resolved.binding
 
     request = dispatcher.registry.from_mcp(tool, params, identity, resolve_context=resolve)
@@ -532,24 +567,21 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
             status = dispatcher._facade_live(resolved, False)
             if status is not True:
                 raise dispatcher._invalid_context(retry=status is None)
-            reason = call.admit(resolved if saved is None and not request["dry_run"] else None)
+            if denied:
+                request.capability_denied = True
+            reason = call.admit(resolved if saved is None and not request["dry_run"] and not denied else None)
     if request["op"] == PROPOSE:
-        if (reason is not None and saved is None) or _pre_input_terminal(request, sha, saved):
-            reply = _journal_interruption(dispatcher, request, identity, sha, reason, saved)
+        terminal = _pre_input_terminal(request, sha, saved)
+        if (reason is not None and saved is None) or terminal is not None:
+            reply = _journal_interruption(dispatcher, request, identity, sha, reason, terminal)
             if reply is not None:
                 return reply
         elif saved is None and hasattr(request, "started") and not request["dry_run"]:
-            # Only the original submission owns control, never a polling replay.
+            # The coordinator attaches this candidate only if it wins the request claim.
             request.mcp_call = call
     elif reason is not None:
         return _interrupted_reply(request, digest(canonical(request)), reason)
     reply = _with_hold_detail(dispatcher._dispatch(request, identity))
-    if reply["code"] == "ACCEPTED" and getattr(request, "mcp_call", None) is call:
-        with dispatcher.lock:
-            response = dispatcher.responses.get(request["request_id"])
-        # The coordinator removes this entry only after recording the terminal.
-        if response is not None:
-            call.follow(response[1])
     return dispatcher._finish_context(request, reply, identity, publish=True)
 
 
@@ -587,6 +619,8 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
     dispatched = monotonic_ns()
     dispatch_spans = tuple(trace)
     spans = _native_reply_spans(dispatcher, identity, reply)
+    if "_run_measurements" in reply:
+        reply = {key: value for key, value in reply.items() if key != "_run_measurements"}
     image = reply.get("_endpoint_image")
     result = reply.get("result")
     if "_endpoint_image" in reply:
@@ -625,10 +659,13 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
 
 def _native_reply_spans(dispatcher, identity, reply):
     """Use the binding, frame and native receipt already joined by the dispatcher."""
+    op = reply.get("op")
+    if op == RUN:
+        # Both timing projections must subtract the same native windows.
+        return list(_native_spans({"_native_timing": reply.get("_run_measurements")}))
     result = reply.get("result")
     result = result if isinstance(result, dict) else {}
     spans = list(_native_spans(result))
-    op = reply.get("op")
     if op not in {"standpoint.session.open", "standpoint.observe", "standpoint.propose"}:
         return spans
     observed = result if op == "standpoint.observe" else result.get("observation")
@@ -841,6 +878,9 @@ class EndpointControl:
     def dispatcher(self):
         return self
 
+    def clear_action_contexts(self):
+        self.frame = None
+
     def _status(self):
         return json.loads(self.client.endpoint(self.identity, {"op": "status", "selector": self.selector}))
 
@@ -884,8 +924,13 @@ class EndpointControl:
                         "_endpoint_image": {"type": "image", "mimeType": "image/png", "data": image}}
             elif submits:
                 proposal = arguments["proposal"]
-                encoded = json_bytes(proposal).decode()
-                if call is not None and (reason := call.admit()) is not None:
+                gate = call.bind_input() if call is not None and name == "endpoint_propose" else None
+                try:
+                    encoded = json_bytes(proposal).decode()
+                except UnicodeEncodeError:
+                    raise InvalidRequest(-32602, "/proposal", "invalid_utf8", "UTF-8 object") from None
+                refusal = gate.refusal if gate is not None else call.admit if call is not None else None
+                if refusal is not None and (reason := refusal()) is not None:
                     result = {"reason": reason}
                     if name == "endpoint_propose":
                         result["dispatch_count"] = 0

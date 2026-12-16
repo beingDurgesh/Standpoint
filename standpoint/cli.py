@@ -40,7 +40,10 @@ from standpoint.goal_readback import ReadbackUnavailable
 from standpoint.observation import public_target
 from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_action_allowed
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
-from standpoint.runtime_identity import admit_native_runtime, check_native_runtime, checkout_revision
+from standpoint.runtime_identity import (
+    RUNTIME_MANIFEST, NativeRuntimeError, admit_native_runtime as _admit_native_runtime, check_native_runtime,
+    checkout_revision,
+)
 from standpoint.session import (
     ENV, TIMEOUT, AttachedFixture, LaunchPrerequisiteError, ROOT, _display_address, _display_paths,
     _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display,
@@ -54,6 +57,7 @@ OK, FAILED, REFUSED, CLEANUP_FAILED = 0, 1, 2, 3
 SIGNAL_EXIT = {signal.SIGINT: 130, signal.SIGTERM: 143}
 OPERATION_ERRORS = (WireError, OSError, ValueError, TimeoutError, subprocess.SubprocessError)
 VIEWER_TOOLS = ("Xvfb", "openbox", "xmessage", "xdotool")
+GRAPHICAL_VM_TOOLS = ("Xvfb", "dbus-daemon")
 VIEWER_ENV = {"LANG": "C.UTF-8", "PATH": os.defpath}
 CALLER_DISPLAY = re.compile(r"(?:unix)?:([0-9]+)(?:\.0)?")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -1304,6 +1308,21 @@ def _host_binary():
     return Path(sysconfig.get_path("scripts")) / "standpoint-host"
 
 
+class _RuntimeManifestPrerequisite(LaunchPrerequisiteError, NativeRuntimeError):
+    """A selected manifest refusal with instructions for the launch caller."""
+
+
+def admit_native_runtime(root, host, *, selected_release=None):
+    try:
+        return _admit_native_runtime(root, host, selected_release=selected_release)
+    except NativeRuntimeError as error:
+        reason = getattr(error, "code", None)
+        if reason in {"missing_runtime_manifest", "invalid_runtime_manifest"}:
+            action = f"Restore {RUNTIME_MANIFEST} by reinstalling the selected Standpoint release."
+            raise _RuntimeManifestPrerequisite(reason, reason, action, code=reason) from error
+        raise
+
+
 def _viewer_binary():
     try:
         return _binary(_host_binary().with_name("standpoint-viewer"))
@@ -2040,11 +2059,18 @@ def _doctor(_args, root, runs):
     from standpoint.control import _host_calibration
 
     check_pins.planner_output_schema(root)
-    _, extension = check_native_runtime(root)
-    with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch, _owned_host(Path(scratch)):
+    if (root / ".git").exists():
+        scope, runtime = "source_checkout_smoke", None
+        _, extension = check_native_runtime(root)
+    else:
+        scope = "installed_release"
+        runtime = _admit_native_runtime(root, _host_binary())
+        extension = runtime.extension
+    with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch, _owned_host(Path(scratch), runtime=runtime):
         pass
     capabilities = {tool: shutil.which(tool, path=os.defpath) is not None
-                    for tool in ("git", "tesseract", *VIEWER_TOOLS)}
+                    for tool in dict.fromkeys(("git", "tesseract", *VIEWER_TOOLS, *GRAPHICAL_VM_TOOLS))}
+    missing = ["missing_" + tool.lower().replace("-", "_") for tool in GRAPHICAL_VM_TOOLS if not capabilities[tool]]
     try:
         _viewer_binary()
     except WireError:
@@ -2052,7 +2078,9 @@ def _doctor(_args, root, runs):
     else:
         capabilities["standpoint-viewer"] = True
     print(json.dumps({"pins_checked": ["planner_output_schema", "native_extension", "resident_peer"],
-                      "runtime": "available", "extension": extension, "capabilities": capabilities,
+                      "runtime": "available", "runtime_scope": scope, "extension": extension,
+                      "capabilities": capabilities,
+                      "routes": {"prepared_graphical_vm": {"available": not missing, "reasons": missing}},
                       "host_calibration": _host_calibration()}))
     return OK
 
@@ -2421,11 +2449,13 @@ class _DynamicAllocation:
 
 
 class _PreparedVmOpenError(LaunchUnavailable):
-    def __init__(self, code, stage, reason):
+    def __init__(self, code, stage, reason, *, next_action=None):
         super().__init__(code)
         self.error_detail = {"stage": stage, "reason": reason,
                              "executable": None if stage == "vm_registration" else "remote-viewer",
                              "argv_class": "prepared_vm", "exit_status": None}
+        if next_action is not None:
+            self.error_detail["next_action"] = next_action
 
 
 def _guest_region_sha(frame, width, region):
@@ -2533,7 +2563,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
             self._claim()
             display, reservation = self.paths.enter_context(_reserve_display())
             self.display_endpoint = f"display:{display[1:]}"
-            binaries = {name: _binary(Path(found)) for name in ("Xvfb", "dbus-daemon")
+            binaries = {name: _binary(Path(found)) for name in GRAPHICAL_VM_TOOLS
                         if (found := shutil.which(name, path=os.defpath))}
             require(len(binaries) == 2, "private viewer dependencies unavailable")
             # The endpoint qualification witnesses the viewer as an X11 root child.
@@ -2581,6 +2611,10 @@ class _PreparedVmAllocation(_DynamicAllocation):
             self._check_paths()
             self._record("allocation.json", status="open")
             return self
+        except _RuntimeManifestPrerequisite as error:
+            # Keep the VM projection and chain to the original admission error.
+            raise _PreparedVmOpenError("VIEWER_NOT_READY", "vm_viewer", error.code,
+                                       next_action=error.error_detail["next_action"]) from error.__cause__
         except (ImportError, KeyError, TypeError, RuntimeError, *OPERATION_ERRORS) as error:
             reason = getattr(error, "code", "viewer_startup_unproved")
             code = "VM_IDENTITY_UNPROVED" if reason == "vm_identity_unproved" else "VIEWER_NOT_READY"
@@ -2634,9 +2668,12 @@ class _PreparedVmAllocation(_DynamicAllocation):
     def capture(self):
         return self.client.endpoint_frame(self.incarnation, self.selector, self.id)
 
-    def _submit(self, body, rejoin):
+    def _submit(self, body, rejoin, *, cancellation=None):
+        encoded = json_bytes(body).decode()
+        if cancellation is not None and cancellation.is_set():
+            raise ProgramActionRefused("CANCELLED")
         return _native_reply(self.client.endpoint_proposal(
-            self.incarnation, self.selector, self.id, json_bytes(body).decode(), rejoin), "invalid VM terminal")
+            self.incarnation, self.selector, self.id, encoded, rejoin), "invalid VM terminal")
 
     def rejoin_proposal(self, body):
         return self._submit(body, True)
@@ -2650,7 +2687,9 @@ class _PreparedVmAllocation(_DynamicAllocation):
             body = {key: original[key] for key in ("generation", "sequence", "control_epoch")}
             body.update(proposal_id=identity, nonce=nonce, action_sha256=digest(json_bytes(action)))
             observed.persist_native(body, digest(json_bytes(body)))
-            status, proof = self.serial.perform(action, body["generation"], body["sequence"], nonce, cancellation)
+            gate = getattr(cancellation, "serial_gate", None)
+            status, proof = self.serial.perform(action, body["generation"], body["sequence"], nonce,
+                                                gate() if gate is not None else cancellation)
             code = {"stale": "STALE_FRAME", "unavailable": "UNSUPPORTED_CAPABILITY",
                     "cancelled": "CANCELLED", "fenced": "INPUT_UNCERTAIN"}.get(status)
             if code is not None:
@@ -2673,10 +2712,8 @@ class _PreparedVmAllocation(_DynamicAllocation):
                 "decision": dict(decision, observation=frame_id)}
         sha = _proposal_digest(json_bytes(body).decode(), "editor")
         observed.persist_native(body, sha)
-        if cancellation.is_set():
-            raise ProgramActionRefused("CANCELLED")
         try:
-            reply = self._submit(body, False)
+            reply = self._submit(body, False, cancellation=cancellation)
         except ValueError as error:
             reason = getattr(error, "code", None)
             if reason == "vm_identity_unproved":

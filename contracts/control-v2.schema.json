@@ -513,7 +513,8 @@
           "session_list", "session_open", "verification", "window",
           "standpoint.capabilities", "standpoint.launch.list", "standpoint.observe", "standpoint.propose",
           "standpoint.session.close", "standpoint.session.list", "standpoint.session.open",
-          "standpoint.session.resume", "standpoint.wait_verify", "standpoint.window.dismiss", "standpoint.window.summon"
+          "standpoint.session.resume", "standpoint.wait_verify", "standpoint.wait.verify",
+          "standpoint.window.dismiss", "standpoint.window.summon"
         ]},
         "reason": {"$ref": "#/$defs/DiagnosticText"},
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
@@ -553,7 +554,7 @@
         "launch_reason": {"type": "string", "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?![\\s\\S])"}
       },
       "if": {"properties": {"child_stderr_tail": {"type": "null"}}},
-      "then": {"properties": {"reason": {"const": "not_captured"}}, "required": ["launch_reason"]},
+      "then": {"required": ["launch_reason"]},
       "else": {"properties": {"reason": {"not": {"const": "not_captured"}}}, "not": {"required": ["launch_reason"]}}
     },
     "ErrorDetail": {
@@ -566,11 +567,16 @@
       },
       "oneOf": [
         {
+          "properties": {"stage": {"enum": ["browser_input", "browser_observe"]}},
+          "not": {"required": ["next_action"]}
+        },
+        {
           "properties": {"stage": {"enum": [
-            "browser_input", "browser_observe", "observe", "vm_input",
+            "observe", "vm_input",
             "standpoint.capabilities", "standpoint.launch.list", "standpoint.observe", "standpoint.propose",
             "standpoint.session.close", "standpoint.session.list", "standpoint.session.open",
-            "standpoint.session.resume", "standpoint.wait_verify", "standpoint.window.dismiss", "standpoint.window.summon"
+            "standpoint.session.resume", "standpoint.wait_verify", "standpoint.wait.verify",
+            "standpoint.window.dismiss", "standpoint.window.summon"
           ]}}
         },
         {
@@ -655,11 +661,14 @@
     "FailureResult": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": {"observation": ["next_context"]},
       "properties": {
         "proposal_id": {"$ref": "#/$defs/Id"},
         "observation_id": {"$ref": "#/$defs/Id"},
         "original_request_id": {"$ref": "#/$defs/Id"},
-        "status": {"enum": ["pending", "refused", "unknown", "unproved", "already_satisfied"]},
+        "status": {"enum": ["pending", "refused", "unknown", "unproved", "already_satisfied", "REFUSED"]},
+        "dispatch_count": {"const": 0},
+        "reason": {"const": "deadline"},
         "delivery": {"$ref": "#/$defs/FailureDelivery"},
         "effect": {
           "type": "object", "additionalProperties": false, "required": ["status"],
@@ -681,6 +690,16 @@
         "next_context": {"$ref": "#/$defs/Session"},
         "observation": {"$ref": "#/$defs/AccessibilityResult"},
         "windows": {"type": "array", "items": {"type": "object"}}
+      },
+      "if": {"anyOf": [
+        {"required": ["dispatch_count"]}, {"required": ["reason"]},
+        {"required": ["status"], "properties": {"status": {"const": "REFUSED"}}}
+      ]},
+      "then": {
+        "required": ["status", "dispatch_count", "reason"],
+        "properties": {"status": {"const": "REFUSED"}},
+        "propertyNames": {"enum": ["status", "dispatch_count", "reason", "next_action",
+                                   "original_request_id", "proposal_id"]}
       }
     },
     "Reply": {
@@ -749,15 +768,89 @@
           "then": {
             "required": ["error_detail"],
             "properties": {
-              "error_detail": {"$ref": "#/$defs/HoldDetail"},
-              "result": {"$ref": "#/$defs/FailureResult"}
+              "error_detail": {"$ref": "#/$defs/HoldDetail"}
             }
           },
           "else": {"properties": {"error_detail": {"$ref": "#/$defs/ErrorDetail"}}}
         }
       ],
-      "if": {"properties": {"ok": {"const": false}}},
-      "then": {"properties": {"result": {"$ref": "#/$defs/FailureResult"}}}
+      "if": {"anyOf": [
+        {"properties": {"ok": {"const": false}}},
+        {"properties": {"code": {"const": "HOLD"}}}
+      ]},
+      "then": {
+        "properties": {"result": {"$ref": "#/$defs/FailureResult"}},
+        "allOf": [
+          {
+            "if": {"properties": {"op": {"enum": ["standpoint.wait_verify", "standpoint.wait.verify"]}}},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "original_request_id"}}}}}
+          },
+          {
+            "if": {"properties": {"code": {"const": "REFUSED"}}},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"enum": ["dispatch_count", "reason"]}}}}}
+          },
+          {
+            "if": {"properties": {"code": {"const": "HOLD"}}},
+            "then": {"properties": {"result": {"properties": {"status": {"const": "pending"}}}}},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "retry_after_ms"}}}}}
+          },
+          {
+            "if": {"anyOf": [
+              {"properties": {"op": {"enum": [
+                "standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"
+              ]}}},
+              {"properties": {"op": {"const": "standpoint.session.close"}, "code": {"const": "HOLD"}}}
+            ]},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "proposal_id"}}}}}
+          },
+          {
+            "if": {"anyOf": [
+              {"properties": {
+                "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
+                "code": {"enum": [
+                  "UNPROVED", "REFUSED", "UNSUPPORTED_CAPABILITY", "STALE_FRAME", "STALE_WINDOW",
+                  "INPUT_UNCERTAIN", "INVALID_GUEST_GESTURE", "VM_IDENTITY_UNPROVED"
+                ]}
+              }},
+              {"properties": {
+                "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
+                "code": {"const": "HOLD"}
+              }}
+            ]},
+            "else": {
+              "properties": {"result": {"propertyNames": {"not": {"enum": [
+                "observation_id", "delivery", "effect", "goal", "evidence_levels", "decision_sha256", "planner_calls"
+              ]}}}},
+              "if": {"properties": {"code": {"not": {"const": "HOLD"}}}},
+              "then": {"properties": {"result": {"properties": {"status": {"const": "REFUSED"}}}}}
+            }
+          },
+          {
+            "if": {"properties": {
+              "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
+              "code": {"const": "UNPROVED"}
+            }},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "observation"}}}}}
+          },
+          {
+            "if": {"anyOf": [
+              {"properties": {"code": {"const": "NO_LEASE"}}},
+              {"properties": {
+                "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
+                "code": {"const": "UNPROVED"}
+              }}
+            ]},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "next_context"}}}}}
+          },
+          {
+            "if": {"properties": {
+              "op": {"enum": ["standpoint.observe", "standpoint.wait_verify", "standpoint.wait.verify"]},
+              "code": {"const": "REFUSED"}
+            }},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "windows"}}}}}
+          }
+        ]
+      }
     },
     "RawError": {
       "type": "object",

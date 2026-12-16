@@ -27,17 +27,18 @@ Start with [README](README.md) for support, [Agent installation](docs/AGENT_INST
 
 ## Internal run groundwork
 
-`standpoint_run` is unavailable over MCP. The tool inventory below is the public surface. These components have source and fixture evidence. End-to-end installed run qualification and throughput are AUSENTE.
+`coordinator.py::TransportCoordinator.enable_mcp_run` checks the selected installation and probes a pinned host. `protocol.py::negotiated_run` checks the build, map digest, input schema and native capabilities before `coordinator.py::_FacadeRegistry.set_run` registers the dynamic MCP tool. Other profiles and raw control retain their own inventories. Full installed run qualification and throughput are AUSENTE.
 
 | Component | What the source computes | Evidence and limits |
 |---|---|---|
+| Dynamic MCP runs | `coordinator.py::TransportCoordinator._dispatch_run` binds execute to the observation token and retained native frame. `coordinator.py::TransportCoordinator._run_native` binds cancellation to the negotiated call, rechecks custody before execution and rejoins the original journal. | R14 fixtures cover withdrawal on build, map or branch mismatch, stale grants, cancellation, lost replies and rejoin without repeat input. [Run and recover](docs/RUNBOOK.md#run-a-bounded-plan) |
 | Protocol | `admit` decodes the plan, binds it to a live observation and checks the effective route, targets, predicates and deadlines. Rejoin returns the existing claim scoped to the binding and run ID. `src/run_protocol.rs:611` | R01 and AUDR01 cover schema parity, proof progression, changed bodies and foreign rejoin. [Run schema](contracts/standpoint-run-v1.schema.json) |
 | Durable journal | `Ledger::admit_run` durably claims the plan and scope. `Run::step` records intent before input and syncs the terminal before advancing the prefix. Replay fences unresolved input. `src/run_journal.rs:284` · `src/run_journal.rs:456` | R04 fixture cases cover a spent context, duplicate run, partial prefix and an intent without a terminal. |
 | Reactor | `Owner::queue` serializes writers with bounded deadlines. `StepWindow::observe` joins a probe to its event watermark. `PendingInput::send` rechecks authority at the write boundary. `StepExecutor` defines the transport adapter contract. `src/run_reactor.rs:191` · `src/run_reactor.rs:559` · `src/run_reactor.rs:705` · `src/run_reactor.rs:755` | R05 and AUDR05 exercise queue bounds, cancellation, stale events, reader churn and uncertain writes. |
 | Serial VM adapter | `Serial::snapshot` publishes a holder-bound text view. `SerialExecutor::execute` joins nonce-bound guest proof to the journal. `Serial::close` checks guest and PTY removal. `src/run_serial.rs:853` · `src/run_serial.rs:1066` · `src/run_serial.rs:1200` | R15 and AUDGR15 cover the internal adapter, including invalid proof, uncertain writes and teardown. Public prepared serial VM sessions use the Python actor above. |
 | Program accessibility | `Reader::read` reads bounded AT-SPI state from the authenticated app and window. `Reader::watch` scopes wake events. `Watch::round_trip` checks app liveness. `src/run_ax.rs:1041` · `src/run_ax.rs:1054` · `src/run_ax.rs:1337` | R08 and AUDR08 cover source GTK and Calculator reads and focus and window refusal. Installed-pair evidence is AUSENTE. |
 | CDP and X11 hooks | `ProfilePort` joins document-scoped hover, liveness and edit proof. X11 scopes DAMAGE hover wakeups and checks window liveness through `_NET_WM_PING`. `StagedRasterClick` and `RasterComparator` supply raster hover and comparison hooks. `src/cdp.rs:2952` · `src/cdp.rs:2973` · `src/cdp.rs:5361` · `src/x11.rs:1504` · `src/x11.rs:2078` · `src/authority.rs:7416` · `src/authority.rs:7517` | R06, R07 and R10 have fixture evidence. R10's inert-hover contrast is `UNPROVED`. The current visual proposal path exercises the conservative raster fallback. |
-| MCP ingress | `_Call` captures the ingress clock, and `_Ingress` bounds queued messages and routes cancellation and disconnect. `_McpSession.dispatch` takes tool discovery from the active manifest and sends calls through the existing dispatcher. `standpoint/mcp.py:92` · `standpoint/mcp.py:207` · `standpoint/mcp.py:384` | R09 and AUDR09 cover active proposal cancellation, EOF and reply-ID reuse. The `_TIMED_TOOLS` entry for `standpoint_run` is timing groundwork. |
+| MCP ingress | `_Call` captures the ingress clock, and `_Ingress` bounds queued messages and routes cancellation and disconnect. `_McpSession.dispatch` advertises the negotiated manifest. Dynamic run binds the original call to its negotiated IPC handle before Start. `standpoint/mcp.py:93` · `standpoint/mcp.py:208` · `standpoint/mcp.py:384` | R09 and AUDR09 cover active proposal cancellation, EOF and reply-ID reuse. R14 covers discovery and scoped run routing. |
 | Lab measurement | The reaction scoreboard compares claimed settlements with independent offered-window hits. The timing and land runners join evidence to build, session and clock lineage. | R02, R03 and ML have Lab fixture evidence. See their entries in the Lab truth-map log. |
 
 ## Edges
@@ -59,6 +60,7 @@ The marked inventory comes from [the tool map](contracts/tool-map.v1.json). The 
 
 <!-- BEGIN TOOL MAP INVENTORY -->
 Call `standpoint_capabilities` for the active lanes, blockers and tool-map digest. Pass `detail: true` to retrieve the full map.
+Profile D advertises `standpoint_run` and `result.run` together when the installed build, tool map and native run branch match.
 
 | Operation | MCP tool or CLI | Profile |
 |---|---|---|
@@ -71,6 +73,7 @@ Call `standpoint_capabilities` for the active lanes, blockers and tool-map diges
 | `standpoint.propose` | `standpoint_propose` | D, P, R |
 | `standpoint.wait_verify` | `standpoint_wait_verify` | D, P, R |
 | `standpoint.session.resume` | `standpoint_session_resume` | D |
+| `standpoint.run` | `standpoint_run` | D |
 | `standpoint.window.summon` | `standpoint_window_summon` | P |
 | `standpoint.window.dismiss` | `standpoint_window_dismiss` | P |
 | `endpoint_status` | `endpoint_status` | E |

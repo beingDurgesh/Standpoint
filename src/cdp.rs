@@ -3251,6 +3251,7 @@ pub(crate) struct ProfilePort {
     motion: u64,
     pending_hover: Option<PendingHover>,
     deferred_hover_release: Option<String>,
+    deferred_h1: Option<h1::Cleanup>,
     scope: Option<FieldScope>,
 }
 
@@ -3514,6 +3515,7 @@ impl ProfilePort {
             motion: 0,
             pending_hover: None,
             deferred_hover_release: None,
+            deferred_h1: None,
             scope: None,
         }
     }
@@ -4205,10 +4207,8 @@ impl ProfilePort {
         if accept && let Some(prompt) = &expected.default_prompt {
             params["promptText"] = json!(prompt);
         }
-        let before = self.port.seq;
-        let handled = self.port.call("Page.handleJavaScriptDialog", params);
-        *attempted = self.port.seq != before;
-        handled?;
+        self.port
+            .input_rpc("Page.handleJavaScriptDialog", params, true, attempted)?;
         Ok(json!({"kind":"modal_closed","dialog":expected.kind(),"accepted":accept}))
     }
 
@@ -4331,6 +4331,21 @@ impl ProfilePort {
         status: &Value,
         hit: Option<&BrowserField>,
     ) -> Result<OwnedDocument> {
+        let (current, row) =
+            self.read_identity(doc, status, hit, |page, _| Ok(tab_view_row(page, 1, true)))?;
+        self.tab_view = vec![row];
+        self.pending_doc = None;
+        Ok(current)
+    }
+
+    // Passive reads must not publish a tab view or consume a pending document.
+    fn read_identity<T>(
+        &mut self,
+        doc: &OwnedDocument,
+        status: &Value,
+        hit: Option<&BrowserField>,
+        project: impl FnOnce(&Value, &[Value]) -> Result<T>,
+    ) -> Result<(OwnedDocument, T)> {
         use ReadQuery::*;
         require(
             status["visible"] == true && status["context"] == doc.world,
@@ -4363,9 +4378,8 @@ impl ProfilePort {
             .tabs
             .as_ref()
             .ok_or_else(|| Fault::refuse("stale_target"))?;
-        let mut pages = list(&targets, "targetInfos")?
-            .iter()
-            .filter(|row| row["targetId"] == doc.target);
+        let infos = list(&targets, "targetInfos")?;
+        let mut pages = infos.iter().filter(|row| row["targetId"] == doc.target);
         let page = pages.next().ok_or_else(|| Fault::refuse("stale_target"))?;
         require(
             pages.next().is_none() && tabs.in_context(page),
@@ -4387,9 +4401,7 @@ impl ProfilePort {
             .as_ref()
             .ok_or_else(rotated_document)?;
         require(world.root == root && self.can_fuse(doc), "rotated_document")?;
-        self.tab_view = vec![tab_view_row(page, 1, true)];
-        self.pending_doc = None;
-        Ok(OwnedDocument {
+        let current = OwnedDocument {
             target: field(page, "/targetId")?.to_owned(),
             window,
             context: context.to_owned(),
@@ -4401,7 +4413,8 @@ impl ProfilePort {
             history_entry,
             history_back,
             history_forward,
-        })
+        };
+        Ok((current, project(page, infos)?))
     }
 
     fn owned_root(&mut self) -> Result<(Value, Document)> {
@@ -5063,6 +5076,9 @@ impl ProfilePort {
     fn flush_hover_release(&mut self) {
         if let Some(session) = self.deferred_hover_release.take() {
             let _ = self.release_hover(session);
+        }
+        if let Some(pending) = self.deferred_h1.take() {
+            let _ = pending.release(self);
         }
     }
 
@@ -7806,6 +7822,773 @@ impl Browser {
                 retry.wait(end - Duration::from_millis(50)),
                 "effect_timeout",
             )?;
+        }
+    }
+}
+
+/// Passive raster diagnostics for the run owner. Nothing here dispatches input,
+/// changes the dwell, or establishes a click effect. R17 owns that later join.
+#[allow(dead_code)]
+pub(crate) mod h1 {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    const GROUP: &str = "standpoint-h1";
+
+    /// The raster publication stamp is independent of CDP's document generation.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Target {
+        stamp: Stamp,
+        point: [u16; 2],
+        region: (u16, u16, u16, u16),
+    }
+
+    impl Target {
+        pub(crate) fn raster(
+            stamp: Stamp,
+            gesture: &Gesture,
+            region: (u16, u16, u16, u16),
+            readback: Option<&BrowserRasterReadback>,
+        ) -> Result<Self> {
+            let Gesture::Click(x, y) = *gesture else {
+                return Err(unsupported_capability());
+            };
+            require(readback.is_none(), "unsupported_capability")?;
+            require(region.2 > 0 && region.3 > 0, "invalid_expectation_region")?;
+            Ok(Self {
+                stamp,
+                point: [x, y],
+                region,
+            })
+        }
+
+        fn project(self, w: &x11::Witness, view: Viewport) -> Result<Projection> {
+            let (vw, vh, left, top) = view;
+            require(left.fract() == 0. && top.fract() == 0., "invalid_viewport")?;
+            let [x, y] = self.point.map(i64::from);
+            let screen = [i64::from(w.x) + x, i64::from(w.y) + y];
+            let (left, top) = (left as i64, top as i64);
+            let point = [x - left, y - top];
+            let (a, b, width, height) = self.region;
+            let (a, b) = (i64::from(a) - left, i64::from(b) - top);
+            let region = [a, b, a + i64::from(width), b + i64::from(height)];
+            require(
+                point[0] >= 0
+                    && point[1] >= 0
+                    && (point[0] as f64) < vw
+                    && (point[1] as f64) < vh
+                    && a >= 0
+                    && b >= 0
+                    && region[2] as f64 <= vw
+                    && region[3] as f64 <= vh,
+                "invalid_viewport",
+            )?;
+            Ok(Projection {
+                point,
+                screen,
+                region,
+                view,
+            })
+        }
+    }
+
+    #[derive(PartialEq)]
+    struct Projection {
+        point: [i64; 2],
+        screen: [i64; 2],
+        region: x11::SurfaceRect,
+        view: Viewport,
+    }
+
+    /// Supplied only after the caller has checked its own movement and landing.
+    pub(crate) struct Motion {
+        pub(crate) stamp: Stamp,
+        pub(crate) at: Instant,
+        pub(crate) route: x11::HoverMotion,
+    }
+
+    fn binding(profile: &ProfilePort, doc: &OwnedDocument, w: &x11::Witness) -> Result<[u8; 32]> {
+        fn neighbor(n: &HistoryNeighbor) -> (i64, &str) {
+            (n.id, &n.url)
+        }
+        require(profile.can_fuse(doc), "rotated_document")?;
+        let session = profile
+            .port
+            .session
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(rotated_document)?;
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            session,
+            profile.port.world_revision,
+            &doc.target,
+            &doc.context,
+            doc.window,
+            &doc.root,
+            &doc.frames,
+            doc.world,
+            doc.visibility,
+            doc.history_entry,
+            doc.history_back.as_ref().map(neighbor),
+            doc.history_forward.as_ref().map(neighbor),
+            w,
+        ))?)
+        .into())
+    }
+
+    /// Fixed-size, read-only handoff. No page text, renderer handles, or verdict.
+    pub(crate) struct Evidence {
+        target: Target,
+        binding: [u8; 32],
+        backend: i64,
+        depth: u8,
+        counters: [u64; 2],
+        moved: Instant,
+    }
+
+    impl Evidence {
+        pub(crate) fn matches(
+            &self,
+            profile: &ProfilePort,
+            doc: &OwnedDocument,
+            w: &x11::Witness,
+            target: Target,
+            moved: Instant,
+        ) -> bool {
+            self.moved == moved
+                && self.target == target
+                && binding(profile, doc, w).is_ok_and(|b| b == self.binding)
+        }
+
+        pub(crate) fn path_depth(&self) -> u8 {
+            self.depth
+        }
+
+        pub(crate) fn layout_and_style(&self) -> [u64; 2] {
+            self.counters
+        }
+    }
+
+    #[derive(Deserialize, PartialEq)]
+    struct Frame {
+        depth: u8,
+        eligible: bool,
+        clear: bool,
+        #[serde(rename = "box")]
+        bounds: [f64; 4],
+    }
+
+    impl Frame {
+        fn check(&self, depth: u8, [x, y]: [i64; 2]) -> Result<()> {
+            require(self.eligible && self.depth == depth, "h1_path")?;
+            require(self.clear, "h1_animation")?;
+            let [l, t, w, h] = self.bounds;
+            require(
+                l <= x as f64 && (x as f64) < l + w && t <= y as f64 && (y as f64) < t + h,
+                "h1_geometry",
+            )
+        }
+    }
+
+    struct Snapshot {
+        binding: [u8; 32],
+        projection: Projection,
+        backend: i64,
+        elements: Vec<i64>,
+        depth: u8,
+        frame: Frame,
+        counters: [u64; 2],
+    }
+
+    /// A complete path and listener pass is required to construct either snapshot.
+    /// This comparison has no transport, clock, or authority side effects.
+    fn evaluate(
+        target: Target,
+        before: &Snapshot,
+        motion: Motion,
+        event: &Value,
+        after: &Snapshot,
+    ) -> Result<Evidence> {
+        require(
+            motion.route == x11::HoverMotion::X11
+                && motion.stamp == target.stamp
+                && event["trusted"] == true,
+            "stale_probe",
+        )?;
+        require(before.binding == after.binding, "rotated_document")?;
+        require(before.projection == after.projection, "stale_geometry")?;
+        require(
+            before.backend == after.backend
+                && before.elements == after.elements
+                && before.depth == after.depth,
+            "stale_browser_target",
+        )?;
+        let point = before.projection.point;
+        check_click_point(event, point, before.projection.screen)?;
+        let frames: [Frame; 2] =
+            serde_json::from_value(event["frames"].clone()).map_err(|_| invalid_cdp_reply())?;
+        for frame in [&before.frame, &frames[0], &frames[1], &after.frame] {
+            frame.check(before.depth, point)?;
+            require(frame == &before.frame, "h1_geometry")?;
+        }
+        require(before.counters == after.counters, "h1_counters")?;
+        Ok(Evidence {
+            target,
+            binding: before.binding,
+            backend: before.backend,
+            depth: before.depth,
+            counters: before.counters,
+            moved: motion.at,
+        })
+    }
+
+    // H1 never toggles focus emulation. A second page can make the cached
+    // selection ambiguous even before the tab tracker sees a birth event.
+    fn single_page(page: &Value, infos: &[Value]) -> Result<()> {
+        for info in infos {
+            if field(info, "/type")? == "page"
+                && field(info, "/browserContextId")? == page["browserContextId"]
+            {
+                require(info["targetId"] == page["targetId"], "stale_target")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn counters(reply: &Value) -> Result<[u64; 2]> {
+        let mut counts = [None; 2];
+        for metric in reply["metrics"].as_array().ok_or_else(invalid_cdp_reply)? {
+            let slot = match field(metric, "/name")? {
+                "LayoutCount" => &mut counts[0],
+                "RecalcStyleCount" => &mut counts[1],
+                _ => continue,
+            };
+            let n = metric["value"]
+                .as_f64()
+                .filter(|v| v.fract() == 0. && (0.0..(1u64 << 53) as f64).contains(v))
+                .ok_or_else(invalid_cdp_reply)?;
+            require(slot.replace(n as u64).is_none(), "invalid_cdp_reply")?;
+        }
+        let [Some(layout), Some(style)] = counts else {
+            return Err(invalid_cdp_reply());
+        };
+        Ok([layout, style])
+    }
+
+    fn normal(reply: &Value) -> Result<&Value> {
+        require(reply.get("exceptionDetails").is_none(), "invalid_cdp_reply")?;
+        reply.get("result").ok_or_else(invalid_cdp_reply)
+    }
+
+    // Both listener walks reuse the pinned path. A sparse array, a duplicate
+    // descriptor, a getter, or an inaccessible handle is a veto.
+    fn objects(reply: &Value) -> Result<Vec<String>> {
+        let props = normal(reply)?.as_array().ok_or_else(invalid_cdp_reply)?;
+        let n = props
+            .len()
+            .checked_sub(1)
+            .filter(|n| (3..=u8::MAX as usize).contains(n))
+            .ok_or_else(invalid_cdp_reply)?;
+        let mut nodes = vec![None; n];
+        let mut seen = HashSet::new();
+        for prop in props {
+            let name = field(prop, "/name")?;
+            if name == "length" {
+                require(prop["value"]["value"] == n, "invalid_cdp_reply")?;
+                continue;
+            }
+            let index = name
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < n && i.to_string() == name)
+                .ok_or_else(invalid_cdp_reply)?;
+            let id = field(prop, "/value/objectId")?;
+            require(
+                prop["value"]["type"] == "object"
+                    && prop.get("get").is_none()
+                    && prop.get("wasThrown").is_none_or(|v| v == false)
+                    && (index + 1 == n || prop["value"]["subtype"] == "node")
+                    && seen.insert(id)
+                    && nodes[index].is_none(),
+                "invalid_cdp_reply",
+            )?;
+            nodes[index] = Some(id.to_owned());
+        }
+        nodes
+            .into_iter()
+            .map(|id| id.ok_or_else(invalid_cdp_reply))
+            .collect()
+    }
+
+    const PATH: &str = r#"function(x, y, limit) {
+        if (window !== top || this !== document.elementFromPoint(x,y)) return null;
+        const path = [];
+        for (let n=this; n !== document; n=n.parentNode) {
+            if (!(n instanceof HTMLElement) || path.length+2 >= limit) return null;
+            path.push(n);
+        }
+        path.push(document, window);
+        return path;
+    }"#;
+
+    // This runs only on the array in the pinned isolated world. The sampler
+    // is installed after the early walk and removed before the late walk.
+    const SAMPLE: &str = r#"function(mode, x, y, region, timeout) {
+        const path = this, depth = path.length;
+        const [l,t,r,b] = region;
+        const read = () => {
+            let n = document.elementFromPoint(x,y);
+            const viewport = document.compatMode === "CSS1Compat" ? document.documentElement : document.body;
+            let eligible = window === top && document.hasFocus() &&
+                document.visibilityState === "visible" && devicePixelRatio === 1 &&
+                x < viewport.clientWidth && y < viewport.clientHeight &&
+                path[depth-2] === document && path[depth-1] === window;
+            for (let i=0; eligible && i<depth-2; i++) {
+                if (n !== path[i] || !n.isConnected || n.ownerDocument !== document ||
+                    n.shadowRoot || n.assignedSlot || n.isContentEditable ||
+                    n.matches("a[href],area[href],[title],button,input,select,option,textarea,label,"+
+                              "summary,details,progress,meter,object,embed,iframe,frame,video,audio,img")) {
+                    eligible = false;
+                    break;
+                }
+                const style = getComputedStyle(n);
+                if (style.appearance !== "none" || style.resize !== "none") eligible = false;
+                // Refuse ambiguous nested scroll surfaces, including overlay
+                // scrollbars whose bounds are not in the DOM hit path.
+                if (n !== document.scrollingElement &&
+                    [style.overflowX,style.overflowY].some(v => v === "auto" || v === "scroll"))
+                    eligible = false;
+                n = n.parentNode;
+            }
+            eligible = eligible && n === document;
+            const clear = document.getAnimations().every(a => {
+                const target = a.effect?.target;
+                if (!(target instanceof Element) || !target.isConnected ||
+                    target.ownerDocument !== document || a.effect.pseudoElement) return false;
+                const z = target.getBoundingClientRect();
+                return z.right <= l || z.bottom <= t || z.left >= r || z.top >= b;
+            });
+            const z = path[0].getBoundingClientRect();
+            return {depth,eligible,clear,box:[z.x,z.y,z.width,z.height]};
+        };
+        if (mode === "read") return read();
+        const initial = read();
+        if (!initial.eligible || !initial.clear) return null;
+        let cancel;
+        const sample = new Promise(resolve => {
+            let raf, timer, landed = false;
+            const finish = value => {
+                removeEventListener("pointermove", moved, true);
+                cancelAnimationFrame(raf);
+                clearTimeout(timer);
+                resolve(value);
+            };
+            cancel = () => finish(null);
+            const moved = e => {
+                if (!e.isTrusted) return;
+                const chain = e.composedPath();
+                if (landed || e.pointerType !== "mouse" || e.buttons !== 0 ||
+                    chain.length !== depth || !chain.every((n,i) => n === path[i])) return cancel();
+                landed = true;
+                const {clientX,clientY,screenX,screenY} = e;
+                let at;
+                try { at = read(); } catch { return cancel(); }
+                if (!at.eligible || !at.clear || !at.box.every((v,i)=>v===initial.box[i])) return cancel();
+                const frames = [];
+                const sampleFrame = () => {
+                    try {
+                        frames.push(read());
+                        if (frames.length < 2) raf = requestAnimationFrame(sampleFrame);
+                        else finish({trusted:true,clientX,clientY,screenX,screenY,frames});
+                    } catch { cancel(); }
+                };
+                raf = requestAnimationFrame(sampleFrame);
+            };
+            timer = setTimeout(cancel,timeout);
+            addEventListener("pointermove",moved,{capture:true,passive:true});
+        });
+        return Object.assign(sample,{cancel});
+    }"#;
+
+    pub(super) struct Cleanup {
+        session: String,
+        promise: Option<String>,
+        performance: bool,
+    }
+
+    impl Cleanup {
+        pub(super) fn release(mut self, profile: &mut ProfilePort) -> Result<()> {
+            let port = &mut profile.port;
+            let original = |port: &Port| port.valid && port.session.as_ref() == Some(&self.session);
+            require(original(port), "rotated_document")?;
+            // A failed cancel must not strand the group. The renderer timer
+            // also removes the listener if the pipe or execution context dies.
+            let mut result = Ok(());
+            if let Some(id) = &self.promise {
+                result = port
+                    .call(
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId":id, "returnByValue":true,
+                            "functionDeclaration":"function(){ this.cancel(); }"
+                        }),
+                    )
+                    .and_then(|v| normal(&v).map(drop));
+                if result.is_ok() {
+                    self.promise = None;
+                }
+            }
+            if self.performance && original(port) {
+                let disabled = port.call("Performance.disable", json!({})).map(drop);
+                if disabled.is_ok() {
+                    self.performance = false;
+                }
+                result = result.and(disabled);
+            }
+            if original(port) {
+                let release = port.release_objects(GROUP);
+                if matches!(&release, Err(e) if matches!(e.code.as_str(), "child_deadline" | "js_dialog_open"))
+                    && original(port)
+                {
+                    profile.deferred_h1 = Some(self);
+                }
+                result = result.and(release.map(drop));
+            }
+            result
+        }
+    }
+
+    /// The borrow prevents a second inspection from reusing the group.
+    /// Dropping an unconsumed probe (including on motion failure) disarms it.
+    struct Inspection<'a, 'writer> {
+        profile: &'a mut ProfilePort,
+        doc: &'a OwnedDocument,
+        witness: &'a x11::Witness,
+        window: &'a StepWindow<'writer>,
+        revision: u64,
+        previous: Instant,
+        cleanup: Option<Cleanup>,
+    }
+
+    impl Drop for Inspection<'_, '_> {
+        fn drop(&mut self) {
+            let _ = self.close();
+            self.profile.port.transport.deadline(self.previous);
+        }
+    }
+
+    struct Path {
+        array: String,
+        nodes: Vec<String>,
+        main_window: String,
+        backend: i64,
+    }
+
+    impl Inspection<'_, '_> {
+        fn close(&mut self) -> Result<()> {
+            self.cleanup
+                .take()
+                .map_or(Ok(()), |c| c.release(self.profile))
+        }
+
+        fn live(&self) -> Result<()> {
+            self.window.check()?;
+            self.profile.port.transport.live()?;
+            let port = &self.profile.port;
+            require(
+                self.profile.can_fuse(self.doc)
+                    && port.world_revision == self.revision
+                    && self
+                        .cleanup
+                        .as_ref()
+                        .is_none_or(|c| port.session.as_ref() == Some(&c.session)),
+                "rotated_document",
+            )
+        }
+
+        fn geometry(&mut self, target: Target) -> Result<(Projection, i64)> {
+            self.live()?;
+            let viewport = self.profile.owned_viewport(self.doc, self.witness)?;
+            let projection = target.project(self.witness, viewport)?;
+            let hit = self
+                .profile
+                .port
+                .read_query(ReadQuery::Hit(projection.point))?;
+            require(hit["frameId"] == self.doc.root.frame, "foreign_frame")?;
+            let backend = hit["backendNodeId"]
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid_cdp_reply)?;
+            self.live()?;
+            Ok((projection, backend))
+        }
+
+        fn path(&mut self, projection: &Projection, backend: i64) -> Result<Path> {
+            let port = &mut self.profile.port;
+            let node = port.resolve_node(backend, self.doc.world, GROUP)?;
+            let [x, y] = projection.point;
+            require(node["object"]["subtype"] == "node", "invalid_cdp_reply")?;
+            let hit = field(&node, "/object/objectId")?;
+            let reply = port.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":hit, "objectGroup":GROUP,
+                    "functionDeclaration":PATH,"arguments":[{"value":x},{"value":y},{"value":u8::MAX}]
+                }),
+            )?;
+            let value = normal(&reply)?;
+            require(value["subtype"] == "array", "h1_path")?;
+            let array = field(value, "/objectId")?.to_owned();
+            let props = port.call(
+                "Runtime.getProperties",
+                json!({"objectId":array,"ownProperties":true}),
+            )?;
+            let nodes = objects(&props)?;
+            // Window listeners are world-specific even with pierce enabled.
+            // Omit contextId to pin the page's main Window on this attachment.
+            // It is an extra listener source, not a second composedPath entry.
+            self.live()?;
+            let reply = self.profile.port.call(
+                "Runtime.evaluate",
+                json!({"expression":"this", "objectGroup":GROUP,
+                       "silent":true, "throwOnSideEffect":true}),
+            )?;
+            let window = normal(&reply)?;
+            let main_window = field(window, "/objectId")?;
+            require(
+                window["type"] == "object"
+                    && window["className"] == "Window"
+                    && main_window != hit
+                    && main_window != array
+                    && !nodes.iter().any(|id| id == main_window),
+                "invalid_cdp_reply",
+            )?;
+            Ok(Path {
+                array,
+                nodes,
+                main_window: main_window.to_owned(),
+                backend,
+            })
+        }
+
+        fn listeners(&mut self, path: &Path) -> Result<Vec<i64>> {
+            let mut elements = Vec::new();
+            for (i, id) in path.nodes.iter().chain([&path.main_window]).enumerate() {
+                self.live()?;
+                if i + 2 < path.nodes.len() {
+                    let reply = self.profile.port.call(
+                        "DOM.describeNode",
+                        json!({"objectId":id,"depth":0,"pierce":true}),
+                    )?;
+                    let node = &reply["node"];
+                    let backend = node["backendNodeId"]
+                        .as_i64()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(invalid_cdp_reply)?;
+                    require(
+                        node["nodeType"] == 1
+                            && node.get("shadowRoots").is_none()
+                            && node.get("contentDocument").is_none()
+                            && node.get("pseudoType").is_none()
+                            && (i != 0 || backend == path.backend),
+                        "h1_path",
+                    )?;
+                    elements.push(backend);
+                }
+                let reply = self.profile.port.call(
+                    "DOMDebugger.getEventListeners",
+                    json!({"objectId":id, "depth":1, "pierce":true}),
+                )?;
+                for listener in reply["listeners"]
+                    .as_array()
+                    .ok_or_else(invalid_cdp_reply)?
+                {
+                    let name = field(listener, "/type")?;
+                    let suffix = name
+                        .strip_prefix("mouse")
+                        .or_else(|| name.strip_prefix("pointer"));
+                    require(
+                        !matches!(suffix, Some("move" | "over" | "out" | "enter" | "leave")),
+                        "h1_listener",
+                    )?;
+                }
+            }
+            self.live()?;
+            Ok(elements)
+        }
+
+        fn sample(&mut self, path: &Path, projection: &Projection, mode: &str) -> Result<Value> {
+            self.live()?;
+            let [x, y] = projection.point;
+            let timeout = self
+                .profile
+                .port
+                .transport
+                .end()
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as u64;
+            require(timeout > 0, "child_deadline")?;
+            self.profile.port.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":path.array,"objectGroup":GROUP,"functionDeclaration":SAMPLE,
+                    "returnByValue":mode=="read",
+                    "arguments":[{"value":mode},{"value":x},{"value":y},
+                                 {"value":projection.region},{"value":timeout}]
+                }),
+            )
+        }
+
+        fn read(&mut self, path: &Path, projection: Projection, backend: i64) -> Result<Snapshot> {
+            require(backend == path.backend, "stale_browser_target")?;
+            let elements = self.listeners(path)?;
+            let reply = self.sample(path, &projection, "read")?;
+            let frame: Frame = serde_json::from_value(normal(&reply)?["value"].clone())
+                .map_err(|_| invalid_cdp_reply())?;
+            let depth = u8::try_from(path.nodes.len()).map_err(|_| invalid_cdp_reply())?;
+            frame.check(depth, projection.point)?;
+            let status = self
+                .profile
+                .port
+                .evaluate_in(self.doc.world, LIVE_VISIBILITY)?;
+            let (current, ()) = self.profile.read_identity(
+                self.doc,
+                &normal(&status)?["value"],
+                None,
+                single_page,
+            )?;
+            require(&current == self.doc, "rotated_document")?;
+            let counts = self
+                .profile
+                .port
+                .call("Performance.getMetrics", json!({}))?;
+            self.live()?;
+            Ok(Snapshot {
+                binding: binding(self.profile, &current, self.witness)?,
+                projection,
+                backend,
+                elements,
+                depth,
+                frame,
+                counters: counters(&counts)?,
+            })
+        }
+    }
+
+    pub(crate) struct Probe<'a, 'writer> {
+        inspection: Inspection<'a, 'writer>,
+        path: Path,
+        target: Target,
+        before: Snapshot,
+        armed: Instant,
+    }
+
+    impl<'a, 'writer> Probe<'a, 'writer> {
+        /// Call outside any X server grab. An unavailable diagnostic must not
+        /// suppress the normal action. Only the owner performs checked XTEST.
+        pub(crate) fn arm(
+            profile: &'a mut ProfilePort,
+            doc: &'a OwnedDocument,
+            witness: &'a x11::Witness,
+            target: Target,
+            window: &'a StepWindow<'writer>,
+        ) -> Result<Self> {
+            window.check()?;
+            require(profile.can_fuse(doc), "rotated_document")?;
+            let revision = profile.port.world_revision;
+            require(
+                profile.pending_hover.is_none() && profile.deferred_h1.is_none(),
+                "stale_probe",
+            )?;
+            let previous = profile.port.transport.end();
+            let limit = window.deadline().min(previous);
+            let limit = profile.step_end.map_or(limit, |end| end.min(limit));
+            let limit = limit.min(child_deadline(
+                4.,
+                limit.saturating_duration_since(Instant::now()),
+            ));
+            require(Instant::now() < limit, "child_deadline")?;
+            let session = profile
+                .port
+                .session
+                .clone()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(rotated_document)?;
+            profile.port.transport.deadline(limit);
+            let mut inspection = Inspection {
+                profile,
+                doc,
+                witness,
+                window,
+                revision,
+                previous,
+                cleanup: Some(Cleanup {
+                    session,
+                    promise: None,
+                    performance: false,
+                }),
+            };
+            let (projection, backend) = inspection.geometry(target)?;
+            let path = inspection.path(&projection, backend)?;
+            inspection.live()?;
+            let port = &mut inspection.profile.port;
+            let enabled = port.call("Performance.enable", json!({}));
+            let cleanup = inspection.cleanup.as_mut().ok_or_else(invalid_cdp_reply)?;
+            // A modal can interrupt the ACK of a command already on the wire.
+            // Retire that subscription when the original session can drain.
+            cleanup.performance = enabled.is_ok() || port.interrupted.contains_key(&port.seq);
+            enabled?;
+            let before = inspection.read(&path, projection, backend)?;
+            let reply = inspection.sample(&path, &before.projection, "arm")?;
+            let promise = ProfilePort::hover_promise(&reply)?.to_owned();
+            inspection
+                .cleanup
+                .as_mut()
+                .ok_or_else(invalid_cdp_reply)?
+                .promise = Some(promise);
+            inspection.live()?;
+            Ok(Self {
+                inspection,
+                path,
+                target,
+                before,
+                armed: Instant::now(),
+            })
+        }
+
+        /// A consumed or failed bracket cannot be polled with a later motion.
+        pub(crate) fn finish(mut self, checked: Option<Motion>) -> Result<Evidence> {
+            let inspection = &mut self.inspection;
+            let motion = checked.ok_or_else(|| Fault::refuse("stale_probe"))?;
+            require(
+                motion.route == x11::HoverMotion::X11
+                    && motion.stamp == self.target.stamp
+                    && self.armed <= motion.at
+                    && motion.at <= Instant::now(),
+                "stale_probe",
+            )?;
+            inspection.live()?;
+            let cleanup = inspection.cleanup.as_mut().ok_or_else(invalid_cdp_reply)?;
+            let id = cleanup.promise.as_ref().ok_or_else(invalid_cdp_reply)?;
+            let reply = inspection.profile.port.call(
+                "Runtime.awaitPromise",
+                json!({"promiseObjectId":id,"returnByValue":true}),
+            )?;
+            let event = &normal(&reply)?["value"];
+            cleanup.promise = None;
+            require(event.is_object(), "stale_probe")?;
+            let (projection, backend) = inspection.geometry(self.target)?;
+            let after = inspection.read(&self.path, projection, backend)?;
+            let evidence = evaluate(self.target, &self.before, motion, event, &after)?;
+            inspection.close()?;
+            inspection.live()?;
+            Ok(evidence)
+        }
+
+        #[cfg(test)]
+        pub(super) fn profile(&mut self) -> &mut ProfilePort {
+            self.inspection.profile
         }
     }
 }

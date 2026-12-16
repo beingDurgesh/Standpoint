@@ -57,6 +57,7 @@ struct AuthorityDeadline {
     work_end: Instant,
     child_end: Option<Instant>,
     scale_children: bool,
+    startup_cleanup_end: Option<Instant>,
 }
 
 thread_local! {
@@ -157,6 +158,17 @@ impl Drop for DeadlineGuard {
     }
 }
 
+struct OpenDeadlineGuard {
+    _authority: DeadlineGuard,
+    previous_x11_end: Instant,
+}
+
+impl Drop for OpenDeadlineGuard {
+    fn drop(&mut self) {
+        x11::deadline(self.previous_x11_end);
+    }
+}
+
 impl AuthorityDeadline {
     fn new(budget: RequestBudget, scale_children: bool) -> Self {
         Self {
@@ -164,6 +176,7 @@ impl AuthorityDeadline {
             work_end: Self::before_completion(budget, budget.operation_deadline()),
             child_end: None,
             scale_children,
+            startup_cleanup_end: None,
         }
     }
 
@@ -202,6 +215,14 @@ impl AuthorityDeadline {
     fn enter(self) -> DeadlineGuard {
         DeadlineGuard(DEADLINE.replace(Some(self)))
     }
+
+    fn enter_open(self, previous_x11_end: Instant) -> OpenDeadlineGuard {
+        x11::deadline(self.end());
+        OpenDeadlineGuard {
+            _authority: self.enter(),
+            previous_x11_end,
+        }
+    }
 }
 
 /// Run authority work with the budget already admitted by its caller.
@@ -216,6 +237,54 @@ pub fn with_request_budget<T>(budget: RequestBudget, work: impl FnOnce() -> T) -
         )
         .enter();
     work()
+}
+
+pub(crate) fn with_open_budget<T>(
+    budget: RequestBudget,
+    kind: Kind,
+    work: impl FnOnce() -> T,
+) -> T {
+    let parent = AuthorityDeadline::new(budget, true);
+    // Leave room inside the operation for rollback. Browser rollback can drain
+    // the browser and its helpers as well as the display. The IPC reserve still
+    // belongs to the reply.
+    let rollback = Duration::from_secs(if kind == Kind::OwnedOpen { 5 } else { 2 });
+    let cutoff = parent
+        .work_end
+        .checked_sub(rollback)
+        .unwrap_or(parent.work_end.min(Instant::now()));
+    let _scope = AuthorityDeadline {
+        startup_cleanup_end: Some(parent.work_end),
+        ..parent.limit(cutoff)
+    }
+    .enter_open(budget.operation_deadline());
+    work()
+}
+
+pub(crate) fn open_deadline() -> Option<Instant> {
+    let deadline = DEADLINE.get()?;
+    deadline.startup_cleanup_end.map(|_| deadline.end())
+}
+
+fn open_fault(error: Fault) -> Fault {
+    if error.rc != 3 && open_deadline().is_some_and(|end| Instant::now() >= end) {
+        Fault::refuse("deadline")
+    } else {
+        error
+    }
+}
+
+fn open_cleanup_scope() -> Option<OpenDeadlineGuard> {
+    let current = DEADLINE.get()?;
+    Some(
+        AuthorityDeadline {
+            work_end: current.startup_cleanup_end?,
+            child_end: None,
+            startup_cleanup_end: None,
+            ..current
+        }
+        .enter_open(current.end()),
+    )
 }
 
 pub(crate) fn authority_live() -> Result<()> {
@@ -294,8 +363,12 @@ fn cleanup_failed_open_with(
     error: &Fault,
     release_cdp: impl FnOnce(),
 ) -> Result<Value> {
-    if error.code == "deadline" || authority_live().is_err() {
-        let _scope = DeadlineGuard(DEADLINE.replace(None));
+    let skip_notify = error.code == "deadline" || authority_live().is_err();
+    let cleanup = open_cleanup_scope();
+    if skip_notify {
+        let _legacy_scope = cleanup
+            .is_none()
+            .then(|| DeadlineGuard(DEADLINE.replace(None)));
         release_cdp();
         owned.rollback()
     } else {
@@ -2950,11 +3023,21 @@ impl Binding {
             }
             return Err(fault);
         }
-        if click {
-            result.map_err(|fault| click_fault(phase, fault))
-        } else {
-            result
-        }
+        result.map_err(|mut fault| {
+            if fault.rc == 2
+                && matches!(
+                    fault.code.as_str(),
+                    "unproved_browser_popup" | "js_dialog_open"
+                )
+            {
+                fault.detail = format!("{}_pre_input", fault.code);
+                fault
+            } else if click {
+                click_fault(phase, fault)
+            } else {
+                fault
+            }
+        })
     }
     /// Read the fixture entry for the current visual publication; it issues no credit or grant.
     fn fixture_read(&mut self, frame: u64, read: &FixtureRead) -> Result<Value> {
@@ -4122,26 +4205,31 @@ impl Binding {
                 // probes even when another caller still owns a frame.
                 release(&mut self.credits, frame)?;
             }
-            self.grant.take();
-            attempted = browser_insert.is_none();
             if browser_insert.is_some() {
+                self.grant.take();
                 return Ok((None, None));
-            } else if let Some(pointer) = pointer_input {
-                pointer_events = Some(pointer.event_count());
-                pointer.deliver(&self.x)?;
-            } else if let Some(button) = positioned_button {
-                let press = x11::inject(&self.x, BUTTON_PRESS_EVENT, button, (0, 0));
-                press.and(x11::inject(&self.x, BUTTON_RELEASE_EVENT, button, (0, 0)))?;
-                if staged_right {
-                    let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
-                    require(u16::from(pointer.mask) == 0, "pointer_release_unproved")?;
-                    pointer_events = Some(3);
-                }
-            } else if let Some(pos) = hit {
-                x11::click_at(&self.x, pos)?;
-            } else {
-                x11::deliver(&self.x, &strokes)?;
             }
+            crate::ipc::proposal_input(|| {
+                self.grant.take();
+                attempted = true;
+                if let Some(pointer) = pointer_input {
+                    pointer_events = Some(pointer.event_count());
+                    pointer.deliver(&self.x)?;
+                } else if let Some(button) = positioned_button {
+                    let press = x11::inject(&self.x, BUTTON_PRESS_EVENT, button, (0, 0));
+                    press.and(x11::inject(&self.x, BUTTON_RELEASE_EVENT, button, (0, 0)))?;
+                    if staged_right {
+                        let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
+                        require(u16::from(pointer.mask) == 0, "pointer_release_unproved")?;
+                        pointer_events = Some(3);
+                    }
+                } else if let Some(pos) = hit {
+                    x11::click_at(&self.x, pos)?;
+                } else {
+                    x11::deliver(&self.x, &strokes)?;
+                }
+                Ok(())
+            })?;
             #[cfg(test)]
             {
                 tests::interpose(&tests::BEFORE_XTEST_ACK);
@@ -4246,12 +4334,14 @@ impl Binding {
                 authority_live()?;
                 let browser = self.owned_browser.as_mut().expect("owned browser");
                 let readback = raster.expect("raster browser").browser_readback.borrow();
-                browser.port.insert_raster_text(
-                    (&browser.profile, &self.x, &self.w),
-                    readback.as_ref().expect("checked browser readback"),
-                    text,
-                    &mut attempted,
-                )?;
+                crate::ipc::proposal_input(|| {
+                    browser.port.insert_raster_text(
+                        (&browser.profile, &self.x, &self.w),
+                        readback.as_ref().expect("checked browser readback"),
+                        text,
+                        &mut attempted,
+                    )
+                })?;
             }
             Ok(outcome)
         });
@@ -5156,9 +5246,12 @@ impl Service {
                 q.secrets_bus.filter(|_| !seeded),
                 seeded,
             )
-        }) {
+        })
+        .map_err(open_fault)
+        {
             Err(e) => {
                 drop(port.take());
+                let _cleanup = open_cleanup_scope();
                 Err((e, owned.rollback()))
             }
             Ok((x, w, profile, mut info, mut clone)) => {
@@ -5170,42 +5263,44 @@ impl Service {
                     let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
                     timed("cdp", || port.owned_ready(&profile, &x, &w, &q.initial_url))?;
                     authority_live()?;
-                    Ok(port)
-                })();
-                match check {
-                    Ok(port) => {
-                        info["cdp"] = json!({"status":"verified"});
-                        info["profile_id"] = json!(profile.id);
-                        info["profile_mode"] = json!(q.profile_mode);
-                        // The caller receives the copy's receipt.
-                        if let Some(copy) = &mut clone {
-                            owned.confirm_clone_argv();
-                            if let Some(sample) = owned.sample_source_access() {
-                                for (key, value) in sample.as_object().unwrap() {
-                                    copy["source_access"][key] = value.clone();
-                                }
+                    info["cdp"] = json!({"status":"verified"});
+                    info["profile_id"] = json!(profile.id);
+                    info["profile_mode"] = json!(q.profile_mode);
+                    // The caller receives the copy's receipt.
+                    if let Some(copy) = &mut clone {
+                        owned.confirm_clone_argv();
+                        if let Some(sample) = owned.sample_source_access() {
+                            for (key, value) in sample.as_object().unwrap() {
+                                copy["source_access"][key] = value.clone();
                             }
-                            info["clone"] = copy.clone();
                         }
-                        info["secrets"] = owned.secrets_receipt();
-                        Ok((
-                            x,
-                            w,
-                            info,
-                            OwnedBrowser {
-                                profile,
-                                port,
-                                publication: None,
-                                _clone_receipt: clone,
-                                click: caps.contains("click"),
-                                type_text: caps.contains("type"),
-                                key: caps.contains("key"),
-                                identity: id.clone(),
-                                serial: 0,
-                                current_document: None,
-                            },
-                        ))
+                        info["clone"] = copy.clone();
                     }
+                    info["secrets"] = owned.secrets_receipt();
+                    if open_deadline().is_some() {
+                        authority_live()?;
+                    }
+                    Ok(port)
+                })()
+                .map_err(open_fault);
+                match check {
+                    Ok(port) => Ok((
+                        x,
+                        w,
+                        info,
+                        OwnedBrowser {
+                            profile,
+                            port,
+                            publication: None,
+                            _clone_receipt: clone,
+                            click: caps.contains("click"),
+                            type_text: caps.contains("type"),
+                            key: caps.contains("key"),
+                            identity: id.clone(),
+                            serial: 0,
+                            current_document: None,
+                        },
+                    )),
                     Err(e) => {
                         let cleanup = cleanup_failed_open(&mut owned, &x, &w, &e);
                         Err((
@@ -5330,10 +5425,12 @@ impl Service {
                     authority_live()?;
                     Ok((opened, dead, process_root, focus))
                 })
-        });
+        })
+        .map_err(open_fault);
         let ((x, main, display, group, mut info), dead, process_root, focus) = match opened {
             Ok(opened) => opened,
             Err(e) => {
+                let _cleanup = open_cleanup_scope();
                 return match owned.rollback() {
                     Ok(_) => Err(e),
                     Err(clean) => {
@@ -6471,6 +6568,9 @@ impl Job {
         let binding = guard
             .as_mut()
             .ok_or_else(|| Fault::refuse("retired_session"))?;
+        if crate::ipc::has_proposal_control() {
+            require(raster, "unsupported_action")?;
+        }
         require(!binding.retired, "retired_session")?;
         require(binding.profile.is_none(), "observation_only")?;
         require(
@@ -7885,13 +7985,16 @@ impl<'a> StagedRasterClick<'a> {
                     "deadline",
                 )?;
             }
-            moved.set(true);
-            if let Some(watch) = &mut wake.damage {
-                watch.move_pointer(point)?;
-                wake.moved = true;
-            } else {
-                x11::inject(wake.x, MOTION_NOTIFY_EVENT, 0, point)?;
-            }
+            crate::ipc::proposal_input(|| {
+                moved.set(true);
+                if let Some(watch) = &mut wake.damage {
+                    watch.move_pointer(point)?;
+                    wake.moved = true;
+                } else {
+                    x11::inject(wake.x, MOTION_NOTIFY_EVENT, 0, point)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(Self {
             point,
@@ -7911,7 +8014,8 @@ impl<'a> StagedRasterClick<'a> {
     ) -> Result<()> {
         const TAIL_GAP: Duration = Duration::from_millis(25);
         let first = self.until.is_none();
-        let full_dwell = first && run.is_none() && !self.early;
+        let controlled = crate::ipc::has_proposal_control();
+        let full_dwell = first && run.is_none() && !self.early && !controlled;
         if full_dwell {
             require_child_room(RASTER_STABILITY)?;
             require(
@@ -7948,6 +8052,11 @@ impl<'a> StagedRasterClick<'a> {
                 let mut remaining = cutoff.saturating_duration_since(Instant::now());
                 if let Some(run) = run {
                     run.window.check()?;
+                }
+                if controlled {
+                    crate::ipc::proposal_input(|| Ok(()))?;
+                }
+                if run.is_some() || controlled {
                     remaining = remaining.min(Duration::from_millis(10));
                 }
                 authority_sleep(remaining)?;
@@ -7988,6 +8097,7 @@ impl<'a> StagedRasterClick<'a> {
         if let Some(run) = run {
             run.window.check()?;
         }
+        crate::ipc::proposal_input(|| Ok(()))?;
         authority_live()
     }
 
@@ -10663,6 +10773,55 @@ mod tests {
     }
 
     #[test]
+    fn authority_open_cleanup_restores_x11_and_authority_deadlines() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let Binding { x, w, owned, .. } = program_fixture(&display, &actor);
+        let mut owned = owned.unwrap();
+        let budget = RequestBudget::current(Kind::OwnedOpen).limit(Duration::from_secs(7));
+        let operation_end = budget.operation_deadline();
+        let cleanup_end = operation_end - budget.scaled(COMPLETION_RESERVE_SECONDS);
+        x11::deadline(operation_end);
+
+        with_open_budget(budget, Kind::OwnedOpen, || {
+            let cutoff = open_deadline().unwrap();
+            assert!(Instant::now() < cutoff);
+            let receipt = cleanup_failed_open_with(
+                &mut owned,
+                &x,
+                &w,
+                &Fault::refuse("wrong_document"),
+                || {
+                    // Enter finish_with while startup is still live, then exercise X11
+                    // during cleanup after the startup deadline has passed.
+                    std::thread::sleep(cutoff.saturating_duration_since(Instant::now()));
+                    actor.sync().expect("X11 must use the cleanup reserve");
+                    assert_eq!(DEADLINE.get().unwrap().end(), cleanup_end);
+                    authority_live().unwrap();
+                },
+            )
+            .unwrap();
+            assert_eq!(receipt["display_clean"], true);
+            assert_eq!(open_deadline(), Some(cutoff));
+            assert_eq!(authority_live().unwrap_err().code, "deadline");
+            assert!(x.sync().is_err(), "X11 must restore the startup cutoff");
+        });
+        assert!(DEADLINE.get().is_none());
+        actor.sync().unwrap();
+
+        let unwind = std::panic::catch_unwind(|| {
+            with_open_budget(budget, Kind::OwnedOpen, || {
+                std::panic::resume_unwind(Box::new("test unwind"))
+            })
+        });
+        assert!(unwind.is_err());
+        assert!(DEADLINE.get().is_none());
+        actor
+            .sync()
+            .expect("X11 must restore the IPC deadline on unwind");
+    }
+
+    #[test]
     fn authority_teardown_retains_custody_until_removal_is_proved() {
         use std::fs;
 
@@ -10976,6 +11135,26 @@ mod tests {
             publication: None,
         });
         b
+    }
+
+    #[test]
+    fn gtcx_browser_pre_input_faults_keep_provenance_only_before_dispatch() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut binding = program_fixture(&display, &actor);
+        for (code, click) in [("unproved_browser_popup", false), ("js_dialog_open", true)] {
+            let fault = binding
+                .finish_browser_input(Err(Fault::refuse(code)), false, click, "pre_doc")
+                .unwrap_err();
+            assert_eq!(fault.code, code);
+            assert_eq!(fault.detail, format!("{code}_pre_input"));
+            assert!(!binding.uncertain);
+        }
+        let fault = binding
+            .finish_browser_input(Err(Fault::refuse("js_dialog_open")), true, false, "pre_doc")
+            .unwrap_err();
+        assert_eq!(fault.code, "delivery_uncertain");
+        assert!(binding.uncertain);
     }
 
     #[test]

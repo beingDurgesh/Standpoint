@@ -2,7 +2,15 @@
 
 Start the installed entry point with `mcp` and no task argument. Keep the same stdio connection for the sessions it owns. The client initializes MCP and reads `tools/list`. Use the advertised argument schema. The first text content item from `tools/call` is a JSON reply with `ok`, `code`, `result` and `evidence`. An observation can also carry PNG content. Inspect `code` and the result's delivery and effect fields even when `ok` is true. [MCP and CLI rows](../MAP.md#promises) · [Wire schema](../contracts/control-v2.schema.json)
 
-`standpoint_run` is unavailable over MCP. Use the advertised observe, propose and wait/verify tools for multi-step work. [Internal run groundwork](../MAP.md#internal-run-groundwork)
+## Run a bounded plan
+
+On a dynamic connection, check `tools/list` for `standpoint_run` and read `result.run` from `standpoint_capabilities`. If the native branch is unavailable or the installed build or map differs, use `standpoint_propose` and `standpoint_wait_verify` for individual actions.
+
+For an owned Browser or Program, select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` with its opaque top-level `context`, a new `run_id`, `steps` and `timeout_ms`. Copy `schema` from `result.run.request` and `evidence_policy` from `result.run.evidence_policy`. Give each input at least the advertised `min_room_ms` for its route. Omit the control-v2 fields `request_id` and `dry_run` in both modes.
+
+Read the ordered `result.receipts` and `result.verified_prefix`. The native clock is in `result.timing`. The enclosing reply carries MCP timing and can provide a verified session `context` for the next observe or close. Observe again before starting a new plan.
+
+After reply loss, `PENDING` or `RUN_REPLY_UNCERTAIN`, keep the owning session and connection open. Send only `schema`, `mode: "rejoin"` and the original `run_id`. Rejoin reads the committed prefix without repeating input. A changed plan under that ID yields `run_body_changed`. A missing or foreign binding yields `unknown_run`. Inspect the application after a stop and keep input fenced while delivery remains uncertain. [Run contract](../contracts/standpoint-run-v1.schema.json)
 
 ## Browser and Program sessions
 
@@ -38,6 +46,8 @@ The [tool map](../contracts/tool-map.v1.json) owns the following projection. Ver
 <!-- BEGIN TOOL MAP REFUSALS -->
 `tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
 
+**`standpoint_run`** Use the evidence policy and route limits in result.run. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
+
 | Reply or symptom | Retryable | Next action |
 |---|---|---|
 | `-32602` | yes | Use the error path and expected input to repair the request. Refresh tools/list for the accepted forms. |
@@ -71,6 +81,7 @@ The [tool map](../contracts/tool-map.v1.json) owns the following projection. Ver
 | `UNPROVED` | no | Check independent application state and recover any missing effect proof. |
 | `INPUT_UNCERTAIN` | no | Stop input and recover the original terminal before issuing another action. |
 | `UNCERTAIN_OUTCOME` | no | Recover the original result and inspect application state without replaying input. |
+| `RUN_REPLY_UNCERTAIN` | no | Call standpoint_run in rejoin mode with the original run_id on the owning connection. |
 | `CLEANUP_UNPROVED` | yes | Retain custody. Check owned resources and retry close on the owning connection. |
 | `viewer_not_ready` | yes | Check the saved viewer and guest viewport bridge. |
 | `foreign_endpoint_binding` | no | Refresh the saved endpoint and match the live host, run and session. |

@@ -62,6 +62,8 @@ _PROGRAM_ACCESSIBILITY = _CONTRACTS.resolve({"$ref": "launch-v1.schema.json#/$de
 REQUEST = _ENVELOPE["properties"]["schema"]["const"]
 REPLY = _DEFS["Reply"]["properties"]["schema"]["const"]
 WAIT_VERIFY = "standpoint.wait_verify"
+RUN = "standpoint.run"
+RUN_TOOL = "standpoint_run"
 _CAPABILITIES = "standpoint.capabilities"
 _PROPOSE = "standpoint.propose"
 _CLOSE = "standpoint.session.close"
@@ -73,6 +75,103 @@ _RISK_ALIASES = {
     "enviar": "send", "publicar": "publish", "destructivo": "destructive",
 }
 _PRINCIPAL = ("caller", "agent_instance")
+
+# BEGIN GENERATED RUN INPUT SCHEMA
+RUN_INPUT = json.loads(r'''{
+    "$schema":"https://json-schema.org/draft/2020-12/schema",
+    "type":"object",
+    "description":"At most 8192 UTF-8 bytes. The server computes plan_digest and atomically claims the scoped run ID before spending the observation. Foreign and missing rejoin keys both yield unknown_run. Each input must have room for the selected route under both run and step deadlines.",
+    "oneOf":[{"$ref":"#/$defs/Execute"},{"$ref":"#/$defs/Rejoin"}],
+    "$defs":{
+        "Execute":{"type":"object","additionalProperties":false,"required":["schema","mode","context","run_id","evidence_policy","timeout_ms"],"oneOf":[{"required":["steps"]},{"required":["skill"]}],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"execute"},"context":{"$ref":"#/$defs/Token"},"run_id":{"$ref":"#/$defs/Id"},"evidence_policy":{"$ref":"#/$defs/Token"},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000},"return":{"enum":["token","compact"],"default":"token"},"steps":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/Step"}},"skill":{"$ref":"#/$defs/Skill"},"chain":{"$ref":"#/$defs/Chain"},"settlement":{"description":"Reserved. Admission returns unsupported.","const":"overlapped"},"max_in_flight":{"description":"Reserved. Admission returns unsupported.","type":"integer","minimum":2,"maximum":4}}},
+        "Token":{"type":"string","minLength":1},
+        "Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
+        "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"}]},
+        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect","timeout_ms"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"$ref":"#/$defs/WaitUntil"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
+        "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}}]},
+        "Locator":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"point"},"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},{"description":"Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.","type":"object","additionalProperties":false,"required":["kind","ref","search","offset","await_ms"],"properties":{"kind":{"const":"match"},"ref":{"type":"object","additionalProperties":false,"required":["box"],"properties":{"box":{"$ref":"#/$defs/Box"}}},"search":{"$ref":"#/$defs/Box"},"offset":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},"await_ms":{"$ref":"#/$defs/StepTimeout"}}},{"type":"object","additionalProperties":false,"required":["kind","relation"],"properties":{"kind":{"const":"relation"},"relation":{"$ref":"#/$defs/Relation"}}},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"session"}}}]},
+        "U32":{"type":"integer","minimum":0,"maximum":4294967295},
+        "Box":{"type":"object","additionalProperties":false,"required":["x","y","w","h"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"},"w":{"$ref":"#/$defs/U32","minimum":1},"h":{"$ref":"#/$defs/U32","minimum":1}}},
+        "StepTimeout":{"type":"integer","minimum":1,"maximum":15000,"description":"Native admission rejects steps longer than the run timeout and inputs below the selected route's advertised min_room_ms."},
+        "Relation":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","anchor","role","name"],"properties":{"kind":{"const":"child"},"anchor":{"$ref":"#/$defs/Anchor"},"role":{"$ref":"#/$defs/Token"},"name":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","anchor"],"properties":{"kind":{"enum":["controlled_by","labelled_by","focus_successor"]},"anchor":{"$ref":"#/$defs/Anchor"}}}]},
+        "Anchor":{"description":"An issued context ID or the index of an earlier successful step.","oneOf":[{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["step"],"properties":{"step":{"$ref":"#/$defs/Index"}}}]},
+        "Index":{"type":"integer","minimum":0,"maximum":15},
+        "Expect":{"description":"Select the proof route. The server derives value and region evidence. Unsupported combinations fail with unsupported_expectation.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["state","value","document"]}}},{"type":"object","additionalProperties":false,"required":["kind","box"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"}}}]},
+        "Predicate":{"oneOf":[{"description":"Digest must have been issued for this box in the bound observation.","type":"object","additionalProperties":false,"required":["kind","box","sha256"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"},"sha256":{"$ref":"#/$defs/Digest"}}},{"type":"object","additionalProperties":false,"required":["kind","target","property","equals"],"properties":{"kind":{"const":"node"},"target":{"$ref":"#/$defs/Locator"},"property":{"$ref":"#/$defs/Token"},"equals":{"type":["string","boolean"]}}},{"type":"object","additionalProperties":false,"required":["kind","target","exact"],"properties":{"kind":{"const":"text"},"target":{"$ref":"#/$defs/Locator"},"exact":{"type":"string"}}}]},
+        "Digest":{"type":"string","pattern":"^[0-9a-f]{64}(?![\\s\\S])"},
+        "WaitUntil":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"description":"Require an event after the watermark and a live non-event predicate.","type":"object","additionalProperties":false,"required":["kind","source","type","scope","state"],"properties":{"kind":{"const":"event"},"source":{"$ref":"#/$defs/Token"},"type":{"$ref":"#/$defs/Token"},"scope":{"$ref":"#/$defs/Token"},"state":{"$ref":"#/$defs/Predicate"}}}]},
+        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"$ref":"#/$defs/WaitUntil"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},
+        "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
+        "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
+        "Prefix":{"type":"integer","minimum":0,"maximum":16},
+        "Rejoin":{"description":"Read the committed prefix under the original authenticated binding. No replay or new authority.","type":"object","additionalProperties":false,"required":["schema","mode","run_id"],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"rejoin"},"run_id":{"$ref":"#/$defs/Id"}}}
+    }
+}''')
+# END GENERATED RUN INPUT SCHEMA
+
+
+@dataclass(frozen=True)
+class RunOperation:
+    """The MCP-only request has its own schema, outside the control-v2 envelope."""
+
+    description: str
+    input_schema: dict
+    capabilities: dict
+
+
+def negotiated_run(witness, revision):
+    """Join the installed map, peer branch and build before publishing the D variant."""
+    from tools.check_pins import digest
+
+    if (not isinstance(witness, dict) or not digest(revision, 40)
+            or witness.get("build_revision") != revision
+            or witness.get("tool_map_sha256") != _CONTRACTS.tool_map_sha256):
+        return None
+    row = _CONTRACTS.tool_map["operations"].get(RUN)
+    if (not isinstance(row, dict) or row.get("mcp_name") != RUN_TOOL or row.get("lane_profiles") != ["D"]
+            or not isinstance(row.get("variants"), list) or len(row["variants"]) != 1):
+        return None
+    variant = row["variants"][0]
+    if (not isinstance(variant, dict) or variant.get("profiles") != ["D"]
+            or not isinstance(variant.get("description"), str) or not variant["description"]):
+        return None
+    if sha256(_schema_key(RUN_INPUT).encode()).hexdigest() != variant.get("input_sha256"):
+        return None
+    caps = witness.get("capabilities")
+    if not isinstance(caps, dict):
+        return None
+    fields = RUN_INPUT["$defs"]["Execute"]["properties"]
+    rooms = caps.get("min_room_ms")
+    limits = ("max_request_bytes", "max_reply_bytes", "max_receipt_bytes", "max_steps")
+    if (caps.get("request") != fields["schema"]["const"] or caps.get("reply") != "standpoint.run.reply/v1"
+            or not isinstance(caps.get("evidence_policy"), str) or not caps["evidence_policy"]
+            or any(type(caps.get(key)) is not int or caps[key] <= 0 for key in limits)
+            or caps["max_steps"] != fields["steps"]["maxItems"]
+            or not isinstance(rooms, dict) or not rooms or rooms.keys() - {"atspi", "cdp", "visual"}
+            or any(type(ms) is not int or ms <= 0 for ms in rooms.values())):
+        return None
+    return RunOperation(variant["description"], RUN_INPUT, deepcopy(caps))
+
+
+def validate_run(params):
+    """Validate the public binding fields before passing the plan to the native codec."""
+    if not isinstance(params, dict):
+        raise InvalidRequest(-32602, "/arguments", "type", "object")
+    if "skill" in params and "steps" in params:
+        raise InvalidRequest(-32602, "/skill", "skill_with_steps", "steps")
+    for field in ("skill", "chain", "settlement", "max_in_flight"):
+        if field in params:
+            raise InvalidRequest(-32602, f"/{field}", "unsupported", "omit reserved field")
+    definitions = RUN_INPUT["$defs"]
+    validate(params.get("mode"), {"enum": ["execute", "rejoin"]}, "/mode")
+    schema = definitions[params["mode"].capitalize()]
+    # Native admission validates step variants, UTF-8 limits and contextual predicates.
+    properties = {name: definitions[spec["$ref"].split("/")[-1]] if "$ref" in spec else spec
+                  for name, spec in schema["properties"].items()}
+    if "steps" in properties:
+        properties["steps"] = {key: value for key, value in properties["steps"].items() if key != "items"}
+    validate(params, {"type": "object", "additionalProperties": False, "properties": properties,
+                      "required": schema["required"] + (["steps"] if params["mode"] == "execute" else [])})
 
 
 def _expected(schema):
@@ -129,8 +228,8 @@ def _violation(value, schema, path):
                 if valid:
                     prefix = schema.get("prefixItems", ())
                     for index, item in enumerate(value):
-                        spec = prefix[index] if index < len(prefix) else schema["items"]
-                        if error := _violation(item, spec, f"{path}/{index}"):
+                        spec = prefix[index] if index < len(prefix) else schema.get("items")
+                        if spec is not None and (error := _violation(item, spec, f"{path}/{index}")):
                             return error
                     valid = not schema.get("uniqueItems") or all(
                         item not in value[:index] for index, item in enumerate(value))
@@ -336,6 +435,8 @@ def _compact_schema(schema):
 
 def mcp_input_schema(schema):
     """Publish a self-contained schema for one MCP tool."""
+    if "$defs" in schema:
+        return schema
     schema = _compact_schema(schema)
     counts = Counter()
     definitions, names = {}, {}

@@ -73,6 +73,25 @@ impl RunCall {
     }
 }
 
+#[pyclass(frozen, module = "standpoint._native")]
+struct ProposalCall(ipc::ProposalCall);
+
+#[pymethods]
+impl ProposalCall {
+    fn execute(&self, py: Python<'_>) -> PyResult<String> {
+        let reply = py.detach(|| self.0.execute()).map_err(error)?;
+        Ok(reply.to_string())
+    }
+
+    fn cancel(&self, py: Python<'_>) {
+        py.detach(|| self.0.cancel())
+    }
+
+    fn disconnect(&self, py: Python<'_>) {
+        py.detach(|| self.0.disconnect())
+    }
+}
+
 #[pyclass(frozen, name = "RequestBudget", module = "standpoint._native")]
 struct NativeBudget(RequestBudget);
 
@@ -614,6 +633,15 @@ impl Client {
             .map_err(error)?;
         Ok(result.result.to_string())
     }
+    fn proposal_control(&self, py: Python<'_>, body: &str) -> PyResult<ProposalCall> {
+        let pin = self
+            .pin
+            .ok_or_else(|| error(Fault::refuse("peer_pin_required")))?;
+        let proposal = standpoint_engine::action::Proposal::decode(body).map_err(error)?;
+        py.detach(|| ipc::ProposalCall::connect(&self.socket, pin, proposal))
+            .map(ProposalCall)
+            .map_err(error)
+    }
     #[pyo3(signature=(display, xauthority, xid, pid, start_time, browser=None, ax=None))]
     #[allow(clippy::too_many_arguments)]
     fn attach(
@@ -947,6 +975,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<Client>()?;
     m.add_class::<RunCall>()?;
+    m.add_class::<ProposalCall>()?;
     m.add_class::<NativeBudget>()?;
     m.add_class::<Session>()?;
     m.add_class::<Frame>()?;
@@ -1242,6 +1271,172 @@ fn native_run_call_binds_peer_and_keeps_measurements_separate() -> PyResult<()> 
     assert!(!socket.exists());
     fs::remove_dir_all(dir).unwrap();
     served.unwrap();
+    checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[test]
+fn native_run_call_interrupts_queued_execution_from_another_python_thread() -> PyResult<()> {
+    use serde_json::{Value, json};
+    use standpoint_engine::{
+        run_reactor::{Owner, RunClock},
+        token,
+    };
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+        sync::mpsc,
+        time::Duration,
+    };
+
+    fn read(stream: &mut UnixStream) -> std::io::Result<Value> {
+        let mut size = [0; 4];
+        stream.read_exact(&mut size)?;
+        let mut bytes = vec![0; u32::from_be_bytes(size) as usize];
+        stream.read_exact(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn reply(stream: &mut UnixStream, request: &Value, result: Value) {
+        let bytes = serde_json::to_vec(&json!({
+            "version":1,"request_id":request["request_id"],"body_len":0,
+            "result":result["result"],"error":result["error"]
+        }))
+        .unwrap();
+        stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&bytes).unwrap();
+    }
+
+    Python::initialize();
+    let dir = std::env::temp_dir().join(&token().unwrap()[..16]);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let checked = std::panic::catch_unwind(|| -> PyResult<()> {
+        for (command, code) in [("cancel", "cancelled"), ("disconnect", "disconnected")] {
+            let socket = dir.join(command);
+            let listener = UnixListener::bind(&socket).unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let pin = ipc::pin_peer(&socket).unwrap();
+            drop(listener.accept().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let principal = Python::attach(|py| -> PyResult<String> {
+                let os = py.import("os")?;
+                let uid = os.call_method0("getuid")?.extract::<u32>()?;
+                let gid = os.call_method0("getgid")?.extract::<u32>()?;
+                Ok(format!("{uid}:{gid}:{}:{}", pin.pid, pin.start))
+            })?;
+            let host = token().unwrap();
+            let session = token().unwrap();
+            let run_id = token().unwrap();
+            let body = json!({"schema":"standpoint.run.req/v1","mode":"rejoin","run_id":run_id})
+                .to_string();
+            let binding =
+                frame::digest(&serde_json::to_vec(&[&principal, &host, &session]).unwrap());
+            let owner = Owner::default();
+            let clock = || {
+                RunClock::new(
+                    RequestBudget::current(Kind::Ordinary),
+                    4_000,
+                    Instant::now() + Duration::from_secs(4),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                )
+                .unwrap()
+            };
+            let held = owner.queue(clock()).unwrap().acquire().unwrap();
+            thread::scope(|scope| -> PyResult<()> {
+                let (handed_off, started) = mpsc::channel();
+                let socket = &socket;
+                let body = &body;
+                let worker = scope.spawn(move || {
+                    let end = Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < end =>
+                            {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("test resident accept: {e}"),
+                        }
+                    };
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let request = read(&mut stream).unwrap();
+                    let mut received = vec![0; request["body_len"].as_u64().unwrap() as usize];
+                    stream.read_exact(&mut received).unwrap();
+                    assert_eq!(received, body.as_bytes());
+                    let ticket_id = token().unwrap();
+                    let digest = frame::digest(&received);
+                    reply(&mut stream, &request, json!({"result":{
+                        "ticket":ticket_id, "binding":binding, "ingress_ns":request["args"]["ingress_ns"],
+                        "sha256":digest, "run_id":run_id,
+                        "admission":{"mode":"rejoin","plan_digest":digest,"reply_sha256":digest}
+                    }}));
+                    assert_eq!(read(&mut stream).unwrap(), json!({"ticket":ticket_id,"command":"start"}));
+                    let queued = owner.queue(clock()).unwrap();
+                    let control = queued.control();
+                    handed_off.send(()).unwrap();
+                    let effect = socket.with_extension("effect");
+                    thread::scope(|scope| {
+                        let input = scope.spawn(move || {
+                            let writer = queued.acquire()?;
+                            fs::write(effect, b"input")?;
+                            drop(writer);
+                            Ok::<_, Fault>(())
+                        });
+                        let seen = read(&mut stream).ok();
+                        match seen.as_ref().and_then(|signal| signal["command"].as_str()) {
+                            Some("cancel") => control.cancel(),
+                            Some("disconnect") => control.disconnect(),
+                            _ => (),
+                        }
+                        let fault = input.join().unwrap().unwrap_err();
+                        reply(&mut stream, &request, json!({"error":fault}));
+                        seen.map(|signal| (signal, ticket_id))
+                    })
+                });
+                let call =
+                    ipc::RunCall::connect(socket, pin, &host, &session, body.as_bytes(), None)
+                        .map_err(error)?;
+                let call = Python::attach(|py| {
+                    Py::new(
+                        py,
+                        RunCall {
+                            call,
+                            measurements: OnceLock::new(),
+                        },
+                    )
+                })?;
+                let running = Python::attach(|py| call.clone_ref(py));
+                let execute = scope.spawn(move || {
+                    Python::attach(|py| -> PyResult<_> {
+                        let failure = running.call_method0(py, "execute").unwrap_err();
+                        assert!(failure.is_instance_of::<HostError>(py));
+                        assert!(running.bind(py).getattr("measurements")?.is_none());
+                        failure.value(py).getattr("code")?.extract::<String>()
+                    })
+                });
+                started.recv_timeout(Duration::from_secs(5)).unwrap();
+                Python::attach(|py| {
+                    assert!(call.call_method0(py, command)?.is_none(py));
+                    Ok::<_, PyErr>(())
+                })?;
+                assert_eq!(execute.join().unwrap()?, code);
+                let (seen, ticket_id) = worker.join().unwrap().expect("interrupt while queued");
+                assert_eq!(seen, json!({"ticket":ticket_id,"command":command}));
+                Ok(())
+            })?;
+            assert!(!socket.with_extension("effect").exists());
+            drop(held);
+        }
+        Ok(())
+    });
+    fs::remove_dir_all(dir).unwrap();
     checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 

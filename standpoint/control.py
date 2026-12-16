@@ -136,15 +136,19 @@ def _with_hold_detail(reply):
     if reply["code"] != "HOLD":
         return reply
     detail = reply.get("error_detail")
-    if (isinstance(detail, dict)
-            and all(isinstance(detail.get(key), str) and detail[key] for key in ("stage", "reason", "next_action"))
-            and type(detail.get("retry_after_ms")) is int and detail["retry_after_ms"] >= 0):
-        return reply
-    # Older durable replies and handlers without a specific cause still need an actionable response.
+    if not isinstance(detail, dict):
+        detail = {}
+    # Older durable replies can carry a reason without all of the retry metadata.
     pending = reply["result"].get("status") == "pending"
     fallback = _hold(reply["op"], "request_pending" if pending else "hold_reason_unavailable",
                      "wait_original" if pending else "inspect_session", retry_after_ms=50 if pending else 0)
-    return reply | {"error_detail": fallback.error_detail}
+    complete = fallback.error_detail
+    for key in ("stage", "reason", "next_action"):
+        if isinstance(value := detail.get(key), str) and value:
+            complete[key] = value
+    if type(retry := detail.get("retry_after_ms")) is int and retry >= 0:
+        complete["retry_after_ms"] = retry
+    return reply | {"error_detail": complete}
 
 
 @dataclass(frozen=True)
@@ -183,9 +187,12 @@ def _admitted(grant, request, identity):
 
 
 def _reply(request, sha, outcome):
+    result = outcome.result if outcome.ok else {}
+    if not outcome.ok and outcome.code == "REFUSED" and outcome.result.get("status") == "REFUSED":
+        result = {key: outcome.result[key] for key in ("status", "dispatch_count", "reason")}
     reply = dict(
         schema=REPLY, request_id=request["request_id"], op=request["op"], ok=outcome.ok,
-        code=outcome.code, result=outcome.result if outcome.ok else {}, effective_request_sha256=sha,
+        code=outcome.code, result=result, effective_request_sha256=sha,
         evidence=outcome.evidence, not_verified=[],
     )
     if (not outcome.ok or outcome.code == "HOLD") and outcome.error_detail is not None:
@@ -374,6 +381,7 @@ class Dispatcher:
 
     def dispatch_mcp(self, tool, params, identity):
         resolved = None
+        denied = False
 
         def check_token(context, principal):
             if (context is None or self._contexts.get(context.token) is not context or context.spent
@@ -381,7 +389,7 @@ class Dispatcher:
                 raise self._invalid_context()
 
         def resolve(token, action, principal):
-            nonlocal resolved
+            nonlocal resolved, denied
             with self._contexts_lock:
                 entry = self._contexts.get(token)
                 if action is None:
@@ -398,7 +406,7 @@ class Dispatcher:
                 with self._contexts_lock:
                     check_token(resolved, principal)
                     raise self._invalid_context(retry=status is None and self._facade_live(resolved, False) is not False)
-            self._check_action(resolved, action)
+            denied = self._check_action(resolved, action) is False
             return resolved.binding
 
         request = self.registry.from_mcp(tool, params, identity, resolve_context=resolve)
@@ -408,7 +416,9 @@ class Dispatcher:
                 status = self._facade_live(resolved, False)
                 if status is not True:
                     raise self._invalid_context(retry=status is None)
-                if not request["dry_run"]:
+                if denied:
+                    request.capability_denied = True
+                elif not request["dry_run"]:
                     resolved.spent = True
         reply = _with_hold_detail(self._dispatch(request, identity))
         return self._finish_context(request, reply, identity, publish=True)
@@ -498,7 +508,7 @@ class Dispatcher:
                 return reply | {"context": context.token, "context_ttl_ms": remaining // 1_000_000}
             return reply
 
-    def _dynamic_context_live(self, context, check_native):
+    def _dynamic_context_live(self, context, check_native, *, reserved=None):
         # A retained publication may be temporarily busy. A mismatch is terminal for this token.
         binding = context.binding
 
@@ -513,7 +523,14 @@ class Dispatcher:
                     or observation_remaining_ns(observed.expires_ns) <= 0
                     or not lease.admits({"context": binding}, context.identity)):
                 return False
-            if actor.busy or (actor.replay_check is not None and not actor.replay_check.done()):
+            if reserved is not None:
+                # The run owns this one queued job. A replacement observation or
+                # lease cannot inherit a reservation, even with identical fields.
+                if actor.pending_jobs != 1 or not same((actor, observed, lease), reserved):
+                    return False
+            elif actor.busy:
+                return None
+            if actor.replay_check is not None and not actor.replay_check.done():
                 return None
             return actor, observed, lease
 
@@ -529,6 +546,8 @@ class Dispatcher:
         actor, observed, lease = current
         try:
             status = actor._status()
+            if reserved is not None and status.get("input_fenced"):
+                return False
             returned = status.get("human_return")
             if (status.get("holder") != "ai" or status["control_epoch"] != lease.control_epoch
                     or (isinstance(returned, dict) and wire.positive(returned.get("take_epoch"))
@@ -1636,7 +1655,11 @@ def decode_message(line):
 def project_reply_remedy(reply):
     """Publish the tool-map remedy alongside the reply's operation-specific hints."""
     recovery = remedy(reply.get("code"))
-    return reply if recovery is None else reply | recovery
+    if recovery is None:
+        return reply
+    if "next_action" in reply:
+        recovery = recovery | {"next_action": reply["next_action"]}
+    return reply | recovery
 
 
 def serve_cli(control, source, sink, *, identity=None, cancelled=None):

@@ -860,14 +860,27 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
                     raise ValueError("Program document changed")
             except (OSError, ValueError) as error:
                 raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "save_parent_unproved") from error
-        if cancellation.is_set():
+        if not raster and cancellation.is_set():
             raise ProgramActionRefused("CANCELLED")
 
     original_reply = None
 
     def program_proposal(raw, rejoin):
         nonlocal original_reply
-        original_reply = json.loads(client.proposal(raw, rejoin), object_pairs_hook=cu.check_pins.unique_object)
+        if raster and not rejoin and cancellation.is_set():
+            raise ProgramActionRefused("CANCELLED")
+        if raster and not rejoin and getattr(cancellation, "request_scoped", False):
+            control = client.proposal_control(raw)
+            cancellation.attach_native(control)
+            try:
+                reply = control.execute()
+            except ValueError as error:
+                if getattr(error, "rc", None) == 2 and getattr(error, "code", None) in {"cancelled", "disconnected"}:
+                    raise ProgramActionRefused("CANCELLED") from error
+                raise
+        else:
+            reply = client.proposal(raw, rejoin)
+        original_reply = json.loads(reply, object_pairs_hook=cu.check_pins.unique_object)
         return json.dumps(program_reply(original_reply, action))
 
     verified_save = expected_save if save_identity is None else ()

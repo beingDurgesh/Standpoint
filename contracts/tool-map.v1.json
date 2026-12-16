@@ -1309,6 +1309,38 @@
         }
       ]
     },
+    "standpoint.run": {
+      "mcp_name": "standpoint_run",
+      "aliases": [],
+      "purpose": "Execute a bounded plan or rejoin its committed prefix.",
+      "lane_profiles": ["D"],
+      "variants": [
+        {
+          "profiles": ["D"],
+          "schema_refs": ["contracts/standpoint-run-v1.schema.json#/$defs/Request", "contracts/standpoint-run-v1.schema.json#/$defs/Reply"],
+          "handler": "standpoint.coordinator:TransportCoordinator._dispatch_run",
+          "guards": ["negotiated native run branch and matching build and tool map", "transport principal", "live observation and holder for execute", "original binding for rejoin"],
+          "prerequisites": ["An installed runtime with pinned run IPC. Execute needs an owned Browser or Program observation."],
+          "consent": "Every input stays within the authenticated caller's live owned binding.",
+          "live_offers": ["Execute a bounded plan or rejoin its committed prefix."],
+          "grant_spent": "Native admission spends the observation. An uncertain start fences input until rejoin proves delivery.",
+          "proof": [
+            {
+              "level": "state_changed",
+              "predicate": "Count only the ordered native receipts with the proof for their step and verified custody.",
+              "evidence": "absent"
+            }
+          ],
+          "remedies": ["-32602", "REFUSED", "RUN_REPLY_UNCERTAIN"],
+          "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with only schema, mode and the original run_id on the owning connection.",
+          "limits": ["Use the evidence policy and route limits in result.run.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
+          "cost": "One bounded native call for execute or rejoin.",
+          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields"],
+          "description": "Execute a bounded plan from a live observation or rejoin its committed prefix.",
+          "input_sha256": "411e3c67658f3ecb76da8fd7315d308374faaf68469614bae6cf1e2a19782f02"
+        }
+      ]
+    },
     "standpoint.window.summon": {
       "mcp_name": "standpoint_window_summon",
       "aliases": [],
@@ -2177,6 +2209,10 @@
     "UNCERTAIN_OUTCOME": {
       "retryable": false,
       "next_action": "Recover the original result and inspect application state without replaying input."
+    },
+    "RUN_REPLY_UNCERTAIN": {
+      "retryable": false,
+      "next_action": "Call standpoint_run in rejoin mode with the original run_id on the owning connection."
     },
     "CLEANUP_UNPROVED": {
       "retryable": true,

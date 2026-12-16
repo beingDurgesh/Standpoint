@@ -7,6 +7,7 @@ source-only tool never opens a Standpoint session or writes generated docs.
 import argparse
 import ast
 from contextlib import closing, ExitStack
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -30,7 +31,7 @@ VARIANT_FIELDS = (
 OPTIONAL_VARIANT_FIELDS = {"description", "input_sha256", "branches"}
 REQUIRED_VARIANT_FIELDS = set(VARIANT_FIELDS) - OPTIONAL_VARIANT_FIELDS
 OVERRIDABLE_FIELDS = {"cost", "grant_spent", "lifecycle", "limits"}
-PROJECTIONS = ("tools", "capabilities", "map", "runbook")
+PROJECTIONS = ("tools", "capabilities", "map", "runbook", "run-schema")
 PROJECTION_DOCS = {"map": "MAP.md", "runbook": "docs/RUNBOOK.md"}
 FILE_REFERENCE = re.compile(r"(?P<path>[\w./-]+\.[\w-]+)(?P<location>:[^\s]*)?")
 FILE_SUFFIXES = {".py", ".rs", ".md", ".json", ".sh", ".yml", ".lock", ".toml"}
@@ -177,6 +178,41 @@ def schema_digest(schema):
     return sha256(normalized.encode()).hexdigest()
 
 
+def run_input_schema():
+    document = read_json(ROOT / "contracts/standpoint-run-v1.schema.json")
+    definitions = document["$defs"]
+    used = {}
+
+    def collect(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                name = node["$ref"].removeprefix("#/$defs/")
+                if name not in used:
+                    used[name] = definitions[name]
+                    collect(used[name])
+            for value in node.values():
+                collect(value)
+        elif isinstance(node, list):
+            for value in node:
+                collect(value)
+
+    request = definitions["Request"]
+    collect(request)
+    return {"$schema": document["$schema"], "type": "object", **request, "$defs": used}
+
+
+def run_schema_projection():
+    schema = run_input_schema()
+    definitions = schema.pop("$defs")
+    dump = partial(json.dumps, ensure_ascii=True, separators=(",", ":"))
+    lines = ["# BEGIN GENERATED RUN INPUT SCHEMA", "RUN_INPUT = json.loads(r'''{"]
+    lines.extend(f"    {dump(key)}:{dump(value)}," for key, value in schema.items())
+    lines.append('    "$defs":{')
+    lines.append(",\n".join(f"        {dump(key)}:{dump(value)}" for key, value in definitions.items()))
+    lines.extend(("    }", "}''')", "# END GENERATED RUN INPUT SCHEMA"))
+    return "\n".join(lines)
+
+
 def schema_reference(ref, parents=()):
     """Verify local schema pointers and the reachable reference graph."""
     path, _, pointer = ref.partition("#")
@@ -321,6 +357,15 @@ def advertised(control, mcp):
     return replies[1]["result"]["tools"]
 
 
+def run_capability_fixture():
+    """Source projection of src/ipc.rs::run_capabilities, checked against installed discovery in Lab."""
+    return {
+        "request": "standpoint.run.req/v1", "reply": "standpoint.run.reply/v1",
+        "evidence_policy": "v1", "min_room_ms": {"atspi": 100, "cdp": 4000, "visual": 100},
+        "max_request_bytes": 8192, "max_reply_bytes": 32768, "max_receipt_bytes": 1024, "max_steps": 16,
+    }
+
+
 def runtime_surface():
     from standpoint import cli, computer_use, control, mcp, protocol, session
     from standpoint.coordinator import TransportCoordinator
@@ -331,7 +376,8 @@ def runtime_surface():
             dispatch = qualified(server.dispatch_mcp)
             return tools, {tool["name"]: dispatch for tool in tools}, {}
         handlers = {op: qualified(handler) for op, handler in server.dispatcher.handlers.items()}
-        return tools, handlers, registry._tools.copy()
+        registered = {tool["name"]: registry.mcp_operation(tool["name"]) for tool in tools}
+        return tools, handlers, registered
 
     with TemporaryDirectory(prefix="standpoint-tool-map-") as directory, ExitStack() as stack:
         state = Path(directory)
@@ -339,7 +385,22 @@ def runtime_surface():
                                            vm_registry=cli.PreparedVmRegistry)
         stack.callback(coordinator.shutdown)
         cli._vm_control_contract(coordinator)
-        profiles = {"D": snapshot(coordinator, coordinator.registry)}
+        # Assert the real registry's negotiated branch independently of an installed resident.
+        revision = "a" * 40
+        witness = dict(build_revision=revision, tool_map_sha256=sha256(load_map_bytes()).hexdigest(),
+                       capabilities=run_capability_fixture())
+        with (patch.object(coordinator, "_probe_mcp_run", return_value=witness),
+              patch.object(mcp, "_server_info", return_value={"buildRevision": revision})):
+            profiles = {"D": snapshot(coordinator, coordinator.registry)}
+            reply = coordinator.dispatch_mcp("standpoint_capabilities", {"request_id": "surface", "dry_run": False},
+                                             coordinator.identity)
+            discovery = {key: reply["result"][key] for key in ("active_lanes", "tool_map_version", "tool_map_sha256",
+                                                               "run") if key in reply["result"]}
+        with patch.object(coordinator, "_probe_mcp_run", return_value=None):
+            withheld = snapshot(coordinator, coordinator.registry)
+            if (withheld[0] != [tool for tool in profiles["D"][0] if tool["name"] != protocol.RUN_TOOL]
+                    or protocol.RUN in withheld[1] or coordinator.registry.run_capabilities is not None):
+                raise ValueError("D: missing native run branch changed legacy discovery or retained run")
         for name, viewer in (("P", None), ("P-viewer", object())):
             subdir = state / name
             subdir.mkdir(mode=0o700)
@@ -379,7 +440,7 @@ def runtime_surface():
             if "enum" in op:
                 canonical, *spellings = op["enum"]
                 aliases.setdefault(canonical, set()).update(spellings)
-    return profiles, cli_commands, aliases, protocol._canonical_op, cli_symbols
+    return profiles, cli_commands, aliases, protocol._canonical_op, cli_symbols, discovery
 
 
 def projected_variants(data, selector):
@@ -416,8 +477,22 @@ def branch_names(schema, path):
 
 
 def check_surface(data, surface):
-    profiles, cli_commands, aliases, canonicalize, cli_symbols = surface
+    profiles, cli_commands, aliases, canonicalize, cli_symbols, discovery = surface
     errors = []
+    if discovery.get("tool_map_sha256") != sha256(render_map(data)).hexdigest():
+        errors.append("D: tool map digest drift")
+    if discovery.get("tool_map_version") != data["version"]:
+        errors.append("D: tool map version drift")
+    lanes = {}
+    for _, row, _ in projected_variants(data, "D"):
+        for action in row.get("actions", ()):
+            if action["status"] == "active" and "D" in action["profiles"]:
+                for name in action["surfaces"]:
+                    lanes.setdefault(name, set()).add(action["lane"])
+    if discovery.get("active_lanes") != {name: sorted(values) for name, values in lanes.items()}:
+        errors.append("D: active lane drift")
+    if discovery.get("run") != run_capability_fixture():
+        errors.append("D: negotiated run capability drift")
     cli_expected = {tuple(row["cli"]): row["variants"][0]["handler"]
                     for row in data["operations"].values() if "cli" in row}
     for path in sorted(cli_commands ^ cli_expected.keys()):
@@ -433,6 +508,8 @@ def check_surface(data, surface):
         live = {tool["name"]: tool for tool in tools}
         if len(live) != len(tools):
             errors.append(f"{selector}: duplicate MCP tool name")
+        if live.keys() == expected.keys() and list(live) != list(expected):
+            errors.append(f"{selector}: MCP tool order drift")
         for name in sorted(live.keys() ^ expected.keys()):
             errors.append(f"{selector}: {'undeclared' if name in live else 'missing'} MCP tool {name}")
         expected_ops = {op for op, _ in expected.values()}
@@ -496,6 +573,8 @@ def tools_projection(data, surface):
 
 
 def project(data, kind, surface):
+    if kind == "run-schema":
+        return run_schema_projection()
     if kind == "tools":
         return json.dumps(tools_projection(data, surface), indent=2, ensure_ascii=False)
     if kind == "capabilities":
@@ -509,11 +588,16 @@ def project(data, kind, surface):
                                  if a["status"] == "active" and selector in a["profiles"]}),
                 "async_sessions": selector == "D",
             }
+        *_, discovery = surface
+        profiles["D"].update(discovery)
         return json.dumps(profiles, indent=2)
+    run = data["operations"]["standpoint.run"]
     if kind == "map":
         lines = ["<!-- BEGIN TOOL MAP INVENTORY -->",
                  "Call `standpoint_capabilities` for the active lanes, blockers and tool-map digest. "
-                 "Pass `detail: true` to retrieve the full map.", "",
+                 "Pass `detail: true` to retrieve the full map.",
+                 f"Profile D advertises `{run['mcp_name']}` and `result.run` together when the installed build, "
+                 "tool map and native run branch match.", "",
                  "| Operation | MCP tool or CLI | Profile |",
                  "|---|---|---|"]
         for op, row in data["operations"].items():
@@ -536,6 +620,7 @@ def project(data, kind, surface):
     lines = ["<!-- BEGIN TOOL MAP REFUSALS -->",
              "`tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. "
              "For `-32602`, use the reply's field path and `next_action`.", "",
+             f"**`{run['mcp_name']}`** " + " ".join(run["variants"][0]["limits"]), "",
              "| Reply or symptom | Retryable | Next action |", "|---|---|---|"]
     for code, remedy in data["remedies"].items():
         lines.append(f"| `{code}` | {'yes' if remedy['retryable'] else 'no'} | {remedy['next_action']} |")
@@ -641,6 +726,9 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT))
     try:
+        if args.emit == "run-schema":
+            print(run_schema_projection())
+            return 0
         data = read_json(MAP)
         if "authoring" in data:
             validate_form(data, "Authoring")
@@ -650,6 +738,8 @@ def main():
         if args.check and not errors:
             documents = {filename: (ROOT / filename).read_bytes() for filename in PROJECTION_DOCS.values()}
             errors = check_projections(data, surface, documents) + check_coordinates(documents["MAP.md"])
+            if run_schema_projection() not in (ROOT / "standpoint/protocol.py").read_text():
+                errors.append("standpoint/protocol.py: generated run input schema drift")
         if errors:
             for error in errors:
                 print(error, file=sys.stderr)

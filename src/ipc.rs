@@ -252,6 +252,8 @@ struct Request {
     args: Box<RawValue>,
     custody: Option<Custody>,
     budget: Option<WireBudget>,
+    #[serde(default)]
+    proposal_control: bool,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -269,6 +271,7 @@ impl Request {
                     self.body_len == 0
                 }
                 && (self.custody.is_none() || matches!(self.op.as_str(), "close" | "detach"))
+                && (!self.proposal_control || self.op == "propose")
                 && self.request_id.len() == 48
                 && self.request_id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid_request",
@@ -659,23 +662,8 @@ fn wire_call(
             } else {
                 e
             };
-            if proposing
-                && (e.rc == 1
-                    || e.code.starts_with("invalid_message")
-                    || matches!(
-                        e.code.as_str(),
-                        "unexpected_body"
-                            | "invalid_reply"
-                            | "deadline"
-                            | "invalid_header_length"
-                            | "truncated_message"
-                    ))
-            {
-                Fault {
-                    rc: 1,
-                    code: "proposal_reply_uncertain".into(),
-                    detail: e.to_string(),
-                }
+            if proposing {
+                proposal_reply_error(e)
             } else {
                 e
             }
@@ -696,6 +684,32 @@ fn wire_call(
     }
     received.budget = Some(budget.report(None, None)?);
     Ok(received)
+}
+
+fn proposal_uncertain(error: Fault) -> Fault {
+    Fault {
+        rc: 1,
+        code: "proposal_reply_uncertain".into(),
+        detail: error.to_string(),
+    }
+}
+
+fn proposal_reply_error(error: Fault) -> Fault {
+    if error.rc == 1
+        || error.code.starts_with("invalid_message")
+        || matches!(
+            error.code.as_str(),
+            "unexpected_body"
+                | "invalid_reply"
+                | "deadline"
+                | "invalid_header_length"
+                | "truncated_message"
+        )
+    {
+        proposal_uncertain(error)
+    } else {
+        error
+    }
 }
 
 // A run owns one full-duplex connection from negotiation through terminal
@@ -1193,6 +1207,37 @@ impl RunSignal {
 #[derive(Default)]
 struct RunWake(Mutex<WakeState>);
 
+// Proposal dispatch stays on its connection's worker. Only the scoped R13
+// reader can update its wake, and only the Browser raster writer uses it.
+thread_local! {
+    static PROPOSAL_WAKE: std::cell::RefCell<Option<Arc<RunWake>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ProposalWakeGuard<'a>(&'a std::cell::RefCell<Option<Arc<RunWake>>>);
+
+impl Drop for ProposalWakeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.replace(None);
+    }
+}
+
+pub(crate) fn has_proposal_control() -> bool {
+    PROPOSAL_WAKE.with(|wake| wake.borrow().is_some())
+}
+
+/// Order an input write and the connection reader's interrupt under one lock.
+pub(crate) fn proposal_input<T>(send: impl FnOnce() -> Result<T>) -> Result<T> {
+    PROPOSAL_WAKE.with(|slot| {
+        let wake = slot.borrow();
+        let state = wake.as_ref().map(|wake| wake.state());
+        match state.as_ref().and_then(|state| state.reason) {
+            Some(RunCommand::Cancel) => Err(Fault::refuse("cancelled")),
+            Some(RunCommand::Disconnect) => Err(Fault::refuse("disconnected")),
+            _ => send(),
+        }
+    })
+}
+
 #[derive(Default)]
 struct WakeState {
     control: Option<RunControl>,
@@ -1269,10 +1314,10 @@ impl RunWake {
         principal: &str,
         ticket: &str,
         end: Instant,
-        work: impl FnOnce(&mut S, &Self) -> Result<()>,
+        work: impl FnOnce(&mut S, &Arc<Self>) -> Result<()>,
     ) -> Result<()> {
         let mut reader = socket.duplicate()?;
-        let wake = Self::default();
+        let wake = Arc::new(Self::default());
         thread::scope(|scope| {
             thread::Builder::new().spawn_scoped(scope, || {
                 wake.listen(ticket, || RunSignal::read(&mut reader, principal, end))
@@ -1299,23 +1344,27 @@ impl RunTiming {
         let value =
             crate::authority::native_timing().ok_or_else(|| Fault::refuse("invalid_run_timing"))?;
         let mut timing: Self = serde_json::from_value(value)?;
-        // The AX wake marker is internal to the accessibility stage. Keep the
-        // exclusive duration and earliest start in the MCP stage vocabulary.
-        if let Some(i) = timing
-            .stages
-            .iter()
-            .position(|row| row.0 == "ax_control_event")
-        {
-            timing.stages[i].0 = "atspi".into();
-            if let Some(j) = timing
-                .stages
-                .iter()
-                .enumerate()
-                .find_map(|(j, row)| (j != i && row.0 == "atspi").then_some(j))
-            {
-                let (_, _, duration) = timing.stages.remove(i.max(j));
-                timing.stages[i.min(j)].2 += duration;
-            }
+        // Collapse internal AX spans into the wire stage at its first start.
+        // Every span contributes its exclusive time, including resumed stages.
+        let is_ax = |name: &str| {
+            matches!(
+                name,
+                "atspi" | "ax_control_event" | "ax_control_probe" | "ax_control_fallback"
+            )
+        };
+        if let Some(first) = timing.stages.iter().position(|row| is_ax(&row.0)) {
+            let mut duration = 0;
+            let mut keep_first = true;
+            timing.stages.retain(|(name, _, ns)| {
+                if is_ax(name) {
+                    duration += ns;
+                    std::mem::take(&mut keep_first)
+                } else {
+                    true
+                }
+            });
+            timing.stages[first].0 = "atspi".into();
+            timing.stages[first].2 = duration;
         }
         Ok(timing)
     }
@@ -1747,6 +1796,108 @@ enum CallPhase<S> {
     Finished,
 }
 
+fn interrupt_call<S: RunChannel>(
+    phase: &Mutex<CallPhase<S>>,
+    reason: &'static str,
+    signal: impl FnOnce(&mut S, bool) -> Result<()>,
+) {
+    let mut phase = phase.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut socket, running) = match std::mem::replace(&mut *phase, CallPhase::Finished) {
+        CallPhase::Ready(socket) => {
+            *phase = CallPhase::Refused(reason);
+            (socket, false)
+        }
+        CallPhase::Running(socket) => (socket, true),
+        old => {
+            *phase = old;
+            return;
+        }
+    };
+    drop(phase);
+    // Keep the response readable even if this signal racing a terminal fails.
+    if signal(&mut socket, running).is_err() {
+        socket.finish(Shutdown::Write);
+    }
+}
+
+/// A fresh proposal owns one authenticated socket and never uses it for rejoin.
+pub struct ProposalCall {
+    id: String,
+    request: Value,
+    budget: RequestBudget,
+    phase: Mutex<CallPhase<UnixStream>>,
+}
+
+impl ProposalCall {
+    pub fn connect(
+        path: &Path,
+        pin: PeerPin,
+        proposal: Box<crate::action::Proposal>,
+    ) -> Result<Self> {
+        let budget = request_budget(Kind::Ordinary);
+        let id = token()?;
+        let mut request = envelope(&Operation::Propose { proposal }, &id)?;
+        request["proposal_control"] = json!(true);
+        put_budget(&mut request, &budget)?;
+        let socket = authenticate_budgeted(path, Some(pin), &budget)
+            .map_err(|error| budget.annotate(error, "connect"))?;
+        Ok(Self {
+            id,
+            request,
+            budget,
+            phase: Mutex::new(CallPhase::Ready(socket)),
+        })
+    }
+
+    fn interrupt(&self, command: RunCommand, reason: &'static str) {
+        interrupt_call(&self.phase, reason, |socket, running| {
+            if !running {
+                return Ok(());
+            }
+            socket.message(
+                &RunSignal {
+                    ticket: self.id.clone(),
+                    command,
+                },
+                &[],
+                self.budget.ipc_deadline(),
+            )
+        });
+    }
+
+    pub fn cancel(&self) {
+        self.interrupt(RunCommand::Cancel, "cancelled");
+    }
+
+    pub fn disconnect(&self) {
+        self.interrupt(RunCommand::Disconnect, "disconnected");
+    }
+
+    pub fn execute(&self) -> Result<Value> {
+        let mut phase = self.phase.lock().map_err(Fault::runtime)?;
+        match *phase {
+            CallPhase::Refused(code) => return Err(Fault::refuse(code)),
+            CallPhase::Ready(_) => (),
+            _ => return Err(Fault::refuse("proposal_already_started")),
+        }
+        let CallPhase::Ready(mut socket) = std::mem::replace(&mut *phase, CallPhase::Finished)
+        else {
+            unreachable!()
+        };
+        let end = self.budget.ipc_deadline();
+        remaining(self.budget.operation_deadline())?;
+        let control = socket.duplicate()?;
+        socket
+            .message(&self.request, &[], end)
+            .map_err(proposal_uncertain)?;
+        *phase = CallPhase::Running(control);
+        drop(phase);
+        let result = receive(&mut socket, &self.id, end, None).map_err(proposal_reply_error);
+        *self.phase.lock().map_err(Fault::runtime)? = CallPhase::Finished;
+        result.map(|reply| reply.result)
+    }
+}
+
 /// Pinned, single-use attempt. Bind this object to the RPC before execute().
 /// A new negotiation (including ID-only rejoin) always gets a different ticket.
 pub struct RunCall(RunClient<UnixStream>);
@@ -1869,24 +2020,9 @@ impl<S: RunChannel> RunClient<S> {
     }
 
     fn interrupt(&self, command: RunCommand, reason: &'static str) {
-        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut socket = match std::mem::replace(&mut *phase, CallPhase::Finished) {
-            CallPhase::Ready(socket) => {
-                *phase = CallPhase::Refused(reason);
-                socket
-            }
-            CallPhase::Running(socket) => socket,
-            old => {
-                *phase = old;
-                return;
-            }
-        };
-        drop(phase);
-        // The peer can close its reader while a terminal is still in flight.
-        // Only execute() owns that outcome. Never break the RPC ingress loop.
-        if self.signal(&mut socket, command).is_err() {
-            socket.finish(Shutdown::Write);
-        }
+        interrupt_call(&self.phase, reason, |socket, _| {
+            self.signal(socket, command)
+        });
     }
 
     fn execute(&self) -> Result<RunResult> {
@@ -2344,6 +2480,12 @@ fn queued_state(shared: &State, end: Instant) -> Result<StateGuard<'_>> {
     remaining(end)?;
     let attempt = match shared.data.try_lock() {
         Err(TryLockError::WouldBlock) => crate::authority::timed("queue_wait", || {
+            #[cfg(test)]
+            budget_tests::QUEUE_WAITING.with(|slot| {
+                if let Some(waiting) = slot.take() {
+                    waiting.send(()).unwrap();
+                }
+            });
             let mut wait = shared.wait_lock.lock().map_err(Fault::runtime)?;
             loop {
                 let left = remaining(end)?;
@@ -2840,6 +2982,17 @@ fn handle_queued<'a>(
     }
     let rejoin = matches!(op, Operation::Rejoin { .. });
     if let Operation::Propose { proposal } | Operation::Rejoin { proposal } = op {
+        let principal = if req.proposal_control {
+            match run_principal(&p) {
+                Ok(principal) => Some(principal),
+                Err(error) => {
+                    drop(guard);
+                    return respond(&mut s, Err(error));
+                }
+            }
+        } else {
+            None
+        };
         let _flight = flights.enter(&proposal.session);
         let job = state.job(&proposal);
         let session = proposal.session.clone();
@@ -2847,17 +3000,35 @@ fn handle_queued<'a>(
             .then(|| flights.measured.get_mut(&session)?.sink.begin())
             .flatten();
         drop(guard);
-        let result = job.run(*proposal, rejoin);
-        if let Some(start) = boundary
-            && let Ok(mut guard) = shared.lock()
-            && let Some(measured) = guard.1.measured.get_mut(&session)
-        {
-            if let Ok((value, _)) = &result {
-                measured.terminal(value, start);
+        let execute = || {
+            let result = job.run(*proposal, rejoin);
+            if let Some(start) = boundary
+                && let Ok(mut guard) = shared.lock()
+                && let Some(measured) = guard.1.measured.get_mut(&session)
+            {
+                if let Ok((value, _)) = &result {
+                    measured.terminal(value, start);
+                }
+                measured.sink.end(start);
             }
-            measured.sink.end(start);
+            result
+        };
+        if let Some(principal) = principal {
+            return RunWake::during(&mut s, &principal, &req.request_id, end, |socket, wake| {
+                let result = PROPOSAL_WAKE.with(|slot| {
+                    slot.replace(Some(Arc::clone(wake)));
+                    let _wake_guard = ProposalWakeGuard(slot);
+                    execute()
+                });
+                reply(
+                    socket,
+                    &req.request_id,
+                    result.map_err(operation_fault),
+                    end,
+                )
+            });
         }
-        return respond(&mut s, result);
+        return respond(&mut s, execute());
     }
     if let Operation::HumanControl {
         session,
@@ -3023,6 +3194,10 @@ fn handle_queued<'a>(
                 .transpose()?;
             flights.close_session(state, session, owned, epoch, &mut drain)
         })(),
+        Operation::OpenProgram(_) | Operation::OpenOwnedBrowser(_) => {
+            let kind = request_kind(Some(req.op.as_str()));
+            crate::authority::with_open_budget(budget, kind, || state.request(op))
+        }
         _ => remaining(operation_end).and_then(|_| state.request(op)),
     };
     if let Some(run) = enrollment
@@ -3426,6 +3601,142 @@ fn authenticate_with(
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    use std::{
+        os::{
+            linux::net::SocketAddrExt,
+            unix::{fs::DirBuilderExt, net::SocketAddr},
+        },
+        sync::mpsc,
+    };
+
+    thread_local! {
+        pub(super) static QUEUE_WAITING: std::cell::Cell<Option<mpsc::Sender<()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn gtcx_malformed_ack_retains_parser_detail_and_fences_proposal() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        #[derive(Clone, Copy)]
+        enum Response {
+            Malformed(&'static [u8]),
+            Refusal(&'static str),
+        }
+
+        let cases = [
+            (Response::Malformed(b"!"), "proposal_reply_uncertain", 1),
+            (
+                Response::Refusal("invalid_message: legacy"),
+                "proposal_reply_uncertain",
+                1,
+            ),
+            (Response::Refusal("cancelled"), "cancelled", 2),
+        ];
+        let dir = std::env::temp_dir().join(token().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let timeout = Duration::from_secs(2);
+        let expect_eof = move |mut client: UnixStream| {
+            client.set_read_timeout(Some(timeout)).unwrap();
+            assert_eq!(
+                client.read(&mut [0]).unwrap(),
+                0,
+                "unexpected request bytes"
+            );
+        };
+        let pin = pin_peer(&path).unwrap();
+        expect_eof(listener.accept().unwrap().0);
+
+        let worker = thread::spawn(move || {
+            let serve = |op, proposal_control, response| {
+                let mut ready = [PollFd::new(&listener, PollFlags::IN)];
+                assert_eq!(
+                    poll(&mut ready, Some(&timeout.try_into().unwrap())).unwrap(),
+                    1
+                );
+                let (mut client, _) = listener.accept().unwrap();
+                let end = Instant::now() + timeout;
+                let request: Request = header(&mut client, end).unwrap();
+                request.validate().unwrap();
+                assert_eq!(request.op, op);
+                assert_eq!(request.proposal_control, proposal_control);
+                match response {
+                    Response::Malformed(bytes) => {
+                        send_header(&mut client, bytes, &[], end).unwrap()
+                    }
+                    Response::Refusal(code) => {
+                        reply(
+                            &mut client,
+                            &request.request_id,
+                            Err(Fault::refuse(code)),
+                            end,
+                        )
+                        .unwrap();
+                    }
+                }
+                expect_eof(client);
+            };
+            serve("identity", false, Response::Malformed(b"["));
+            serve("identity", false, Response::Malformed(b"!"));
+            for (response, _, _) in cases {
+                serve("propose", false, response);
+                serve("propose", true, response);
+            }
+            listener
+        });
+        let first = identity(&path, None).unwrap_err();
+        let second = identity(&path, None).unwrap_err();
+        let proposal: Box<crate::action::Proposal> = serde_json::from_value(json!({
+            "run":"run","proposal_id":"id","host":"host","session":"session",
+            "frame":"frame","target":"frame","decision":{
+                "schema":"cu.action/v1","observation":"frame","confidence":1.0,"need_reasoning":null,
+                "action":{"kind":"type","text":"fixture","x":null,"y":null,"keysym":null,
+                          "ms":null,"element_id":null,"mark_id":null},
+                "expectation":{"kind":"state_change","region":null}
+            }
+        }))
+        .unwrap();
+        let outcomes = cases.map(|_| {
+            let direct = call(
+                &path,
+                Operation::Propose {
+                    proposal: proposal.clone(),
+                },
+            );
+            let controlled = ProposalCall::connect(&path, pin, proposal.clone()).unwrap();
+            (direct, controlled.execute(), controlled.execute())
+        });
+        let worker = worker.join();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(
+            worker.unwrap().accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        for fault in [&first, &second] {
+            assert_eq!((fault.code.as_str(), fault.rc), ("invalid_message", 2));
+            assert!(!fault.detail.is_empty());
+        }
+        assert_ne!(first.detail, second.detail);
+
+        for ((response, code, rc), (direct, controlled, repeated)) in
+            cases.into_iter().zip(outcomes)
+        {
+            for fault in [direct.err().unwrap(), controlled.unwrap_err()] {
+                assert_eq!((fault.code.as_str(), fault.rc), (code, rc));
+                match response {
+                    Response::Malformed(_) => assert!(fault.detail.contains(&second.detail)),
+                    Response::Refusal("cancelled") => assert_eq!(fault.detail, "cancelled"),
+                    Response::Refusal(legacy) => assert!(fault.detail.contains(legacy)),
+                }
+            }
+            assert_eq!(repeated.unwrap_err().code, "proposal_already_started");
+        }
+    }
 
     #[test]
     fn perf3_optional_timing_respects_final_header_limit() {
@@ -3499,17 +3810,8 @@ mod budget_tests {
         );
     }
 
-    #[test]
-    fn stalled_launch_queue_expires_before_dispatch() {
+    fn calibrated_budget() -> Calibration {
         use crate::budget::{CpuCapacity, PROBE_VERSION, ProbeRound, SAMPLE_COUNT};
-        let dir = std::env::temp_dir().join(token().unwrap());
-        fs::create_dir(&dir).unwrap();
-        let state = Arc::new(StateCell::new(
-            Service::new(&dir).unwrap(),
-            Flights::default(),
-        ));
-        let held = state.lock().unwrap();
-        let (mut client, server) = UnixStream::pair().unwrap();
         let probe = ProbeRound {
             version: PROBE_VERSION,
             sample_count: SAMPLE_COUNT,
@@ -3523,7 +3825,20 @@ mod budget_tests {
             quota_cpus: Some(2.0),
             effective_cpus: Some(2.0),
         };
-        let calibration = Calibration::from_load(Some(probe), Some(probe), cpu);
+        Calibration::from_load(Some(probe), Some(probe), cpu)
+    }
+
+    #[test]
+    fn stalled_launch_queue_expires_before_dispatch() {
+        let dir = std::env::temp_dir().join(token().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let state = Arc::new(StateCell::new(
+            Service::new(&dir).unwrap(),
+            Flights::default(),
+        ));
+        let held = state.lock().unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let calibration = calibrated_budget();
         let age = Duration::from_secs(114) + Duration::from_millis(850);
         let began = Instant::now();
         let began_ns = crate::action::mono_ns() + age.as_nanos() as u64;
@@ -3561,9 +3876,226 @@ mod budget_tests {
         assert_eq!(budget["calibration"]["status"], "calibrated");
         assert_eq!(
             budget["calibration"]["reference"]["sample_count"],
-            SAMPLE_COUNT
+            crate::budget::SAMPLE_COUNT
         );
         assert_eq!(budget["calibration"]["scale"], 1.0);
+    }
+
+    #[test]
+    #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
+    fn resident_startup_inherits_wire_deadline_and_closes() {
+        resident_startup(false);
+    }
+
+    #[test]
+    #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
+    fn resident_startup_cutoff_before_spawn_proves_rollback() {
+        resident_startup(true);
+    }
+
+    fn resident_startup(expire: bool) {
+        rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).unwrap();
+        let root = std::env::temp_dir().join(&token().unwrap()[..16]);
+        let work = root.join("work");
+        let source = root.join("source");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(source.join("Default"))
+            .unwrap();
+        fs::write(source.join("Default/Preferences"), b"{}").unwrap();
+        fs::write(source.join("Local State"), b"{}").unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let displays = if expire { 148..156 } else { 156..160 };
+        let (display, socket, lock, _reservation) = displays
+            .rev()
+            .map(|n| {
+                (
+                    n,
+                    crate::x11::xsocket(n),
+                    PathBuf::from(format!("/tmp/.X{n}-lock")),
+                )
+            })
+            .find_map(|(n, socket, lock)| {
+                let address =
+                    SocketAddr::from_abstract_name(format!("standpoint-display-{n}")).unwrap();
+                let reservation = match UnixListener::bind_addr(&address) {
+                    Ok(reservation) => reservation,
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => return None,
+                    Err(error) => panic!("display reservation on :{n}: {error}"),
+                };
+                (!socket.exists() && !lock.exists()).then_some((n, socket, lock, reservation))
+            })
+            .expect("free private display");
+        let placement = || crate::authority::Placement::New {
+            display: format!(":{display}"),
+            screen: "640x480x24".into(),
+        };
+        let operations = [
+            Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
+                run: token().unwrap(),
+                placement: placement(),
+                launch: crate::environment::Launch::Argv {
+                    argv: vec![crate::x11::tests::XMESSAGE.into(), "ISS39".into()],
+                },
+                seeds: None,
+                executable_identity: None,
+            })),
+            Operation::OpenOwnedBrowser(Box::new(crate::authority::OwnedBrowserOpen {
+                run: token().unwrap(),
+                placement: placement(),
+                executable_identity: crate::profile::browser_identity("google-chrome").unwrap(),
+                browser_family: "chrome".into(),
+                profile_mode: "private_clone".into(),
+                source_profile_identity: None,
+                secrets_bus: None,
+                secrets_access: Some(false),
+                user_data_dir: Some(source.clone()),
+                profile_label: Some("Default".into()),
+                initial_url: "about:blank".into(),
+                requested_capabilities: vec!["observe".into()],
+            })),
+        ];
+        let state = Arc::new(StateCell::new(
+            Service::new(&work).unwrap(),
+            Flights::default(),
+        ));
+        for (index, op) in operations.into_iter().enumerate() {
+            assert!(!socket.exists() && !lock.exists());
+            let opening = state.lock().unwrap();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let id = token().unwrap();
+            let mut request = envelope(&op, &id).unwrap();
+            let kind = request_kind(request["op"].as_str());
+            let (cap, age, rollback_seconds) = if index == 0 { (13, 9, 2) } else { (18, 11, 5) };
+            let calibration = calibrated_budget();
+            let began = Instant::now();
+            let began_ns = crate::action::mono_ns();
+            let age = if expire {
+                Duration::from_secs(age)
+            } else {
+                Duration::from_millis(200)
+            };
+            let origin = began_ns - age.as_nanos() as u64;
+            let sent = RequestBudget::at(began - age, origin, calibration, kind)
+                .limit(Duration::from_secs(cap));
+            put_budget(&mut request, &sent).unwrap();
+            let admitted = sent.wire().unwrap().admit(
+                began,
+                began_ns,
+                RequestBudget::at(began, began_ns, calibration, kind),
+            );
+            let operation_end = admitted.operation_deadline();
+            let end = admitted.ipc_deadline();
+            let expected_cutoff =
+                operation_end - Duration::from_secs(rollback_seconds) - Duration::from_millis(250);
+            let (waiting, queued) = mpsc::channel();
+            let (record, reached) = mpsc::channel();
+            let worker = {
+                let state = state.clone();
+                thread::spawn(move || {
+                    QUEUE_WAITING.set(Some(waiting));
+                    crate::environment::BEFORE_STARTUP_DISPLAY_SPAWN.with(|hook| {
+                        hook.replace(Some(Box::new(move |deadline, path| {
+                            let cloned = path.join("Default/Preferences").is_file();
+                            record.send((deadline, path.to_owned(), cloned)).unwrap();
+                            if expire {
+                                thread::sleep(
+                                    expected_cutoff.saturating_duration_since(Instant::now())
+                                        + Duration::from_millis(10),
+                                );
+                            }
+                        })));
+                    });
+                    handle_at(server, state, Arc::default(), began, began_ns, calibration).unwrap();
+                    fs::read_to_string("/proc/thread-self/children").unwrap()
+                })
+            };
+            send(&mut client, &request, &[], end).unwrap();
+            queued.recv_timeout(Duration::from_secs(2)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+            drop(opening);
+            let (startup_end, staging, cloned) = reached
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap();
+            let reply = receive(&mut client, &id, end, None);
+            let received_at = Instant::now();
+            let children = worker.join().unwrap();
+            assert_eq!(cloned, index != 0);
+            if expire {
+                let fault = reply.err().expect("expired open allocated a session");
+                assert!(children.trim().is_empty(), "{children}");
+                assert!(!staging.exists() && !socket.exists() && !lock.exists());
+                assert_eq!(
+                    (fault.rc, fault.code.as_str()),
+                    (2, "deadline"),
+                    "{fault:?}"
+                );
+                let report: Value = serde_json::from_str(&fault.detail).unwrap();
+                let stamp =
+                    |cutoff: Instant| origin + cutoff.duration_since(began - age).as_nanos() as u64;
+                assert_eq!(report["exhausted_phase"], "operation");
+                assert_eq!(report["started_ns"], origin);
+                assert_eq!(report["operation_deadline_ns"], stamp(operation_end));
+                assert_eq!(report["ipc_deadline_ns"], stamp(end));
+                assert!(
+                    received_at < operation_end,
+                    "rollback used the reply reserve"
+                );
+                assert!(received_at < end);
+            } else {
+                let opened = reply.unwrap().result;
+                assert_eq!(opened["mode"], "owned");
+                assert!(socket.exists());
+                if cloned {
+                    assert_eq!(opened["clone"]["source_label"], "Default");
+                }
+                let session = opened["session"].as_str().unwrap().into();
+                let (mut client, server) = UnixStream::pair().unwrap();
+                let id = token().unwrap();
+                let now = Instant::now();
+                let end = now + Duration::from_secs(12);
+                send(
+                    &mut client,
+                    &envelope(&Operation::Close { session }, &id).unwrap(),
+                    &[],
+                    end,
+                )
+                .unwrap();
+                handle_at(
+                    server,
+                    state.clone(),
+                    Arc::default(),
+                    now,
+                    crate::action::mono_ns(),
+                    calibration,
+                )
+                .unwrap();
+                let receipt = receive(&mut client, &id, end, None).unwrap().result;
+                assert_eq!(receipt["display_clean"], true);
+                let reaped = receipt["reaped"].as_array().unwrap();
+                assert!(!reaped.is_empty());
+                let server = receipt["server"]["reaped"].as_array();
+                if index == 0 {
+                    assert!(server.is_some_and(|groups| !groups.is_empty()));
+                }
+                for group in reaped.iter().chain(server.into_iter().flatten()) {
+                    let pid = group["pid"].as_u64().unwrap() as u32;
+                    assert_ne!(crate::x11::start(pid).ok(), group["start_time"].as_u64());
+                }
+            }
+            assert!(!staging.exists() && !socket.exists() && !lock.exists());
+            assert!(!fs::read_dir(&work).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("e-")
+            }));
+            assert_eq!(startup_end, expected_cutoff);
+        }
+        assert_eq!(fs::read(source.join("Default/Preferences")).unwrap(), b"{}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

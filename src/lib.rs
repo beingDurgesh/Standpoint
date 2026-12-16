@@ -65,7 +65,9 @@ impl From<rustix::io::Errno> for Fault {
 }
 impl From<serde_json::Error> for Fault {
     fn from(e: serde_json::Error) -> Self {
-        Self::refuse(&format!("invalid_message: {e}"))
+        let mut fault = Self::refuse("invalid_message");
+        fault.detail = e.to_string();
+        fault
     }
 }
 pub type Result<T> = std::result::Result<T, Fault>;

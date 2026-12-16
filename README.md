@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Lab holds integration fixtures and qualification evidence. The internal `standpoint_run` groundwork is unavailable over MCP. [Architecture and evidence](MAP.md)
+The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Lab holds integration fixtures and qualification evidence. Profile D advertises `standpoint_run` when the selected installation matches the tool map and native run capabilities. [Architecture and evidence](MAP.md)
 
 ## Support
 
-Version 0.0.18 has hosted Linux `x86_64` smoke and fixture coverage for the fresh owned Chrome software-rendering fallback on hosts without a usable GPU. Release fixtures cover more specific MCP lease refusals, launch-failure diagnostics, closed-session state reclamation and compact observation OCR. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. Prebuilt Linux `x86_64` assets for 0.0.18 ship once the `release-x86_64` workflow passes. [Release notes](CHANGELOG.md#0018--2026-12-16)
+Version 0.0.19 adds conditional MCP run discovery, cancellation fixes for owned Browser raster clicks and clearer installed runtime diagnostics. Fixture tests cover these changes. Installed qualification for this release is pending. [Release notes](CHANGELOG.md#0019--2026-12-16)
 
 | Surface | Evidence |
 |---|---|
@@ -22,9 +22,9 @@ The [truth map](MAP.md) links implementations to witnesses and limits. The track
 | Area | Open issues |
 |---|---|
 | MCP and custody | Repeated opens [#1](https://github.com/oguirado/Standpoint/issues/1), unproved delivery [#10](https://github.com/oguirado/Standpoint/issues/10), close arguments [#19](https://github.com/oguirado/Standpoint/issues/19), context expiry [#23](https://github.com/oguirado/Standpoint/issues/23), retained run directories [#24](https://github.com/oguirado/Standpoint/issues/24). |
-| Observation and input | Clipboard and gestures [#7](https://github.com/oguirado/Standpoint/issues/7), visual marks [#8](https://github.com/oguirado/Standpoint/issues/8), OCR [#9](https://github.com/oguirado/Standpoint/issues/9), Program readiness [#11](https://github.com/oguirado/Standpoint/issues/11), first observation [#14](https://github.com/oguirado/Standpoint/issues/14), xcalc [#20](https://github.com/oguirado/Standpoint/issues/20), Program discovery [#25](https://github.com/oguirado/Standpoint/issues/25). |
-| Chrome and VM | Fresh startup under load [#16](https://github.com/oguirado/Standpoint/issues/16), dialogs [#17](https://github.com/oguirado/Standpoint/issues/17), downloads and clone diagnostics [#18](https://github.com/oguirado/Standpoint/issues/18), native serial poweroff [#21](https://github.com/oguirado/Standpoint/issues/21). |
-| Install and release | Public schema marker [#5](https://github.com/oguirado/Standpoint/issues/5), Rust test reliability [#12](https://github.com/oguirado/Standpoint/issues/12), bootstrap diagnostics [#13](https://github.com/oguirado/Standpoint/issues/13), corrupt install receipts [#22](https://github.com/oguirado/Standpoint/issues/22). |
+| Observation and input | Clipboard and gestures [#7](https://github.com/oguirado/Standpoint/issues/7), visual marks [#8](https://github.com/oguirado/Standpoint/issues/8), OCR [#9](https://github.com/oguirado/Standpoint/issues/9), Program readiness [#11](https://github.com/oguirado/Standpoint/issues/11), first observation [#14](https://github.com/oguirado/Standpoint/issues/14), xcalc [#20](https://github.com/oguirado/Standpoint/issues/20). |
+| Chrome and VM | Dialogs [#17](https://github.com/oguirado/Standpoint/issues/17), downloads and clone diagnostics [#18](https://github.com/oguirado/Standpoint/issues/18), native serial poweroff [#21](https://github.com/oguirado/Standpoint/issues/21). |
+| Install and release | Public schema marker [#5](https://github.com/oguirado/Standpoint/issues/5), Rust test reliability [#12](https://github.com/oguirado/Standpoint/issues/12), bootstrap diagnostics [#13](https://github.com/oguirado/Standpoint/issues/13). |
 
 ## Install on Linux
 
