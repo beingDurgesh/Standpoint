@@ -17,13 +17,19 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from jsonschema import Draft202012Validator
-
-
 ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "contracts/tool-map.v1.json"
 SCHEMA = ROOT / "contracts/tool-map.v1.schema.json"
 PROFILES = {"D": "D", "P": "P", "P-viewer": "P", "R": "R", "R-program": "R", "E": "E"}
+SELECTORS = PROFILES.keys() | {"CLI"}
+VARIANT_FIELDS = (
+    "profiles", "schema_refs", "handler", "guards", "prerequisites", "consent", "live_offers",
+    "grant_spent", "proof", "remedies", "recovery", "cleanup_owner", "limits", "cost",
+    "refusal_tests", "lifecycle", "description", "input_sha256", "branches",
+)
+OPTIONAL_VARIANT_FIELDS = {"description", "input_sha256", "branches"}
+REQUIRED_VARIANT_FIELDS = set(VARIANT_FIELDS) - OPTIONAL_VARIANT_FIELDS
+OVERRIDABLE_FIELDS = {"cost", "grant_spent", "lifecycle", "limits"}
 PROJECTIONS = ("tools", "capabilities", "map", "runbook")
 PROJECTION_DOCS = {"map": "MAP.md", "runbook": "docs/RUNBOOK.md"}
 FILE_REFERENCE = re.compile(r"(?P<path>[\w./-]+\.[\w-]+)(?P<location>:[^\s]*)?")
@@ -54,8 +60,116 @@ def read_json(path):
     return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
 
 
+def variant_fields(fields, context):
+    if not isinstance(fields, dict):
+        raise ValueError(f"{context}: expected variant fields")
+    if unknown := fields.keys() - (set(VARIANT_FIELDS) - {"profiles"}):
+        raise ValueError(f"{context}: unknown variant fields: {sorted(unknown)}")
+    if missing := [key for key, value in fields.items() if value is None]:
+        raise ValueError(f"{context}: null variant fields: {missing}")
+    return fields
+
+
+def variant_family(profiles):
+    if (not isinstance(profiles, list) or not profiles
+            or any(not isinstance(p, str) or p not in SELECTORS for p in profiles)
+            or len(set(profiles)) != len(profiles) or ("CLI" in profiles and profiles != ["CLI"])):
+        raise ValueError(f"invalid variant profiles: {profiles!r}")
+    return " ".join(profiles)
+
+
+def expand_map(data):
+    """Apply defaults, one same-profile template and explicit row fields, in that order."""
+    if data.keys() != {"version", "lanes", "operations", "remedies", "deferred", "authoring"}:
+        raise ValueError("unexpected normalized tool map fields")
+    authoring = data.get("authoring")
+    if (not isinstance(authoring, dict) or authoring.keys() != {"defaults", "templates"}
+            or not all(isinstance(part, dict) for part in authoring.values())):
+        raise ValueError("tool map requires authoring defaults and templates")
+    defaults = authoring["defaults"]
+    for family, fields in defaults.items():
+        variant_family(family.split(" "))
+        variant_fields(fields, f"defaults for {family}")
+    templates = {}
+    for name, template in authoring["templates"].items():
+        if (not re.fullmatch(r"[a-z][a-z0-9_-]*", name) or not isinstance(template, dict)
+                or "profiles" not in template):
+            raise ValueError(f"invalid template: {name}")
+        context = f"template {name}"
+        templates[name] = (
+            variant_family(template["profiles"]),
+            variant_fields({key: value for key, value in template.items() if key != "profiles"}, context),
+        )
+
+    used_families, used_templates = set(), set()
+    operations = {}
+    for operation, row in data["operations"].items():
+        variants = []
+        for variant in row["variants"]:
+            family = variant_family(variant.get("profiles"))
+            values = {"profiles": variant["profiles"]}
+            inherited = defaults.get(family, {})
+            if family in defaults:
+                used_families.add(family)
+            template_fields = {}
+            if "template" in variant:
+                name = variant["template"]
+                if not isinstance(name, str) or name not in templates:
+                    raise ValueError(f"{operation}: unknown template {name!r}")
+                template_family, template_fields = templates[name]
+                if template_family != family:
+                    raise ValueError(f"{operation}: template {name} profile conflict: {template_family} / {family}")
+                used_templates.add(name)
+            explicit = variant_fields(
+                {key: value for key, value in variant.items() if key not in {"profiles", "template"}}, operation)
+            for layer in (inherited, template_fields, explicit):
+                if conflict := ((values.keys() & layer.keys()) - OVERRIDABLE_FIELDS):
+                    raise ValueError(f"{operation}: conflicting variant fields: {sorted(conflict)}")
+                values.update(layer)
+            if unresolved := REQUIRED_VARIANT_FIELDS - values.keys():
+                raise ValueError(f"{operation}: unresolved variant fields: {sorted(unresolved)}")
+            variants.append({key: values[key] for key in VARIANT_FIELDS if key in values})
+        operations[operation] = row | {"variants": variants}
+    if unused := templates.keys() - used_templates:
+        raise ValueError(f"unused templates: {sorted(unused)}")
+    if unused := defaults.keys() - used_families:
+        raise ValueError(f"unused defaults: {sorted(unused)}")
+    return {key: operations if key == "operations" else value
+            for key, value in data.items() if key != "authoring"}
+
+
+def render_map(data):
+    """Render v1 JSON with explicit order, inline scalar arrays and a final newline."""
+    def render(value, depth):
+        if isinstance(value, dict) and value:
+            opening, closing = "{", "}"
+            entries = (json.dumps(key, ensure_ascii=False) + ": " + render(item, depth + 1)
+                       for key, item in value.items())
+        elif isinstance(value, list) and any(isinstance(item, (list, dict)) for item in value):
+            opening, closing = "[", "]"
+            entries = (render(item, depth + 1) for item in value)
+        else:
+            return json.dumps(value, ensure_ascii=False, allow_nan=False)
+        indent = "  " * depth
+        body = ",\n".join(indent + "  " + entry for entry in entries)
+        return f"{opening}\n{body}\n{indent}{closing}"
+
+    return (render(data, 0) + "\n").encode("utf-8")
+
+
+def compile_map(raw):
+    data = json.loads(raw, object_pairs_hook=unique_fields)
+    if "authoring" in data:
+        return render_map(expand_map(data))
+    return raw
+
+
+def load_map_bytes(path=MAP):
+    return compile_map(path.read_bytes())
+
+
 def load_map():
-    return read_json(MAP)
+    return json.loads(load_map_bytes())
 
 
 def schema_digest(schema):
@@ -91,12 +205,19 @@ def schema_reference(ref, parents=()):
     visit(node)
 
 
-def validate_map(data):
+def validate_form(data, form):
+    from jsonschema import Draft202012Validator
+
     schema = read_json(SCHEMA)
     Draft202012Validator.check_schema(schema)
+    del schema["oneOf"]
+    schema["$ref"] = f"#/$defs/{form}"
     if error := next(Draft202012Validator(schema).iter_errors(data), None):
         raise ValueError(f"{error.json_path}: {error.message}")
 
+
+def validate_map(data):
+    validate_form(data, "Expanded")
     names = {op: op for op in data["operations"]}
     refs = set()
     active = set()
@@ -520,7 +641,10 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT))
     try:
-        data = load_map()
+        data = read_json(MAP)
+        if "authoring" in data:
+            validate_form(data, "Authoring")
+            data = expand_map(data)
         surface = runtime_surface()
         errors = check(data, surface)
         if args.check and not errors:

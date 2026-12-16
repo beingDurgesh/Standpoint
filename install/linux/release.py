@@ -359,8 +359,17 @@ def _check_file_row(pin, name):
 
 
 def _check_artifact_mode(name, expected, observed):
-    _require(not (expected | observed) & 0o6022,
-             f"artifact_mode: {name}: expected {expected:04o}, observed {observed:04o}")
+    prohibited = (expected | observed) & 0o6022
+    if prohibited:
+        reasons = ", ".join(reason for bit, reason in (
+            (stat.S_ISUID, "setuid"),
+            (stat.S_ISGID, "setgid"),
+            (stat.S_IWGRP, "group-write"),
+            (stat.S_IWOTH, "other-write"),
+        ) if prohibited & bit)
+        acceptable = 0o644 if name.endswith(".whl") else 0o755
+        raise ValueError(f"artifact_mode: {name}: expected {expected:04o}, observed {observed:04o}. "
+                         f"Prohibited mode bits are {reasons}. Use mode {acceptable:04o}.")
 
 
 def _check_artifact(path, pin, fault):

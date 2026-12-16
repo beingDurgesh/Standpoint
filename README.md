@@ -6,7 +6,7 @@ Standpoint provides MCP tools for isolated Linux application sessions. This pre-
 
 ## Support
 
-Version 0.0.14 fixes the release-symbol verification failure that prevented Linux `x86_64` assets in 0.0.13. Hosted Linux `x86_64` qualification is pending. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0014--2026-12-15)
+Version 0.0.15 restores Linux `x86_64` release assets to the release plan after the hosted Browser click fix. Hosted Linux `x86_64` qualification is pending. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0015--2026-12-16)
 
 | Surface | Evidence |
 |---|---|
@@ -78,7 +78,7 @@ After closing native-install sessions, run `"$INSTALLER" uninstall --prefix "$PR
 ## Configuration
 
 - `STANDPOINT_DISPLAY_RANGE` selects an inclusive range for private Browser and Program displays. Use two decimal numbers separated by a hyphen, such as `140-159`, within `1` through `32767`. The default is `121-32767`. An invalid or exhausted range causes launch to fail.
-- The optional command planner reads `standpoint/config.json` under `XDG_CONFIG_HOME` (default `~/.config`), or takes `--config "$CONFIG"` before the command. Select an enabled adapter with `run --brain ADAPTER`. See the [planner configuration schema](contracts/planner-adapter-v1.schema.json).
+- `standpoint run` returns `RUN_RETIRED` for historical configured task execution. Use `standpoint mcp` to discover programs and control sessions. The existing native attachment route uses `run --task-file` with a provisioned resident.
 
 ## Smoke test
 

@@ -13,6 +13,10 @@ use std::{collections::HashSet, fs, path::PathBuf};
 use tokio::runtime::{Builder, Runtime};
 use zbus::Connection;
 
+// Private resident integration surface. No new endpoint or advertised route.
+#[path = "run_serial.rs"]
+pub mod run_serial;
+
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 
@@ -1373,7 +1377,7 @@ pub mod endpoint {
                     .env("GTK_A11Y", "1")
                     .env(
                         "DBUS_SESSION_BUS_ADDRESS",
-                        format!("unix:path={}", self.session_bus.display()),
+                        crate::environment::bus_address(&self.session_bus),
                     )
                     .env(
                         "AT_SPI_BUS_ADDRESS",

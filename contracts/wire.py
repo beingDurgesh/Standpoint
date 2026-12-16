@@ -1,8 +1,8 @@
-"""Typed coordinator contracts for the isolated Linux surface."""
+"""Live wire contracts for the isolated Linux surface."""
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Literal, Protocol
+from typing import Literal
 
 
 class WireError(ValueError):
@@ -149,25 +149,6 @@ class Episode:
     first_paint: PaintWitness
     stop: StopReceipt
     output_sha256: str
-
-
-class Surfaces(Protocol):
-    def open(self, request: OpenRequest) -> Session: ...
-    def stop(self, session: Session) -> StopReceipt: ...
-
-
-class PassiveViewer(Protocol):
-    def start(self, session: Session) -> str: ...
-    def paint(self, viewer_window_id: str, frame: Frame) -> PaintWitness: ...
-    def close(self, viewer_window_id: str) -> None: ...
-
-
-class Planner(Protocol):
-    def step(self, session: Session, observation: Observation) -> Proposal: ...
-
-
-class Receipts(Protocol):
-    def finalize(self, episode: Episode, destination: Path) -> None: ...
 
 
 def verify_settlement(

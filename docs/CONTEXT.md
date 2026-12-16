@@ -4,18 +4,18 @@ Start with [README](../README.md) for entry points, [AGENTS](../AGENTS.md) for d
 
 ## Context budget
 
-Count every staged UTF-8 blob separately with `tiktoken` `o200k_base` and sum by the first matching area below. Include locks and exclude this page. The source is based on parent `d85390f2dfa99cb233e82d0363d049f3427e3b2a` [MEASURED]. The exclusion digest is SHA-256 `a21facbeea5b9593aa8add33dc008ab95d295a7010d8c36772a8268cf37e5a68` [MEASURED], over the NUL-terminated records from `git ls-tree -r -z` on the staged tree with this page's record removed.
+Count every staged UTF-8 blob separately with `tiktoken` `o200k_base` and sum by the first matching area below. Include locks and exclude this page. The source is based on parent `cbe62cc0ccecc90d9c373a68f936df7a41a24f89` [MEASURED]. The exclusion digest is SHA-256 `be70bab9ce75c568149d9019bd747fd3d4f62390c8d548bcde6067484fea6629` [MEASURED], over the NUL-terminated records from `git ls-tree -r -z` on the staged tree with this page's record removed.
 
 | Area | Files [MEASURED] | Tokens [MEASURED] |
 |---|---:|---:|
-| `README.md`, `AGENTS.md`, `MAP.md` and remaining `docs/` | 6 | 15,027 |
-| `.github/` | 5 | 33,339 |
+| `README.md`, `AGENTS.md`, `MAP.md` and remaining `docs/` | 6 | 15,813 |
+| `.github/` | 5 | 20,623 |
 | `profiles/` | 15 | 6,085 |
-| Rust (`*.rs`) | 35 | 492,799 |
-| Python (`*.py`) | 27 | 242,182 |
+| Rust (`*.rs`) | 35 | 392,600 |
+| Python (`*.py`) | 27 | 247,528 |
 | `Cargo.lock` | 1 | 29,772 |
-| JSON in `contracts/` | 9 | 44,134 |
-| Other tracked files, including `lab.lock` | 11 | 21,645 |
-| **Total** | **109** | **884,983** |
+| JSON in `contracts/` | 10 | 44,553 |
+| Other tracked files, including `lab.lock` | 11 | 24,368 |
+| **Total** | **110** | **781,342** |
 
 Read the named function and relevant contract first. Follow its owner to the independent effect readback or use the pinned Lab case when qualification is the task.

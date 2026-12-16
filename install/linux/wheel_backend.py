@@ -5,7 +5,7 @@ import csv
 from hashlib import sha1, sha256
 import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import stat
 import os
@@ -18,45 +18,8 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"] if (ROOT / "pyproject.toml").exists() else None
-REPLAY_FIXTURE = "fixtures/replay/joined-episode.json"
-
-
-def _source_bytes(name):
-    try:
-        return (ROOT / name).read_bytes()
-    except FileNotFoundError as error:
-        raise ValueError(f"missing committed product files: {[name]}") from error
-
-
-def public_fixture_paths(catalogue):
-    """Admit only the fixture inventory referenced by the frozen task catalogue."""
-    browser = "fixtures/browser/"
-    expected = {browser + "fixture.css", browser + "storage.js"}
-    tasks = catalogue["tasks"]
-    if not tasks:
-        raise ValueError("empty frozen fixture catalogue")
-    for row in tasks:
-        if row["profile_class"] == "Browser":
-            expected.add(browser + row["entry"])
-        elif row["profile_class"] == "Program":
-            expected.update(row["seed_dir"] + "/" + name for name in row["seed_files"])
-        else:
-            raise ValueError("unknown frozen fixture class")
-    locked = catalogue["fixture_lock"]["files"]
-    if (catalogue["public_joined_episode"] != REPLAY_FIXTURE
-            or set(locked) != expected | {REPLAY_FIXTURE}):
-        raise ValueError("frozen fixture inventory differs from the catalogue references")
-    pins = json.loads(_source_bytes("profiles/linux.json"))
-    for path, digest in locked.items():
-        name = PurePosixPath(path)
-        if name.parts[0] != "fixtures" or ".." in name.parts or name.as_posix() != path:
-            raise ValueError(f"invalid frozen fixture path: {path}")
-        if path != REPLAY_FIXTURE and sha256(_source_bytes("profiles/public/" + path)).hexdigest() != digest:
-            raise ValueError(f"frozen fixture digest differs: {path}")
-    if sha256((json.dumps({path: locked[path] for path in expected}, ensure_ascii=False, sort_keys=True,
-                          separators=(",", ":"), allow_nan=False)).encode()).hexdigest() != pins["public_stimuli_sha256"]:
-        raise ValueError("frozen fixture set differs from the profile pin")
-    return {"profiles/public/" + name for name in expected}
+TOOL_MAP = "contracts/tool-map.v1.json"
+TOOL_MAP_COMPILER = "tools/tool_map.py"
 
 
 SOURCE_FILES = {
@@ -68,16 +31,13 @@ SOURCE_FILES = {
     "contracts/launch-v1.schema.json",
     "contracts/observation-v1.schema.json",
     "contracts/planner-adapter-v1.schema.json",
-    "contracts/standpoint_l1.py",
-    "contracts/task-profiles-l5.json",
     "contracts/timing-v1.schema.json",
-    "contracts/tool-map.v1.json",
+    TOOL_MAP,
     "contracts/tool-map.v1.schema.json",
+    "contracts/wire.py",
     "install/linux/wheel_backend.py",
     "lab.lock",
     "profiles/linux.json",
-    *public_fixture_paths(json.loads(_source_bytes("profiles/public/tasks.json"))),
-    "profiles/public/tasks.json",
     "pyproject.toml",
     "standpoint/__init__.py",
     "standpoint/__main__.py",
@@ -121,11 +81,7 @@ SOURCE_ONLY = {
     "bindings/Cargo.toml",
     "bindings/src/grounding.rs",
     "bindings/src/lib.rs",
-    "bindings/src/planner_runtime/attest.rs",
-    "bindings/src/planner_runtime/image.rs",
-    "bindings/src/planner_runtime/io.rs",
-    "bindings/src/planner_runtime/linux.rs",
-    "bindings/src/planner_runtime/mod.rs",
+    "contracts/standpoint-run-v1.schema.json",
     "docs/AGENT_INSTALL.md",
     "docs/CONTEXT.md",
     "docs/RUNBOOK.md",
@@ -145,24 +101,18 @@ SOURCE_ONLY = {
     "src/frame.rs",
     "src/ipc.rs",
     "src/lib.rs",
-    "src/planner/buffer.rs",
-    "src/planner/c3.rs",
-    "src/planner/ground.rs",
-    "src/planner/inventory.rs",
-    "src/planner/json.rs",
-    "src/planner/mod.rs",
-    "src/planner/privacy.rs",
-    "src/planner/prompt.rs",
-    "src/planner/replay.rs",
-    "src/planner/unicode.b64",
-    "src/planner/unicode.rs",
     "src/profile.rs",
     "src/provider.rs",
+    "src/run_ax.rs",
+    "src/run_journal.rs",
+    "src/run_protocol.rs",
+    "src/run_reactor.rs",
+    "src/run_serial.rs",
     "src/vision.rs",
     "src/vm.rs",
     "src/x11.rs",
     "tools/secret_scan.py",
-    "tools/tool_map.py",
+    TOOL_MAP_COMPILER,
 }
 
 
@@ -233,6 +183,14 @@ def committed_payload():
             raise ValueError(f"source drift: {name}")
         if public_path(name):
             payload[name] = (data, int(mode, 8) & 0o777)
+        if name == TOOL_MAP_COMPILER:
+            compiler = data
+    # Compile only after the authoring input and compiler match their committed Git blobs.
+    path = str(ROOT / TOOL_MAP_COMPILER)
+    namespace = {"__file__": path, "__name__": "<wheel tool map>"}
+    exec(compile(compiler, path, "exec"), namespace)
+    authored, mode = payload[TOOL_MAP]
+    payload[TOOL_MAP] = (namespace["compile_map"](authored), mode)
     return revision, payload
 
 
@@ -313,6 +271,17 @@ def wheel_metadata(tag=None):
     }
 
 
+def _invalid_tool_map_member(data):
+    if not data:
+        # Layout-only wheel fixtures use empty source members.
+        return False
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return True
+    return not isinstance(parsed, dict) or "authoring" in parsed
+
+
 def wheel_members(wheel, tag, extension, *, expected=None):
     """Verify the wheel layout and RECORD before yielding release members."""
     metadata = wheel_metadata(tag)
@@ -338,6 +307,7 @@ def wheel_members(wheel, tag, extension, *, expected=None):
             data = archive.read(member)
             if (index[name] != (record_hash(data), str(len(data)))
                     or (expected is not None and expected.get(name) != (data, mode))
+                    or (name == TOOL_MAP and _invalid_tool_map_member(data))
                     or (name in metadata and metadata[name] != (data, mode))
                     or (name in native and (mode != 0o755 or not data.startswith(b"\x7fELF")))):
                 raise ValueError(f"product wheel member differs: {name}")

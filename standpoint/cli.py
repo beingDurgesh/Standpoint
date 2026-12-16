@@ -1,4 +1,4 @@
-"""Run a Standpoint task in an owned Linux session."""
+"""Standpoint CLI for control, host access and native replay."""
 
 import argparse
 import ctypes
@@ -25,29 +25,27 @@ import sysconfig
 import tempfile
 import threading
 import time
-from urllib.parse import unquote_to_bytes, urlsplit
+from urllib.parse import quote_from_bytes, unquote_to_bytes, urlsplit
 from uuid import uuid4
 
-from contracts.standpoint_l1 import WireError, positive, sha256
+from contracts.wire import WireError, positive, sha256
 from standpoint.computer_use import (
-    BROWSER_READBACK_TIMEOUT_S, ComputerUse, ComputerUseError, LinuxPerception, PlannerRefused,
-    UnsettledAction, _bound, _program_open_name, _proposal_digest, describe_native_frame, native_status,
+    ComputerUseError, PlannerRefused, UnsettledAction, _proposal_digest, describe_native_frame,
     validate_proposal_reply,
-    read_browser_store, read_program_exchange,
 )
-from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN, _request_scale
-from standpoint.coordinator import Observation, SerialVmActor, SessionActor, Settlement, _context
+from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
+from standpoint.coordinator import SerialVmActor, Settlement
 from standpoint.effects import box_in_bounds, delivery_evidence
-from standpoint.goal_readback import ReadbackUnavailable, SnapshotPending, network_enforcement
+from standpoint.goal_readback import ReadbackUnavailable
 from standpoint.observation import public_target
 from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_action_allowed
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
 from standpoint.runtime_identity import admit_native_runtime, check_native_runtime, checkout_revision
 from standpoint.session import (
-    ENV, TIMEOUT, LaunchPrerequisiteError, LinuxProfiles, ROOT, _display_address, _display_paths,
+    ENV, TIMEOUT, AttachedFixture, LaunchPrerequisiteError, ROOT, _display_address, _display_paths,
     _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display,
     digest, fixture_manifest, json_bytes,
-    private_directory, program_screen, program_seed_name, require, serve_fixture, stage_program,
+    private_directory, program_screen, program_seed_name, require,
 )
 from tools import check_pins
 
@@ -62,9 +60,6 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DEFAULT_MAX_RETAINED_RUNS = 16
 
 
-READBACK_TIMEOUT_S = {"browser": BROWSER_READBACK_TIMEOUT_S, "program": 5}
-
-
 def __getattr__(name):
     # Keep the existing module attributes available to provisioned callers on demand.
     if name == "measurement":
@@ -73,9 +68,6 @@ def __getattr__(name):
     if name == "readback_evidence":
         from standpoint import outcome
         return outcome
-    if name == "PlannerAdapter":
-        from standpoint.planner_adapter import PlannerAdapter
-        return PlannerAdapter
     raise AttributeError(name)
 
 
@@ -120,7 +112,6 @@ def _parser(*, host_errors=False):
         epilog="Exit codes: 0 completed, 1 run failed, 2 refused/preflight, "
                "3 teardown or receipt failed, 130 interrupted, 143 terminated.",
     )
-    parser.add_argument("--config", type=Path, help="absolute path to an autonomous planner configuration")
     commands = parser.add_subparsers(dest="command", required=True)
     host = commands.add_parser("host", help="use a resident Standpoint host on a private socket")
     host.add_argument("--socket", type=Path, required=True)
@@ -179,35 +170,33 @@ def _parser(*, host_errors=False):
             op.add_argument("--text", required=True)
         if name == "key":
             op.add_argument("--chord", required=True)
-    commands.add_parser("tasks", help="list the frozen task texts")
+    commands.add_parser("tasks", help="report retirement of the frozen task catalogue")
     run = commands.add_parser(
-        "run", help="run a task on a public or explicitly supplied surface",
-        epilog="External form: standpoint run --task-file TASK_FILE --fixture-dir FIXTURE_DIR "
-               "--profile {Browser,Program,GTK} [existing flags]. See ADR 0015 for the fixture contract.",
+        "run", help="retired task execution or an explicitly attached native replay",
+        epilog="Native attachment form: standpoint run --task-file TASK_FILE --fixture-dir FIXTURE_DIR "
+               "--profile {Browser,Program,GTK} --no-viewer. See ADR 0015 for the fixture contract.",
     )
-    run.add_argument("task", nargs="?", help="frozen task text or a task for --surface")
+    run.add_argument("task", nargs="?", help="historical frozen task text")
     run.add_argument("--task-file", type=Path, help="external UTF-8 task file (requires --fixture-dir)")
     run.add_argument("--fixture-dir", type=Path, help="external fixture directory (requires --task-file)")
-    run.add_argument("--brain", metavar="ADAPTER", help="select an enabled planner adapter by ID")
-    run.add_argument("--profile", help="Browser, Program or borrowed GTK for --task-file, otherwise a surface profile ID")
+    run.add_argument("--profile", help="Browser, Program or borrowed GTK for --task-file")
     run.add_argument("--workspace", type=Path, help="reserve a fresh RUN_ID/exchange under the private run directory")
-    run.add_argument("--entry-url", help="confirm the public browser URL when no explicit payload is supplied")
+    run.add_argument("--entry-url", help=argparse.SUPPRESS)
     run.add_argument("--receipt-out", type=Path, help="export the receipt to a new file in a private directory")
     viewer = run.add_mutually_exclusive_group()
     viewer.add_argument("--viewer", choices=("private", "desktop", "none"), default="private",
-                        help="place the passive viewer on private Xvfb (default), the caller desktop, or neither")
+                        help="use none for native attachments")
     viewer.add_argument("--no-viewer", dest="viewer", action="store_const", const="none",
                         help="alias for --viewer none")
     run.add_argument("--viewer-geometry", metavar="WxH+X+Y", help="desktop viewer content size and position")
     run.add_argument("--action-timeout", type=float, metavar="SECONDS",
-                     help="deadline for one ordinary headless action (defaults to the configured planner timeout)")
+                     help=argparse.SUPPRESS)
     run.add_argument("--reset-stratum", choices=("cold", "warm"), default="cold", help="record the episode reset stratum in its evidence")
     mcp = commands.add_parser("mcp", help="serve Standpoint tools over stdio")
-    mcp.add_argument("task", nargs="?", help="provision a task on a public or explicitly supplied surface")
+    mcp.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     control = commands.add_parser("control", help="dispatch Standpoint control requests as JSON lines")
-    control.add_argument("task", nargs="?", help="provision a task on a public or explicitly supplied surface")
+    control.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     for command in (mcp, control):
-        command.add_argument("--brain", help=argparse.SUPPRESS)
         command.add_argument("--viewer", choices=("private", "none"), default="private",
                              help="place the passive viewer on private Xvfb (default), or omit it")
         command.epilog = (
@@ -215,18 +204,18 @@ def _parser(*, host_errors=False):
             "to a nonnegative decimal integer (0 prunes every proved-closed run). "
             f"An unset, empty or invalid value uses {DEFAULT_MAX_RETAINED_RUNS}."
         )
-    doctor = commands.add_parser("doctor", help="check native capabilities and optional planner configuration")
+    doctor = commands.add_parser("doctor", help="check native capabilities and runtime identity")
     for command in (doctor, mcp, control):
         command.add_argument("--resident-lane", type=Path,
                              help="private Program registration directory containing lane.json")
     for command in (run, doctor, mcp, control):
         if command is not doctor:
             if command is not run:
-                command.add_argument("--profile", help="surface profile ID for an explicit payload")
-            command.add_argument("--surface", type=Path, help="directory containing only the surface payload")
-            command.add_argument("--entry", help="browser document in the explicit surface payload")
-            command.add_argument("--storage-key", help="committed browser storage key for the explicit surface")
-            command.add_argument("--open-file", help="program file to open during setup")
+                command.add_argument("--profile", help=argparse.SUPPRESS)
+            command.add_argument("--surface", type=Path, help=argparse.SUPPRESS)
+            command.add_argument("--entry", help=argparse.SUPPRESS)
+            command.add_argument("--storage-key", help=argparse.SUPPRESS)
+            command.add_argument("--open-file", help=argparse.SUPPRESS)
         command.add_argument("--runs", type=Path, help="private run directory (STANDPOINT_RUNS)")
     return parser
 
@@ -267,24 +256,6 @@ def _revision(root):
     return revision
 
 
-@contextmanager
-def _planner_environment(values):
-    original = {key: os.environ.get(key) for key in values}
-    for key, value in values.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
-    try:
-        yield
-    finally:
-        for key, value in original.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-
 def _runtime_home():
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     parent = Path(runtime) if runtime else Path("/run/user") / str(os.getuid())
@@ -307,8 +278,9 @@ def _control_paths(args):
 
 
 @contextmanager
-def _directory_fd(path):
-    private_directory(path)
+def _directory_fd(path, *, temporary=False):
+    if not temporary:
+        private_directory(path)
     fd = os.open("/", DIRECTORY_FLAGS)
     try:
         # Walk every component without following links. L3 uses absolute paths,
@@ -316,7 +288,8 @@ def _directory_fd(path):
         ancestor = Path("/")
         for component in path.parts[1:]:
             parent = os.fstat(fd)
-            if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
+            if parent.st_mode & 0o022 and (
+                    not parent.st_mode & stat.S_ISVTX or (temporary and parent.st_uid != 0)):
                 mode = f"{stat.S_IMODE(parent.st_mode):04o}"
                 raise LaunchPrerequisiteError(
                     f"unsafe directory ancestor {ancestor} has mode={mode}",
@@ -329,10 +302,31 @@ def _directory_fd(path):
             os.close(fd)
             fd = child
             require(os.fstat(fd).st_uid in (0, os.getuid()), f"foreign directory ancestry: {path}")
-        _require_private_mode(path, os.fstat(fd))
+        if temporary:
+            info = os.fstat(fd)
+            mode = info.st_mode
+            require(not mode & stat.S_ISGID
+                    and (not mode & 0o022 or (info.st_uid == 0 and mode & stat.S_ISVTX))
+                    and os.access(".", os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True),
+                    f"unsafe or unwritable temporary directory: {path}")
+        else:
+            _require_private_mode(path, os.fstat(fd))
         yield fd
     finally:
         os.close(fd)
+
+
+def _temporary_root():
+    path = Path(os.environ.get("TMPDIR") or "/tmp")
+    try:
+        root = path.resolve(strict=True)
+        with _directory_fd(root, temporary=True):
+            return root
+    except (OSError, ValueError, RuntimeError) as error:
+        raise LaunchPrerequisiteError(
+            f"unusable TMPDIR: {path}", "tmpdir_unusable",
+            f"Choose an existing, writable and trusted TMPDIR in place of {str(path)!r}.",
+            code="tmpdir_unusable") from error
 
 
 def _require_same_directory(path, fd):
@@ -456,108 +450,8 @@ def _publish_custody(pending, fd, record):
     _publish(pending, {**record, "pid": pid, "pid_starttime": birth}, directory_fd=fd)
 
 
-def _reserve_desktop(pending, fd, runs_fd, destination, record):
-    # Serialize reclamation and publication with other CLI admissions. Desktop
-    # runs release this lock before opening a native surface or viewer.
-    deadline = time.monotonic() + 0.25
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except BlockingIOError as exc:
-            if time.monotonic() >= deadline:
-                raise WireError("another Standpoint CLI run holds custody") from exc
-            time.sleep(0.01)
-    try:
-        _require_same_directory(pending.parent, fd)
-        run_id = record["run_id"]
-        conflict = "run ID already exists; choose a fresh exchange"
-        _require_fresh(runs_fd, run_id, conflict)
-        _require_fresh(runs_fd, destination.name, conflict)
-        try:
-            existing_fd = os.open(pending.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        except FileNotFoundError:
-            pass
-        else:
-            message = f"prior Standpoint run retains custody; inspect {pending}"
-            with os.fdopen(existing_fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
-                        stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 16384, message)
-                marker = json.load(stream)
-            require(isinstance(marker, dict) and marker.get("run_id") == run_id and
-                    type(marker.get("pid")) is int and marker["pid"] > 0 and
-                    type(marker.get("pid_starttime")) is int and marker["pid_starttime"] > 0, message)
-            require(_process_start(marker["pid"]) != marker["pid_starttime"], message)
-            # A different --runs root can still own the same home-wide ID.
-            old_runs = marker.get("runs")
-            require(isinstance(old_runs, str), message)
-            with _directory_fd(Path(old_runs)) as old_fd:
-                _require_fresh(old_fd, run_id, message)
-                _require_fresh(old_fd, destination.name, message)
-            os.unlink(pending.name, dir_fd=fd)
-        _publish_custody(pending, fd, record)
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-
-
 class _ActionInterrupted(UnsettledAction):
     """The launcher vanished or the owned action exceeded its deadline."""
-
-
-def _supervised_run(cancel, execute):
-    # The child retains the manager, custody lock and cleanup path if the public launcher dies.
-    parent = os.getpid()
-    watched = {*SIGNAL_EXIT, signal.SIGUSR1}
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
-    try:
-        child = os.fork()
-    except BaseException:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        raise
-    if child:
-        try:
-            with os.fdopen(os.pidfd_open(child), "rb", buffering=0) as owner:
-                def forward(signum, _frame):
-                    try:
-                        signal.pidfd_send_signal(owner.fileno(), signum)
-                    except ProcessLookupError:
-                        pass
-                handlers = {sig: signal.signal(sig, forward) for sig in SIGNAL_EXIT}
-                try:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-                    status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
-                    return status if status >= 0 else 128 - status
-                finally:
-                    for sig, handler in handlers.items():
-                        signal.signal(sig, handler)
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    status = FAILED
-    try:
-        cancel.launcher_pid = parent
-        with cancel.signals():
-            signal.signal(signal.SIGUSR1, cancel.guard_signal)
-            signal.signal(signal.SIGALRM, cancel.guard_signal)
-            # Linux PR_SET_PDEATHSIG. Check parent identity after arming to cover early death.
-            libc = ctypes.CDLL(None, use_errno=True)
-            if libc.prctl(1, signal.SIGUSR1, 0, 0, 0) != 0:
-                raise OSError(ctypes.get_errno(), "cannot monitor launcher lifetime")
-            if os.getppid() != parent:
-                cancel.guard_signal(signal.SIGUSR1, None)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-            status = execute()
-    except OPERATION_ERRORS as exc:
-        print(f"standpoint: {exc}", file=sys.stderr)
-        status = REFUSED
-    except Exception as exc:
-        print(f"standpoint: supervisor failed: {exc}", file=sys.stderr)
-    finally:
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        finally:
-            os._exit(status)
 
 
 class _Cancellation:
@@ -1295,344 +1189,6 @@ class _RunViewer:
             raise WireError("viewer removal unproven")
 
 
-class _ProgramViewerSession:
-    """Keep ProgramWindow on its issued frame while ViewCapture holds the binding."""
-
-    def __init__(self, session, cancel):
-        self._session, self._cancel = session, cancel
-
-    def __getattr__(self, name):
-        return getattr(self._session, name)
-
-    def program_window(self, frame):
-        end = time.monotonic() + 1
-        if self._cancel.deadline is not None:
-            end = min(end, self._cancel.deadline)
-        busy = None
-        while True:
-            self._cancel.check()
-            if time.monotonic() >= end:
-                if busy is not None:
-                    raise busy
-                raise TimeoutError("program window deadline")
-            try:
-                return self._session.program_window(frame)
-            except ValueError as exc:
-                if getattr(exc, "code", None) != "session_busy":
-                    raise
-                busy = exc
-            remaining = end - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(.01, remaining))
-
-
-class _ObservedPlanner:
-    def __init__(self, planner, viewer, cancel, calls):
-        self.planner, self.viewer, self.cancel, self.calls = planner, viewer, cancel, calls
-        self.backend = planner.backend
-
-    def replan_feedback(self, detail):
-        feedback = getattr(self.planner, "replan_feedback", None)
-        if feedback is not None:
-            feedback(detail)
-
-    def plan(self, task, observation):
-        self.cancel.check()
-        if self.viewer is not None:
-            self.viewer.paint(observation.capture)
-        self.cancel.check()
-        started = time.monotonic_ns()
-        full_frame = _full_frame(observation.capture, started)
-        result = None
-        try:
-            result = self.planner.plan(task, observation)
-        finally:
-            observation_record = {"observation_id": observation.identity,
-                                  "publication": asdict(observation.capture.publication),
-                                  "frame": asdict(observation.capture.frame),
-                                  "full_frame": full_frame, "latency_ns": time.monotonic_ns() - started,
-                                  "adapter": getattr(self.planner, "attestation", None)}
-            action = result.get("action") if isinstance(result, dict) else None
-            if isinstance(action, dict) and action.get("kind") == "done":
-                observation_record["planner_claim"] = "done"
-            self.calls.append(observation_record)
-        self.cancel.check()
-        return result
-
-
-def _step(use, request, viewer, steps):
-    evidence = use.step(request.task)
-    if evidence is not None:
-        capture = use.latest
-        require(capture.frame == evidence.verification.frame, "current capture differs from the settled action")
-        steps.append(_action_record(evidence, capture))
-        if viewer is not None:
-            viewer.paint(capture, required=use.goal_visible)
-    elif viewer is not None and use.goal_visible:
-        viewer.paint(use.goal_capture, required=True)
-
-
-def _action_record(evidence, capture):
-    record = {"observation_id": evidence.proposal.observation.observation_id,
-              "proposal": asdict(evidence.proposal), "dispatch": asdict(evidence.dispatch),
-              "verification": asdict(evidence.verification), "native_receipt": evidence.native_receipt,
-              "publication": asdict(capture.publication), "effect": evidence.effect, "settled_ns": time.monotonic_ns()}
-    if capture.program is not None:
-        record["program_window"] = {"before": asdict(evidence.observation.capture.program),
-                                    "after": asdict(capture.program)}
-    return record
-
-
-def _initial_program(use, request, viewer, cancel, receipt, row, fixture):
-    """Bind every seed and the declared starting view before planning input."""
-    perception = use.perception
-    filename = row.get("open_on_start")
-    deadline = time.monotonic() + READBACK_TIMEOUT_S["program"] * _request_scale()
-    unavailable = "Program startup frame was unavailable"
-    while True:
-        cancel.check()
-        try:
-            capture = use.capture()
-            if capture.program.title not in (None, "gedit"):
-                view = perception.read(use.surface, capture)
-                _bound(use.surface, capture, view)
-                snapshot = view.program_snapshot
-                require(snapshot is not None and snapshot.files == tuple(fixture.items()),
-                        "owned Program did not start with the declared seeds")
-                require(use.current(capture), "Program startup publication lost native custody")
-                if filename is None:
-                    require(not capture.program.dialog, "Program startup lacks an unopened main-window witness")
-                    if len(view.file_rows) == len(fixture) and all(view.file_rows):
-                        require(view.file_rows == tuple(fixture), "Program startup file rows differ from seed order")
-                if perception.native_start(view, filename, fixture):
-                    receipt["pre_start"] = dict(_program_pre_start(snapshot, fixture),
-                                                program_window=asdict(capture.program),
-                                                file_rows=view.file_rows, open_file=_program_open_name(view, perception.editor))
-                    return snapshot.exchange
-                unavailable = "declared starting file or unopened seed list is absent from the Program frame"
-        except ValueError as exc:
-            code = getattr(exc.__cause__ or exc, "code", None)
-            if (code not in {"late_frame", "stale_frame"} and str(exc) != "program toolbar not visible"
-                    or time.monotonic() >= deadline):
-                raise
-        require(time.monotonic() < deadline, unavailable)
-        time.sleep(.025)
-
-
-def _explicit_surface_identity(row, fixture_lock):
-    descriptor = {key: row.get(key) for key in ("text", "profile_class", "entry",
-                                               "readback_storage_key", "open_on_start", "seed_files")}
-    descriptor["files"] = fixture_lock["files"]
-    return {"definition": descriptor, "sha256": digest(json_bytes(descriptor))}
-
-
-def _read_goal(use, request, exchange, viewer, cancel):
-    kind = request.profile.kind
-    deadline = time.monotonic() + READBACK_TIMEOUT_S[kind] * _request_scale()
-    goal = use.goal_capture
-    while time.monotonic() < deadline:
-        cancel.check()
-        capture = use.capture()
-        require(goal is not None and capture.frame.binding == goal.frame.binding
-                and capture.frame.seq > goal.frame.seq
-                and capture.publication.generation > goal.publication.generation
-                and capture.geometry_epoch == goal.geometry_epoch
-                and goal.program == capture.program
-                and replace(capture.publication, generation=goal.publication.generation) == goal.publication,
-                "committed readback is outside the goal publication")
-        if kind == "program":
-            snapshot = read_program_exchange(use.owned, use.surface, request, capture, expected_exchange=exchange)
-            break
-        try:
-            snapshot = read_browser_store(use.owned, use.surface, request, use.perception.row, capture,
-                                          require_value=True)
-        except SnapshotPending:
-            time.sleep(min(.1, max(0, deadline - time.monotonic())))
-        else:
-            break
-    else:
-        raise TimeoutError("committed readback snapshot was unavailable")
-    if capture.frame != snapshot.frame or capture.publication != snapshot.publication:
-        raise UnsettledAction("sealed readback differs from the fresh publication")
-    if kind == "browser":
-        view = use.perception.read(use.surface, capture)
-        _bound(use.surface, capture, view)
-        verified = use.current(capture) and use.perception.sealed_goal(snapshot, view)
-    else:
-        verified = use.perception.sealed_goal(snapshot)
-    if not verified:
-        raise UnsettledAction("sealed readback differs from the verified task effect")
-    if viewer is not None:
-        if kind == "program":
-            viewer.paint(capture, required=True, deadline_ns=int(deadline * 1_000_000_000))
-        else:
-            viewer.paint(capture, required=True)
-    output = snapshot.value if kind == "browser" else {
-        name: b64encode(data).decode("ascii") for name, data in snapshot.files
-    }
-    sealed = {"output": output, "output_encoding": "json" if kind == "browser" else "base64-files",
-              "output_sha256": digest(json_bytes(output)),
-              "publication": asdict(snapshot.publication), "frame": asdict(snapshot.frame),
-              "goal_publication": asdict(use.goal_capture.publication), "goal_frame": asdict(use.goal_capture.frame)}
-    if capture.program is not None:
-        sealed.update(program_window=asdict(capture.program), goal_program_window=asdict(goal.program))
-    return sealed
-
-
-def _seal_output(request, receipt, output, run_fd, errors):
-    readback = {key: receipt[key] for key in ("run_id", "task", "task_sha256", "fixture_sha256")}
-    readback.update(output, fixture_manifest_sha256=receipt["fixture_manifest"]["sha256"])
-    path = request.exchange.parent / "output.json"
-    output_ref = _publish_output(path, readback, run_fd, errors, "output")
-    require(output_ref is not None, f"output publication failed: {errors.get('output')}")
-    receipt.update(output_sha256=output["output_sha256"], output_path=output_ref)
-    return readback
-
-
-def _perform(use, request, seeds, viewer, cancel, receipt, row, fixture):
-    exchange = None
-    if request.profile.kind == "program":
-        exchange = _initial_program(use, request, viewer, cancel, receipt, row, fixture)
-    else:
-        receipt["pre_start"] = _initial_browser(use, request, fixture, seeds)
-    refusals = 0
-    attempts = 24
-    for _ in range(attempts):
-        cancel.check()
-        try:
-            with cancel.action():
-                _step(use, request, viewer, receipt["steps"])
-        except ComputerUseError as exc:
-            category = outcome(exc)
-            unsettled = isinstance(exc, UnsettledAction)
-            receipt["refusals"].append({"category": category, "detail": str(exc), "fenced": unsettled,
-                                        "native_receipt": getattr(exc, "trace", None)})
-            refusals += 1
-            if unsettled:
-                receipt["input_unsettled"] = True
-            if (unsettled or isinstance(exc, PlannerRefused) or refusals >= 3
-                    or category not in {"admission_refusal", "done_without_goal", "planner_refusal"}):
-                raise
-            if category == "done_without_goal":
-                use.planner.replan_feedback("The current surface does not show a verified completion.")
-        if use.goal_visible:
-            cancel.check()
-            require(receipt["steps"], "goal lacks settled action evidence")
-            if viewer is not None and use.goal_capture is not None:
-                # Settle the goal interval before a fresh capture can compete for the same paint.
-                viewer.wait_for_paint(use.goal_capture)
-            try:
-                return _read_goal(use, request, exchange, viewer, cancel)
-            except TimeoutError:
-                receipt["readback_timed_out"] = True
-                raise
-    raise WireError("action attempt budget exhausted")
-
-
-def _seal_measurement(runs, receipt, argv, evidence):
-    from standpoint import measurement, outcome as readback_evidence
-
-    samples = []
-    first = next((paint for paint in receipt["paints"] if paint["witness"]["visible"] is True), None)
-    if first is not None:
-        samples.append(measurement.Sample(first["observed_ns"], "span", "first_visible_paint",
-                                          {"dur_ns": first["ttff_ns"]}))
-    status = receipt["status"]
-    if receipt.get("open_started"):
-        samples.append(measurement.Sample(receipt["closed_ns"], "gauge", "all_started",
-                                          {"value": 1, "unit": "episodes"}))
-    config = check_pins.identity_digest({key: receipt[key] for key in
-                                         ("run_id", "task", "task_sha256", "fixture_manifest")})
-    if evidence is not None:
-        samples.append(readback_evidence.sample(receipt["closed_ns"], evidence))
-        config = measurement.digest(evidence)
-    else:
-        samples.append(measurement.Sample(receipt["closed_ns"], "censored", readback_evidence.OPERATION,
-                                          {"reason": "timeout" if receipt.get("readback_timed_out") else "drop"}))
-    stream = measurement.Stream(
-        "standpoint", receipt["build"], os.getpid(), receipt["intake_ns"], receipt["closed_ns"],
-        check_pins.identity_digest(argv), config, tuple(samples),
-        "killed" if status == "cancelled" else "ok" if status == "completed" else "error",
-    )
-    return measurement.seal_run({**os.environ, "VP_MEAS_DIR": str(runs / ".measurement" / receipt["run_id"]),
-                                 "VP_MEAS_RUN": receipt["run_id"]}, [stream])
-
-
-def _pre_start_record(frame, publication, files, source, *, expected, digested=False):
-    from standpoint.outcome import frame_identity
-
-    seeds = dict(files) if digested else {name: digest(data) for name, data in files}
-    require(seeds == {name: digest(data) for name, data in expected.items()},
-            "pre-start seed inventory differs from the admitted fixture")
-    return {"storage": None, "seed_sha256": seeds, "leftover_files": [], "source": source,
-            "observed_ns": time.monotonic_ns(), "frame": frame_identity(asdict(frame)),
-            "publication": asdict(publication)}
-
-
-def _initial_browser(use, request, fixture, seeds):
-    """The host opened the admitted entry; its storage key is absent and the stage holds every seed."""
-    capture = use.capture()
-    storage = read_browser_store(use.owned, use.surface, request, use.perception.row, capture, require_absent=True)
-    return _pre_start_record(storage.frame, storage.publication, seeds.items(),
-                             "cdp_dom_storage_and_host_fixture_server", expected=fixture, digested=True)
-
-
-def _reset_start(stratum, resident=None):
-    """Name the host this episode uses: a warm resident's incarnation, or none for an owned child."""
-    incarnation = resident.verify_peer() if resident is not None else None
-    require(incarnation is None or (isinstance(incarnation, str) and incarnation), "standpoint-host identity unavailable")
-    residents = {"standpoint-host": incarnation} if incarnation else {}
-    return {"stratum": stratum, "scope": "standpoint_episode", "declared_residents": list(residents),
-            "residents_before": residents, "fresh_run_home": True, "observed_ns": time.monotonic_ns()}
-
-
-def _reset_finish(receipt, processes, resident=None, session=None):
-    """A cold episode proves its host child exited; a warm one proves session teardown on the same resident."""
-    reset = receipt["reset"]
-    exits = [{"pid": proc.pid, "returncode": proc.poll()} for proc in processes]
-    if processes:
-        stopped = all(row["returncode"] is not None for row in exits)
-        teardown = None
-    else:
-        stopped = None
-        teardown = _session_retired(session) if session is not None and resident is not None else None
-    reset.update(processes=exits, processes_stopped=stopped, session_teardown=teardown,
-                 owned_objects_absent=receipt["owned_objects_absent"],
-                 viewer_removed=receipt.get("viewer_removed"))
-    require((stopped is True or teardown == "retired_session")
-            and receipt["owned_objects_absent"] is True
-            and (not receipt["viewer_requested"] or reset["viewer_removed"] is True),
-            "episode reset did not prove owned process and surface removal")
-    after = _reset_start(reset["stratum"], resident if reset["residents_before"] else None)["residents_before"]
-    require(after == reset["residents_before"], "standpoint-host resident changed during episode")
-    reset.update(residents_after=after, verified=True, completed_ns=time.monotonic_ns())
-
-
-def _full_frame(capture, observed_ns):
-    require(len(capture.rgb24) == capture.width * capture.height * 3
-            and digest(capture.rgb24) == capture.frame.sha256_rgb24,
-            "planner observation does not bind full-frame RGB")
-    return {"width": capture.width, "height": capture.height,
-            "rgb_sha256": capture.frame.sha256_rgb24, "observed_ns": observed_ns}
-
-
-def _program_pre_start(snapshot, fixture):
-    return _pre_start_record(snapshot.frame, snapshot.publication, snapshot.files,
-                             "host_program_exchange", expected=fixture)
-
-
-def _dispatch_grounding(receipt):
-    from standpoint.outcome import frame_identity
-
-    result = []
-    for step in [*receipt["setup"], *receipt["steps"]]:
-        entry = {"observation_id": step["observation_id"], "dispatch_id": step["dispatch"]["dispatch_id"],
-                 **frame_identity(step["dispatch"]["frame"])}
-        step["dispatch_grounding"] = entry
-        result.append(entry)
-    return result
-
-
 def _attached_registration(receipt, kind, browser_storage_key=None):
     from standpoint.control import decode_message
 
@@ -1724,11 +1280,12 @@ def _viewer_binary():
 
 
 @contextmanager
-def _private_socket_path(path, *, retain_directory=None):
+def _private_socket_path(path, *, retain_directory=None, temp_root=None):
     if len(os.fsencode(path)) <= 107:
         yield path
         return
-    directory = Path("/tmp") / f"sp-{uuid4().hex[:8]}"
+    root = _temporary_root() if temp_root is None else temp_root
+    directory = root / f"sp-{uuid4().hex[:8]}"
     socket = directory / path.name
     length = len(os.fsencode(socket))
     if length > 107:
@@ -1746,12 +1303,15 @@ def _private_socket_path(path, *, retain_directory=None):
             directory.rmdir()
 
 
-def _socket_at(socket, local):
-    return (socket == local or (socket.name == local.name and socket.parent.parent == Path("/tmp")
-                                and re.fullmatch(r"sp-[0-9a-f]{8}", socket.parent.name)))
+def _socket_at(socket, local, temp_root=None):
+    if socket == local:
+        return True
+    root = _temporary_root() if temp_root is None else temp_root
+    return (socket.name == local.name and socket.parent.parent == root
+            and re.fullmatch(r"sp-[0-9a-f]{8}", socket.parent.name))
 
 
-def _claimed_host_socket(run_dir):
+def _claimed_host_socket(run_dir, temp_root):
     # The owned-Browser launcher uses the socket already published by the allocation.
     name = "custody.json"
     with _directory_fd(run_dir) as fd:
@@ -1770,7 +1330,7 @@ def _claimed_host_socket(run_dir):
     raw = marker.get("socket")
     require(isinstance(raw, str), "invalid resident socket placement")
     socket = Path(raw)
-    require(raw == str(socket) and _socket_at(socket, local), "invalid resident socket placement")
+    require(raw == str(socket) and _socket_at(socket, local, temp_root), "invalid resident socket placement")
     if socket != local:
         with _directory_fd(socket.parent) as fd:
             require(_resource_path(socket.parent, os.fstat(fd)) == marker.get("socket_directory"),
@@ -1779,14 +1339,17 @@ def _claimed_host_socket(run_dir):
 
 
 @contextmanager
-def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None, sock=None):
+def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None, sock=None,
+                temp_root=None):
     """Run this run's private standpoint-host; yield a client pinned to its socket and process."""
+    if temp_root is None:
+        temp_root = _temporary_root()
     if sock is None and evidence is not None and display_reservation is not None:
-        sock = _claimed_host_socket(run_dir)
+        sock = _claimed_host_socket(run_dir, temp_root)
     if sock is None:
-        with _private_socket_path(run_dir / "host/h.sock") as sock, _owned_host(
+        with _private_socket_path(run_dir / "host/h.sock", temp_root=temp_root) as sock, _owned_host(
                 run_dir, runtime=runtime, display_reservation=display_reservation, evidence=evidence,
-                vm_viewer=vm_viewer, sock=sock) as host:
+                vm_viewer=vm_viewer, sock=sock, temp_root=temp_root) as host:
             yield host
         return
     if runtime is None:
@@ -1802,7 +1365,10 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
     if evidence is not None:
         evidence.update(work=_resource_path(work), socket_path=str(sock))
     # An assigned measurement run enrolls the host through its existing grants input.
-    env = {**ENV, **{key: os.environ[key] for key in ("STANDPOINT_MEAS_GRANTS",) if key in os.environ}}
+    env = {**ENV, "TMPDIR": str(temp_root),
+           **{key: os.environ[key] for key in ("STANDPOINT_MEAS_GRANTS",) if key in os.environ}}
+    if runtime_dir := os.environ.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = runtime_dir
     if vm_viewer is not None:
         prepared, seat, bus, vm_env = vm_viewer
         pins = prepared.viewer
@@ -1928,14 +1494,6 @@ def _private_display():
         if not any(os.path.lexists(path) for path in _display_paths(number)):
             return f":{number}"
     raise WireError("no unused private display")
-
-
-def _visual_launch(request, row, fixture, display, exchange_fd):
-    name = row.get("open_on_start")
-    require(request.profile.kind == "program" and tuple(fixture) == tuple(row["seed_files"])
-            and name in (*fixture, None), "Program launch differs from the declared fixture")
-    return {"run": request.run_id, "placement": {"kind": "new", "display": display, "screen": "1280x900x24"},
-            "launch": {"kind": "gedit", "open": name}, "seeds": stage_program(request.exchange, exchange_fd, fixture)}
 
 
 def _open_refused(exc, *, program=None):
@@ -2189,9 +1747,16 @@ def _execute_native(args, request, seed, receipt, cancel, custody_fd, runs_fd, e
 _execute_editor = _execute_native
 
 
-def _execute(args, root, profiles, runs, pending, custody_fd, paths, intake, cancel, argv):
-    from standpoint import measurement, outcome as readback_evidence
-    from standpoint.planner_adapter import PlannerAdapter
+class RunRetired(WireError):
+    """The frozen CLI task runner has retired."""
+
+
+def _execute():
+    raise RunRetired("RUN_RETIRED")
+
+
+def _run_attached(args, fixture, runs, pending, custody_fd, paths, intake, cancel, argv):
+    from standpoint.outcome import fixture_identity
 
     runs_fd = paths.enter_context(_directory_fd(runs))
     run_id = f"sp-{uuid4().hex}"
@@ -2200,15 +1765,12 @@ def _execute(args, root, profiles, runs, pending, custody_fd, paths, intake, can
                 and args.workspace.resolve() == args.workspace,
                 "foreign exchange; use a fresh RUN_ID/exchange under the private run directory")
         run_id = args.workspace.parent.name
-    request = profiles.request(runs, run_id, args.task, profile_id=args.profile,
-                               workspace=args.workspace, entry_url=args.entry_url)
-    desktop = args.desktop is not None
-    desktop_marker = pending.with_name(f"custody.{run_id}.json")
-    if desktop:
-        pending = desktop_marker
-    elif args.workspace is not None:
+    request = fixture.request(runs, run_id, workspace=args.workspace)
+    args.task = request.task
+    if args.workspace is not None:
+        desktop_marker = pending.with_name(f"custody.{run_id}.json")
         _require_fresh(custody_fd, desktop_marker.name, f"prior Standpoint run retains custody; inspect {desktop_marker}")
-    row = profiles.stimulus(args.task)
+    row = fixture.stimulus(args.task)
     destination = runs / f"{run_id}.receipt.json"
     conflict = "run ID already exists; choose a fresh exchange"
     _require_fresh(runs_fd, run_id, conflict)
@@ -2218,296 +1780,24 @@ def _execute(args, root, profiles, runs, pending, custody_fd, paths, intake, can
     if export is not None:
         export_fd = paths.enter_context(_directory_fd(export.parent))
         _require_fresh(export_fd, export.name, "receipt output already exists")
-    fixture = profiles.fixture_files(args.task)
-    fixture_lock = readback_evidence.fixture_identity(profiles, args.task, fixture)
-    task_sha256 = (profiles.external_input["task_sha256"] if profiles.external_input is not None
-                   else measurement.digest(args.task.encode("utf-8")))
-    recorded = bool(os.environ.get("STANDPOINT_ACT_RECORDING") or os.environ.get("WENDER_REPLAY_FILE"))
-    require(not (recorded and args.brain is not None), "mixed_replay_configuration")
-    planner = PlannerAdapter.from_config(getattr(args, "config", None), adapter_id=args.brain, root=root,
-                                         task=request.task, cancellation=cancel)
-    require(not (recorded and planner is not None), "mixed_replay_configuration")
-    warm = "STANDPOINT_ACT_SOCKET" in os.environ
-    if warm:
-        browser = request.profile.kind == "browser"
-        gtk = getattr(args, "borrowed_gtk", False)
-        if browser:
-            args.browser_storage_key = row.get("readback_storage_key")
-        open_on_start = row.get("open_on_start")
-        # The attachment and recording inputs still select their existing operations.
-        require(profiles.external_input is not None and (not (browser or gtk or recorded) or args.viewer == "none")
-                and (browser or (request.profile.kind == "program" and (not (gtk or recorded) or len(fixture) == 1)
-                                 and (open_on_start is None or open_on_start in fixture))),
-                "unsupported native editor intake")
-    if warm and (browser or gtk or recorded):
-        seed = None if browser or gtk else next(iter(fixture.values()))
-        kind = "browser" if browser else "ax" if gtk else "editor"
-        receipt = {"schema": f"standpoint.{kind}-run/v1",
-                   "run_id": run_id, "task": args.task, "fixture_lock": fixture_lock,
-                   "fixture_manifest": fixture_manifest(fixture), "argv": argv, "intake_ns": intake,
-                   "clock": "monotonic", **profiles.external_input}
-        execute = _execute_editor if kind == "editor" else _execute_native
-        return execute(args, request, seed, receipt, cancel, custody_fd,
-                       runs_fd, export_fd, pending, destination, export, paths)
-    require(planner is not None, "PLANNER_DISABLED")
-    paths.enter_context(closing(planner))
-    if warm:
-        display = os.environ.get("STANDPOINT_ACT_DISPLAY")
-        require(display and re.fullmatch(r":[1-9][0-9]*", display), "explicit private editor display required")
-    _, extension = planner.admit_runtime()
-    revision = _revision(root)
-    require(extension["revision"] == revision, "native planner build revision differs")
-    capabilities = planner.describe()
-    brain = capabilities.id
-    identity = {"profile": brain, "mode": "image" if capabilities.allow_images else "text",
-                "timeout_s": capabilities.timeout_ms / 1000, "extension": extension,
-                "transport": planner.backend}
-    viewer_tools = None if args.viewer == "none" else _viewer_inputs(args, root)
-    background_viewer = viewer_tools is not None and not desktop and request.profile.kind == "program"
-    receipt = {"schema": "standpoint.cli-receipt/v1", "run_id": run_id, "task": row["id"],
-               "profile": asdict(request.profile), "build": revision, "brain": brain, "identity": identity,
-               "intake_ns": intake, "clock": "monotonic",
-               "fixture_sha256": fixture_lock["task_fixture_sha256"], "fixture_lock": fixture_lock,
-               "evidence_format": readback_evidence.EVIDENCE_FORMAT, "read_denial": readback_evidence.READ_DENIAL,
-               "viewer_requested": args.viewer != "none", "viewer": None, "paints": [], "focus": None,
-               "steps": [], "setup": [], "setup_calls": [], "planner_calls": [], "refusals": [],
-               "stop_errors": [], "owned_objects_absent": None, "output_sha256": None}
-    receipt.update(task_sha256=task_sha256,
-                   task_source="frozen_text" if profiles.surface is None else "explicit_surface",
-                   fixture_manifest=fixture_manifest(fixture),
-                   fixture_definition={key: row.get(key) for key in (
-                       "profile_class", "entry", "readback_storage_key", "open_on_start")})
-    if profiles.external_input is not None:
-        receipt.update(profiles.external_input, task_source="task_file")
-    elif profiles.surface is not None:
-        receipt["surface"] = _explicit_surface_identity(row, fixture_lock)
-    custody_record = {"run_id": run_id, "runs": str(runs), "receipt": str(destination),
-                      "export": str(export) if export is not None else None}
-    if desktop:
-        receipt.update(viewer_mode="desktop", desktop_focus=None, unwitnessed_frames=[])
-        _reserve_desktop(pending, custody_fd, runs_fd, destination, custody_record)
-    session = binding = None
-    client = viewer = None
-    processes = ()
-    viewer_stack, host_stack = ExitStack(), ExitStack()
-    readback = None
-    run_home_fd = exchange_fd = None
-    errors = {}
-    exit_code = FAILED
-    custody_reserved = desktop
-    custody_hint = f"run retains custody at {pending}. Inspect the receipt and follow docs/runbooks/recover-stuck-session.md"
-    receipt["stage"] = "planner.start"
-    try:
-        cancel.check()
-        receipt["stage"] = "surface.open"
-        if not desktop:
-            try:
-                _publish_custody(pending, custody_fd, custody_record)
-            except OPERATION_ERRORS as exc:
-                receipt["custody_error"] = str(exc)
-                exit_code = CLEANUP_FAILED
-                raise
-            custody_reserved = True
-        _require_same_directory(runs, runs_fd)
-        _require_fresh(runs_fd, run_id, conflict)
-        cancel.check()
-        browser = request.profile.kind == "browser"
-        socket = Path(os.environ["STANDPOINT_ACT_SOCKET"]) if warm else _host_socket(request.exchange.parent)
-        if warm:
-            from standpoint._native import Client
-
-            client = Client.connect_endpoint(socket)
-        receipt["reset"] = _reset_start(args.reset_stratum, client)
-        # A warm session must come from the resident incarnation verified above.
-        host = receipt["reset"]["residents_before"].get("standpoint-host")
-        os.mkdir(run_id, mode=0o700, dir_fd=runs_fd)
-        run_home_fd = paths.enter_context(_directory_fd(request.exchange.parent))
-        os.mkdir(request.exchange.name, mode=0o700, dir_fd=run_home_fd)
-        exchange_fd = paths.enter_context(_exchange_fd(request.exchange, run_home_fd))
-        if not warm:
-            client, process, host = host_stack.enter_context(_owned_host(request.exchange.parent))
-            processes = (process,)
-            display = _private_display()
-        if background_viewer:
-            viewer = _RunViewer(viewer_tools, request.exchange.parent, socket, None,
-                                cancel, viewer_stack, receipt, None, None, background=True)
-        seeds = program = host_exchange = None
-        if browser:
-            server, seeds, title = serve_fixture(request, row["entry"], fixture)
-            # The origin serves the fixture until the session that loaded it is closed.
-            host_stack.callback(server.close)
-            cancel.check()
-            session = _attempt_open(receipt, client.open_fixture, run_id, display,
-                                    f'{request.fixture_origin}/{row["entry"]}', title)
-        else:
-            program = _visual_launch(request, row, fixture, display, exchange_fd)
-            _require_run_paths(request.exchange, runs_fd, run_home_fd, exchange_fd)
-            cancel.check()
-            session = _attempt_open(receipt, client.open_program, program, program=program)
-        receipt["session"] = binding = _visual_session(session, host, display, browser, program=program,
-                                                        seeds=fixture)
-        if not browser:
-            host_exchange = paths.enter_context(_host_exchange_fd(binding))
-        receipt["network_enforcement"] = network_enforcement()
-        cancel.check()
-        receipt["stage"] = "viewer.start"
-        observed = _ObservedPlanner(planner, None, cancel, receipt["planner_calls"])
-        agent = _ProgramViewerSession(session, cancel) if not browser and viewer_tools is not None else session
-        use = ComputerUse(client, agent, observed, LinuxPerception(
-            profiles, request), binding,
-            _program_persist(request.exchange, run_home_fd, exchange_fd), exchange_fd=host_exchange)
-        if viewer_tools is not None:
-            initial = use.capture()
-            if background_viewer:
-                viewer.attach(use.binding, initial)
-            else:
-                viewer = _RunViewer(viewer_tools, request.exchange.parent, socket, use.binding,
-                                    cancel, viewer_stack, receipt, args.desktop,
-                                    args.viewer_geometry if desktop else None)
-                viewer.paint(initial, required=True)
-        observed.viewer = viewer
-        receipt["stage"] = "task"
-        cancel.action_timeout = getattr(args, "action_timeout", None) or identity["timeout_s"]
-        output = _perform(use, request, seeds, viewer, cancel, receipt, row, fixture)
-        if viewer is not None:
-            viewer.request_stop()
-        if background_viewer:
-            receipt["stage"] = "viewer.start"
-            viewer.wait_started()
-        receipt["stage"] = "output.seal"
-        _require_run_paths(request.exchange, runs_fd, run_home_fd, exchange_fd)
-        readback = _seal_output(request, receipt, output, run_home_fd, errors)
-        cancel.check()
-        exit_code = OK
-    except OPERATION_ERRORS as exc:
-        receipt["error"] = str(exc)
-        if isinstance(exc, _ActionInterrupted):
-            receipt["refusal_code"] = str(exc)
-        if isinstance(exc, UnsettledAction):
-            receipt["input_unsettled"] = True
-        if receipt.get("cleanup_error") or receipt.get("viewer_cleanup_error"):
-            exit_code = CLEANUP_FAILED
-    except KeyboardInterrupt:
-        cancel.request(signal.SIGINT, None)
-    finally:
-        try:
-            try:
-                if viewer is not None and exit_code != OK:
-                    viewer.abort()
-                viewer_stack.close()
-            except OPERATION_ERRORS as exc:
-                if viewer is not None and exc is viewer._startup_error:
-                    receipt.setdefault("error", str(exc))
-                else:
-                    receipt.setdefault("viewer_cleanup_error", str(exc))
-                    exit_code = CLEANUP_FAILED
-        finally:
-            try:
-                if session is not None:
-                    _close_visual(binding, session, display, receipt)
-                    _require_run_paths(request.exchange, runs_fd, run_home_fd, exchange_fd)
-            except (*OPERATION_ERRORS, KeyError, TypeError, RecursionError) as exc:
-                receipt.setdefault("cleanup_error", str(exc))
-                exit_code = CLEANUP_FAILED
-            finally:
-                # Reap this run's own host before removal is published.
-                try:
-                    host_stack.close()
-                except OPERATION_ERRORS as exc:
-                    receipt.setdefault("cleanup_error", str(exc))
-                    exit_code = CLEANUP_FAILED
-        receipt["host_exit"] = [{"pid": proc.pid, "returncode": proc.poll()} for proc in processes]
-        refused = (receipt.get("open_attempt") or {}).get("outcome") == "refused"
-        if (((receipt.get("stop") or {}).get("removed_verified") is True or refused)
-                and receipt.get("viewer_removed", True) is True
-                and not receipt.get("viewer_cleanup_error")
-                and all(row["returncode"] is not None for row in receipt["host_exit"])):
-            receipt["owned_objects_absent"] = True
-        focus = receipt.get("desktop_focus")
-        if focus is not None:
-            receipt["focus"] = readback_evidence.focus_evidence(focus, desktop=True)
-        if cancel.guard_reason:
-            receipt.update(error=cancel.guard_reason, refusal_code=cancel.guard_reason)
-            if exit_code != CLEANUP_FAILED:
-                exit_code = FAILED
-        if cancel.signum is not None:
-            receipt["signal"] = signal.Signals(cancel.signum).name
-            if exit_code != CLEANUP_FAILED:
-                exit_code = SIGNAL_EXIT[cancel.signum]
-        if not desktop and receipt["focus"] is not None:
-            receipt["focus"].update(readback_evidence.focus_evidence(receipt["focus"]))
-        if exit_code == OK:
-            try:
-                _reset_finish(receipt, processes, client if warm else None, session)
-            except OPERATION_ERRORS as exc:
-                receipt["cleanup_error"] = str(exc)
-                exit_code = CLEANUP_FAILED
-        if exit_code == OK:
-            try:
-                receipt["dispatch_grounding"] = _dispatch_grounding(receipt)
-                if receipt["viewer_requested"]:
-                    receipt["viewer"] = readback_evidence.viewer_join(
-                        receipt["paints"], readback, qualified=viewer.qualified,
-                        unwitnessed_frames=receipt["unwitnessed_frames"])
-                receipt["limitations"] = readback_evidence.limitations(receipt)
-            except OPERATION_ERRORS as exc:
-                receipt["evidence_error"] = str(exc)
-                exit_code = FAILED
-        if custody_reserved:
-            try:
-                _require_run_paths(request.exchange, runs_fd, run_home_fd, exchange_fd)
-                _require_same_directory(pending.parent, custody_fd)
-            except OPERATION_ERRORS as exc:
-                receipt.setdefault("cleanup_error", str(exc))
-                exit_code = CLEANUP_FAILED
-        receipt["status"] = {OK: "completed", FAILED: "failed", CLEANUP_FAILED: "cleanup_failed",
-                             130: "cancelled", 143: "cancelled"}[exit_code]
-        stop = receipt.get("stop")
-        if stop is not None:
-            stop["terminal_reason"] = receipt["status"]
-        receipt["closed_ns"] = time.monotonic_ns()
-        readback_record = None
-        if exit_code == OK:
-            try:
-                readback_record = readback_evidence.evidence(receipt, readback)
-            except (*OPERATION_ERRORS, KeyError, TypeError) as exc:
-                receipt.update(status="failed", evidence_error=str(exc))
-                if stop is not None:
-                    stop["terminal_reason"] = receipt["status"]
-                exit_code = FAILED
-            else:
-                _publish_output(request.exchange.parent / "readback.json", readback_record,
-                                run_home_fd, errors, "readback")
-        try:
-            evidence = measurement.encode_line(readback_record) if readback_record is not None else None
-            seal = _seal_measurement(runs, receipt, argv, evidence)
-            digest = check_pins.file_digest(seal)
-            receipt["measurement_manifest"] = str(seal)
-            receipt["measurement_manifest_sha256"] = digest
-        except OPERATION_ERRORS as exc:
-            receipt["measurement_error"] = errors["measurement"] = str(exc)
-        outputs = _run_outputs(receipt, errors, destination, runs_fd, export, export_fd)
-        released = False
-        if custody_reserved:
-            if (not any(receipt.get(key) for key in ("cleanup_error", "viewer_cleanup_error", "input_unsettled"))
-                    and (not receipt.get("open_started") or receipt["owned_objects_absent"] is True)):
-                try:
-                    _require_run_paths(request.exchange, runs_fd, run_home_fd, exchange_fd)
-                    _release_custody(pending, custody_fd)
-                except OPERATION_ERRORS as exc:
-                    receipt.update(status="cleanup_failed", cleanup_error=str(exc))
-                    exit_code = CLEANUP_FAILED
-                else:
-                    released = True
-            if not released:
-                print(f"standpoint: {custody_hint}", file=sys.stderr)
-        elif receipt.get("custody_error") and os.path.lexists(pending):
-            print(f"standpoint: {custody_hint}", file=sys.stderr)
-    print(json.dumps({"run_id": run_id, "task": row["id"], "status": receipt["status"],
-                       "custody_released": released,
-                       "error": receipt.get("cleanup_error", receipt.get("error", receipt.get("evidence_error"))),
-                      **outputs}))
-    return exit_code
+    files = fixture.fixture_files(args.task)
+    fixture_lock = fixture_identity(fixture, args.task, files)
+    browser = request.profile.kind == "browser"
+    gtk = args.borrowed_gtk
+    open_on_start = row.get("open_on_start")
+    require(browser or (request.profile.kind == "program" and len(files) == 1
+                        and (open_on_start is None or open_on_start in files)),
+            "unsupported native editor intake")
+    if browser:
+        args.browser_storage_key = row.get("readback_storage_key")
+    seed = None if browser or gtk else next(iter(files.values()))
+    kind = "browser" if browser else "ax" if gtk else "editor"
+    receipt = {"schema": f"standpoint.{kind}-run/v1", "run_id": run_id, "task": args.task,
+               "fixture_lock": fixture_lock, "fixture_manifest": fixture_manifest(files),
+               "argv": argv, "intake_ns": intake, "clock": "monotonic", **fixture.external_input}
+    execute = _execute_editor if kind == "editor" else _execute_native
+    return execute(args, request, seed, receipt, cancel, custody_fd,
+                   runs_fd, export_fd, pending, destination, export, paths)
 
 
 def _display_surface(binding, expected_display=None):
@@ -2707,37 +1997,11 @@ def _resident_doctor(directory):
     return status
 
 
-def _doctor_planner(args, root, native):
-    from standpoint.planner_adapter import PlannerAdapter
-
-    try:
-        planner = PlannerAdapter.from_config(args.config, root=root)
-    except PlannerRefused as exc:
-        return {"status": "invalid", "reason": str(exc)}
-    if planner is None:
-        return {"status": "disabled"}
-    with closing(planner):
-        capabilities = planner.describe()
-        selected = {"id": capabilities.id, "transport": planner.backend,
-                    "modalities": capabilities.modalities}
-        if not (callable(getattr(native, "_planner_run", None))
-                and callable(getattr(native, "_PlannerCancellation", None))):
-            return {**selected, "status": "unavailable", "reason": "native_planner_abi"}
-        try:
-            executable = _binary(Path(planner._argv[0]))
-            matches = check_pins.file_digest(executable) == planner._digest
-        except (WireError, OSError, RuntimeError, ValueError):
-            return {**selected, "status": "unavailable", "reason": "command_executable_unavailable"}
-        if not matches:
-            return {**selected, "status": "invalid", "reason": "command_executable_identity"}
-        return {**selected, "status": "configured"}
-
-
-def _doctor(args, root, runs):
+def _doctor(_args, root, runs):
     from standpoint.control import _host_calibration
 
     check_pins.planner_output_schema(root)
-    native, extension = check_native_runtime(root)
+    _, extension = check_native_runtime(root)
     with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch, _owned_host(Path(scratch)):
         pass
     capabilities = {tool: shutil.which(tool, path=os.defpath) is not None
@@ -2750,297 +2014,8 @@ def _doctor(args, root, runs):
         capabilities["standpoint-viewer"] = True
     print(json.dumps({"pins_checked": ["planner_output_schema", "native_extension", "resident_peer"],
                       "runtime": "available", "extension": extension, "capabilities": capabilities,
-                      "host_calibration": _host_calibration(),
-                      "planner": _doctor_planner(args, root, native)}))
+                      "host_calibration": _host_calibration()}))
     return OK
-
-
-class _ControlHost:
-    """Provision lifecycle callbacks for the raw and stdio control lanes."""
-
-    def __init__(self, args, profiles, runs, pending, custody_fd, cancel, paths):
-        self.args, self.profiles, self.runs, self.paths = args, profiles, runs, paths
-        self.pending, self.custody_fd, self.cancel = pending, custody_fd, cancel
-        self.runs_fd = paths.enter_context(_directory_fd(runs))
-        self.run_fd = self.exchange_fd = None
-        # Preserve UUID entropy while leaving room for the owned AF_UNIX socket.
-        suffix = b64encode(uuid4().bytes, altchars=b"-_").decode("ascii").rstrip("=")
-        self.request = profiles.request(runs, f"s{suffix}", args.task)
-        self.receipt_path = runs / f"{self.request.run_id}.control-receipt.json"
-        self.records = runs / self.request.run_id / "control-evidence"
-        self.receipt = {"run_id": self.request.run_id, "intake_ns": time.monotonic_ns(),
-                        "stop_errors": [], "setup": [], "setup_calls": [], "planner_calls": [],
-                        "paints": [], "unwitnessed_frames": [], "focus_history": [], "steps": [],
-                        "viewer_removed": True}
-        self.viewer = self.session = self.binding = None
-        self.viewer_tools = self.workspace = self.completed_step = None
-        self.use = None
-        self.viewer_stack = ExitStack()
-        # This run's private host lives exactly as long as the run, not the control server.
-        self.host_stack = ExitStack()
-        self.processes = ()
-        self.custody = self.opened = self.finalized = False
-
-    def open(self, *, decision_source=None, selected_release=None):
-        require(not self.opened, "run already provisioned")
-        self.opened = True
-        require(self.args.desktop is None, "bound lanes require private viewer placement")
-        root = self.profiles.root
-        self.row = self.profiles.stimulus(self.request.task)
-        self.receipt["task"] = self.row["id"]
-        if decision_source is None:
-            require(selected_release is None, "selected release requires an external decision source")
-            runtime = None
-            _, extension = check_native_runtime(root)
-            require(extension["revision"] == _revision(root), "native build revision differs")
-            self.receipt.update(build=extension["revision"], identity={"extension": extension})
-        else:
-            require(callable(getattr(decision_source, "plan", None))
-                    and isinstance(getattr(decision_source, "backend", None), str),
-                    "invalid external decision source")
-            runtime = admit_native_runtime(root, _host_binary(), selected_release=selected_release)
-            host = runtime.host
-            host_path = host.path.relative_to(host.path.parent.parent).as_posix()
-            self.receipt.update(build=runtime.extension["revision"], decision_source=decision_source.backend,
-                                identity={"extension": runtime.extension,
-                                          "host": {"path": host_path, "sha256": host.sha256}})
-        return self._open_surface(decision_source, runtime)
-
-    def _open_surface(self, decision_source, runtime):
-        request, args, root = self.request, self.args, self.profiles.root
-        self.viewer_tools = _viewer_inputs(args, root) if args.viewer != "none" else None
-        self.fixture = self.profiles.fixture_files(request.task)
-        _require_same_directory(self.runs, self.runs_fd)
-        _publish_custody(self.pending, self.custody_fd, {"run_id": request.run_id, "runs": str(self.runs),
-                                                         "receipt": str(self.receipt_path), "export": None})
-        self.custody = True
-        os.mkdir(request.run_id, mode=0o700, dir_fd=self.runs_fd)
-        self.run_fd = self.paths.enter_context(_directory_fd(request.exchange.parent))
-        os.mkdir(request.exchange.name, mode=0o700, dir_fd=self.run_fd)
-        self.exchange_fd = self.paths.enter_context(_exchange_fd(request.exchange, self.run_fd))
-        browser = request.profile.kind == "browser"
-        owned_host = (_owned_host(request.exchange.parent) if runtime is None
-                      else _owned_host(request.exchange.parent, runtime=runtime))
-        client, process, host = self.host_stack.enter_context(owned_host)
-        self.processes = (process,)
-        self.display = display = _private_display()
-        seeds = program = host_exchange = None
-        if browser:
-            entry = self.row["entry"]
-            server, seeds, title = serve_fixture(request, entry, self.fixture)
-            self.host_stack.callback(server.close)
-            if self.cancel is not None:
-                self.cancel.check()
-            self.session = _attempt_open(self.receipt, client.open_fixture, request.run_id, display,
-                                         f"{request.fixture_origin}/{entry}", title)
-        else:
-            program = _visual_launch(request, self.row, self.fixture, display, self.exchange_fd)
-            _require_run_paths(request.exchange, self.runs_fd, self.run_fd, self.exchange_fd)
-            self.cancel.check()
-            self.session = _attempt_open(self.receipt, client.open_program, program, program=program)
-        self.receipt["session"] = self.binding = _visual_session(self.session, host, display, browser,
-                                                                 program=program, seeds=self.fixture)
-        if not browser:
-            host_exchange = self.paths.enter_context(_host_exchange_fd(self.binding))
-        self.receipt["network_enforcement"] = network_enforcement()
-        if self.profiles.surface is not None:
-            from standpoint.outcome import fixture_identity
-
-            fixture_lock = fixture_identity(self.profiles, request.task, self.fixture)
-            self.receipt["surface"] = _explicit_surface_identity(self.row, fixture_lock)
-        observed = (_ObservedPlanner(decision_source, self, self.cancel, self.receipt["planner_calls"])
-                    if decision_source is not None else None)
-        agent = (_ProgramViewerSession(self.session, self.cancel)
-                 if not browser and self.viewer_tools is not None else self.session)
-        self.use = ComputerUse(client, agent, observed, LinuxPerception(
-            self.profiles, request),
-            self.binding, _program_persist(request.exchange, self.run_fd, self.exchange_fd),
-            exchange_fd=host_exchange)
-        if self.viewer_tools is not None:
-            self._place_viewer(True)
-        if browser:
-            self.exchange = None
-            self.receipt["pre_start"] = _initial_browser(self.use, request, self.fixture, seeds)
-        else:
-            self.exchange = _initial_program(self.use, request, self, self.cancel, self.receipt, self.row,
-                                             self.fixture)
-        return self.use
-
-    def paint(self, capture, *, required=False, deadline_ns=None):
-        if self.viewer is None:
-            return
-        if deadline_ns is None:
-            self.viewer.paint(capture, required=required)
-        else:
-            self.viewer.paint(capture, required=required, deadline_ns=deadline_ns)
-
-    def _invalidate_completion(self, error):
-        if isinstance(error, UnsettledAction):
-            self.receipt["input_unsettled"] = True
-        self.receipt.pop("readback", None)
-        self.receipt.pop("output_sha256", None)
-        self.receipt.pop("output_path", None)
-        self.completed_step = None
-        self.use.goal_visible = False
-        self.use.goal_capture = self.use.goal_snapshot = None
-
-    def perform_step(self):
-        require(not self.receipt.get("input_unsettled"), "previous action must be reconciled")
-        try:
-            evidence = self.use.step(self.request.task)
-        except OPERATION_ERRORS as exc:
-            self._invalidate_completion(exc)
-            raise
-        self.completed_step = (evidence,)
-        return evidence
-
-    def settled(self):
-        require(self.completed_step is not None, "no completed step to settle")
-        evidence, = self.completed_step
-        self.completed_step = None
-        if evidence is not None:
-            capture = self.use.latest
-            require(capture.frame == evidence.verification.frame, "current capture differs from the settled action")
-            self.receipt["steps"].append(_action_record(evidence, capture))
-            self.paint(capture, required=self.use.goal_visible)
-        elif self.use.goal_visible:
-            self.paint(self.use.goal_capture, required=True)
-        if self.use.goal_visible:
-            require(self.receipt["steps"], "goal lacks settled action evidence")
-            try:
-                output = _read_goal(self.use, self.request, self.exchange, self, self.cancel)
-                if self.request.profile.kind == "program":
-                    from standpoint.outcome import fixture_identity
-
-                    _require_run_paths(self.request.exchange, self.runs_fd, self.run_fd, self.exchange_fd)
-                    fixture = fixture_identity(self.profiles, self.request.task, self.fixture)
-                    self.receipt.update(fixture_manifest=fixture_manifest(self.fixture),
-                                        fixture_sha256=fixture["task_fixture_sha256"],
-                                        task_sha256=digest(self.request.task.encode("utf-8")))
-                    output = _seal_output(self.request, self.receipt, output, self.run_fd,
-                                          self.receipt.setdefault("output_errors", {}))
-                self.receipt["readback"] = output
-            except Exception as exc:
-                self._invalidate_completion(exc)
-                raise
-
-    def window(self, summon):
-        evidence = self._place_viewer(summon)
-        require(evidence is not None and evidence["moved"] is not None, "viewer workspace readback unavailable")
-        return evidence
-
-    def _place_viewer(self, summon):
-        require(self.viewer_tools is not None and self.args.desktop is None, "viewer placement was not granted")
-        require(not self.finalized and self.use is not None
-                and native_status(self.session).get("holder") == "ai", "viewer session is not active")
-        require(not self.receipt.get("viewer_cleanup_error"), "previous viewer removal is unproven")
-        if summon and self.viewer is None:
-            # A cached image can predate a HUMAN take and return; paint the current epoch.
-            initial = self.use.capture()
-            try:
-                run = self.request.exchange.parent
-                self.viewer = _RunViewer(self.viewer_tools, run, _host_socket(run), self.use.binding,
-                                         self.cancel, self.viewer_stack, self.receipt, None, None)
-                self.workspace = _RunViewer.workspace(self.viewer.placement)
-                self.viewer.paint(initial, required=True)
-            except BaseException:
-                try:
-                    self.dismiss()
-                except OPERATION_ERRORS:
-                    pass  # The removal fault is already in the receipt.
-                raise
-        require(self.viewer is not None, "no placed viewer")
-        if not summon:
-            return self.dismiss()
-        after = _RunViewer.workspace(self.viewer.placement)
-        movement = self._workspace_movement(self.workspace, after)
-        if movement["moved"] is None:
-            self.receipt["focus_history"].append({**movement, "focus": None})
-        return {"backend": "private-x11", **movement, "witness_ok": self.viewer.last_paint is not None}
-
-    @staticmethod
-    def _workspace_movement(before, after):
-        return {"from_ws": before, "to_ws": after,
-                "moved": before != after if before is not None and after is not None else None}
-
-    def dismiss(self):
-        viewer, self.viewer = self.viewer, None
-        before, self.workspace = self.workspace, None
-        after = None
-        try:
-            try:
-                if viewer is not None:
-                    after = _RunViewer.workspace(viewer.placement)
-            finally:
-                self.viewer_stack.close()
-            focus = self.receipt.get("focus")
-            require(self.receipt["viewer_removed"] is True
-                    and (viewer is None or (focus or {}).get("viewer_removed") is True), "viewer removal unproven")
-        except OPERATION_ERRORS as error:
-            self.receipt.setdefault("viewer_cleanup_error", str(error))
-            raise
-        finally:
-            if viewer is not None:
-                movement = self._workspace_movement(before, after)
-                self.receipt["focus_history"].append({**movement, "focus": self.receipt.get("focus")})
-        if viewer is not None:
-            return {"backend": "private-x11", **movement, "witness_ok": viewer.last_paint is not None}
-
-    def close(self):
-        if self.finalized:
-            return self.receipt
-        try:
-            self.dismiss()
-        except Exception as error:
-            self.receipt.setdefault("viewer_cleanup_error", str(error))
-        if self.custody:
-            try:
-                if self.session is not None:
-                    require(isinstance(self.binding, dict) and self.binding.get("session") == self.session.id,
-                            "foreign session lease")
-                    _close_visual(self.binding, self.session, self.display, self.receipt)
-                _require_run_paths(self.request.exchange, self.runs_fd, self.run_fd, self.exchange_fd)
-                _require_same_directory(self.pending.parent, self.custody_fd)
-            except Exception as error:
-                self.receipt.setdefault("cleanup_error", str(error))
-            try:
-                self.host_stack.close()
-            except Exception as error:
-                self.receipt.setdefault("cleanup_error", str(error))
-            exits = self.receipt["host_exit"] = [{"pid": proc.pid, "returncode": proc.poll()}
-                                                 for proc in self.processes]
-            refused = (self.receipt.get("open_attempt") or {}).get("outcome") == "refused"
-            if (self.receipt["viewer_removed"] and not self.receipt.get("viewer_cleanup_error")
-                    and all(row["returncode"] is not None for row in exits)
-                    and (not self.receipt.get("open_started") or refused
-                         or (self.receipt.get("stop") or {}).get("removed_verified") is True)):
-                self.receipt["owned_objects_absent"] = True
-            self.receipt["status"] = "closed" if self.removal_proven else "cleanup_failed"
-            self.receipt["cycle_evidence"] = "control-evidence" if self.records.is_dir() else None
-        self.finalized = True
-        if self.custody:
-            _publish_output(self.receipt_path, self.receipt, self.runs_fd, self.receipt, "receipt_output_error")
-        return self.receipt
-
-    @property
-    def removal_proven(self):
-        from standpoint.control import _removal_proven
-
-        return _removal_proven(self.receipt)
-
-    def release(self):
-        require(self.finalized and self.removal_proven, "run removal unproven")
-        require(not self.receipt.get("input_unsettled"), "previous action must be reconciled")
-        if self.custody:
-            _require_run_paths(self.request.exchange, self.runs_fd, self.run_fd, self.exchange_fd)
-            _release_custody(self.pending, self.custody_fd)
-            self.custody = False
-
-    def finish(self, *, reusable=True):
-        self.close()
-        if self.custody and self.removal_proven and reusable and not self.receipt.get("input_unsettled"):
-            self.release()
-        return not self.custody
 
 
 def _resource_path(path, info=None):
@@ -3160,6 +2135,7 @@ class _DynamicAllocation:
         self.paths, self.host = ExitStack(), ExitStack()
         self.resources = {}
         self.socket_directories = {}
+        self.temp_root = None
         self.receipt = {"run_id": self.run_id, "resources": self.resources}
         self.session = self.binding = None
         self.custody = self.removed = self.disposed = False
@@ -3197,6 +2173,8 @@ class _DynamicAllocation:
         return [installed, *arguments]
 
     def _claim(self):
+        if self.temp_root is None:
+            self.temp_root = _temporary_root()
         self.runs_fd = self.paths.enter_context(_directory_fd(self.runs))
         self.socket = self._claim_socket(self.run / "host/h.sock", "host_socket_directory")
         os.mkdir(self.run_id, mode=0o700, dir_fd=self.runs_fd)
@@ -3220,7 +2198,7 @@ class _DynamicAllocation:
             self.socket_directories[directory] = pinned
             self.resources[key] = _resource_path(directory, os.fstat(pinned))
 
-        return self.host.enter_context(_private_socket_path(path, retain_directory=retain))
+        return self.host.enter_context(_private_socket_path(path, retain_directory=retain, temp_root=self.temp_root))
 
     def _close_host(self):
         self.host.close()
@@ -3252,8 +2230,7 @@ class _DynamicAllocation:
         home = Path(binding["bus"].get("home", bus.parent))
         require(auth.name == "Xauthority" and auth.parent.parent == work
                 and home.parent == work and auth.parent != home and bus.name == "bus"
-                and (bus.parent == home or (bus.parent.parent == Path("/tmp")
-                     and re.fullmatch(r"sp-[0-9a-f]{8}", bus.parent.name))),
+                and _socket_at(bus, home / "bus", self.temp_root),
                 "native resources outside the instance")
         directories = [(auth.parent, "display_home"), (home, "home")]
         if bus.parent != home:
@@ -3309,7 +2286,7 @@ class _DynamicAllocation:
         self.resources["host"] = host = {}
         client, _, self.incarnation = self.host.enter_context(
             _owned_host(self.run, runtime=runtime, display_reservation=(self.display, reservation),
-                        evidence=host, sock=self.socket))
+                        evidence=host, sock=self.socket, temp_root=self.temp_root))
         self._record("resident.json", status="starting")
         self._check_paths()
         self._check_reservation(reservation)
@@ -3436,6 +2413,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
         return _native_reply(self.client.endpoint(self.incarnation, dict(op=op, **args)), "invalid VM endpoint reply")
 
     def open(self):
+        self.temp_root = _temporary_root()
         raw = self.launch["revision"]
         revision = int(raw) if isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]{0,255}", raw) else raw
         try:
@@ -3474,11 +2452,12 @@ class _PreparedVmAllocation(_DynamicAllocation):
             home = self.run / "viewer"
             home.mkdir(mode=0o700)
             bus_path = self.bus_path = self._claim_socket(home / "bus", "viewer_bus_directory")
+            bus_address = quote_from_bytes(os.fsencode(bus_path), safe="/").replace("~", "%7e")
             env = dict(HOME=str(home), XDG_RUNTIME_DIR=str(home), XDG_CONFIG_HOME=str(home / "config"),
                        XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
                        DISPLAY=display, XAUTHORITY=str(self.seat.auth))
             self.bus = subprocess.Popen([binaries["dbus-daemon"], "--session", "--nofork",
-                                         f"--address=unix:path={bus_path}"],
+                                         f"--address=unix:path={bus_address}"],
                                         env=ENV | env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, start_new_session=True)
             self.host.callback(_stop_process, self.bus)
@@ -3490,7 +2469,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
             self.resources["host"] = host = {}
             self.client, _, self.incarnation = self.host.enter_context(_owned_host(
                 self.run, runtime=runtime, display_reservation=(display, reservation), evidence=host,
-                vm_viewer=(handle, self.seat, bus_path, env), sock=self.socket,
+                vm_viewer=(handle, self.seat, bus_path, env), sock=self.socket, temp_root=self.temp_root,
             ))
             guest = {"preparation_id": handle.preparation_id, "digest": handle.record_digest,
                      "console": str(handle.console_path), "protocol": handle.console_kind,
@@ -3715,7 +2694,7 @@ class _PreparedVmActor(SerialVmActor):
             public["limitations"].remove("targets_unavailable")
         return result
 
-    def _settlement(self, proposal, settled):
+    def _settlement(self, proposal, settled, exit_wake=None):
         if self._serial() is not None:
             return self._settle_serial(proposal, settled)
         original = proposal.metadata
@@ -3803,71 +2782,37 @@ def _vm_control_contract(coordinator):
     operations[PROPOSE] = replace(proposal, args=args, minimal=minimal)
 
 
-def _serve_control(args, profiles, home, runs, *, decision_source=None, selected_release=None):
+def _serve_control(args, runs, *, selected_release=None):
     from standpoint.control import serve_cli
+    from standpoint.coordinator import TransportCoordinator
     from standpoint.mcp import serve as serve_mcp
 
     serve = serve_mcp if args.command == "mcp" else serve_cli
-    if args.task is None:
-        from standpoint.coordinator import TransportCoordinator
 
-        cancel = _Cancellation()
-        def allocate(launch):
-            if launch["kind"] == "vm":
-                return _PreparedVmAllocation(runs, launch, selected_release=selected_release)
-            return _DynamicAllocation(runs, launch, selected_release=selected_release)
+    cancel = _Cancellation()
 
-        with cancel.signals():
-            coordinator = TransportCoordinator(
-                runs, allocate=allocate, vm_actor=_PreparedVmActor, vm_registry=PreparedVmRegistry)
-            _vm_control_contract(coordinator)
-            status = OK
-            try:
-                serve(coordinator, sys.stdin.buffer, sys.stdout.buffer, cancelled=cancel.is_set)
-            except Exception:
-                print("standpoint: control transport failed", file=sys.stderr)
-                status = REFUSED
-            finally:
-                if not coordinator.shutdown():
-                    print("standpoint: control teardown failed", file=sys.stderr)
-                    status = REFUSED
-        if status == OK and cancel.signum is not None:
-            return SIGNAL_EXIT[cancel.signum]
-        return status
+    def allocate(launch):
+        if launch["kind"] == "vm":
+            return _PreparedVmAllocation(runs, launch, selected_release=selected_release)
+        return _DynamicAllocation(runs, launch, selected_release=selected_release)
 
-    from standpoint.control import BoundControl
-
-    with (tempfile.TemporaryDirectory(prefix="vp-control-", dir=runs) as state,
-          ExitStack() as stack):
-        pending, fd = stack.enter_context(_exclusive(home))
-        cancel = _Cancellation()
-        stack.enter_context(cancel.signals())
-        host = _ControlHost(args, profiles, runs, pending, fd, cancel, stack)
-
-        def open_run():
-            return host.open(decision_source=decision_source, selected_release=selected_release)
-
-        control = BoundControl(Path(state), request=host.request, open_run=open_run, close_run=host.close,
-                               release_run=host.release, view=host.window if args.viewer != "none" else None,
-                               private_view=True, perform_step=host.perform_step, settled=host.settled,
-                               records=host.records)
+    with cancel.signals():
+        coordinator = TransportCoordinator(
+            runs, allocate=allocate, vm_actor=_PreparedVmActor, vm_registry=PreparedVmRegistry)
+        _vm_control_contract(coordinator)
         status = OK
         try:
-            serve(control, sys.stdin.buffer, sys.stdout.buffer, cancelled=cancel.is_set)
+            serve(coordinator, sys.stdin.buffer, sys.stdout.buffer, cancelled=cancel.is_set)
         except Exception:
             print("standpoint: control transport failed", file=sys.stderr)
             status = REFUSED
         finally:
-            control.shutdown()
-            try:
-                if not host.finish(reusable=control.reusable):
-                    status = REFUSED
-            except Exception:
+            if not coordinator.shutdown():
                 print("standpoint: control teardown failed", file=sys.stderr)
                 status = REFUSED
-        if status == OK and cancel.signum is not None:
-            status = SIGNAL_EXIT[cancel.signum]
-        return status
+    if status == OK and cancel.signum is not None:
+        return SIGNAL_EXIT[cancel.signum]
+    return status
 
 
 def _host_request_error(rc, code, detail):
@@ -3944,8 +2889,6 @@ def main(argv=None):
     parser = _parser(host_errors=arguments[:1] == ["host"])
     args = parser.parse_args(arguments)
     if args.command == "host":
-        if args.config is not None:
-            return _host_request_error(REFUSED, "invalid_arguments", "--config is unsupported for host commands")
         if args.op.startswith("endpoint-"):
             return _endpoint_request(args)
         if args.op in {"profiles", "profile-open"}:
@@ -3984,87 +2927,41 @@ def main(argv=None):
         display = os.environ.get("DISPLAY", "")
         if args.command == "doctor" and _wayland_only(display):
             return _wayland_refusal()
-        if args.command in {"run", "mcp", "control"}:
-            args.desktop = None
-            if args.viewer == "desktop":
-                if _wayland_only(display):
-                    return _wayland_refusal()
-                local = CALLER_DISPLAY.fullmatch(display)
-                number = (local[1].lstrip("0") or "0") if local else ""
-                require(0 < len(number) <= 5 and int(number) < 2**16,
-                        "--viewer desktop requires a local X11 or XWayland DISPLAY")
-                auth = os.environ.get("XAUTHORITY")
-                args.desktop = (f":{number}", Path(auth).absolute() if auth else Path.home() / ".Xauthority")
-            if getattr(args, "viewer_geometry", None) is not None:
-                match = re.fullmatch(r"([0-9]{1,4})x([0-9]{1,4})\+([0-9]{1,5})\+([0-9]{1,5})",
-                                     args.viewer_geometry)
-                require(args.desktop is not None and match, "--viewer-geometry requires desktop mode and WxH+X+Y")
-                args.viewer_geometry = tuple(map(int, match.groups()))
-                width, height, x, y = args.viewer_geometry
-                require(16 <= width <= 4096 and 2 <= height <= 4096 and max(x, y) <= 32767,
-                        "desktop viewer geometry is out of range")
-        if args.command in {"mcp", "control"} and args.task is None:
-            task_kind = "an MCP task" if args.command == "mcp" else "a control task"
-            require(all(value is None for value in (args.profile, args.surface, args.entry, args.storage_key,
-                                                    args.open_file)), f"explicit surface options require {task_kind}")
-            require(args.brain is None, f"--brain requires {task_kind}")
-            home, runs = _control_paths(args)
-            return _serve_control(args, None, home, runs)
-        profiles = LinuxProfiles(ROOT)
-        indices = [row[1] for row in profiles.tasks.values()]
-        require(len(indices) == len(set(indices)) and set(indices) == set(profiles.stimuli),
-                "ambiguous frozen task IDs")
-        require(all(profiles.stimuli[row[1]].get("text") == task for task, row in profiles.tasks.items()),
-                "frozen task texts do not match their IDs")
-        if args.command == "tasks":
-            for task, (name, task_id, _) in profiles.tasks.items():
-                print(f"{task_id}\t{profiles.profiles[name].profile_id}\t{task}")
-            return OK
         external = args.command == "run" and (args.task_file is not None or args.fixture_dir is not None)
-        if external:
-            require(args.task_file is not None and args.fixture_dir is not None,
-                    "--task-file and --fixture-dir must be supplied together")
-            require(args.task is None and all(value is None for value in (args.surface, args.entry, args.storage_key,
-                                                                         args.open_file, args.entry_url)),
-                    "task-file form conflicts with positional task, --surface or legacy surface options")
-            args.borrowed_gtk = args.profile == "GTK"
-            if args.borrowed_gtk:
-                require(args.viewer == "none" and "STANDPOINT_ACT_SOCKET" in os.environ
-                        and "STANDPOINT_ACT_AX" in os.environ, "GTK task requires an explicit borrowed attachment")
-            profile = "Program" if args.borrowed_gtk else args.profile
-            args.task = profiles.with_task_file(args.task_file, args.fixture_dir, profile)
-            args.profile = profiles.profiles[profile].profile_id
-        elif args.command == "run" or (args.command in {"mcp", "control"} and args.task is not None):
-            require(args.task is not None, "supply a task or --task-file with --fixture-dir")
-            if args.surface is not None:
-                require(getattr(args, "entry_url", None) is None, "--entry-url conflicts with --surface")
-                profiles = profiles.with_surface(args.task, args.profile, args.surface, entry=args.entry,
-                                                 storage_key=args.storage_key, open_file=args.open_file)
-            else:
-                require(args.entry is None and args.storage_key is None and args.open_file is None,
-                        "explicit surface options require --surface")
-                require(args.task in profiles.tasks, 'unknown frozen task text; use "standpoint tasks" or --surface')
-        home, runs = _control_paths(args)
-        if args.command in {"mcp", "control"}:
-            return _serve_control(args, profiles, home, runs)
-        if args.command == "doctor":
-            return _doctor(args, ROOT, runs)
-        cancel = _Cancellation()
-        display_env = (dict.fromkeys(("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"))
-                       if args.desktop is not None else {})
-        def execute():
-            with (_exclusive(home, desktop=args.desktop is not None) as (pending, custody_fd),
-                  _planner_environment(display_env), ExitStack() as paths):
-                return _execute(args, ROOT, profiles, runs, pending, custody_fd, paths, intake, cancel, arguments)
-
-        ordinary = args.viewer == "none" and "STANDPOINT_ACT_SOCKET" not in os.environ
-        if args.action_timeout is not None:
-            require(ordinary and math.isfinite(args.action_timeout) and 0 < args.action_timeout <= threading.TIMEOUT_MAX,
+        if args.command == "run":
+            if not (external and "STANDPOINT_ACT_SOCKET" in os.environ and (
+                    args.profile in {"Browser", "GTK"}
+                    or os.environ.get("STANDPOINT_ACT_RECORDING") or os.environ.get("WENDER_REPLAY_FILE"))):
+                return _execute()
+            require(args.action_timeout is None,
                     "action timeout requires a finite positive deadline on an ordinary headless run")
-        if ordinary and (argv is None or args.action_timeout is not None):
-            return _supervised_run(cancel, execute)
-        with cancel.signals():
-            return execute()
+            require(args.viewer_geometry is None, "--viewer-geometry is unavailable for attached runs")
+        if args.command == "tasks":
+            raise WireError("TASKS_RETIRED")
+        if args.command in {"mcp", "control"}:
+            require(all(value is None for value in (args.task, args.profile, args.surface, args.entry,
+                                                    args.storage_key, args.open_file)), "TASK_ALLOCATION_RETIRED")
+            _, runs = _control_paths(args)
+            return _serve_control(args, runs)
+        if args.command == "doctor":
+            _, runs = _control_paths(args)
+            return _doctor(args, ROOT, runs)
+        require(args.task_file is not None and args.fixture_dir is not None,
+                "--task-file and --fixture-dir must be supplied together")
+        require(args.task is None and all(value is None for value in (args.surface, args.entry, args.storage_key,
+                                                                     args.open_file, args.entry_url)),
+                "task-file form conflicts with positional task, --surface or legacy surface options")
+        args.borrowed_gtk = args.profile == "GTK"
+        if args.borrowed_gtk:
+            require(args.viewer == "none" and "STANDPOINT_ACT_SOCKET" in os.environ
+                    and "STANDPOINT_ACT_AX" in os.environ, "GTK task requires an explicit borrowed attachment")
+        require(args.viewer == "none", "attached run requires --viewer none")
+        profile = "Program" if args.borrowed_gtk else args.profile
+        fixture = AttachedFixture(ROOT, args.task_file, args.fixture_dir, profile)
+        home, runs = _control_paths(args)
+        cancel = _Cancellation()
+        with cancel.signals(), _exclusive(home) as (pending, custody_fd), ExitStack() as paths:
+            return _run_attached(args, fixture, runs, pending, custody_fd, paths, intake, cancel, arguments)
     except (WireError, ValueError, KeyError) as exc:
         print(f"standpoint: {exc}", file=sys.stderr)
         return REFUSED

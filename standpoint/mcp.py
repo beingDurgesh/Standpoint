@@ -1,29 +1,45 @@
 """Serve the bound registry over the parent process's private stdio lane."""
 
 from base64 import b64encode
+from collections import deque
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
 import re
+import select
 import sys
+from threading import Condition, Event, Lock, Thread
 from time import monotonic_ns
 import tomllib
 
-from standpoint.control import OBSERVE, InvalidRequest, decode_message, project_reply_remedy, stdio_lines
-from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
+from standpoint.control import (
+    OBSERVE, PROPOSE, Dispatcher, InvalidRequest, Outcome, _reply as control_reply, _with_hold_detail, canonical,
+    decode_message, project_reply_remedy, stdio_lines,
+)
+from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA, observation_remaining_ns
 from standpoint.protocol import endpoint_tools, mcp_input_schema, validate
-from standpoint.session import json_bytes
+from standpoint.session import digest, json_bytes
 
 
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 _NATIVE_WORK = {"atspi", "cdp", "dispatch_input", "launch", "observe_capture", "settle_probe"}
 _NATIVE_WAIT = {"poll_wait", "queue_wait", "settle_wait"}
 _NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
+_MAX_PENDING = 16
+_TIMED_TOOLS = {"standpoint_propose", "standpoint_wait_verify", "standpoint_run"}
+_EOF_QUERIES = {"standpoint_capabilities", "standpoint_launch_list", "standpoint_session_list", "endpoint_status"}
 
 
 def serve(control, source, sink, *, identity=None, cancelled=None):
+    """Serve a live stream or a finite, seekable in-memory batch.
+
+    Live sources should expose a file descriptor for shutdown polling. If
+    read() can block without one, the embedding host must supply EOF to
+    release the reader when the output disconnects.
+    """
     try:
         _serve(control, source, sink, identity=identity, cancelled=cancelled)
     finally:
@@ -59,82 +75,477 @@ def build_identity():
     return {"build_revision": revision, "generation": generation.name}
 
 
+def _request_id(value):
+    if type(value) is str:
+        value.encode()
+    elif type(value) is not int:
+        raise ValueError("invalid RPC id")
+    return type(value), value
+
+
+def _transport_error(message_id, reason):
+    return _reply(message_id, error={"code": -32000, "message": "Request refused", "data": {"reason": reason}})
+
+
+class _Call:
+    """One RPC's clock and interrupt handoff, scoped to its lane and typed id."""
+
+    def __init__(self, ingress_ns, params):
+        self.ingress_ns = ingress_ns
+        self.queued_ns = None
+        self.dequeued_ns = None
+        name = params.get("name") if isinstance(params, dict) else None
+        self.drain_on_eof = isinstance(name, str) and name in _EOF_QUERIES
+        arguments = params.get("arguments") if isinstance(name, str) and name in _TIMED_TOOLS else None
+        timeout = arguments.get("timeout_ms") if isinstance(arguments, dict) else None
+        # A zero-duration legacy wait is a poll.
+        self.deadline_ns = ingress_ns + timeout * 1_000_000 if type(timeout) is int and 0 < timeout <= 30_000 else None
+        self.interrupted_ns = None
+        self._lock = Lock()
+        self._reason = None
+        self._control = None
+        self._bound = False
+        self._finished = False
+        self._owner = None
+
+    def __deepcopy__(self, _memo):
+        # The coordinator copies the normalized request before submitting it.
+        # Its owner and the reader must share the same interrupt and clock.
+        return self
+
+    def refusal(self, now_ns):
+        with self._lock:
+            return self._refusal(now_ns)
+
+    def _refusal(self, now_ns):
+        if self._reason is not None:
+            return self._reason
+        if self.deadline_ns is not None and now_ns >= self.deadline_ns:
+            return "deadline"
+
+    def admit(self, context=None):
+        # Order the final context spend against matching transport control.
+        with self._lock:
+            reason = self._refusal(monotonic_ns())
+            if reason is None and context is not None:
+                context.spent = True
+            return reason
+
+    @staticmethod
+    def _wake(control, reason):
+        return control.cancel if reason == "cancelled" else control.disconnect
+
+    def bind_control(self, control):
+        """Attach the admitted owner's request-scoped cancel/disconnect handle."""
+        with self._lock:
+            if self._bound:
+                raise RuntimeError("RPC control already bound")
+            self._bound = True
+            reason = self._reason
+            if not self._finished or self._owner is not None:
+                self._control = control
+        if reason is not None:
+            self._wake(control, reason)()
+
+    def interrupt(self, reason, when):
+        # Record early interrupts before the dispatcher attaches an owner. The
+        # returned wake must run outside both the call and the transport lock.
+        with self._lock:
+            if self._reason is not None or (self._finished and self._owner is None):
+                return None
+            self.interrupted_ns = when
+            self._reason = reason
+            if self._control is not None:
+                return self._wake(self._control, reason)
+
+    def follow(self, owner):
+        # ACCEPTED ends the RPC, but the actor can still be waiting to bind
+        # control or send input. Completion can race callback registration.
+        with self._lock:
+            self._owner = owner
+        owner.add_done_callback(self._owner_done)
+
+    def _owner_done(self, _future):
+        with self._lock:
+            self._owner = None
+            self._control = None
+
+    def finish(self):
+        with self._lock:
+            self._finished = True
+            if self._owner is None:
+                self._control = None
+            return self._owner
+
+
+def _frame(line):
+    if line is None:
+        return None, None, _reply(None, error={"code": -32600, "message": "Request refused"})
+    try:
+        message = decode_message(line)
+    except (ValueError, RecursionError):
+        return None, None, _reply(None, error={"code": -32700, "message": "Parse error"})
+    try:
+        if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
+                or not isinstance(message.get("method"), str)):
+            raise ValueError("invalid RPC request")
+        key = _request_id(message["id"]) if "id" in message else None
+    except ValueError:
+        return None, None, _reply(None, error={"code": -32600, "message": "Request refused"})
+    return key, message, None
+
+
+def _fileno(stream):
+    try:
+        return stream.fileno()
+    except (AttributeError, OSError):
+        return None
+
+
+class _Ingress:
+    def __init__(self, source, sink, cancelled):
+        self.source = source
+        self.selectable = _fileno(source) is not None
+        self.batch = not self.selectable and getattr(source, "seekable", lambda: False)()
+        self.cancelled = cancelled
+        self.output = None
+        if (fd := _fileno(sink)) is not None:
+            self.output = select.poll()
+            self.output.register(fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+        self.stop = Event()
+        self.changed = Condition()
+        self.pending = deque()
+        self.calls = {}
+        self.closed = False
+        self.error = None
+        self.reader = Thread(target=self._read, name="standpoint-mcp-reader")
+
+    def _stopped(self):
+        return (self.stop.is_set() or (self.cancelled is not None and self.cancelled())
+                or (self.output is not None and bool(self.output.poll(0))))
+
+    def _interrupt(self, message, when):
+        if message["method"] != "notifications/cancelled":
+            return
+        params = message.get("params")
+        if (not isinstance(params, dict) or "requestId" not in params
+                or ("reason" in params and not isinstance(params["reason"], str))):
+            return
+        try:
+            key = _request_id(params["requestId"])
+        except ValueError:
+            return
+        with self.changed:
+            call = self.calls.get(key)
+            wake = call.interrupt("cancelled", when) if call is not None else None
+        if wake is not None:
+            wake()
+
+    def _read(self):
+        try:
+            for line in stdio_lines(self.source, self._stopped if self.selectable else None):
+                started = monotonic_ns()
+                if self._stopped():
+                    break
+                key, message, refusal = _frame(line)
+                if key is None and refusal is None:
+                    self._interrupt(message, started)
+                    continue
+                call = _new_call(started, message)
+                with self.changed:
+                    if key is not None and key in self.calls:
+                        # The outstanding request retains its reply ID.
+                        continue
+                    if self.batch:
+                        # A finite in-memory exchange can apply backpressure
+                        # instead of refusing the rest of the supplied batch.
+                        self.changed.wait_for(lambda: self.stop.is_set() or len(self.pending) < _MAX_PENDING)
+                        if self.stop.is_set():
+                            break
+                    if len(self.pending) >= _MAX_PENDING:
+                        # Reserve one refusal even while the output owner is
+                        # blocked. Repeated overflow disconnects the lane.
+                        if len(self.pending) > _MAX_PENDING:
+                            raise ConnectionError("MCP pending queue overflow")
+                        refusal = refusal if refusal is not None else _transport_error(key[1], "queue_overflow")
+                        message, call = None, None
+                    if call is not None:
+                        call.queued_ns = monotonic_ns()
+                    if key is not None:
+                        self.calls[key] = call
+                    self.pending.append((key, message, refusal, call))
+                    self.changed.notify()
+        except Exception as error:
+            self.error = error
+        finally:
+            self.disconnect(eof=self.error is None and not self._stopped())
+
+    def disconnect(self, *, eof=False):
+        # A finite batch drains its supplied requests. A live input half-close
+        # drains only discovery and status. Latch before waking the consumer.
+        when = monotonic_ns()
+        with self.changed:
+            self.closed = True
+            wakes = [wake for call in self.calls.values()
+                     if call is not None and not (eof and (self.batch or call.drain_on_eof))
+                     if (wake := call.interrupt("disconnected", when)) is not None]
+            self.changed.notify_all()
+        for wake in wakes:
+            try:
+                wake()
+            except Exception as error:
+                if self.error is None:
+                    self.error = error
+
+    def __iter__(self):
+        # Read ahead through notifications in a bounded in-memory batch.
+        ready = _MAX_PENDING if self.batch else 1
+        while True:
+            with self.changed:
+                self.changed.wait_for(lambda: self.closed or len(self.pending) >= ready)
+                if not self.pending:
+                    return
+                key, message, refusal, call = self.pending.popleft()
+                if self.batch:
+                    self.changed.notify()
+                if call is not None:
+                    call.dequeued_ns = monotonic_ns()
+            yield key, message, refusal, call
+
+    def release(self, key, owner=None):
+        # Keep the typed id reserved until both flush and owner completion.
+        # add_done_callback may run inline, outside the transport lock.
+        if owner is not None:
+            owner.add_done_callback(lambda _: self.release(key))
+            return
+        if key is not None:
+            with self.changed:
+                del self.calls[key]
+
+
 def _serve(control, source, sink, *, identity, cancelled):
     identity = control.identity if identity is None else identity
-    initialized = False
-    for line in stdio_lines(source, cancelled):
-        started = monotonic_ns()
-        message_id = None
-        try:
-            if line is None:
-                raise InvalidRequest(-32600)
+    endpoint = _McpSession(control, identity)
+    ingress = _Ingress(source, sink, cancelled)
+    ingress.reader.start()
+    try:
+        for key, message, refusal, call in ingress:
+            owner = None
             try:
-                message = decode_message(line)
-            except (ValueError, RecursionError):
-                encoded = _reply(None, error={"code": -32700, "message": "Parse error"})
-            else:
-                if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
-                        or not isinstance(message.get("method"), str)):
-                    raise InvalidRequest(-32600)
-                if "id" not in message:
-                    continue
-                candidate = message["id"]
-                if type(candidate) not in (int, str):
-                    raise InvalidRequest(-32600)
-                if isinstance(candidate, str):
-                    try:
-                        candidate.encode()
-                    except UnicodeError:
-                        raise InvalidRequest(-32600) from None
-                message_id = candidate
-                method, params = message["method"], message.get("params", {})
-                if not isinstance(params, dict):
-                    raise InvalidRequest(-32602, "/params", "type", "object")
-                if method == "initialize":
-                    version = params.get("protocolVersion")
-                    if initialized or not isinstance(version, str):
-                        raise InvalidRequest(-32602, "/protocolVersion", "invalid", "protocol version at initialization")
-                    result = {"protocolVersion": version if version in VERSIONS else "2025-06-18",
-                              "serverInfo": _server_info(),
-                              "capabilities": {"tools": {}}}
-                    initialized = True
-                elif method == "ping":
-                    result = {}
-                elif not initialized:
-                    raise InvalidRequest(-32600)
-                elif method == "tools/list":
-                    result = {"tools": [tool | {"inputSchema": mcp_input_schema(tool["inputSchema"])}
-                                        for tool in control.manifest["tools"]]}
-                elif method == "tools/call":
-                    name, arguments = params.get("name"), params.get("arguments", {})
-                    if not isinstance(name, str):
-                        raise InvalidRequest(-32602, "/name", "type", "tool name")
-                    if not isinstance(arguments, dict):
-                        raise InvalidRequest(-32602, "/arguments", "type", "object")
-                    encoded = _tool_reply(message_id, control.dispatcher, name, arguments, identity, started)
-                else:
-                    raise InvalidRequest(-32601)
-                if method != "tools/call":
-                    encoded = _reply(message_id, result=result)
+                encoded = endpoint.response(key, message, refusal, call)
+                if call is not None:
+                    owner = call.finish()
+                _write_reply(sink, encoded)
+            finally:
+                ingress.release(key, owner)
+    finally:
+        ingress.stop.set()
+        # In particular, a failed write of ACCEPTED disconnects the still-live
+        # owner immediately, without waiting for the reader's next poll.
+        ingress.disconnect()
+        ingress.reader.join()
+    if ingress.error is not None:
+        raise ingress.error
+
+
+def _new_call(started, message):
+    if message and message["method"] == "tools/call":
+        return _Call(started, message.get("params", {}))
+
+
+def _write_reply(sink, encoded):
+    sink.write(encoded + b"\n")
+    sink.flush()
+
+
+class _McpSession:
+    def __init__(self, control, identity):
+        self.control = control
+        self.identity = identity
+        self.initialized = False
+
+    def response(self, key, message, refusal, call):
+        if refusal is not None:
+            return refusal
+        message_id = key[1]
+        try:
+            return self.dispatch(message_id, message, call)
         except InvalidRequest as error:
             code = error.code if type(error.code) is int else -32602
-            refusal = {"code": code, "message": "Request refused"}
+            body = {"code": code, "message": "Request refused"}
             if code == -32602:
-                refusal["data"] = error.data
-            encoded = _reply(message_id, error=refusal)
+                body["data"] = error.data
+            return _reply(message_id, error=body)
         except Exception:
-            encoded = _reply(message_id, error={"code": -32603, "message": "Internal error"})
-        sink.write(encoded + b"\n")
-        sink.flush()
+            return _reply(message_id, error={"code": -32603, "message": "Internal error"})
+
+    def dispatch(self, message_id, message, call):
+        method, params = message["method"], message.get("params", {})
+        if not isinstance(params, dict):
+            raise InvalidRequest(-32602, "/params", "type", "object")
+        if method == "initialize":
+            version = params.get("protocolVersion")
+            if self.initialized or not isinstance(version, str):
+                raise InvalidRequest(-32602, "/protocolVersion", "invalid", "protocol version at initialization")
+            result = {"protocolVersion": version if version in VERSIONS else "2025-06-18",
+                      "serverInfo": _server_info(), "capabilities": {"tools": {}}}
+            self.initialized = True
+        elif method == "ping":
+            result = {}
+        elif not self.initialized:
+            raise InvalidRequest(-32600)
+        elif method == "tools/list":
+            result = {"tools": [tool | {"inputSchema": mcp_input_schema(tool["inputSchema"])}
+                                for tool in self.control.manifest["tools"]]}
+        elif method == "tools/call":
+            name, arguments = params.get("name"), params.get("arguments", {})
+            if not isinstance(name, str):
+                raise InvalidRequest(-32602, "/name", "type", "tool name")
+            if not isinstance(arguments, dict):
+                raise InvalidRequest(-32602, "/arguments", "type", "object")
+            return _tool_reply(message_id, self.control.dispatcher, name, arguments, self.identity, call.ingress_ns,
+                               call=call)
+        else:
+            raise InvalidRequest(-32601)
+        return _reply(message_id, result=result)
 
 
 def _reply(message_id, **body):
     return json_bytes({"jsonrpc": "2.0", "id": message_id, **body})
 
 
-def _tool_reply(message_id, dispatcher, name, arguments, identity, started):
+def _interrupted_reply(request, sha, reason):
+    code = "REFUSED" if reason == "deadline" else "CANCELLED"
+    result = {"reason": reason}
+    if request["op"] == PROPOSE:
+        result.update(status="REFUSED" if reason == "deadline" else "CANCELLED_BEFORE_INPUT", dispatch_count=0)
+    reply = control_reply(request, sha, Outcome(code == "CANCELLED", code))
+    return reply | {"result": result}
+
+
+def _pre_input_terminal(request, sha, saved):
+    if not isinstance(saved, dict):
+        return False
+    reason = saved["result"].get("reason")
+    return (reason in ("cancelled", "disconnected", "deadline")
+            and saved == _interrupted_reply(request, sha, reason))
+
+
+def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
+    # Pre-input refusals have no actor proposal_id or successor lease. Replay
+    # them under the original authority without consuming the live observation.
+    def record():
+        if saved is not None:
+            return saved
+        key = request["request_id"]
+        prior = dispatcher.requests.claim(key, sha)
+        if prior is not None:
+            # A competing claim belongs to the normal dispatcher. It must
+            # revalidate its own result, never report a second terminal.
+            return prior if _pre_input_terminal(request, sha, prior) else None
+        reply = _interrupted_reply(request, sha, reason)
+        dispatcher.requests.complete(key, sha, reply)
+        return reply
+
+    if dispatcher.authority is None:
+        with dispatcher.lock:
+            actor = dispatcher.sessions.get(request["context"]["session_id"])
+            if (identity == dispatcher.identity and not dispatcher.stopping.is_set()
+                    and actor is not None and actor.admits(request)):
+                return record()
+    else:
+        serialization = (dispatcher.serialize_request(request, identity) if dispatcher.serialize_request is not None
+                         else dispatcher.serialize() if dispatcher.serialize is not None else nullcontext())
+        with serialization as available:
+            if isinstance(available, Outcome):
+                return control_reply(request, sha, available)
+            if dispatcher._has_lease(request, identity):
+                return record()
+    return control_reply(request, sha, Outcome(False, "NO_LEASE"))
+
+
+def _dispatch_bound_call(dispatcher, tool, params, identity, call):
+    """Use the production registry and recheck transport control at context spend."""
+    resolved = None
+
+    def check_context(entry, principal):
+        if (entry is None or dispatcher._contexts.get(entry.token) is not entry or entry.spent
+                or entry.identity != principal or observation_remaining_ns(entry.expires_ns) <= 0):
+            raise dispatcher._invalid_context()
+
+    def resolve(token, action, principal):
+        nonlocal resolved
+        with dispatcher._contexts_lock:
+            entry = dispatcher._contexts.get(token)
+            if action is None:
+                if entry is None or entry.identity != principal:
+                    raise dispatcher._invalid_context()
+                return entry.binding
+            resolved = entry
+            check_context(resolved, principal)
+        if dispatcher._facade_live is None:
+            raise dispatcher._invalid_context()
+        status = dispatcher._facade_live(resolved, True)
+        if status is not True:
+            with dispatcher._contexts_lock:
+                check_context(resolved, principal)
+                raise dispatcher._invalid_context(retry=status is None
+                                                  and dispatcher._facade_live(resolved, False) is not False)
+        dispatcher._check_action(resolved, action)
+        return resolved.binding
+
+    request = dispatcher.registry.from_mcp(tool, params, identity, resolve_context=resolve)
+    if hasattr(request, "started"):
+        request.started = call.ingress_ns / 1e9
+    saved = None
+    if request["op"] == PROPOSE:
+        sha = digest(canonical(request))
+        saved = dispatcher.requests.lookup(request["request_id"], sha)
+    if resolved is None:
+        reason = call.admit()
+    else:
+        with dispatcher._contexts_lock:
+            check_context(resolved, identity)
+            status = dispatcher._facade_live(resolved, False)
+            if status is not True:
+                raise dispatcher._invalid_context(retry=status is None)
+            reason = call.admit(resolved if saved is None and not request["dry_run"] else None)
+    if request["op"] == PROPOSE:
+        if (reason is not None and saved is None) or _pre_input_terminal(request, sha, saved):
+            reply = _journal_interruption(dispatcher, request, identity, sha, reason, saved)
+            if reply is not None:
+                return reply
+        elif saved is None and hasattr(request, "started") and not request["dry_run"]:
+            # Only the original submission owns control, never a polling replay.
+            request.mcp_call = call
+    elif reason is not None:
+        return _interrupted_reply(request, digest(canonical(request)), reason)
+    reply = _with_hold_detail(dispatcher._dispatch(request, identity))
+    if reply["code"] == "ACCEPTED" and getattr(request, "mcp_call", None) is call:
+        with dispatcher.lock:
+            response = dispatcher.responses.get(request["request_id"])
+        # The coordinator removes this entry only after recording the terminal.
+        if response is not None:
+            call.follow(response[1])
+    return dispatcher._finish_context(request, reply, identity, publish=True)
+
+
+def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call=None):
+    # The cooperative dispatcher binds only an authenticated, request-scoped
+    # owner and carries this clock through its last pre-input check.
+    cooperative = getattr(dispatcher, "dispatch_mcp_call", None) if call is not None else None
     admitted = monotonic_ns()
-    reply = dispatcher.dispatch_mcp(name, arguments, identity)
+    if call is not None and (reason := call.refusal(admitted)) is not None:
+        return _transport_error(message_id, reason)
+    if cooperative is not None:
+        reply = cooperative(name, arguments, identity, call)
+    elif call is not None:
+        dispatch = getattr(dispatcher, "dispatch_mcp", None)
+        if getattr(dispatch, "__func__", None) is not Dispatcher.dispatch_mcp:
+            return _transport_error(message_id, "unsupported_dispatcher")
+        reply = _dispatch_bound_call(dispatcher, name, arguments, identity, call)
+    else:
+        reply = dispatcher.dispatch_mcp(name, arguments, identity)
     dispatched = monotonic_ns()
     spans = _native_reply_spans(dispatcher, identity, reply)
     image = reply.get("_endpoint_image")
@@ -157,7 +568,8 @@ def _tool_reply(message_id, dispatcher, name, arguments, identity, started):
     is_error = json_bytes(not reply["ok"])
     image_content = b"," + json_bytes(image) if image is not None else b""
     finished = monotonic_ns()
-    timing = _tool_timing(started, admitted, dispatched, projected, finished, spans)
+    queue_wait = call.dequeued_ns - call.queued_ns if call is not None and call.dequeued_ns is not None else 0
+    timing = _tool_timing(started, admitted, dispatched, projected, finished, spans, queue_wait=queue_wait)
     timing_text = json_bytes(json_bytes({"timing": timing}).decode())
     # Both strings enclose JSON objects. Append the escaped timing member inside the reply object.
     return b"".join((prefix, is_error, b',"content":[{"type":"text","text":', text[:-2], b",",
@@ -255,14 +667,15 @@ def _native_window(record, admitted, dispatched):
     return None
 
 
-def _tool_timing(started, admitted, dispatched, projected, finished, spans):
+def _tool_timing(started, admitted, dispatched, projected, finished, spans, *, queue_wait=0):
     elapsed = {}
 
     def add(name, duration):
         if duration:
             elapsed[name] = elapsed.get(name, 0) + duration
 
-    add("admit", admitted - started)
+    add("queue_wait", queue_wait)
+    add("admit", admitted - started - queue_wait)
     native = [window for record in spans if (window := _native_window(record, admitted, dispatched))]
     cursor = admitted
     for begin, end, breakdown in sorted(native, key=lambda window: window[:2]):
@@ -346,6 +759,9 @@ class EndpointControl:
                 and terminal.get("reason") != "intent_without_terminal")
 
     def dispatch_mcp(self, name, arguments, _identity):
+        return self.dispatch_mcp_call(name, arguments, _identity, None)
+
+    def dispatch_mcp_call(self, name, arguments, _identity, call):
         if not isinstance(name, str) or name not in self._tools:
             raise InvalidRequest(-32601)
         submits = name in {"endpoint_propose", "endpoint_rejoin"}
@@ -370,9 +786,14 @@ class EndpointControl:
                         "_endpoint_image": {"type": "image", "mimeType": "image/png", "data": image}}
             elif submits:
                 proposal = arguments["proposal"]
+                encoded = json_bytes(proposal).decode()
+                if call is not None and (reason := call.admit()) is not None:
+                    result = {"reason": reason}
+                    if name == "endpoint_propose":
+                        result["dispatch_count"] = 0
+                    return {"ok": False, "code": "REFUSED", "result": result}
                 result = json.loads(self.client.endpoint_proposal(
-                    self.identity, self.selector, self.session, json_bytes(proposal).decode(),
-                    name == "endpoint_rejoin",
+                    self.identity, self.selector, self.session, encoded, name == "endpoint_rejoin",
                 ))
                 if name == "endpoint_propose" or self._rejoined_frame(proposal, result):
                     self.frame = None

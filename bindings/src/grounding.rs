@@ -9,10 +9,12 @@ use serde_json::Value;
 use standpoint_engine::{
     Fault, Result,
     action::Proposal,
-    authority::Operation,
+    authority::{
+        Operation,
+        grounding::{self, Binding, Choice, FrameIdentity, Identity, Json, Retained},
+    },
     frame,
     ipc::{self, PeerPin},
-    planner::{self, Binding, Choice, FrameIdentity, Identity, Json, Retained},
     require, token,
     vision::Raster,
 };
@@ -80,7 +82,7 @@ struct Preparation {
 
 impl Preparation {
     fn new(session: &Session, capture: &Frame, task: &str) -> Result<Self> {
-        require(task.len() <= planner::MAX_METADATA, "metadata_limit")?;
+        require(task.len() <= grounding::MAX_METADATA, "metadata_limit")?;
         let publication = Publication::for_capture(session, capture)?;
         let evidence = publication.read()?;
         let evidence_sha256 = frame::digest(&serde_json::to_vec(&evidence)?);
@@ -114,8 +116,8 @@ impl Preparation {
             publication: binding,
         };
         let describe = Raster::new(native, &capture.bytes)?.describe(None)?;
-        let describe = planner::parse_json(&serde_json::to_vec(&describe)?)?;
-        let retained = planner::prepare_retained(
+        let describe = grounding::parse_json(&serde_json::to_vec(&describe)?)?;
+        let retained = grounding::prepare_retained(
             task.into(),
             identity,
             describe,

@@ -1,6 +1,7 @@
 """Private stdio transport authority and serialized native session lifecycles."""
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -9,12 +10,13 @@ import json
 import os
 from pathlib import Path
 import re
+from select import POLLIN, poll
 from threading import Event, Lock, RLock, Timer
 import time
 from types import SimpleNamespace
 from uuid import uuid4
 
-from contracts import standpoint_l1 as wire
+from contracts import wire
 from standpoint.computer_use import (
     SurfaceView, _prepare, _program_window, _proposal_digest, _same_drawable, _visual_strokes,
     cancel_frame, cancel_native_frame, describe_native_frame, native_status, validate_proposal_reply,
@@ -35,13 +37,13 @@ from standpoint.protocol import (
 from standpoint.observation import (
     DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS, SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
     compact_browser_tabs, observation_expiry, observation_remaining_ns, program_editable, public_observation,
-    public_target,
+    public_target, _program_witness,
 )
 from standpoint.discovery import BrowserInventory, PreparedVmInventory, ProgramInventory, _account_root
 from standpoint.prepared_vm import PreparedVmError, _SerialConsole, _registration, serial_action_allowed
 from standpoint.program import (
     LaunchUnavailable, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS, _editor_startup_limitation,
-    _editor_startup_unready,
+    _editor_startup_unready, _process_stat,
     _execute_edit, open_program, program_interaction,
     program_reply, program_window, program_window_key, select_program_window,
 )
@@ -68,6 +70,7 @@ _ID = _CONTRACTS.resolve({"$ref": "#/$defs/Id"})
 _WINDOW_KEYS = ("host", "session", "xid", "pid", "start_time", "geometry_epoch", "width", "height")
 _FRAME_KEYS = (*_WINDOW_KEYS, "frame_id", "sequence", "sha256", "control_epoch")
 _WINDOW_SHORTCUTS = ("ctrl+n", "ctrl+shift+n")
+_CONTROL_WAKE_SPANS = {"ax_control_probe", "ax_control_event", "ax_control_fallback"}
 _NEXT_ACTION = {
     "ACCEPTED": "wait_original", "HOLD": "wait_original", "REQUEST_ID_CONFLICT": "reconcile_request",
     "STALE_FRAME": "observe", "STALE_WINDOW": "observe",
@@ -96,6 +99,26 @@ def _caret_content_sha256(rgb, width, box, caret):
 
 def _reason(value, fallback):
     return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", value) else fallback
+
+
+@contextmanager
+def _program_exit_wake(window):
+    """Keep the original modal process pinned across delivery and exit."""
+    fd = None
+    try:
+        _, pid, birth = window.drawable
+        _process_stat(pid, birth)
+        fd = os.pidfd_open(pid)
+        _process_stat(pid, birth)
+        ready = poll()
+        ready.register(fd, POLLIN)
+    except (AttributeError, OSError, ValueError):
+        ready = None
+    try:
+        yield ready
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _with_error_detail(reply, supplied=None):
@@ -445,6 +468,7 @@ class Settlement:
     browser_documents: tuple[str, str] | None = None
     browser_tab_effect: dict | None = None
     browser_dialog: str | None = None
+    browser_click_diagnostic: str | None = None
     expected_save: tuple[bytes, ...] = ()
     program_controls: ProgramControls | None = None
     program_target: dict | None = None
@@ -473,6 +497,7 @@ _OPEN_REFUSALS = {
     "window_unproved": "WINDOW_UNPROVED",
     "browser_window_timeout": "WINDOW_UNPROVED",
 }
+_BROWSER_OPEN_STAGES = ("profile_source", "profile_clone", "profile_prepare", "browser_launch", "cdp_attach")
 
 # The resident reports these before creation or after verified rollback. IPC
 # framing and delivery errors can also carry REFUSED, so the status alone is insufficient.
@@ -504,7 +529,6 @@ _RESIDENT_OPEN_REFUSALS = {
     "rotated_document",
     "singleton_forward",
     "staging_exists",
-    "staging_replaced",
     "stale_process",
     "stale_target",
     "target_limit",
@@ -520,6 +544,13 @@ _STALE = {"stale_frame", "rotated_document", "foreign_target", "foreign_frame", 
           "stale_focus", "focus_mismatch", "target_mismatch", "unsupported_browser_url"}
 _BROWSER_INPUT_STALE = _STALE | {"stale_target", "drawable_obscured", "drawable_clipped", "foreign_drawable",
                                  "stale_geometry", "stale_process"}
+_CLICK_READ_REFUSAL = re.compile(
+    r"cdp_read_failed_pre_(?:doc|project|hover|reproject|input)"
+    r"_(?:mouse_move|wait|call|eval|group|hit|node|dom|ax|frames|history|layout|world|focus"
+    r"|targets|target|attach|detach|window|bounds|argv|contexts|other"
+    r"|page_enable|dom_enable|ax_enable|runtime_on|lifecycle)"
+    r"_ack_(?:timeout|io|eof)(?:_t[0-9]{1,4}_b[0-9]{1,4})?"
+)
 _UNSUPPORTED = {"unsupported_capability", "invalid_browser_text", "unproved_browser_field",
                 "browser_effect_already_present", "invalid_field_selection"}
 _BROWSER_RECAPTURE = {"rotated_document", "late_frame"}
@@ -542,10 +573,38 @@ _OS_KINDS = {"not_found", "permission_denied", "invalid_input", "unsupported",
 
 
 class BrowserActionRefused(Exception):
-    def __init__(self, code, *, reason=None):
+    def __init__(self, code, *, reason=None, delivery_reason=None):
         super().__init__(code)
         self.code = code
         self.error_detail = {"stage": "browser_input", "reason": reason} if reason else None
+        self.delivery_reason = delivery_reason
+
+
+def _native_click_detail(error):
+    detail = getattr(error, "detail", None)
+    code = getattr(error, "code", None)
+    if (getattr(error, "rc", None) != 2 or not isinstance(detail, str)
+            or not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+            or (code != "delivery_uncertain" and not detail.startswith(f"{code}_"))
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail)):
+        return None
+    try:
+        from standpoint._native import HostError
+    except ImportError:
+        return None
+    return detail if isinstance(error, HostError) else None
+
+
+def _native_click_prepress(error):
+    detail = _native_click_detail(error)
+    if detail is None:
+        return None
+    code = error.code
+    if code == "cdp_read_failed" and _CLICK_READ_REFUSAL.fullmatch(detail):
+        return detail
+    if code in _BROWSER_INPUT_STALE and detail.startswith(f"{code}_pre_"):
+        return detail
+    return None
 
 
 def _observe_failure(error):
@@ -618,7 +677,8 @@ def open_browser(allocation, launch):
     allocation.open_stage = "resident_start"
     allocation.resources["host"] = host = {}
     client, _, allocation.incarnation = allocation.host.enter_context(
-        cli._owned_host(allocation.run, runtime=runtime, display_reservation=(display, reservation), evidence=host))
+        cli._owned_host(allocation.run, runtime=runtime, display_reservation=(display, reservation),
+                        evidence=host, temp_root=allocation.temp_root))
     allocation._record("resident.json", status="starting")
     allocation._check_paths()
     allocation._check_reservation(reservation)
@@ -650,13 +710,18 @@ def open_browser(allocation, launch):
     try:
         session = cli._attempt_open(allocation.receipt, client.open_owned_browser, request, program=request)
     except runtime.module.HostError as exc:
-        rolled_back = _browser_native_attempt(exc).get("rollback_proved") is True
+        native = _native_open_attempt(exc, *_BROWSER_OPEN_STAGES)
+        rolled_back = native.get("rollback_proved") is True
         if rolled_back or (exc.rc == cli.REFUSED and (
                 cli._open_refused(exc, program=request)
                 or exc.code in _OPEN_REFUSALS
                 or exc.code in _RESIDENT_OPEN_REFUSALS)):
             allocation.receipt["open_attempt"]["outcome"] = "refused"
-            raise LaunchUnavailable(_OPEN_REFUSALS.get(exc.code, "LAUNCH_FAILED")) from exc
+            code = _OPEN_REFUSALS.get(exc.code, "LAUNCH_FAILED")
+            status = native.get("exit_status")
+            if code == "LAUNCHER_EXITED" and type(status) is int and status != 0:
+                code = "LAUNCH_FAILED"
+            raise LaunchUnavailable(code) from exc
         raise
     allocation.session = session
     allocation.open_stage = "browser_binding"
@@ -676,18 +741,82 @@ def open_browser(allocation, launch):
     return session, OwnedBrowser(session, binding)
 
 
-def _browser_native_attempt(error):
+def _native_open_attempt(error, *stages):
     detail = getattr(error, "detail", None)
     if isinstance(detail, str):
         try:
             row = json.loads(detail)
         except ValueError:
             return {}
-        if isinstance(row, dict) and row.get("stage") in (
-            "profile_source", "profile_clone", "profile_prepare", "browser_launch", "cdp_attach"
-        ):
+        if isinstance(row, dict) and row.get("stage") in stages:
             return row
     return {}
+
+
+# Keep credential components and scalar exclusions in sync with the resident.
+_LAUNCH_SECRET_KEY = re.compile(
+    r"(?:^|[_-])(?:TOKENS?|SECRETS?|KEY|APIKEY|ACCESSTOKEN|AUTHTOKEN|REFRESHTOKEN|IDTOKEN|SESSIONTOKEN|"
+    r"CLIENTSECRET|PRIVATEKEY|PASS|PASSWD|PASSWORD|PASSPHRASE|AUTH|AUTHORIZATION|COOKIES?|"
+    r"CREDENTIALS?|BEARER|JWT)(?:$|[_-])",
+    re.ASCII | re.IGNORECASE,
+)
+_LAUNCH_SECRET_SCALAR = re.compile(
+    r"[0-9]|true|false|yes|no|on|off|none|null|auto|always|never|x11|wayland|tty|user|root",
+    re.ASCII | re.IGNORECASE,
+)
+_LAUNCH_STDERR_PLACEHOLDER = re.compile(
+    r"(?:--(?:user-data-dir|profile-directory)(?:=|[ \t]+))?\[(?:profile|home|runtime path|path|redacted|truncated)\]"
+)
+
+
+def _redact_launch_environment(tail):
+    # The resident receives a restricted environment. Check the MCP process's values here.
+    env = os.environ.copy()
+    # Keep resident placeholders intact while finding paths and secrets in the original text.
+    spans = [(match.start(), match.end(), match[0]) for match in _LAUNCH_STDERR_PLACEHOLDER.finditer(tail)]
+    roots = {env.get(key, "").rstrip("/"): label for key, label in (
+        ("XDG_RUNTIME_DIR", "[runtime path]"), ("TMPDIR", "[runtime path]"), ("HOME", "[home]"),
+    )}
+    for path in sorted(filter(None, roots), key=len, reverse=True):
+        root = re.escape(path)
+        quoted = rf"""(?P<quote>["']){root}(?:/(?:(?!(?P=quote))[^\n])*)?(?P=quote)"""
+        bare = rf"""(?<![\w./-]){root}(?:/[^\s"'<>;,]*)?(?=$|[\s"'<>;,.\]:)])"""
+
+        for match in re.finditer(f"{quoted}|{bare}", tail):
+            end = match.end() if match["quote"] is not None else match.start() + len(match[0].rstrip(".,:)]}"))
+            spans.append((match.start(), end, roots[path]))
+
+    secrets = {part for key, value in env.items() if _LAUNCH_SECRET_KEY.search(key)
+               for part in map(str.strip, value.splitlines()) if part and not _LAUNCH_SECRET_SCALAR.fullmatch(part)}
+    if secrets:
+        parts = (re.escape(part) if len(part) >= 4 else rf"(?<![^\W_]){re.escape(part)}(?![^\W_])"
+                 for part in sorted(secrets, key=len, reverse=True))
+        spans.extend((match.start(1), match.end(1), "[redacted]")
+                     for match in re.finditer(r"(?=(" + "|".join(parts) + r"))", tail))
+
+    merged = []
+    for start, end, label in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if not merged or start >= merged[-1][1]:
+            merged.append((start, end, label))
+        elif end > merged[-1][1]:
+            merged[-1] = (merged[-1][0], end, "[redacted]")
+    clean = []
+    copied = 0
+    for start, end, label in merged:
+        clean.extend((tail[copied:start], label))
+        copied = end
+    clean.append(tail[copied:])
+    return "".join(clean).encode("utf-8", "replace")[:512].decode("utf-8", "ignore").rstrip()
+
+
+def _launch_stderr_fields(native, reason):
+    if "child_stderr_tail" not in native:
+        return {}
+    tail = native["child_stderr_tail"]
+    if isinstance(tail, str) and tail.count("\n") < 3 and len(tail.encode("utf-8", "surrogatepass")) <= 512:
+        return {"child_stderr_tail": _redact_launch_environment(tail)}
+    return {"child_stderr_tail": None, "reason": "not_captured",
+            "launch_reason": _reason(native.get("launch_reason"), reason)}
 
 
 def _browser_open_failure(allocation, launch, error):
@@ -700,14 +829,18 @@ def _browser_open_failure(allocation, launch, error):
         reason = "display_unavailable"
     if stage == "resident_start":
         exit_status = getattr(allocation, "resources", {}).get("host", {}).get("returncode")
-    native = _browser_native_attempt(cause)
+    native = _native_open_attempt(cause, *_BROWSER_OPEN_STAGES, "program_open")
     if native:
-        stage = native["stage"]
+        stage = "browser_launch" if native["stage"] == "program_open" else native["stage"]
         reason = _reason(native.get("reason"), reason)
         if type(native.get("exit_status")) is int:
             exit_status = native["exit_status"]
     public = {"executable": Path(launch["executable"]).name, "argv_class": launch["profile"]["mode"],
               "stage": stage, "reason": reason, "exit_status": exit_status}
+    stderr = _launch_stderr_fields(native, reason)
+    diagnostic = native.get("detail")
+    if stage == "browser_launch" and isinstance(diagnostic, str) and diagnostic:
+        public["next_action"] = diagnostic
     os_cause = native.get("cause")
     if isinstance(os_cause, dict) and isinstance(os_cause.get("kind"), str) and os_cause["kind"] in _OS_KINDS:
         errno = os_cause.get("errno")
@@ -717,8 +850,9 @@ def _browser_open_failure(allocation, launch, error):
     if isinstance(receipt, dict):
         previous = receipt.get("open_attempt", {})
         outcome = previous.get("outcome", "refused" if not receipt.get("open_started") else "UNCERTAIN_OUTCOME")
-        receipt["open_attempt"] = {**public, "code": reason, "rc": getattr(cause, "rc", None), "outcome": outcome}
-    return public
+        receipt["open_attempt"] = {**public, **stderr, "code": stderr.get("launch_reason", reason),
+                                   "rc": getattr(cause, "rc", None), "outcome": outcome}
+    return public | stderr
 
 
 class OwnedBrowser:
@@ -821,13 +955,18 @@ class OwnedBrowser:
         try:
             proof = json.loads(self.session.browser_input(frame_id, native_action))
         except ValueError as exc:
-            if getattr(exc, "code", None) == "custody_unavailable":
+            code = getattr(exc, "code", None)
+            prepress = _native_click_prepress(exc) if kind == "click" else None
+            if code == "custody_unavailable":
                 raise BrowserActionRefused("CANCELLED") from exc
-            if getattr(exc, "code", None) in _BROWSER_INPUT_STALE:
-                reason = "stale_target" if exc.code in {"stale_target", "stale_browser_target"} else None
-                raise BrowserActionRefused("STALE_FRAME", reason=reason) from exc
-            if getattr(exc, "code", None) in _UNSUPPORTED:
-                raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason=exc.code) from exc
+            if code == "cdp_read_failed" and prepress:
+                raise BrowserActionRefused("REFUSED", reason=prepress, delivery_reason=prepress) from exc
+            if code in _BROWSER_INPUT_STALE:
+                reason = "stale_target" if code in {"stale_target", "stale_browser_target"} else prepress
+                raise BrowserActionRefused("STALE_FRAME", reason=reason,
+                                           delivery_reason=prepress or (reason if kind == "click" else None)) from exc
+            if code in _UNSUPPORTED:
+                raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason=code) from exc
             raise
         require(proof["frame_id"] == frame_id and wire.positive(proof["sequence"])
                 and proof["sequence"] == observation.metadata["sequence"]
@@ -840,6 +979,7 @@ class OwnedBrowser:
         browser_documents = None
         tab_effect = None
         browser_dialog = None
+        click_diagnostic = None
         if isinstance(effect, dict):
             if tab_command is not None and (effect.get("kind"), effect.get("operation")) == ("tab_changed", operation):
                 before, after = effect.get("before_document_id"), effect.get("after_document_id")
@@ -865,6 +1005,10 @@ class OwnedBrowser:
                 browser_effect = ("structured-field-value", native_action["target"])
             elif kind == "click" and effect.get("kind") == "focused_control":
                 browser_effect = ("structured-field-focus", native_action["target"])
+            elif kind == "click" and effect.get("kind") == "unproved":
+                reason = effect.get("diagnostic")
+                if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+                    click_diagnostic = reason
             elif not modal and kind in {"click", "key"} and effect.get("kind") == "document_changed":
                 before, after = effect.get("before_document_id"), effect.get("after_document_id")
                 if wire.sha256(before) and wire.sha256(after) and before == observation.document_id and before != after:
@@ -876,7 +1020,7 @@ class OwnedBrowser:
             evidence = ()
         return Settlement(proof["control_epoch"], evidence, browser_effect=browser_effect,
                           browser_documents=browser_documents, browser_tab_effect=tab_effect,
-                          browser_dialog=browser_dialog)
+                          browser_dialog=browser_dialog, browser_click_diagnostic=click_diagnostic)
 
 
 class SessionActor:
@@ -1090,7 +1234,8 @@ class SessionActor:
         return (frame == wire.Frame(binding, meta["frame_id"], meta["sequence"], meta["sha256"])
                 and publication == replace(binding, generation=meta["sequence"], control_epoch=meta["control_epoch"]))
 
-    def _probe_program(self, proposal, *, document=None, readback=None, deadline=None):
+    def _probe_program(self, proposal, *, document=None, readback=None, deadline=None,
+                       control=False, retain=None):
         frame = self.session.capture()
         meta = None
         try:
@@ -1101,18 +1246,26 @@ class SessionActor:
                     "Program settlement drawable changed")
             require(document is None or document.matches(current), "Program document changed")
             if readback is not None:
+                if control:
+                    witness, _, ax = _program_witness(frame, meta)
+                    if ax.get("ax_readiness") == "pending":
+                        return meta, None
+                    require(witness is not None, "Program AX receiver changed")
                 scale = getattr(proposal, "scale", None)
                 if scale is not None:
                     child = time.monotonic() + 1.5 * scale
                     deadline = child if deadline is None else min(deadline, child)
                 controls = readback.read(current) if deadline is None else readback.read(current, deadline=deadline)
                 require(readback.window(meta) == current, "Program control readback is stale")
+                if retain is not None:
+                    retain(meta["frame_id"])
+                    frame = None
                 return meta, controls
             edit, _ = program_editable(frame, meta)
             return meta, edit
         finally:
-            cancel_native_frame(self.session, frame, meta)
-            del frame
+            if frame is not None:
+                cancel_native_frame(self.session, frame, meta)
 
     @staticmethod
     def _proves_program_insert(action, original, native_effect, first, after, last):
@@ -1143,35 +1296,52 @@ class SessionActor:
         # Share the AT-SPI readback budget across all successor probes.
         scale = getattr(proposal, "scale", None)
         deadline = time.monotonic() + (3 if scale is None else 5 * scale)
-        while True:
-            after, current = self._probe_program(proposal, readback=readback, deadline=deadline)
-            if not self._follows(after, original, previous, epoch) or time.monotonic() >= deadline:
-                return None
-            if current is not None:
-                if (before.application, before.window) != (current.application, current.window):
+        frame_id = None
+
+        def retain(identity):
+            nonlocal frame_id
+            frame_id = identity
+
+        # Keep the watch on the current successor grant until the next capture or settlement exit.
+        try:
+            while True:
+                after, current = self._probe_program(
+                    proposal, readback=readback, deadline=deadline, control=True, retain=retain)
+                if not self._follows(after, original, previous, epoch) or time.monotonic() >= deadline:
                     return None
-                if readback.calculator:
-                    if len(before.values) == len(current.values) == 1:
-                        (node, value), = before.values
-                        (current_node, current_value), = current.values
-                        if current_node == node and current_value != value:
-                            return _EffectProof("program-control-value", "click", target["id"],
-                                                original["frame_id"], after["frame_id"],
-                                                value_sha256=digest(current_value.encode("utf-8")))
-                else:
-                    issued, successor = before.control(target), current.control(target)
-                    if issued and successor and issued[0] == successor[0] and issued[1] != successor[1]:
-                        return _EffectProof("program-control-state", "click", target["id"],
-                                            original["frame_id"], after["frame_id"])
-            if not self._current_authority(epoch):
-                return None
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            time.sleep(min(0.025, remaining))
-            if time.monotonic() >= deadline or not self._current_authority(epoch):
-                return None
-            previous = after
+                if current is not None:
+                    if (before.application, before.window) != (current.application, current.window):
+                        return None
+                    if readback.calculator:
+                        if len(before.values) == len(current.values) == 1:
+                            (node, value), = before.values
+                            (current_node, current_value), = current.values
+                            if current_node == node and current_value != value:
+                                return _EffectProof("program-control-value", "click", target["id"],
+                                                    original["frame_id"], after["frame_id"],
+                                                    value_sha256=digest(current_value.encode("utf-8")))
+                    else:
+                        issued, successor = before.control(target), current.control(target)
+                        if issued and successor and issued[0] == successor[0] and issued[1] != successor[1]:
+                            return _EffectProof("program-control-state", "click", target["id"],
+                                                original["frame_id"], after["frame_id"])
+                if not self._current_authority(epoch):
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                # The resident paces successor captures on the issued control's AT-SPI watch.
+                timing = after.get("_native_timing", {})
+                stages = timing.get("stages", ()) if isinstance(timing, dict) else ()
+                if not any(isinstance(stage, list) and stage and stage[0] in _CONTROL_WAKE_SPANS
+                           for stage in stages):
+                    time.sleep(min(0.025, remaining))
+                    if time.monotonic() >= deadline or not self._current_authority(epoch):
+                        return None
+                previous = after
+        finally:
+            if frame_id is not None:
+                cancel_frame(self.session, frame_id)
 
     def _independent_effect(self, proposal, settled, native_effect, epoch):
         original = proposal.metadata
@@ -1313,6 +1483,8 @@ class SessionActor:
         if not wire.positive(settled.control_epoch) or settled.control_epoch != epoch:
             return self._verification(proposal, delivery_evidence(None)), None
         delivery = {"status": "delivered", "dispatch_count": 1}
+        if settled.browser_click_diagnostic is not None:
+            delivery["reason"] = settled.browser_click_diagnostic
         frame = after = retained = None
         proof = None
         try:
@@ -1379,7 +1551,7 @@ class SessionActor:
             return strokes == 1 and events == 4
         return strokes == len(text) and 2 * strokes <= events <= 4 * strokes and events % 2 == 0
 
-    def _settlement(self, proposal, settled):
+    def _settlement(self, proposal, settled, exit_wake=None):
         require(isinstance(settled, Settlement), "invalid surface settlement")
         original = proposal.metadata
         terminal = self._terminal(proposal, settled)
@@ -1435,7 +1607,12 @@ class SessionActor:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    time.sleep(min(0.025, remaining))
+                    delay = min(0.025, remaining)
+                    if exit_wake is None:
+                        time.sleep(delay)
+                    elif exit_wake.poll(max(1, int(delay * 1000))):
+                        # A pidfd stays readable after exit. Probe once and resume the fallback cadence.
+                        exit_wake = None
                     if time.monotonic() >= deadline:
                         break
             return self._verification(proposal, delivery)
@@ -1493,12 +1670,29 @@ class SessionActor:
         except Exception as error:
             code = error.code if isinstance(error, LaunchUnavailable) else "LAUNCH_FAILED"
             prerequisite = error.__cause__ if isinstance(error, LaunchUnavailable) else error
+            native_program = _native_open_attempt(prerequisite, "program_open")
+            if "child_stderr_tail" in native_program and self.kind in {"browser", "program"}:
+                # The resident returns this structured fault after Program rollback.
+                # A rollback failure replaces it with a cleanup fault.
+                attempt = getattr(self.allocation, "receipt", {}).get("open_attempt")
+                if attempt:
+                    attempt["outcome"] = "refused"
             if isinstance(prerequisite, LaunchPrerequisiteError):
+                code = prerequisite.code or code
                 detail = prerequisite.error_detail
             elif self.kind == "browser":
                 detail = _browser_open_failure(self.allocation, args["launch"], error)
             elif self.kind == "program":
-                detail = {"stage": "program_open", "reason": code.lower()}
+                reason = _reason(native_program.get("reason"), code.lower())
+                detail = {"stage": "program_open", "reason": reason}
+                if native_program:
+                    exit_status = native_program.get("exit_status")
+                    detail["exit_status"] = exit_status if type(exit_status) is int else None
+                    detail.update(_launch_stderr_fields(native_program, reason))
+                    attempt = getattr(self.allocation, "receipt", {}).get("open_attempt")
+                    if attempt and "child_stderr_tail" in detail:
+                        attempt.pop("detail", None)
+                        attempt.update(detail)
             else:
                 detail = getattr(error, "error_detail", None)
                 if detail is None:
@@ -2034,8 +2228,13 @@ class SessionActor:
             self._retire_observation()
             return Outcome(False, "STALE_FRAME")
         proposal = settled = settlement_frame = None
+        modal_exit = (self.kind == "program" and observed.program_controls is not None
+                      and observed.program_controls.dialog and observed.window is not None
+                      and action["kind"] == "key" and (action["keysym"] or "").lower() in {"return", "escape"})
+        watches = ExitStack()
         cancellation = DispatchCancellation(lambda: self._current_authority(observed.metadata["control_epoch"]))
         try:
+            exit_wake = watches.enter_context(_program_exit_wake(observed.window)) if modal_exit else None
             try:
                 self.observation = None
                 crop_before = None
@@ -2082,7 +2281,7 @@ class SessionActor:
             if cdp:
                 result, settlement_frame = self._browser_settlement(proposal, settled, wants_view)
             else:
-                result = self._settlement(proposal, settled)
+                result = self._settlement(proposal, settled, exit_wake)
             evidence = settled.evidence or self._native_evidence(settled.native_reply)
             result.update(decision_sha256=supplied.sha256, planner_calls=[])
             if result["status"] == "settled":
@@ -2133,7 +2332,10 @@ class SessionActor:
                     self._native_custody()
                 if proposal is None:
                     return Outcome(False, code, error_detail=detail)
-                result = self._verification(proposal, delivery_evidence(None, attempted=False))
+                delivery = delivery_evidence(None, attempted=False)
+                if isinstance(error, BrowserActionRefused) and error.delivery_reason:
+                    delivery["reason"] = error.delivery_reason
+                result = self._verification(proposal, delivery)
                 result.update(decision_sha256=proposal.supplied.sha256, planner_calls=[])
                 proposal.outcome = Outcome(code == "CANCELLED", code, result, error_detail=detail)
                 return proposal.outcome
@@ -2147,7 +2349,18 @@ class SessionActor:
                         native_body=trace.get("proposal")))
                     evidence = self._native_evidence(trace.get("reply"))
                 except (OSError, ValueError, KeyError, TypeError):
-                    result = self._verification(proposal, delivery_evidence(None, attempted=not cancellation.cancelled))
+                    delivery = delivery_evidence(None, attempted=not cancellation.cancelled)
+                    if cdp and settled is None and action["kind"] == "click" and delivery["status"] == "unknown":
+                        reason = getattr(error, "code", None)
+                        if reason == "delivery_uncertain":
+                            detail = getattr(error, "detail", None)
+                            if isinstance(detail, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail):
+                                reason = detail
+                        else:
+                            reason = _native_click_detail(error) or reason
+                        if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+                            delivery["reason"] = reason
+                    result = self._verification(proposal, delivery)
                 result.update(decision_sha256=proposal.supplied.sha256, planner_calls=[])
                 if result["status"] == "refused":
                     code = "CANCELLED" if cancellation.cancelled else "REFUSED"
@@ -2155,6 +2368,7 @@ class SessionActor:
                                         else Outcome(True, code, result, evidence))
                     return proposal.outcome
         finally:
+            watches.close()
             if settlement_frame is not None:
                 settlement_frame.release()
         if proposal is not None:

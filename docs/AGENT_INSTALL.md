@@ -154,7 +154,7 @@ jq -e --arg revision "$(git -C "$R" rev-parse HEAD)" \
   '.runtime == "available" and .extension.revision == $revision' "$WORK/doctor.json"
 ```
 
-Require the doctor check to print `true`. Task-free MCP works with the planner `disabled`. On failure, check the selected entry point, interpreter, ABI and manifest.
+Require the doctor check to print `true`. On failure, check the selected entry point, interpreter, ABI and manifest.
 
 ## Connect your MCP client
 

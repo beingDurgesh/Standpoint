@@ -5,26 +5,32 @@ use crate::{
     ipc, require, token,
     x11::{self, Witness, X},
 };
-use atspi_common::{CoordType, ObjectRefOwned, Role, State, StateSet};
+use atspi_common::{CoordType, ObjectRefOwned, Role, State, StateSet, events::EventBodyOwned};
 use rustix::process::getuid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    future::Future,
+    future::{Future, poll_fn},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
     net::UnixStream,
     runtime::{Builder, Runtime},
-    time::{sleep, timeout},
+    sync::Notify,
+    task::JoinHandle,
+    time::{sleep, sleep_until, timeout, timeout_at},
 };
 use x11rb::protocol::{res, xproto::*};
 use zbus::{
-    AuthMechanism, Connection,
+    AuthMechanism, Connection, MatchRule, Message, MessageStream,
+    export::futures_core::Stream,
+    message::Type,
     zvariant::{DynamicDeserialize, DynamicType, OwnedValue},
 };
 
@@ -35,6 +41,10 @@ const APP: &str = "org.a11y.atspi.Application";
 const ACT: &str = "org.a11y.atspi.Action";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
+const REGISTRY_PATH: &str = "/org/a11y/atspi/registry";
+const OBJECT_EVENT: &str = "org.a11y.atspi.Event.Object";
+const STATE_EVENT: &str = "object:state-changed";
+const TEXT_EVENT: &str = "object:text-changed";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
 pub(crate) const APP_UNREGISTERED: &str = "ax_app_unregistered";
@@ -45,6 +55,7 @@ pub(crate) const AX_DEADLINE: &str = "ax_deadline";
 const TREE_INCOMPLETE: &str = "ax_tree_incomplete";
 pub(crate) const PROGRAM_STARTUP_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const PROGRAM_READ_BUDGET: Duration = Duration::from_millis(1500);
+const CONTROL_SUBSCRIBE_BUDGET: Duration = Duration::from_millis(100);
 const PROGRAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROGRAM_TREE_BUDGET: Duration = Duration::from_millis(400);
 const LIMIT: i32 = 4096;
@@ -52,6 +63,9 @@ const LIMIT: i32 = 4096;
 const EDITABLE_JSON_TEXT_LIMIT: usize = 4096;
 const CLICK_JSON_LIMIT: usize = 8192;
 const PROGRAM_TREE_DEPTH: usize = 24;
+
+#[path = "run_ax.rs"]
+pub mod run_ax;
 
 type Rect = (i32, i32, i32, i32);
 
@@ -119,6 +133,7 @@ impl ProgramReceiver {
 pub(crate) struct ProgramSample {
     pub(crate) receiver: ProgramReceiver,
     pub(crate) snapshot: ProgramSnapshot,
+    _control_wake: Option<Arc<ControlWake>>,
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +299,7 @@ impl ProgramAccess {
         *retained = Some(ProgramConnection {
             bus: bus.clone(),
             socket,
+            events: None,
         });
         Ok((bus, id))
     }
@@ -310,12 +326,270 @@ fn program_reader_init(error: std::io::Error) -> Fault {
 struct ProgramConnection {
     bus: Connection,
     socket: (u64, u64),
+    events: Option<ControlRegistration>,
+}
+
+struct ControlRegistration {
+    registry: String,
+    app: String,
+    text: bool,
+    complete: bool,
+}
+
+impl ControlRegistration {
+    async fn ensure(
+        bus: &Connection,
+        registration: &mut Option<Self>,
+        registry: &str,
+        app: &str,
+        text: bool,
+    ) -> Result<()> {
+        Self::ensure_with(
+            registration,
+            registry,
+            app,
+            text,
+            async |event, register| {
+                if register {
+                    call::<(), _>(
+                        bus,
+                        registry,
+                        REGISTRY_PATH,
+                        REGISTRY,
+                        "RegisterEvent",
+                        &(event, Vec::<String>::new(), app),
+                    )
+                    .await
+                } else {
+                    call::<(), _>(
+                        bus,
+                        registry,
+                        REGISTRY_PATH,
+                        REGISTRY,
+                        "DeregisterEvent",
+                        &event,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+    }
+
+    async fn ensure_with(
+        registration: &mut Option<Self>,
+        registry: &str,
+        app: &str,
+        text: bool,
+        mut update: impl AsyncFnMut(&str, bool) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(old) = registration.as_ref()
+            && old.registry == registry
+        {
+            if old.complete && old.app == app && old.text == text {
+                return Ok(());
+            }
+            // Keep the old scope until deregistration finishes so interrupted setup can retry.
+            for event in [STATE_EVENT, TEXT_EVENT]
+                .into_iter()
+                .take(1 + usize::from(old.text))
+            {
+                update(event, false).await?;
+            }
+        }
+        // Record the scope before sending requests. A cancelled call may already have registered it.
+        *registration = Some(Self {
+            registry: registry.into(),
+            app: app.into(),
+            text,
+            complete: false,
+        });
+        for event in [STATE_EVENT, TEXT_EVENT]
+            .into_iter()
+            .take(1 + usize::from(text))
+        {
+            update(event, true).await?;
+        }
+        registration
+            .as_mut()
+            .expect("control registration scope")
+            .complete = true;
+        Ok(())
+    }
+}
+
+struct ControlWake {
+    registry: String,
+    connection: Option<zbus::names::OwnedUniqueName>,
+    drawable: Witness,
+    target: ClickTarget,
+    expires: Instant,
+    events: Option<ControlEvents>,
+}
+
+enum ControlWatch {
+    Armed(Arc<ControlWake>),
+    Capturing(Weak<ControlWake>),
+    Published(Weak<ControlWake>),
+}
+
+fn control_event(message: &Message, app: &str, node: &str, value: Option<&str>) -> bool {
+    let header = message.header();
+    if header.sender().map(|name| name.as_str()) != Some(app)
+        || header.interface().map(|name| name.as_str()) != Some(OBJECT_EVENT)
+        || header.message_type() != Type::Signal
+    {
+        return false;
+    }
+    let path = header.path().map(|path| path.as_str());
+    match header.member().map(|name| name.as_str()) {
+        Some("StateChanged") if path == Some(node) => message
+            .body()
+            .deserialize::<EventBodyOwned>()
+            .is_ok_and(|event| {
+                matches!(event.kind.as_str(), "checked" | "expanded" | "selected")
+                    && matches!(event.detail1, 0 | 1)
+            }),
+        Some("TextChanged") if value.is_some() && path == value => message
+            .body()
+            .deserialize::<EventBodyOwned>()
+            .is_ok_and(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "insert" | "delete" | "insert:system" | "delete:system"
+                )
+            }),
+        _ => false,
+    }
+}
+
+struct ControlEvents {
+    ready: Arc<Notify>,
+    drains: Vec<JoinHandle<()>>,
+    #[cfg(test)]
+    first_signal_ns: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ControlEvents {
+    async fn subscribe(
+        bus: &Connection,
+        app: &str,
+        node: &str,
+        value: Option<&str>,
+    ) -> Result<Self> {
+        // A retained connection can still have messages from a previous subscription.
+        let barrier = bus
+            .call_method(Some(DB), DB_PATH, Some(DB), "GetId", &())
+            .await
+            .map_err(Fault::runtime)?;
+        Self::subscribe_after(bus, app, node, value, &barrier).await
+    }
+
+    async fn subscribe_after(
+        bus: &Connection,
+        app: &str,
+        node: &str,
+        value: Option<&str>,
+        barrier: &Message,
+    ) -> Result<Self> {
+        let barrier = barrier.recv_position();
+        let mut streams = Vec::new();
+        for (member, path) in [("StateChanged", Some(node)), ("TextChanged", value)] {
+            if let Some(path) = path {
+                let rule = MatchRule::builder()
+                    .msg_type(Type::Signal)
+                    .sender(app)
+                    .map_err(Fault::runtime)?
+                    .interface(OBJECT_EVENT)
+                    .map_err(Fault::runtime)?
+                    .member(member)
+                    .map_err(Fault::runtime)?
+                    .path(path)
+                    .map_err(Fault::runtime)?
+                    .build();
+                streams.push(
+                    MessageStream::for_match_rule(rule, bus, Some(64))
+                        .await
+                        .map_err(Fault::runtime)?,
+                );
+            }
+        }
+        let ready = Arc::new(Notify::new());
+        #[cfg(test)]
+        let first_signal_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut drains = Vec::new();
+        for mut stream in streams {
+            let (app, node, value) = (app.to_owned(), node.to_owned(), value.map(str::to_owned));
+            let signal = ready.clone();
+            #[cfg(test)]
+            let received = first_signal_ns.clone();
+            drains.push(tokio::spawn(async move {
+                while let Some(message) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+                    if let Ok(message) = message
+                        && message.recv_position() > barrier
+                        && control_event(&message, &app, &node, value.as_deref())
+                    {
+                        #[cfg(test)]
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let _ = received.compare_exchange(0, mono_ns(), Relaxed, Relaxed);
+                        }
+                        signal.notify_one();
+                    }
+                }
+            }));
+        }
+        Ok(Self {
+            ready,
+            drains,
+            #[cfg(test)]
+            first_signal_ns,
+        })
+    }
+}
+
+impl Drop for ControlEvents {
+    fn drop(&mut self) {
+        for drain in &self.drains {
+            drain.abort();
+        }
+    }
+}
+
+async fn wait_for_control(events: Option<&ControlEvents>, end: Instant) -> bool {
+    if let Some(events) = events {
+        timeout_at(end.into(), events.ready.notified())
+            .await
+            .is_ok()
+    } else {
+        sleep_until(end.into()).await;
+        false
+    }
+}
+
+impl ControlWake {
+    async fn wait(&self, end: Instant, initial: bool) {
+        let span = if initial {
+            "ax_control_probe"
+        } else if wait_for_control(
+            self.events.as_ref(),
+            end.min(Instant::now() + PROGRAM_POLL_INTERVAL),
+        )
+        .await
+        {
+            "ax_control_event"
+        } else {
+            "ax_control_fallback"
+        };
+        crate::authority::timed(span, || ());
+    }
 }
 
 pub(crate) struct ProgramReader {
     service: ProgramAccess,
     connection: Option<ProgramConnection>,
     bus_id: Option<String>,
+    wake: Option<ControlWatch>,
     runtime: Runtime,
     #[cfg(test)]
     startup_budget: Duration,
@@ -331,6 +605,7 @@ impl ProgramReader {
             service,
             connection: None,
             bus_id: None,
+            wake: None,
             runtime,
             #[cfg(test)]
             startup_budget: PROGRAM_STARTUP_BUDGET,
@@ -385,12 +660,22 @@ impl ProgramReader {
         let service = &self.service;
         let connection = &mut self.connection;
         let bus_id = &mut self.bus_id;
+        let wake = &mut self.wake;
         let observing = matches!(mode, ProgramRead::Observe { .. });
         let started = Instant::now();
         let end = started + budget;
+        let (watch, initial) = match (mode, wake.take()) {
+            (ProgramRead::Observe { .. }, Some(ControlWatch::Armed(watch))) => (Some(watch), true),
+            (ProgramRead::Observe { .. }, Some(ControlWatch::Published(watch)))
+            | (ProgramRead::Recheck(None), Some(ControlWatch::Capturing(watch))) => {
+                (watch.upgrade(), false)
+            }
+            _ => (None, false),
+        };
+        let mut watch = watch.filter(|watch| watch.drawable == *w && watch.expires > started);
         let mut pending = None;
         let result = bounded_for(&self.runtime, budget, async {
-            // Only the authenticated transport survives this probe.
+            // Reauthenticate the retained transport and rediscover the receiver on every probe.
             let (bus, id) = service.probe_connection(connection).await?;
             service.image.witness(
                 service.registry.0,
@@ -400,6 +685,14 @@ impl ProgramReader {
             require(bus_id.get_or_insert(id.clone()) == &id, "ax_bus_mismatch")?;
             let registry: String = call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
             identity(&bus, &id, &registry, service.registry.0).await?;
+            if let Some(active) = &watch {
+                require(registry == active.registry, "ax_registry_mismatch")?;
+                if bus.unique_name() != active.connection.as_ref() {
+                    watch = None;
+                } else if observing {
+                    active.wait(end, initial).await;
+                }
+            }
             let app = loop {
                 require(x11::start(w.pid)? == w.start_time, "stale_process")?;
                 match editor_application(&bus, &registry, w.pid).await {
@@ -436,14 +729,77 @@ impl ProgramReader {
                     sleep(end.saturating_duration_since(Instant::now())).await;
                     return Err(Fault::refuse(AX_DEADLINE));
                 }
+                watch = watch.filter(|watch| {
+                    app == watch.target.application
+                        && window.path == watch.target.window
+                        && window.snapshot.targets.iter().any(|target| {
+                            target.object == watch.target.object
+                                && target.native_role == watch.target.native_role
+                        })
+                });
                 if let ProgramRead::Recheck(Some(target)) = mode {
                     require(
                         window.snapshot.targets.contains(target),
                         "ax_target_changed",
                     )?;
+                    let value = window
+                        .snapshot
+                        .editable
+                        .as_ref()
+                        .ok()
+                        .filter(|_| {
+                            w.executable
+                                .file_name()
+                                .is_some_and(|name| name == "gnome-calculator")
+                        })
+                        .map(|edit| edit.object.as_str());
+                    // Optional setup is bounded independently of the fall-back probe interval.
+                    let events = if let Some(retained) = connection.as_mut() {
+                        let setup = timeout(
+                            end.saturating_duration_since(Instant::now())
+                                .saturating_sub(PROGRAM_POLL_INTERVAL)
+                                .min(CONTROL_SUBSCRIBE_BUDGET),
+                            async {
+                                ControlRegistration::ensure(
+                                    &bus,
+                                    &mut retained.events,
+                                    &registry,
+                                    &app,
+                                    value.is_some(),
+                                )
+                                .await?;
+                                ControlEvents::subscribe(&bus, &app, &target.object, value).await
+                            },
+                        )
+                        .await;
+                        if setup.is_err() {
+                            // An interrupted AddMatch may have reached D-Bus without creating a stream.
+                            *connection = None;
+                        }
+                        setup.ok().and_then(Result::ok)
+                    } else {
+                        None
+                    };
                     click_receiver(&bus, target).await?;
+                    *wake = Some(ControlWatch::Armed(Arc::new(ControlWake {
+                        registry: registry.clone(),
+                        connection: bus.unique_name().cloned(),
+                        drawable: w.clone(),
+                        target: target.clone(),
+                        expires: Instant::now() + PROGRAM_READ_BUDGET * 2,
+                        events,
+                    })));
                 }
                 check_program_application(&bus, &id, &registry, service, &app, w).await?;
+                // Only the two halves of one capture can hand off a watch through a recheck.
+                // A later probe can borrow it while the joined successor grant remains live.
+                if let Some(watch) = &watch {
+                    *wake = Some(if observing {
+                        ControlWatch::Capturing(Arc::downgrade(watch))
+                    } else {
+                        ControlWatch::Published(Arc::downgrade(watch))
+                    });
+                }
                 let sample = ProgramSample {
                     receiver: ProgramReceiver {
                         registry: registry.clone(),
@@ -453,6 +809,7 @@ impl ProgramReader {
                         spreadsheet: window.spreadsheet,
                     },
                     snapshot: window.snapshot,
+                    _control_wake: watch.clone(),
                 };
                 if !matches!(
                     mode,
@@ -483,6 +840,7 @@ impl ProgramReader {
             *connection = None;
         }
         if result.is_err() {
+            *wake = None;
             *connection = None;
         }
         match result {
@@ -988,6 +1346,47 @@ mod editable_tests {
     use super::*;
 
     #[test]
+    fn control_event_accepts_system_text_only_from_the_issued_value() {
+        let (app, control, value) = (":1.2", "/button", "/value");
+        let event = |sender, path, kind: &str| {
+            let mut body = EventBodyOwned::default();
+            body.kind = kind.into();
+            Message::signal(path, OBJECT_EVENT, "TextChanged")
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .build(&body)
+                .unwrap()
+        };
+        for kind in ["insert", "delete", "insert:system", "delete:system"] {
+            assert!(control_event(
+                &event(app, value, kind),
+                app,
+                control,
+                Some(value)
+            ));
+        }
+        for (sender, path, kind) in [
+            (":1.3", value, "insert:system"),
+            (app, control, "delete:system"),
+            (app, value, "insert:foreign"),
+        ] {
+            assert!(!control_event(
+                &event(sender, path, kind),
+                app,
+                control,
+                Some(value)
+            ));
+        }
+        assert!(!control_event(
+            &event(app, value, "insert:system"),
+            app,
+            control,
+            None
+        ));
+    }
+
+    #[test]
     fn program_editable_text_bounds_serialized_utf8_and_escapes() {
         for text in [String::new(), "Quartz 742".into(), "\"".repeat(2047)] {
             check_text_extent(&text, text.chars().count() as i32).unwrap();
@@ -1135,6 +1534,7 @@ pub(crate) struct Checkbox {
     pub registration: Registration,
     runtime: Runtime,
     connection: Option<Connection>,
+    events: Option<ControlRegistration>,
     grant: Option<Grant>,
 }
 
@@ -1431,6 +1831,7 @@ impl Checkbox {
             registration: r,
             runtime: Builder::new_current_thread().enable_all().build()?,
             connection: None,
+            events: None,
             grant: None,
         })
     }
@@ -1466,6 +1867,7 @@ impl Checkbox {
         let node = match result {
             Ok(node) => node,
             Err(error) => {
+                self.events = None;
                 self.close_connection(slot);
                 return Err(error);
             }
@@ -1509,12 +1911,26 @@ impl Checkbox {
             .connection
             .take()
             .ok_or_else(|| Fault::refuse("ax_disconnected"))?;
+        let registration = &mut self.events;
+        let mut interrupted = false;
         let result = bounded(&self.runtime, async {
+            let registry_owner =
+                || call::<String, _>(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY);
+            let registry = registry_owner().await?;
             let before = r.snapshot(&bus, pid).await?;
             let index = before
                 .action
                 .ok_or_else(|| Fault::refuse("ax_action_disabled"))?;
             require(before == g.node, "ax_target_changed")?;
+            let setup = timeout(CONTROL_SUBSCRIBE_BUDGET, async {
+                ControlRegistration::ensure(&bus, registration, &registry, &r.app, false).await?;
+                ControlEvents::subscribe(&bus, &r.app, &before.path, None).await
+            })
+            .await;
+            interrupted = setup.is_err();
+            let events = setup.ok().and_then(Result::ok);
+            require(r.snapshot(&bus, pid).await? == before, "ax_target_changed")?;
+            require(registry_owner().await? == registry, "ax_registry_mismatch")?;
             identity(&bus, &r.bus_id, &r.app, pid).await?;
             require(guard(r)? == g.epoch, "ax_stale_grant")?;
             record["before"] = json!(before);
@@ -1538,17 +1954,27 @@ impl Checkbox {
                     break after;
                 }
                 require(std::time::Instant::now() < until, "ax_effect_missing")?;
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let next_probe = until.min(Instant::now() + Duration::from_millis(20));
+                if wait_for_control(events.as_ref(), next_probe).await {
+                    crate::authority::timed("ax_control_event", || ());
+                }
             };
+            require(registry_owner().await? == registry, "ax_registry_mismatch")?;
             require(guard(r)? == g.epoch, "ax_stale_grant")?;
             record["effect"] = json!({"node":after,"polls":polls,"name":r.name,"app":r.app,"bus_id":r.bus_id,"focus":r.sentinel,"verified_mono_ns":mono_ns()});
             Ok(())
         });
         if let Err(error) = result {
+            self.events = None;
             self.close_connection(Some(bus));
             return Err(error);
         }
-        self.connection = Some(bus);
+        if interrupted {
+            self.events = None;
+            self.close_connection(Some(bus));
+        } else {
+            self.connection = Some(bus);
+        }
         Ok(())
     }
 }

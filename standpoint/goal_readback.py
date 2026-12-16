@@ -1,9 +1,8 @@
-"""Poll committed fixture state from the admitted run's own storage."""
+"""Verify independent storage and file readback for admitted actions."""
 
 import json
-import time
 
-from contracts.standpoint_l1 import WireError, positive
+from contracts.wire import WireError, positive
 
 
 class ReadbackUnavailable(WireError):
@@ -45,33 +44,6 @@ def browser_readback(session, request, row, frame, *, require_value=False, requi
         return json.loads(reply["value"], parse_constant=_invalid_constant)
     except ValueError as exc:
         raise ReadbackUnavailable("readback unavailable: committed value is not strict JSON") from exc
-
-
-def network_enforcement():
-    """The fixture browser runs with the host's ordinary network; nothing is enforced."""
-    return {"mode": "unrestricted_default"}
-
-
-def same_readback(value, expected):
-    if isinstance(expected, bytes):
-        return isinstance(value, bytes) and value == expected
-    return (not isinstance(value, bytes)
-            and json.dumps(value, sort_keys=True, allow_nan=False)
-            == json.dumps(expected, sort_keys=True, allow_nan=False))
-
-
-def wait_for_readback(read, expected, *, timeout_s=5, interval_s=.1):
-    """Return a match only within the deadline, along with the last sample."""
-    deadline = time.monotonic() + timeout_s
-    last = None
-    while (remaining := deadline - time.monotonic()) > 0:
-        last = read(remaining)
-        if time.monotonic() >= deadline:
-            break
-        if same_readback(last, expected):
-            return True, last
-        time.sleep(min(interval_s, max(0, deadline - time.monotonic())))
-    return False, last
 
 
 def editor_readback(receipt):

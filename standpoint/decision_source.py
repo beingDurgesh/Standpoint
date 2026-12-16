@@ -35,27 +35,6 @@ class ExternalDecisionSource:
         return supplied
 
 
-class ConfiguredPlannerSource:
-    def __init__(self, planner):
-        self.planner = planner
-
-    @property
-    def backend(self):
-        return self.planner.backend
-
-    @property
-    def retain_native_frame(self):
-        return getattr(self.planner, "retain_native_frame", False) is True
-
-    def decide(self, task, observation, cancellation):
-        return self.planner.plan(task, observation)
-
-    def feedback(self, detail):
-        feedback = getattr(self.planner, "replan_feedback", None)
-        if feedback is not None:
-            feedback(detail)
-
-
 class RecordedDecisionSource:
     def __init__(self, recording):
         self.recording = recording

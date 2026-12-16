@@ -1,5 +1,4 @@
 mod grounding;
-mod planner_runtime;
 
 use pyo3::{exceptions::PyValueError, ffi, prelude::*, types::PyInt};
 use standpoint_engine::{
@@ -884,7 +883,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(browser_profile_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(browser_seed_identity, m)?)?;
     grounding::register(m)?;
-    planner_runtime::register(m)?;
     Ok(())
 }
 

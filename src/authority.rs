@@ -12,13 +12,15 @@ use crate::{
     budget::{Kind, RequestBudget},
     cdp::{
         Browser, BrowserField, BrowserInput, BrowserRasterReadback, JavaScriptDialog,
-        OwnedDocument, ProfilePort, Registration,
+        OwnedDocument, ProfilePort, Registration, click_fault,
     },
     effect::Document,
     environment::{self, Owned},
     frame::{self, Frame, ns},
     provider::{Agreement, Capability, Surface},
-    require, token,
+    require,
+    run_reactor::{HoverQualifier, Stamp, StepWindow},
+    token,
     x11::{self, Witness, X},
 };
 use custody::Holder;
@@ -27,12 +29,16 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
+    sync::{
+        Arc, Condvar, LockResult, Mutex as StdMutex, MutexGuard, PoisonError, TryLockError,
+        TryLockResult, Weak,
+    },
     time::{Duration, Instant},
 };
 use x11rb::{
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{Event, xproto::*},
 };
 
@@ -293,7 +299,125 @@ fn cleanup_failed_open_with(
     }
 }
 
-fn deadline_lock<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+// The custody submodule imports the same binding lock through its parent.
+use AuthorityLock as Mutex;
+
+struct AuthorityLock<T> {
+    data: StdMutex<T>,
+    handoff: StdMutex<()>,
+    released: Condvar,
+}
+
+impl<T> AuthorityLock<T> {
+    fn new(data: T) -> Self {
+        Self {
+            data: StdMutex::new(data),
+            handoff: StdMutex::new(()),
+            released: Condvar::new(),
+        }
+    }
+
+    fn guard<'a>(&'a self, data: MutexGuard<'a, T>) -> AuthorityGuard<'a, T> {
+        AuthorityGuard {
+            lock: self,
+            data: Some(data),
+        }
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        result: LockResult<MutexGuard<'a, T>>,
+    ) -> LockResult<AuthorityGuard<'a, T>> {
+        match result {
+            Ok(data) => Ok(self.guard(data)),
+            Err(error) => Err(PoisonError::new(self.guard(error.into_inner()))),
+        }
+    }
+
+    fn lock(&self) -> LockResult<AuthorityGuard<'_, T>> {
+        self.wrap(self.data.lock())
+    }
+
+    fn try_lock(&self) -> TryLockResult<AuthorityGuard<'_, T>> {
+        match self.data.try_lock() {
+            Ok(data) => Ok(self.guard(data)),
+            Err(TryLockError::Poisoned(error)) => {
+                Err(PoisonError::new(self.guard(error.into_inner())).into())
+            }
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        }
+    }
+}
+
+struct AuthorityGuard<'a, T> {
+    lock: &'a AuthorityLock<T>,
+    data: Option<MutexGuard<'a, T>>,
+}
+
+impl<T> Deref for AuthorityGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.data.as_deref().unwrap()
+    }
+}
+
+impl<T> DerefMut for AuthorityGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.data.as_deref_mut().unwrap()
+    }
+}
+
+impl<T> Drop for AuthorityGuard<'_, T> {
+    fn drop(&mut self) {
+        drop(self.data.take());
+        // Pair release with the waiter's last try_lock before it sleeps.
+        let _handoff = self
+            .lock
+            .handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.lock.released.notify_all();
+    }
+}
+
+fn deadline_lock<T>(lock: &AuthorityLock<T>) -> Result<AuthorityGuard<'_, T>> {
+    let Some(deadline) = DEADLINE.get() else {
+        return lock.lock().map_err(Fault::runtime);
+    };
+    authority_live()?;
+    let attempt = match lock.try_lock() {
+        Err(TryLockError::WouldBlock) => timed("queue_wait", || {
+            let mut handoff = lock.handoff.lock().map_err(Fault::runtime)?;
+            loop {
+                authority_live()?;
+                match lock.try_lock() {
+                    Err(TryLockError::WouldBlock) => {
+                        #[cfg(test)]
+                        tests::interpose(&tests::BEFORE_AUTHORITY_WAIT);
+                        let left = deadline.end().saturating_duration_since(Instant::now());
+                        (handoff, _) = lock
+                            .released
+                            .wait_timeout(handoff, left)
+                            .map_err(Fault::runtime)?;
+                    }
+                    // Convert the result after releasing the handoff so dropping an
+                    // acquired (including poisoned) guard can notify other waiters.
+                    attempt => return Ok::<_, Fault>(attempt),
+                }
+            }
+        })?,
+        attempt => attempt,
+    };
+    let guard = attempt.map_err(Fault::runtime)?;
+    authority_live()?;
+    Ok(guard)
+}
+
+// Display custody is also locked by environment's launch and teardown code.
+fn deadline_display_lock(
+    lock: &StdMutex<environment::DisplayCustody>,
+) -> Result<MutexGuard<'_, environment::DisplayCustody>> {
     let Some(deadline) = DEADLINE.get() else {
         return lock.lock().map_err(Fault::runtime);
     };
@@ -597,21 +721,26 @@ impl ProgramOpen {
     }
 }
 pub type Output = (Value, Vec<u8>);
+
+fn json_output(value: Value) -> Output {
+    (value, Vec::new())
+}
+
 #[derive(Default)]
 struct ProfileView {
     // A borrowed session cannot keep its owner's connection alive.
-    owner: Option<Arc<Mutex<ProfilePort>>>,
-    reader: Option<Weak<Mutex<ProfilePort>>>,
+    owner: Option<Arc<AuthorityLock<ProfilePort>>>,
+    reader: Option<Weak<AuthorityLock<ProfilePort>>>,
 }
 impl ProfileView {
     fn own(port: ProfilePort) -> Self {
-        let owner = Arc::new(Mutex::new(port));
+        let owner = Arc::new(AuthorityLock::new(port));
         Self {
             reader: Some(Arc::downgrade(&owner)),
             owner: Some(owner),
         }
     }
-    fn port(&self) -> Result<Arc<Mutex<ProfilePort>>> {
+    fn port(&self) -> Result<Arc<AuthorityLock<ProfilePort>>> {
         self.reader
             .as_ref()
             .and_then(Weak::upgrade)
@@ -670,6 +799,8 @@ struct WatchedWindows {
     program: Option<ProgramWindows>,
     /// Active Program drawable and deferred normal departures into its descendants.
     child_focus: Option<(u32, u8)>,
+    /// Also observe events consumed by refresh and publication during settlement.
+    raster: Option<RasterFence>,
 }
 
 struct ProgramWindows {
@@ -985,7 +1116,9 @@ struct Binding {
     ax: Option<Checkbox>,
     viewer: Option<crate::vm::Viewer>,
     provider: Option<Agreement>,
-    x: X,
+    // The raster watch borrows the same connection across mutable captures.
+    // The binding's writer remains its only reader.
+    x: Arc<X>,
     w: Witness,
     owned: Option<Owned>,
     geometry: u64,
@@ -1758,6 +1891,9 @@ fn drain_pending(
         if event.raw_response_type() & 0x80 != 0 || !observe(&event) {
             continue;
         }
+        if let Some(fence) = &mut windows.raster {
+            fence.note(&event);
+        }
         *control += u64::from(windows.program_event(&event, x11::root(x), main));
         let window = match event {
             Event::DestroyNotify(e) if e.event == e.window => {
@@ -2000,7 +2136,7 @@ impl Binding {
             ax: None,
             viewer: None,
             provider: None,
-            x,
+            x: Arc::new(x),
             w,
             owned,
             geometry: 1,
@@ -2132,7 +2268,7 @@ impl Binding {
         };
         let display = p.display.clone();
         let stamp = {
-            let d = deadline_lock(&display)?;
+            let d = deadline_display_lock(&display)?;
             (d.revision, d.focus)
         };
         require(stamp.0 != u64::MAX, "epoch_exhausted")?;
@@ -2144,7 +2280,7 @@ impl Binding {
             same_target(&w, &self.w)?;
         }
         let owners = p.owners(&self.x, &w)?;
-        let d = deadline_lock(&display)?;
+        let d = deadline_display_lock(&display)?;
         require((d.revision, d.focus) == stamp, "stale_focus")?;
         let x = &self.x;
         let next = (w.xid != main).then_some(w.xid);
@@ -2195,7 +2331,7 @@ impl Binding {
         let owned = owners(x, |pid| p.owned(pid))?;
         let owns = |pid| owned.contains_key(&pid);
         let display = p.display.clone();
-        let mut d = deadline_lock(&display)?;
+        let mut d = deadline_display_lock(&display)?;
         let root = x11::root(x);
         x11::grabbed(x, || {
             drain_events(
@@ -2316,9 +2452,8 @@ impl Binding {
         self.revoke();
         result?;
         drained?;
-        Ok((
+        Ok(json_output(
             json!({"index":index,"focus":self.w.xid,"frame_id":frame,"control_epoch":self.control}),
-            vec![],
         ))
     }
 
@@ -2405,7 +2540,7 @@ impl Binding {
             .filter(|at| at.frame == id)
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
         owned_cdp_deadline(&mut b.port)?;
-        let surface = (&b.profile, &self.x, &self.w);
+        let surface = (&b.profile, self.x.as_ref(), &self.w);
         if let Some(dialog) = &at.dialog {
             require(
                 b.port.check_owned_dialog(surface, &at.document)?.as_ref() == Some(dialog),
@@ -2521,15 +2656,18 @@ impl Binding {
             .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
         self.grant.take();
         let mut attempted = false;
-        let result = timed("cdp", || {
+        let click = matches!(input, BrowserInput::Click { .. });
+        let mut phase = "pre_doc";
+        let result = timed("cdp", || -> Result<Output> {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
                 .publication
                 .take()
                 .filter(|at| at.frame == id)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            b.port.trace_click(click);
             owned_cdp_deadline(&mut b.port)?;
-            let surface = (&b.profile, &self.x, &self.w);
+            let surface = (&b.profile, self.x.as_ref(), &self.w);
             let (mut effect, successor) = if let Some(accept) = modal_key {
                 let effect = b.port.owned_dialog_input(
                     surface,
@@ -2556,6 +2694,7 @@ impl Binding {
             } else {
                 b.port
                     .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
+                phase = "pre_project";
                 require(at.document.tab_selected, "unsupported_capability")?;
                 let field = at.field(input.target())?;
                 require(
@@ -2578,7 +2717,7 @@ impl Binding {
                     .port
                     .owned_fields(&at.document, &self.w, id, self.sequence)?;
                 require(current.iter().any(|f| f == field), "stale_browser_target")?;
-                if matches!(input, BrowserInput::Click { .. }) {
+                if click {
                     x11::grabbed(&self.x, || {
                         require(
                             !x11::browser_surface(&self.x, &self.w)?
@@ -2587,23 +2726,31 @@ impl Binding {
                             "stale_browser_target",
                         )
                     })?;
-                    b.port.hover_control(&at.document, &self.w, field)?;
+                    phase = "pre_hover";
+                    // OwnedBrowser is admitted only by open_owned_browser with Placement::New.
+                    b.port.hover_control(&at.document, &self.w, field, || {
+                        x11::owned_hover_motion(&self.x, &self.w, field.center(), authority_live)
+                    })?;
+                    phase = "pre_reproject";
                     owned_cdp_deadline(&mut b.port)?;
                     let after = b
                         .port
                         .owned_fields(&at.document, &self.w, id, self.sequence)?;
                     require(after.iter().any(|f| f == field), "stale_browser_target")?;
                 }
+                phase = "pre_input";
                 match b
                     .port
                     .owned_input(surface, &at.document, field, &input, next, &mut attempted)
                 {
                     Err(error) if attempted && error.code == "js_dialog_open" => {
+                        phase = "post_dialog";
                         (b.port.dialog_opened(&at.document)?, None)
                     }
                     result => result?,
                 }
             };
+            phase = "post_epoch";
             if let Some(successor) = successor {
                 let after_id = b.document_id(&successor)?;
                 require(after_id != at.document_id, "rotated_document")?;
@@ -2614,18 +2761,49 @@ impl Binding {
             require((self.geometry, self.control) == epoch, "stale_frame")?;
             authority_live()?;
             self.control = next;
-            Ok((
+            Ok(json_output(
                 json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
                        "control_epoch":next,"effect":effect}),
-                vec![],
             ))
         });
-        if attempted && result.is_err() {
+        if click {
+            self.owned_browser.as_mut().unwrap().port.trace_click(false);
+        }
+        self.finish_browser_input(result, attempted, click, phase)
+    }
+
+    fn finish_browser_input(
+        &mut self,
+        result: Result<Output>,
+        attempted: bool,
+        click: bool,
+        phase: &str,
+    ) -> Result<Output> {
+        if attempted && let Err(error) = &result {
             self.uncertain = true;
             self.revoke();
-            return Err(Fault::refuse("delivery_uncertain"));
+            let mut fault = Fault::refuse("delivery_uncertain");
+            if click {
+                fault.detail.clone_from(&error.code);
+                // Dispatch sets the press/release phase itself. A bare RPC
+                // failure after an attempted input can never be pre-press.
+                let phase = if phase.starts_with("pre_") {
+                    "post_input"
+                } else {
+                    phase
+                };
+                let traced = click_fault(phase, error.clone()).detail;
+                if traced.len() <= 64 && !traced.starts_with(&format!("{}_pre_", error.code)) {
+                    fault.detail = traced;
+                }
+            }
+            return Err(fault);
         }
-        result
+        if click {
+            result.map_err(|fault| click_fault(phase, fault))
+        } else {
+            result
+        }
     }
     /// Read the fixture entry for the current visual publication; it issues no credit or grant.
     fn fixture_read(&mut self, frame: u64, read: &FixtureRead) -> Result<Value> {
@@ -2745,7 +2923,7 @@ impl Binding {
                 snapshot["truncated"] == false && snapshot["skipped_frames"] == 0,
                 "incomplete_ground_targets",
             )?;
-            let rows = crate::planner::fixture_targets(&snapshot)?;
+            let rows = fixture_targets(&snapshot)?;
             // Read a unique combobox in the bounded fixture path. The CDP text read
             // checks editability and sensitivity before returning a label.
             let mut choices = rows.iter().filter(|row| {
@@ -2850,7 +3028,7 @@ impl Binding {
             .map(|p| p.owners(&self.x, &w))
             .transpose()?;
         let display = self.program.as_ref().map(|p| p.display.clone());
-        let d = display.as_deref().map(deadline_lock).transpose()?;
+        let d = display.as_deref().map(deadline_display_lock).transpose()?;
         let mut window = None;
         let capture = || {
             x11::unobscured(&self.x, &w)?;
@@ -2919,7 +3097,7 @@ impl Binding {
                         require_child_room(Duration::from_secs(2))?;
                     }
                     owned_cdp_deadline(&mut b.port)?;
-                    let surface = (&b.profile, &self.x, &w);
+                    let surface = (&b.profile, self.x.as_ref(), &w);
                     let (before, dialog) = timed("cdp", || {
                         let before = b
                             .port
@@ -3004,7 +3182,7 @@ impl Binding {
             let current = p.owners(&self.x, &w)?;
             owners.retain(|pid, birth| current.get(pid) == Some(birth));
         }
-        let d = display.as_deref().map(deadline_lock).transpose()?;
+        let d = display.as_deref().map(deadline_display_lock).transpose()?;
         if let (Some(p), Some(d), Some(owners)) = (&mut self.program, &d, &owners) {
             require((d.revision, d.focus) == p.focus, "late_frame")?;
             if !passive {
@@ -3133,8 +3311,18 @@ impl Binding {
         g: &Gesture,
         focus: Option<FocusProgram>,
         program_target: Option<ProgramTarget<'_>>,
-        raster: Option<&RasterProof>,
+        input: Option<RasterDispatch<'_, '_>>,
     ) -> Result<Output> {
+        let (raster, mut wake, run_hover) = match input {
+            Some(input) => {
+                require(
+                    std::ptr::eq(input.wake.x, self.x.as_ref()),
+                    "display_peer_mismatch",
+                )?;
+                (Some(input.proof), Some(input.wake), input.hover)
+            }
+            None => (None, None, None),
+        };
         authority_live()?;
         self.holder.ai()?;
         require(self.owned.is_some(), "borrowed_read_only")?;
@@ -3213,7 +3401,7 @@ impl Binding {
         let display = self.program.as_ref().map(|p| p.display.clone());
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_DISPATCH_CUSTODY);
-        let d = display.as_deref().map(deadline_lock).transpose()?;
+        let d = display.as_deref().map(deadline_display_lock).transpose()?;
         if let (Some(d), Some(p)) = (&d, &self.program) {
             d.idle()?;
             if (d.revision, d.focus) != p.focus {
@@ -3463,6 +3651,9 @@ impl Binding {
                 proof.receiver.borrow().is_none() && proof.browser_readback.borrow().is_none()
             });
         let stage_click = focus.is_none() && (program_click.is_some() || early_hover);
+        let mut pending = Vec::new();
+        let mut hover_events = Some(&mut pending);
+        let moved = Cell::new(false);
         let mut dispatch_grabbed = |browser: Option<&OwnedBrowser>,
                                     mut staged: Option<_>,
                                     geometry: &mut u64,
@@ -3574,10 +3765,16 @@ impl Binding {
                             == stage.geometry,
                         "stale_geometry",
                     )?;
-                    if stage.early && !stage.pixel_changed(proof, &pixels) {
-                        // Some producers report a broad DAMAGE rectangle for
-                        // a repaint elsewhere. Require fresh pixels at the hit.
-                        stage.witness = None;
+                    let wait_remainder = stage.early
+                        && (pixels != proof.before_rgb || !stage.baseline_matches(run_hover)?);
+                    // The Run hover witness owns its subscription. Replace it
+                    // under this grab before pressing, without another motion.
+                    if stage.probe.take().is_some()
+                        && let Some(hit) = owned_hit.as_ref()
+                    {
+                        wake.as_deref_mut().expect("staged raster wake").arm(hit);
+                    }
+                    if wait_remainder {
                         stage.early = false;
                         return Ok((None, staged));
                     }
@@ -3663,12 +3860,41 @@ impl Binding {
                 staged.as_ref().map(|_| 1)
             };
             if stage_click && staged.is_none() {
+                let proof = raster.expect("staged raster proof");
+                let (left, top, width, height) = proof.region;
+                let pixel = click_point.filter(|&(px, py)| {
+                    px.checked_sub(left).is_some_and(|x| x < width)
+                        && py.checked_sub(top).is_some_and(|y| y < height)
+                });
+                let probe =
+                    if let (Some(run), Some(pixel)) = (run_hover, pixel.filter(|_| early_hover)) {
+                        x11::HoverQualification::arm(
+                            &self.x,
+                            &self.w,
+                            pixel,
+                            owned,
+                            hover_events
+                                .take()
+                                .ok_or_else(|| Fault::refuse("already_dispatched"))?,
+                            run.window,
+                        )?
+                    } else {
+                        None
+                    };
+                let wake = wake.as_deref_mut().expect("staged raster wake");
+                if probe.is_none()
+                    && pixel.is_some()
+                    && let Some(hit) = owned_hit.as_ref()
+                {
+                    wake.arm(hit);
+                }
                 let stage = StagedRasterClick::start(
-                    &self.x,
+                    wake,
                     hit.expect("witnessed raster click"),
                     owned_hit,
-                    click_point.filter(|_| early_hover),
-                    raster.expect("staged raster proof"),
+                    probe,
+                    run_hover,
+                    &moved,
                 )?;
                 return Ok((None, Some(stage)));
             }
@@ -3677,6 +3903,9 @@ impl Binding {
                 .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
             authority_live()?;
+            if let Some(run) = run_hover {
+                run.window.check()?;
+            }
             self.grant.take();
             attempted = browser_insert.is_none();
             if browser_insert.is_some() {
@@ -3708,12 +3937,10 @@ impl Binding {
             }
             Ok((delivery, None))
         };
-        let mut moved = false;
         let mut dispatch = |mut staged: Option<_>| {
             if let Some(stage) = &mut staged {
                 let stage: &mut StagedRasterClick<'_> = stage;
-                moved = true;
-                let waited = stage.wait();
+                let waited = stage.wait(run_hover);
                 // Replay events consumed by the hover witness even when the wait failed.
                 drain_pending(
                     &self.x,
@@ -3764,7 +3991,7 @@ impl Binding {
             }
             Ok(delivery)
         });
-        if moved && outcome.is_err() {
+        if moved.get() && outcome.is_err() {
             // A failed hover may have consumed authority events or changed the
             // visible receiver. Require a new publication before another action.
             self.grant.take();
@@ -3854,14 +4081,14 @@ impl Binding {
                 proved,
             });
         }
-        Ok((ack, vec![]))
+        Ok(json_output(ack))
     }
 
     fn advance_activation(&mut self) -> Result<bool> {
         self.holder.ai()?;
         let p = self.program.as_mut().unwrap();
         let a = self.activation.as_mut().unwrap();
-        let mut d = deadline_lock(&p.display)?;
+        let mut d = deadline_display_lock(&p.display)?;
         d.idle()?;
         require((d.revision, d.focus) == a.stamp, "unjoined_effect")?;
         let x = &self.x;
@@ -4060,7 +4287,7 @@ impl Binding {
         require(self.control == epoch, "stale_focus")?;
         let (x, p) = (&self.x, self.program.as_mut().unwrap());
         let display = p.display.clone();
-        let mut d = deadline_lock(&display)?;
+        let mut d = deadline_display_lock(&display)?;
         d.idle()?;
         require((d.revision, d.focus) == p.focus, "stale_focus")?;
         let root = x11::root(x);
@@ -4182,7 +4409,7 @@ impl Binding {
         let p = self.program.as_mut().unwrap();
         let w = &self.w;
         let after = p.owners(&self.x, w)?;
-        let d = deadline_lock(&display)?;
+        let d = deadline_display_lock(&display)?;
         d.idle()?;
         let x = &self.x;
         x11::grabbed(x, || {
@@ -4209,7 +4436,9 @@ impl Binding {
             p.pixels(x, w, owned)?;
             x11::unobscured(x, w)
         })?;
-        Ok((json!({"focus":w.xid,"control_epoch":self.control}), vec![]))
+        Ok(json_output(
+            json!({"focus":w.xid,"control_epoch":self.control}),
+        ))
     }
     /// Describe the drawable this binding's latest frame shows.
     fn program_window(&mut self, frame: &str) -> Result<Output> {
@@ -4218,7 +4447,7 @@ impl Binding {
             .program
             .as_ref()
             .ok_or_else(|| Fault::refuse("not_program"))?;
-        let d = deadline_lock(&p.display)?;
+        let d = deadline_display_lock(&p.display)?;
         let at = (self.geometry, self.control, self.w.xid);
         let (_, _, window) = self
             .visual
@@ -4232,7 +4461,7 @@ impl Binding {
             .as_ref()
             .filter(|(revision, _)| *revision == d.revision)
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
-        Ok((projection.clone(), vec![]))
+        Ok(json_output(projection.clone()))
     }
 
     fn program_editable(&mut self, frame: &str) -> Result<Output> {
@@ -4251,7 +4480,7 @@ impl Binding {
                 json!({"status":"unavailable","frame_id":frame,
                 "ax_readiness":"unavailable","reason":"ax_bridge_unavailable"})
             });
-        Ok((view, vec![]))
+        Ok(json_output(view))
     }
 }
 struct Live {
@@ -4263,7 +4492,7 @@ struct Live {
     owned: bool,
     private_display: bool,
     group: Option<rustix::process::Pid>,
-    binding: Arc<Mutex<Binding>>,
+    binding: Arc<AuthorityLock<Binding>>,
 }
 
 struct Pending {
@@ -4322,10 +4551,10 @@ impl Service {
                     .as_ref()
                     .is_some_and(|env| env.owns_display(display)),
                 group: b.program.as_ref().map(|p| p.group),
-                binding: Arc::new(Mutex::new(b)),
+                binding: Arc::new(AuthorityLock::new(b)),
             },
         );
-        (info, vec![])
+        json_output(info)
     }
     fn start_run(&self, run: &str, id: &str) -> Result<()> {
         require(crate::action::valid_id(run), "invalid_run")?;
@@ -4954,10 +5183,10 @@ impl Service {
         };
         authority_live()?;
         match op {
-            Profiles { app, user_data_dir } => Ok((
-                crate::profile::discover(app.as_deref(), user_data_dir.as_deref())?,
-                vec![],
-            )),
+            Profiles { app, user_data_dir } => Ok(json_output(crate::profile::discover(
+                app.as_deref(),
+                user_data_dir.as_deref(),
+            )?)),
             ProfileOpen(q) => self.profile_open(*q),
             OpenOwnedBrowser(q) => self.open_owned_browser(*q),
             BrowserInput {
@@ -5205,7 +5434,7 @@ impl Service {
                 if let Some(windows) = windows {
                     status["program_windows"] = windows;
                 }
-                Ok((status, vec![]))
+                Ok(json_output(status))
             }
             HumanControl { .. } | HumanInput { .. } => {
                 Err(Fault::refuse("invalid_control_channel"))
@@ -5264,7 +5493,7 @@ impl Service {
                     "already_terminal",
                 )?;
                 b.revoke();
-                Ok((json!({"cancelled":frame}), vec![]))
+                Ok(json_output(json!({"cancelled":frame})))
             }
             Release { .. } => Err(Fault::refuse("invalid_credit_channel")),
         }
@@ -5316,15 +5545,15 @@ impl Service {
             }
             b.holder.ai()?;
             if let Observation::GroundPublication(id) = &kind {
-                return b.ground_publication(id).map(|v| (v, vec![]));
+                return b.ground_publication(id).map(json_output);
             }
             if let Observation::Fixture(frame, read) = &kind {
                 let view = b.fixture_read(*frame, read)?;
                 authority_live()?;
-                return Ok((view, vec![]));
+                return Ok(json_output(view));
             }
             if let Observation::OwnedBrowser(frame) = &kind {
-                return b.browser_observe(frame).map(|v| (v, vec![]));
+                return b.browser_observe(frame).map(json_output);
             }
             if kind == Observation::Frame {
                 if let Some(ax) = &mut b.ax {
@@ -5376,7 +5605,7 @@ impl Service {
                         published_sequence = Some(next);
                         out
                     } else {
-                        (widget, vec![])
+                        json_output(widget)
                     };
                     b.viewer_guard()?;
                     authority_live()?;
@@ -5403,7 +5632,7 @@ impl Service {
                 b.refresh()?;
                 same_publication(before, (b.geometry, b.control))?;
                 authority_live()?;
-                return Ok((projection, vec![]));
+                return Ok(json_output(projection));
             }
             if kind == Observation::Checkbox {
                 b.refresh()?;
@@ -5432,7 +5661,7 @@ impl Service {
                 b.grant = view["target"]
                     .as_str()
                     .map(|_| (view["frame"].as_str().unwrap().into(), epoch));
-                return Ok((view, vec![]));
+                return Ok(json_output(view));
             }
             require(b.profile.is_none(), "observation_only")?;
             let Binding { x, w, browser, .. } = &mut *b;
@@ -5442,7 +5671,7 @@ impl Service {
             require_child_room(Duration::from_secs(2))?;
             let view = browser.observe(x, w)?;
             authority_live()?;
-            Ok((view, vec![]))
+            Ok(json_output(view))
         })
     }
     pub(crate) fn release_credit(
@@ -5467,10 +5696,10 @@ impl Service {
             if b.provider.is_some() {
                 b.revoke();
             }
-            Ok((json!({"released":frame}), vec![]))
+            Ok(json_output(json!({"released":frame})))
         })
     }
-    fn binding(&self, id: &str) -> Result<MutexGuard<'_, Binding>> {
+    fn binding(&self, id: &str) -> Result<AuthorityGuard<'_, Binding>> {
         self.live
             .get(id)
             .ok_or_else(|| Fault::refuse("retired_session"))?
@@ -5547,7 +5776,7 @@ impl Service {
         }
         if let Some(retired) = self.retired.iter().find(|item| item.session == s) {
             require(retired.owned == owned, "wrong_custody")?;
-            return retired.receipt.clone().map(|v| (v, vec![]));
+            return retired.receipt.clone().map(json_output);
         }
         if self.pending.contains_key(s) {
             require(owned, "wrong_custody")?;
@@ -5566,7 +5795,7 @@ impl Service {
                     pending.close_epoch,
                 )
             {
-                return receipt.map(|v| (v, vec![]));
+                return receipt.map(json_output);
             }
             return self.remember_close(s, true, pending.close_epoch, receipt);
         }
@@ -5647,7 +5876,7 @@ impl Service {
             close_epoch,
             receipt: receipt.clone(),
         });
-        receipt.map(|v| (v, vec![]))
+        receipt.map(json_output)
     }
 
     fn admit_owned(&mut self) -> Result<()> {
@@ -5781,12 +6010,12 @@ impl Binding {
             table[kind] = json!({"target":token()?,"element_id":match kind {"type"=>Some("editor.text"),"key"=>Some("editor.save"),_=>None}});
         }
         editor.targets = Some(table.clone());
-        Ok((json!({"targets":table,"observation":proof}), vec![]))
+        Ok(json_output(json!({"targets":table,"observation":proof})))
     }
 }
 pub(crate) struct Job {
     ledger: Arc<Ledger>,
-    binding: Option<Arc<Mutex<Binding>>>,
+    binding: Option<Arc<AuthorityLock<Binding>>>,
     host: String,
     deadline: AuthorityDeadline,
 }
@@ -5844,6 +6073,8 @@ impl Job {
         let click = p.decision.action.kind == "click";
         let raster = p.decision.action.raster();
         let mut guard = self.binding.as_deref().map(deadline_lock).transpose()?;
+        #[cfg(test)]
+        tests::interpose(&tests::AFTER_JOB_LOCK);
         let browser = guard.as_ref().map(|b| b.owned_browser.is_some());
         require(
             raster || browser != Some(true),
@@ -5871,7 +6102,7 @@ impl Job {
             Ok(reply)
         };
         if let Some(t) = h.lookup(&p.proposal_id, &digest)? {
-            return Ok((answer(t)?, vec![]));
+            return Ok(json_output(answer(t)?));
         }
         require(!rejoin, "unknown_proposal")?;
         authority_live()?;
@@ -6036,7 +6267,7 @@ impl Job {
             binding.revoke();
             return Err(e);
         }
-        Ok((reply, vec![]))
+        Ok(json_output(reply))
     }
 }
 pub(crate) fn retry_poll(until: Instant) -> bool {
@@ -6226,6 +6457,37 @@ impl Editor {
         Ok(())
     }
 }
+/// Native target producers supply a stable per-surface id, a rectangle in full-frame
+/// pixels (top-left origin), explicit booleans for actionability, visibility and
+/// enabled state, and bounded display text. A CDP box exists only for a visible node.
+fn fixture_targets(snapshot: &Value) -> Result<Vec<Value>> {
+    let rows = snapshot["elements"]
+        .as_array()
+        .ok_or_else(|| Fault::refuse("invalid_ground_targets"))?;
+    rows.iter()
+        .map(|row| {
+            let invalid = || Fault::refuse("invalid_ground_targets");
+            let id = row["id"].as_str().ok_or_else(invalid)?;
+            let role = row["role"].as_str().ok_or_else(invalid)?;
+            let name = row["name"].as_str().ok_or_else(invalid)?;
+            let states = row["states"].as_object().ok_or_else(invalid)?;
+            // In CDP an absent disabled property reports null.
+            Ok(json!({
+                "id": id, "role": role, "name": name.trim(), "bbox": row["box"],
+                "actionable": row["actionable"] == true || role == "switch",
+                "states": {
+                    "enabled": states.get("enabled") != Some(&Value::Bool(false)),
+                    "visible": true, "focused": row["focused"] == true,
+                    "checked": states.get("checked"), "expanded": states.get("expanded"),
+                    "selected": states.get("selected"),
+                },
+                "value_len": row["value_len"],
+                "purpose": (role == "combobox").then_some("form-choice"),
+            }))
+        })
+        .collect()
+}
+
 /// The owned Chrome fixture: its admitted origin and entry, launch candidate and CDP pipe.
 struct Fixture {
     origin: String,
@@ -6879,12 +7141,178 @@ mod raster_ax {
 const RASTER_STABILITY: Duration = Duration::from_millis(450);
 const RASTER_CLICK_RADIUS: usize = 48;
 
+type HoverTerminal<'a> = dyn Fn(Stamp, &StepWindow<'_>) -> Result<bool> + 'a;
+
+#[derive(Clone, Copy)]
+struct RunHover<'a> {
+    window: &'a StepWindow<'a>,
+    motion: Stamp,
+    terminal: &'a HoverTerminal<'a>,
+}
+
+struct RasterDispatch<'a, 'x> {
+    proof: &'a RasterProof,
+    wake: &'a mut RasterWake<'x>,
+    hover: Option<RunHover<'a>>,
+}
+
+/// A capture can drain a paint queued after GetImage, before the next
+/// wait sees it. Latch it on the existing reader. This is only a veto.
+#[derive(Clone, Copy)]
+struct RasterFence {
+    drawable: u32,
+    region: (u16, u16, u16, u16),
+    damage: Option<u8>,
+    dirty: bool,
+}
+
+impl RasterFence {
+    // The hover wait consumes off-point damage. After F (or on a replacement
+    // subscription without a motion sequence), observe all of R on the same
+    // reader with bounded backoff, retaining the ordered prefix.
+    // No X event here can qualify a hover or establish a settled frame.
+    fn wait_region(
+        mut self,
+        until: Instant,
+        pending: &mut Vec<Event>,
+        mut poll: impl FnMut() -> Result<Option<Event>>,
+    ) -> Result<bool> {
+        let mut pause = Duration::from_millis(1);
+        if self.dirty {
+            return Ok(true);
+        }
+        while pending.len() < RASTER_PENDING_LIMIT && Instant::now() < until {
+            if let Some(event) = poll()? {
+                if event.raw_response_type() & 0x80 == 0 {
+                    self.note(&event);
+                }
+                // Consume just the waking DAMAGE. Its full pixel recheck
+                // decides whether to restart. Replay every structural event
+                // and latch any further paint (including a fast reversion).
+                if self.dirty && matches!(event, Event::Unknown(_)) {
+                    return Ok(true);
+                }
+                pending.push(event);
+                if self.dirty {
+                    return Ok(true);
+                }
+            } else {
+                std::thread::sleep(pause.min(until.saturating_duration_since(Instant::now())));
+                pause = (pause * 2).min(Duration::from_millis(8));
+            }
+        }
+        Ok(false)
+    }
+
+    fn note(&mut self, event: &Event) {
+        self.dirty |= match event {
+            Event::UnmapNotify(e) => e.window == self.drawable || e.event == self.drawable,
+            Event::MapNotify(e) => e.window == self.drawable || e.event == self.drawable,
+            Event::ReparentNotify(e) => e.window == self.drawable || e.event == self.drawable,
+            Event::DestroyNotify(e) => e.window == self.drawable || e.event == self.drawable,
+            Event::ConfigureNotify(e) => e.window == self.drawable || e.event == self.drawable,
+            Event::VisibilityNotify(e) => e.window == self.drawable,
+            Event::Unknown(raw)
+                if raw.len() == 32 && Some(raw[0]) == self.damage && raw[1] & 0x7f == 0 =>
+            {
+                // DAMAGE RawRectangles is relative to the subscribed drawable.
+                // Child coordinates cannot be excluded using the parent's R.
+                let area = |i| [raw[i], raw[i + 1]];
+                let x = i32::from(i16::from_ne_bytes(area(16)));
+                let y = i32::from(i16::from_ne_bytes(area(18)));
+                let (left, top, width, height) = self.region;
+                raw[4..8] != self.drawable.to_ne_bytes()
+                    || (x < i32::from(left) + i32::from(width)
+                        && y < i32::from(top) + i32::from(height)
+                        && x + i32::from(u16::from_ne_bytes(area(20))) > i32::from(left)
+                        && y + i32::from(u16::from_ne_bytes(area(22))) > i32::from(top))
+            }
+            _ => false,
+        };
+    }
+}
+
+/// Reuse the checked motion's DAMAGE subscription after the button. A hit
+/// wakes a full capture; silence never licenses skipping an intervening tick.
+struct RasterWake<'x> {
+    x: &'x X,
+    damage: Option<x11::HoverDamage<'x>>,
+    moved: bool,
+}
+
+// Matches HoverDamage's replay cap on the shared X reader.
+const RASTER_PENDING_LIMIT: usize = 128;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RasterSignal {
+    Hint,
+    Timer,
+    Lost,
+}
+
+impl RasterWake<'_> {
+    fn arm(&mut self, hit: &x11::Hit) {
+        // Optional hint only. The checked motion and full wait work even
+        // when this X server cannot provide a DAMAGE subscription.
+        self.damage = x11::HoverDamage::arm(self.x, hit).ok().flatten();
+    }
+
+    fn replay(&self, b: &mut Binding, pending: Vec<Event>) -> Result<()> {
+        let epoch = (b.geometry, b.control);
+        let replay = drain_pending(
+            &b.x,
+            b.main(),
+            (&mut b.geometry, &mut b.control, &mut b.dead),
+            pending,
+            |_| true,
+        );
+        if replay.is_err() || epoch != (b.geometry, b.control) {
+            b.revoke();
+            replay?;
+            return Err(Fault::refuse("unjoined_effect"));
+        }
+        Ok(())
+    }
+
+    fn retry(&mut self, b: &mut Binding, dwell: &mut RasterDwell, until: Instant) -> Result<bool> {
+        let until = DEADLINE.get().map_or(until, |d| until.min(d.end()));
+        let now = Instant::now();
+        let wake = dwell.next_poll(now, until);
+        if wake > now {
+            if let Some(watch) = &self.damage {
+                let fence = b.dead.raster;
+                let region = !self.moved || dwell.first.is_some();
+                let signal = dwell.wait_damage(
+                    wake,
+                    |end, events| match fence {
+                        Some(fence) if region => {
+                            fence.wait_region(end, events, || Ok(self.x.poll_for_event()?))
+                        }
+                        _ => watch.wait(end, events),
+                    },
+                    |pending| self.replay(b, pending),
+                )?;
+                if signal == RasterSignal::Lost {
+                    self.damage = None;
+                }
+            } else {
+                timed("poll_wait", || {
+                    std::thread::sleep(wake.saturating_duration_since(Instant::now()))
+                });
+            }
+        }
+        match authority_live() {
+            Err(error) if error.code == CHILD_DEADLINE => Ok(false),
+            other => other.map(|()| Instant::now() < until),
+        }
+    }
+}
+
 struct StagedRasterClick<'a> {
     point: (i16, i16),
     receiver: Option<x11::Hit>,
     geometry: Option<Vec<[i32; 5]>>,
-    witness: Option<x11::HoverDamage<'a>>,
-    pixel: Option<usize>,
+    probe: Option<x11::HoverQualification<'a>>,
     until: Option<Instant>,
     pending: Vec<Event>,
     early: bool,
@@ -6892,54 +7320,76 @@ struct StagedRasterClick<'a> {
 
 impl<'a> StagedRasterClick<'a> {
     fn start(
-        x: &'a X,
+        wake: &mut RasterWake<'_>,
         point: (i16, i16),
         receiver: Option<x11::Hit>,
-        hover_pixel: Option<(u16, u16)>,
-        proof: &RasterProof,
+        mut probe: Option<x11::HoverQualification<'a>>,
+        run: Option<RunHover<'a>>,
+        moved: &Cell<bool>,
     ) -> Result<Self> {
-        let geometry = receiver.as_ref().map(|hit| hit.geometry(x)).transpose()?;
-        let (left, top, width, height) = proof.region;
-        let pixel = hover_pixel
-            .and_then(|(px, py)| px.checked_sub(left).zip(py.checked_sub(top)))
-            .filter(|&(col, row)| col < width && row < height)
-            .map(|(col, row)| (usize::from(row) * usize::from(width) + usize::from(col)) * 3);
-        let mut witness = if pixel.is_some() {
-            receiver
-                .as_ref()
-                .and_then(|hit| x11::HoverDamage::arm(x, hit).ok().flatten())
-        } else {
-            None
-        };
+        let geometry = receiver
+            .as_ref()
+            .map(|hit| hit.geometry(wake.x))
+            .transpose()?;
         authority_live()?;
-        if let Some(witness) = &mut witness {
-            witness.move_pointer(point)?;
+        if let Some(run) = run {
+            run.window.check()?;
+        }
+        if let Some(hover) = &mut probe {
+            let run = run.ok_or_else(|| Fault::refuse("stale_probe"))?;
+            moved.set(true);
+            hover.move_pointer(run.motion, run.window)?;
         } else {
-            x11::inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
+            require_child_room(RASTER_STABILITY)?;
+            if let Some(run) = run {
+                require(
+                    Instant::now() + RASTER_STABILITY <= run.window.deadline(),
+                    "deadline",
+                )?;
+            }
+            moved.set(true);
+            if let Some(watch) = &mut wake.damage {
+                watch.move_pointer(point)?;
+                wake.moved = true;
+            } else {
+                x11::inject(wake.x, MOTION_NOTIFY_EVENT, 0, point)?;
+            }
         }
         Ok(Self {
             point,
             receiver,
             geometry,
-            witness,
-            pixel,
+            probe,
             until: None,
             pending: Vec::new(),
             early: false,
         })
     }
 
-    fn wait(&mut self) -> Result<()> {
+    fn wait(&mut self, run: Option<RunHover<'a>>) -> Result<()> {
+        // Start the fallback dwell after UngrabServer and flush. A failed
+        // early recheck owes only the remainder of this same wait.
+        let first = self.until.is_none();
         let until = *self
             .until
             .get_or_insert_with(|| Instant::now() + RASTER_STABILITY);
-        if let Some(witness) = &self.witness {
-            let deadline = DEADLINE.get().map_or(until, |d| until.min(d.end()));
-            self.early = timed("settle_wait", || witness.wait(deadline, &mut self.pending))?;
+        if let Some(run) = run {
+            run.window.check()?;
+            if self.probe.is_some() {
+                self.early = timed("settle_wait", || {
+                    self.qualify_hover(run.terminal, run.motion, run.window)
+                })?;
+            }
+        } else if first && !self.early {
+            authority_sleep(RASTER_STABILITY)?;
         }
-        if !self.early
-            && let Some(remaining) = until.checked_duration_since(Instant::now())
-        {
+        while !self.early && Instant::now() < until {
+            let mut remaining = until.saturating_duration_since(Instant::now());
+            if let Some(run) = run {
+                run.window.check()?;
+                require(until <= run.window.deadline(), "deadline")?;
+                remaining = remaining.min(Duration::from_millis(10));
+            }
             authority_sleep(remaining)?;
         }
         #[cfg(test)]
@@ -6947,12 +7397,40 @@ impl<'a> StagedRasterClick<'a> {
             self.pending.push(event);
             return outcome;
         }
+        if let Some(run) = run {
+            run.window.check()?;
+        }
         authority_live()
     }
 
-    fn pixel_changed(&self, proof: &RasterProof, after: &[u8]) -> bool {
-        self.pixel
-            .is_some_and(|offset| proof.before_rgb[offset..offset + 3] != after[offset..offset + 3])
+    fn baseline_matches(&self, run: Option<RunHover<'_>>) -> Result<bool> {
+        match (&self.probe, run) {
+            (Some(probe), Some(run)) => probe.baseline_matches(run.window),
+            _ => Ok(false),
+        }
+    }
+}
+
+impl<'a> HoverQualifier for StagedRasterClick<'a> {
+    type Target = HoverTerminal<'a>;
+
+    fn qualify_hover(
+        &mut self,
+        terminal: &Self::Target,
+        motion: Stamp,
+        window: &StepWindow<'_>,
+    ) -> Result<bool> {
+        window.check()?;
+        let Some(probe) = &mut self.probe else {
+            return Ok(false);
+        };
+        let result = probe.qualify_hover(terminal, motion, window);
+        self.pending.append(&mut probe.take_pending());
+        // The terminal check may itself span off-point paint. Rejoin the
+        // entire drawable here and again with the proof crop under the grab.
+        Ok(result?
+            && probe.baseline_matches(window)?
+            && self.until.is_none_or(|until| Instant::now() < until))
     }
 }
 
@@ -6972,9 +7450,13 @@ impl CaretRegion {
     }
 
     fn difference(before: &[u8], after: &[u8], width: usize) -> Option<Self> {
+        let stride = width.checked_mul(3)?;
+        if stride == 0 || before.len() != after.len() || !before.len().is_multiple_of(stride) {
+            return None;
+        }
         let mut delta = Self {
             left: width,
-            top: before.len() / (width * 3),
+            top: before.len() / stride,
             right: 0,
             bottom: 0,
         };
@@ -7026,6 +7508,50 @@ impl CaretRegion {
     }
 }
 
+/// One comparison policy for both qualifying a change and comparing samples.
+/// The live proof always uses the unmasked default. A shadow comparison can
+/// exclude pixels, but cannot change the crop, its digests or its coverage.
+#[derive(Clone, Copy, Default)]
+pub struct RasterComparator<'a> {
+    mask: Option<(usize, &'a [bool])>,
+}
+
+impl<'a> RasterComparator<'a> {
+    pub fn masked(width: u16, height: u16, excluded: &'a [bool]) -> Result<Self> {
+        let pixels = frame::extent(width, height)? / 3;
+        require(
+            excluded.len() == pixels && excluded.iter().filter(|&&v| v).count() <= pixels / 2,
+            "invalid_raster_mask",
+        )?;
+        Ok(Self {
+            mask: Some((usize::from(width), excluded)),
+        })
+    }
+
+    fn covers(self, width: usize, len: usize) -> bool {
+        len > 0
+            && width
+                .checked_mul(3)
+                .is_some_and(|stride| stride > 0 && len.is_multiple_of(stride))
+            && self
+                .mask
+                .is_none_or(|(w, mask)| w == width && mask.len() == len / 3)
+    }
+
+    /// Compare complete packed RGB crops. Exclusions apply to both samples.
+    pub fn same_pixels(self, width: usize, a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() || !self.covers(width, a.len()) {
+            return false;
+        }
+        let Some((_, mask)) = self.mask else {
+            return a == b;
+        };
+        mask.iter()
+            .zip(a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0))
+            .all(|(&excluded, (a, b))| excluded || a == b)
+    }
+}
+
 struct RasterCandidate {
     rgb: Vec<u8>,
     sha256: String,
@@ -7037,7 +7563,7 @@ struct RasterCandidate {
 impl RasterCandidate {
     fn matches(&mut self, rgb: &[u8], sha256: &str, width: usize, allow_caret: bool) -> bool {
         if self.sha256 == sha256 {
-            return true;
+            return RasterComparator::default().same_pixels(width, &self.rgb, rgb);
         }
         if !allow_caret {
             return false;
@@ -7051,6 +7577,151 @@ impl RasterCandidate {
         }
         self.caret = Some(caret);
         true
+    }
+}
+
+struct RasterProbe<'a> {
+    started: Instant,
+    sequence: u64,
+    frame_id: &'a str,
+    document: Option<&'a str>,
+    rgb: &'a [u8],
+    sha256: &'a str,
+}
+
+struct RasterAnchor {
+    image: RasterCandidate,
+    sequence: u64,
+    document: Option<String>,
+}
+
+/// A wake never creates a sample. Keep the ordinary cadence even with
+/// DAMAGE, which cannot cover every child, overlay and authority transition.
+struct RasterDwell {
+    stable_for: Duration,
+    first: Option<RasterAnchor>,
+}
+
+impl RasterDwell {
+    fn new(stable_for: Duration) -> Self {
+        Self {
+            stable_for,
+            first: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.first = None;
+    }
+
+    fn interrupted(&mut self, windows: &mut WatchedWindows) -> bool {
+        if windows
+            .raster
+            .as_mut()
+            .is_some_and(|f| std::mem::take(&mut f.dirty))
+        {
+            self.reset();
+            return true;
+        }
+        false
+    }
+
+    fn reset_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
+        // Recovery can supply a new frame, never time across a missing sample.
+        result.inspect_err(|_| self.reset())
+    }
+
+    fn wait_damage(
+        &mut self,
+        wake: Instant,
+        wait: impl FnOnce(Instant, &mut Vec<Event>) -> Result<bool>,
+        replay: impl FnOnce(Vec<Event>) -> Result<()>,
+    ) -> Result<RasterSignal> {
+        let mut pending = Vec::new();
+        let result = timed("poll_wait", || wait(wake, &mut pending));
+        #[cfg(test)]
+        if matches!(result, Ok(true)) {
+            tests::RASTER_WAKE.set(Some(Instant::now()));
+        }
+        // HoverDamage::wait reports both its bounded replay cap and timeout
+        // as false. Never carry an anchor through a truncated wait.
+        let full = pending.len() >= RASTER_PENDING_LIMIT;
+        let early = Instant::now() < wake;
+        self.reset_on_error(replay(pending))?;
+        let hit = self.reset_on_error(result)?;
+        if full || (!hit && early) {
+            self.reset();
+            return Ok(RasterSignal::Lost);
+        }
+        Ok(if hit {
+            RasterSignal::Hint
+        } else {
+            RasterSignal::Timer
+        })
+    }
+
+    fn maturity(&self) -> Option<Instant> {
+        self.first.as_ref().map(|f| f.image.since + self.stable_for)
+    }
+
+    fn next_poll(&self, now: Instant, until: Instant) -> Instant {
+        let tick = (now + Duration::from_millis(25)).min(until);
+        self.maturity().map_or(tick, |due| due.min(tick))
+    }
+
+    /// Validate before dating F. Even a long capture that finishes after
+    /// maturity is ineligible as G if it started before the cut.
+    fn observe(
+        &mut self,
+        proof: &RasterProof,
+        gesture: &Gesture,
+        allow_caret: bool,
+        probe: RasterProbe<'_>,
+        validate: impl FnOnce() -> Option<Instant>,
+    ) -> Result<Option<RasterCandidate>> {
+        if !proof.changed(probe.rgb, gesture, None) {
+            self.reset();
+            return Ok(None);
+        }
+        let matches = if let Some(first) = &mut self.first {
+            let image = &mut first.image;
+            require(
+                probe.frame_id != image.frame_id && probe.sequence > first.sequence,
+                "unjoined_effect",
+            )?;
+            first.document.as_deref() == probe.document
+                && image.matches(
+                    probe.rgb,
+                    probe.sha256,
+                    usize::from(proof.region.2),
+                    allow_caret,
+                )
+                && (image.caret.is_none() || proof.changed(probe.rgb, gesture, image.caret))
+        } else {
+            false
+        };
+        let Some(validated) = validate() else {
+            self.reset();
+            return Ok(None);
+        };
+        if matches {
+            if self.maturity().is_some_and(|due| probe.started >= due) {
+                return Ok(self.first.take().map(|f| f.image));
+            }
+            return Ok(None);
+        }
+        self.first = Some(RasterAnchor {
+            image: RasterCandidate {
+                rgb: probe.rgb.to_vec(),
+                sha256: probe.sha256.to_owned(),
+                frame_id: probe.frame_id.to_owned(),
+                since: validated,
+                caret: None,
+            },
+            sequence: probe.sequence,
+            document: probe.document.map(str::to_owned),
+        });
+        Ok(None)
     }
 }
 
@@ -7068,12 +7739,26 @@ struct RasterProof {
 }
 
 impl RasterProof {
-    fn new(p: &Proposal, before: &Frame, pixels: &[u8]) -> Result<Self> {
-        let region = p.raster_region()?;
-        let before_rgb: Vec<_> = crop(pixels, before.width, region)
+    fn crop(frame: &Frame, pixels: &[u8], region: (u16, u16, u16, u16)) -> Result<Vec<u8>> {
+        let (x, y, w, h) = region;
+        require(
+            frame::extent(frame.width, frame.height)? == pixels.len()
+                && frame.stride == usize::from(frame.width) * 3
+                && w > 0
+                && h > 0
+                && x.checked_add(w).is_some_and(|r| r <= frame.width)
+                && y.checked_add(h).is_some_and(|b| b <= frame.height),
+            "invalid_extent",
+        )?;
+        Ok(crop(pixels, frame.width, region)
             .flatten()
             .copied()
-            .collect();
+            .collect())
+    }
+
+    fn new(p: &Proposal, before: &Frame, pixels: &[u8]) -> Result<Self> {
+        let region = p.raster_region()?;
+        let before_rgb = Self::crop(before, pixels, region)?;
         let before_sha256 = frame::digest(&before_rgb);
         Ok(Self {
             region,
@@ -7108,18 +7793,37 @@ impl RasterProof {
     }
 
     fn changed(&self, after: &[u8], gesture: &Gesture, caret: Option<CaretRegion>) -> bool {
-        if !self.dispatched.get() {
+        RasterComparator::default().changed(self, after, gesture, caret)
+    }
+}
+
+impl RasterComparator<'_> {
+    fn changed(
+        self,
+        proof: &RasterProof,
+        after: &[u8],
+        gesture: &Gesture,
+        caret: Option<CaretRegion>,
+    ) -> bool {
+        if !proof.dispatched.get() {
             return false;
         }
-        let (x, y, w, h) = self.region;
+        let (x, y, w, h) = proof.region;
         let width = usize::from(w);
-        let endpoints = self.gesture_endpoints.get();
-        let program_click = self.positioned_program_click.get();
-        let pre_input = self.pre_input_rgb.borrow();
-        let live_before = pre_input.as_deref().unwrap_or(&self.before_rgb);
+        let endpoints = proof.gesture_endpoints.get();
+        let program_click = proof.positioned_program_click.get();
+        let pre_input = proof.pre_input_rgb.borrow();
+        let live_before = pre_input.as_deref().unwrap_or(&proof.before_rgb);
+        if frame::extent(w, h).ok() != Some(after.len())
+            || !self.covers(width, after.len())
+            || proof.before_rgb.len() != after.len()
+            || live_before.len() != after.len()
+        {
+            return false;
+        }
         let (mut left, mut top, mut right, mut bottom) = (width, usize::from(h), 0, 0);
         let mut count = 0;
-        for (index, ((before, live_before), after)) in self
+        for (index, ((before, live_before), after)) in proof
             .before_rgb
             .as_chunks::<3>()
             .0
@@ -7128,7 +7832,10 @@ impl RasterProof {
             .zip(after.as_chunks::<3>().0)
             .enumerate()
         {
-            if before == after || live_before == after {
+            if before == after
+                || live_before == after
+                || self.mask.is_some_and(|(_, mask)| mask[index])
+            {
                 continue;
             }
             let (col, row) = (index % width, index / width);
@@ -7169,10 +7876,25 @@ impl RasterProof {
             && (program_click.is_some_and(|(px, py)| painted_at(px, py))
                 || width == height
                     && matches!(*gesture, Gesture::Click(px, py) if painted_at(px, py)));
-        count >= 9
-            && width >= 3
-            && height >= 3
-            && (click_dot || !(width <= 16 && height <= 40 && count == width * height))
+        if count < 9 || width < 3 || height < 3 {
+            return false;
+        }
+        if click_dot || width > 16 || height > 40 {
+            return true;
+        }
+        // Excluding pixels cannot supply the hole that disambiguates a
+        // small solid rectangle. Only a visible gap counts.
+        let excluded = self.mask.map_or(0, |(stride, mask)| {
+            (top..bottom)
+                .map(|y| {
+                    mask[y * stride + left..y * stride + right]
+                        .iter()
+                        .filter(|&&v| v)
+                        .count()
+                })
+                .sum()
+        });
+        count + excluded != width * height
     }
 }
 
@@ -7488,7 +8210,7 @@ impl Visual {
     fn execute(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
         let focus = p.focus_program.or_else(|| save_as_focus(b, p));
         if focus.is_none() {
-            let result = self.execute_visual(b, p, record, focus);
+            let result = self.execute_visual(b, p, record, focus, None);
             if p.decision.action.program_click_id().is_some()
                 && let Err(error) = &result
             {
@@ -7497,7 +8219,7 @@ impl Visual {
             return result;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.execute_visual(b, p, record, focus)
+            self.execute_visual(b, p, record, focus, None)
         }));
         let cleanup = b.finish_activation(None);
         match result {
@@ -7516,6 +8238,8 @@ impl Visual {
         p: &Proposal,
         record: &mut Value,
         focus: Option<FocusProgram>,
+        // Ordinary proposals have no eligible terminal witness.
+        hover: Option<RunHover<'_>>,
     ) -> Result<()> {
         let a = &p.decision.action;
         let (before, pixels, _) = self
@@ -7722,8 +8446,24 @@ impl Visual {
         } else {
             None
         };
+        let x = Arc::clone(&b.x);
+        let mut wake = RasterWake {
+            x: &x,
+            damage: None,
+            moved: false,
+        };
         let ack = timed("dispatch_input", || {
-            b.dispatch(&p.frame, &gesture, focus, program_target, raster.as_ref())
+            b.dispatch(
+                &p.frame,
+                &gesture,
+                focus,
+                program_target,
+                raster.as_ref().map(|proof| RasterDispatch {
+                    proof,
+                    wake: &mut wake,
+                    hover,
+                }),
+            )
         });
         let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
         let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
@@ -7769,13 +8509,24 @@ impl Visual {
         let start = Instant::now();
         let legacy_cap = if b.owned_browser.is_some() { 4 } else { 2 };
         let until = child_deadline(4.0, Duration::from_secs(legacy_cap));
+        let until = hover.map_or(until, |run| until.min(run.window.deadline()));
         let mut polls = 0;
-        let mut candidate: Option<RasterCandidate> = None;
         let allow_caret = b.program.is_some() && matches!(gesture, Gesture::Chord(_));
         let ax_fallback = raster.as_ref().and_then(|proof| proof.ax_fallback.get());
         let visual_program_click = raster
             .as_ref()
             .is_some_and(|proof| proof.positioned_program_click.get().is_some());
+        let mut dwell = RasterDwell::new(
+            if !visual_program_click
+                && raster
+                    .as_ref()
+                    .is_some_and(|proof| proof.receiver.borrow().is_some())
+            {
+                Duration::from_millis(100)
+            } else {
+                RASTER_STABILITY
+            },
+        );
         let settle_program_ax = ax_fallback.is_none() && !visual_program_click;
         let download_triggered = |b: &Binding| {
             b.owned_browser
@@ -7785,8 +8536,29 @@ impl Visual {
         let settle = || -> Result<Option<Frame>> {
             let modal = focus.is_some();
             let mut active = false;
+            if let Some(run) = hover {
+                run.window.check()?;
+            }
+            if let Some(proof) = &raster {
+                b.dead.raster = Some(RasterFence {
+                    drawable: b.w.xid,
+                    region: proof.region,
+                    damage: if wake.damage.is_some() {
+                        b.x.extension_information("DAMAGE")?.map(|e| e.first_event)
+                    } else {
+                        None
+                    },
+                    dirty: false,
+                });
+            }
             loop {
+                if let Some(run) = hover {
+                    run.window.check()?;
+                }
                 authority_live()?;
+                if raster.is_some() && Instant::now() >= until {
+                    break;
+                }
                 polls += 1;
                 if modal && !active {
                     active = b.advance_activation().map_err(|error| {
@@ -7801,6 +8573,10 @@ impl Visual {
                         continue;
                     }
                 }
+                // Changes replayed by the wait invalidate the old anchor, but
+                // the following capture can still establish a fresh one.
+                dwell.interrupted(&mut b.dead);
+                let capture_started = Instant::now();
                 #[cfg(not(test))]
                 let capture = b.capture_frame(&p.session, &p.host, settle_program_ax);
                 #[cfg(test)]
@@ -7809,7 +8585,10 @@ impl Visual {
                 } else {
                     b.capture_frame(&p.session, &p.host, settle_program_ax)
                 };
-                let (meta, bytes) = match capture {
+                // A publication can fail after minting its input grant. No
+                // settlement probe, successful or otherwise, may export it.
+                b.grant.take();
+                let (meta, bytes) = match dwell.reset_on_error(capture) {
                     Ok(frame) => frame,
                     Err(e) if matches!(e.code.as_str(), "deadline" | CHILD_DEADLINE) => {
                         return Err(e);
@@ -7832,9 +8611,6 @@ impl Visual {
                                 e.code.as_str(),
                                 "rotated_document" | "foreign_or_failed_reply"
                             );
-                        if browser_transition {
-                            candidate = None;
-                        }
                         let pending = browser_transition
                             || matches!(
                                 e.code.as_str(),
@@ -7853,7 +8629,7 @@ impl Visual {
                                 && record["ack"]["control_epoch"].as_u64() == Some(b.control)
                         };
                         let custody = if let Some(q) = &b.program {
-                            let d = deadline_lock(&q.display)?;
+                            let d = deadline_display_lock(&q.display)?;
                             d.idle().is_ok()
                                 && (d.revision, d.focus) == q.focus
                                 && (modal || revision == Some(d.revision))
@@ -7864,7 +8640,11 @@ impl Visual {
                             && custody
                             && !b.dead.main_lost
                             && pending
-                            && settle_retry(until)?
+                            && if raster.is_some() {
+                                wake.retry(b, &mut dwell, until)?
+                            } else {
+                                settle_retry(until)?
+                            }
                         {
                             continue;
                         }
@@ -7877,7 +8657,6 @@ impl Visual {
                         );
                     }
                 };
-                b.grant.take();
                 release(&mut b.credits, meta["frame_id"].as_str().unwrap())?;
                 let f: Frame = serde_json::from_value(meta)?;
                 if modal {
@@ -7897,6 +8676,9 @@ impl Visual {
                             && record["dispatch_count"] == 1,
                         "unjoined_effect",
                     )?;
+                    if dwell.interrupted(&mut b.dead) {
+                        continue;
+                    }
                     let after_document = if let Some(browser) = &b.owned_browser {
                         let at = browser
                             .publication
@@ -7928,8 +8710,8 @@ impl Visual {
                                     Ok(live == at.popups)
                                 })?;
                                 if !same_popups {
-                                    candidate = None;
-                                    if !settle_retry(until)? {
+                                    dwell.reset();
+                                    if !wake.retry(b, &mut dwell, until)? {
                                         break;
                                     }
                                     continue;
@@ -7942,10 +8724,7 @@ impl Visual {
                     } else {
                         None
                     };
-                    let rgb: Vec<_> = crop(&bytes, f.width, proof.region)
-                        .flatten()
-                        .copied()
-                        .collect();
+                    let rgb = RasterProof::crop(&f, &bytes, proof.region)?;
                     let sha256 = frame::digest(&rgb);
                     let (x, y, w, h) = proof.region;
                     record["effect"] = json!({"after":f,"region":{"x":x,"y":y,"w":w,"h":h},
@@ -7957,113 +8736,114 @@ impl Visual {
                         authority_live()?;
                         return Ok(None);
                     }
-                    if proof.changed(&rgb, &gesture, None) {
-                        let stable_for =
-                            if !visual_program_click && proof.receiver.borrow().is_some() {
-                                Duration::from_millis(100)
-                            } else {
-                                RASTER_STABILITY
-                            };
-                        let stable = candidate.as_mut().and_then(|sample| {
-                            (sample.matches(&rgb, &sha256, usize::from(w), allow_caret)
-                                && (sample.caret.is_none()
-                                    || proof.changed(&rgb, &gesture, sample.caret)))
-                            .then_some(sample)
-                        });
-                        match stable {
-                            Some(sample) => {
-                                let readback = proof.browser_readback.borrow();
-                                let proved = sample.since.elapsed() >= stable_for
-                                    && raster_readback(b, &f, proof, &gesture, editable.as_ref())
-                                    && readback.as_ref().map_or(Ok(true), |readback| {
-                                        b.owned_browser
-                                            .as_mut()
-                                            .expect("browser readback")
-                                            .proves_raster(&b.x, &b.w, &f.frame_id, readback)
-                                    })?;
-                                if download_triggered(b) {
-                                    authority_live()?;
-                                    return Ok(None);
-                                }
-                                if proved {
-                                    authority_live()?;
-                                    if let (Some(before), Some(after)) =
-                                        (&before_document, after_document)
-                                    {
-                                        record["effect"]["kind"] = json!("browser-region-change");
-                                        record["effect"]["before_document_id"] = json!(before);
-                                        record["effect"]["after_document_id"] = json!(after);
-                                        if readback
-                                            .as_ref()
-                                            .is_some_and(BrowserRasterReadback::reports_semantic)
-                                        {
-                                            record["effect"]["semantic_readback"] = json!("cdp");
-                                        }
-                                        if let Some(digest) = readback
-                                            .as_ref()
-                                            .and_then(BrowserRasterReadback::text_value_sha256)
-                                        {
-                                            record["effect"]["field_value_sha256"] = json!(digest);
-                                        }
-                                    } else {
-                                        record["effect"]["kind"] = json!("program-region-change");
-                                    }
-                                    record["effect"]["region_changed"] = json!(true);
-                                    record["effect"]["after_region_sha256"] = json!(sample.sha256);
-                                    record["effect"]["after_region_frame_id"] =
-                                        json!(sample.frame_id);
-                                    record["effect"]["recapture_region_sha256"] = json!(sha256);
-                                    if let Some(caret) = sample.caret {
-                                        record["effect"]["caret"] =
-                                            caret.witness(&rgb, usize::from(w));
-                                    }
-                                    if !visual_program_click && proof.receiver.borrow().is_some() {
-                                        record["effect"]["semantic_readback"] = json!("atspi");
-                                    }
-                                    let undo_redo = matches!(&gesture, Gesture::Chord(keys)
-                                        if matches!(keys.as_slice(), [0xffe3, 0x79 | 0x7a]));
-                                    if !undo_redo
-                                        && let Some(issued) = editable.as_ref()
-                                        && let Some(receiver) = proof.receiver.borrow().as_ref()
-                                        && let Some(edit) = b.program_edit.as_mut()
-                                        && let Some(Ok(after)) = edit.published(&f.frame_id)
-                                    {
-                                        let before = issued.view("")["text"]
-                                            .as_str()
-                                            .unwrap_or_default()
-                                            .to_owned();
-                                        let after = after.view("")["text"]
-                                            .as_str()
-                                            .unwrap_or_default()
-                                            .to_owned();
-                                        if before != after {
-                                            edit.history = Some(ProgramEditHistory {
-                                                receiver: receiver.clone(),
-                                                before,
-                                                after,
-                                            });
-                                        }
-                                    }
-                                    return Ok(None);
-                                }
-                            }
-                            _ => {
-                                candidate =
-                                    raster_readback(b, &f, proof, &gesture, editable.as_ref()).then(
-                                        || RasterCandidate {
-                                            rgb,
-                                            sha256,
-                                            frame_id: f.frame_id,
-                                            since: Instant::now(),
-                                            caret: None,
-                                        },
-                                    )
-                            }
+                    let probe = RasterProbe {
+                        started: capture_started,
+                        sequence: f.sequence,
+                        frame_id: &f.frame_id,
+                        document: after_document.as_deref(),
+                        rgb: &rgb,
+                        sha256: &sha256,
+                    };
+                    let mature = dwell.observe(proof, &gesture, allow_caret, probe, || {
+                        raster_readback(b, &f, proof, &gesture, editable.as_ref())
+                            .then(Instant::now)
+                    })?;
+                    #[cfg(test)]
+                    tests::RASTER_PROBE.with_borrow_mut(|observer| {
+                        if let Some(observer) = observer {
+                            let anchor = dwell
+                                .first
+                                .as_ref()
+                                .filter(|first| first.image.frame_id == f.frame_id)
+                                .map(|first| first.image.since);
+                            observer(&f.frame_id, capture_started, anchor);
                         }
-                    } else {
-                        candidate = None;
+                    });
+                    if let Some(sample) = mature {
+                        let readback = proof.browser_readback.borrow();
+                        let proved = readback.as_ref().map_or(Ok(true), |readback| {
+                            b.owned_browser
+                                .as_mut()
+                                .expect("browser readback")
+                                .proves_raster(&b.x, &b.w, &f.frame_id, readback)
+                        })?;
+                        if download_triggered(b) {
+                            authority_live()?;
+                            return Ok(None);
+                        }
+                        if proved {
+                            // Fence through the last readback on the same connection.
+                            // Never promote G if a drain raced its pixels.
+                            b.x.get_input_focus()?.reply()?;
+                            wake.replay(b, Vec::new())?;
+                            if dwell.interrupted(&mut b.dead) {
+                                continue;
+                            }
+                            if let Some(run) = hover {
+                                run.window.check()?;
+                            }
+                            authority_live()?;
+                            if Instant::now() >= until {
+                                break;
+                            }
+                            if let (Some(before), Some(after)) = (&before_document, after_document)
+                            {
+                                record["effect"]["kind"] = json!("browser-region-change");
+                                record["effect"]["before_document_id"] = json!(before);
+                                record["effect"]["after_document_id"] = json!(after);
+                                if readback
+                                    .as_ref()
+                                    .is_some_and(BrowserRasterReadback::reports_semantic)
+                                {
+                                    record["effect"]["semantic_readback"] = json!("cdp");
+                                }
+                                if let Some(digest) = readback
+                                    .as_ref()
+                                    .and_then(BrowserRasterReadback::text_value_sha256)
+                                {
+                                    record["effect"]["field_value_sha256"] = json!(digest);
+                                }
+                            } else {
+                                record["effect"]["kind"] = json!("program-region-change");
+                            }
+                            record["effect"]["region_changed"] = json!(true);
+                            record["effect"]["after_region_sha256"] = json!(sample.sha256);
+                            record["effect"]["after_region_frame_id"] = json!(sample.frame_id);
+                            record["effect"]["recapture_region_sha256"] = json!(sha256);
+                            if let Some(caret) = sample.caret {
+                                record["effect"]["caret"] = caret.witness(&rgb, usize::from(w));
+                            }
+                            if !visual_program_click && proof.receiver.borrow().is_some() {
+                                record["effect"]["semantic_readback"] = json!("atspi");
+                            }
+                            let undo_redo = matches!(&gesture, Gesture::Chord(keys)
+                                        if matches!(keys.as_slice(), [0xffe3, 0x79 | 0x7a]));
+                            if !undo_redo
+                                && let Some(issued) = editable.as_ref()
+                                && let Some(receiver) = proof.receiver.borrow().as_ref()
+                                && let Some(edit) = b.program_edit.as_mut()
+                                && let Some(Ok(after)) = edit.published(&f.frame_id)
+                            {
+                                let before = issued.view("")["text"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let after = after.view("")["text"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                if before != after {
+                                    edit.history = Some(ProgramEditHistory {
+                                        receiver: receiver.clone(),
+                                        before,
+                                        after,
+                                    });
+                                }
+                            }
+                            return Ok(None);
+                        }
                     }
-                    if !settle_retry(until)? {
+                    if !wake.retry(b, &mut dwell, until)? {
                         break;
                     }
                     continue;
@@ -8150,6 +8930,11 @@ impl Visual {
             Ok(None)
         };
         let effect = timed("settle_probe", || with_child_deadline(until, settle));
+        b.dead.raster = None;
+        let effect = match hover {
+            Some(run) => run.window.check().and(effect),
+            None => effect,
+        };
         let effect = match effect {
             Err(error) if error.code == CHILD_DEADLINE => {
                 if raster.is_some() {
@@ -8229,7 +9014,12 @@ mod tests {
 
     type Interposition = RefCell<Option<Box<dyn FnOnce()>>>;
     type HoverDocumentCheck = RefCell<Option<Box<dyn FnMut(bool) -> Result<()>>>>;
+    type ProbeObserver = RefCell<Option<Box<dyn FnMut(&str, Instant, Option<Instant>)>>>;
     thread_local! {
+        pub(super) static RASTER_PROBE: ProbeObserver = const { RefCell::new(None) };
+        pub(super) static RASTER_WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
+        pub(super) static BEFORE_AUTHORITY_WAIT: Interposition = const { RefCell::new(None) };
+        pub(super) static AFTER_JOB_LOCK: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_PROGRAM_PUBLICATION: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_PROGRAM_FOCUS: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DISPATCH_CUSTODY: Interposition = const { RefCell::new(None) };
@@ -8477,16 +9267,169 @@ mod tests {
         assert_eq!(refused["terminal"]["dispatch_count"], 0);
         assert!(raster_events(&actor).is_empty());
         assert_eq!(service.job(&delayed).run(delayed, true).unwrap().0, refused);
-        let first = service
-            .job(&proposal)
-            .run(proposal.clone(), false)
-            .unwrap()
-            .0;
+        // Both identical requests queue behind the same binding and must share one terminal.
+        let held = binding.lock().unwrap();
+        let first = thread::scope(|scope| {
+            let mut flights = Vec::new();
+            for _ in 0..2 {
+                let job = service.job(&proposal);
+                let proposal = proposal.clone();
+                let (ready, waiting) = mpsc::channel();
+                flights.push(scope.spawn(move || {
+                    BEFORE_AUTHORITY_WAIT.set(Some(Box::new(move || ready.send(()).unwrap())));
+                    x11::deadline(Instant::now() + Duration::from_secs(8));
+                    job.run(proposal, false).unwrap().0
+                }));
+                waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            drop(held);
+            let mut replies = flights.into_iter().map(|flight| flight.join().unwrap());
+            let first = replies.next().unwrap();
+            assert_eq!(replies.next().unwrap(), first);
+            first
+        });
         assert_eq!(first["terminal"]["status"], "settled", "{first}");
         assert_eq!(first["terminal"]["dispatch_count"], 1);
         assert_eq!(raster_events(&actor).len(), 2);
         let replay = service.job(&proposal).run(proposal, true).unwrap().0;
         assert_eq!(replay, first);
+
+        let mut held = binding.lock().unwrap();
+        let frame = held.capture("s", "h").unwrap().0;
+        let mut body = modal_proposal(&frame, "revoked-before-release", "");
+        body["decision"]["expectation"] = json!({"kind":"none","region":null});
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        let job = service.job(&proposal);
+        let (ready, waiting) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            BEFORE_AUTHORITY_WAIT.set(Some(Box::new(move || ready.send(()).unwrap())));
+            x11::deadline(Instant::now() + Duration::from_secs(8));
+            job.run(proposal, false).unwrap().0
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        held.revoke();
+        drop(held);
+        let refused = worker.join().unwrap();
+        assert_eq!(refused["terminal"]["status"], "refused");
+        assert_eq!(refused["terminal"]["reason"], "stale_target");
+        assert_eq!(refused["terminal"]["dispatch_count"], 0);
+        assert!(raster_events(&actor).is_empty());
+    }
+
+    #[test]
+    fn authority_queue_rejects_poison_on_release() {
+        use std::{sync::mpsc, thread};
+
+        let lock = Arc::new(AuthorityLock::new(()));
+        let owner = lock.clone();
+        let (held, locked) = mpsc::channel();
+        let (waiting, wait) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _guard = owner.lock().unwrap();
+            held.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            panic!("poison authority");
+        });
+        locked.recv_timeout(Duration::from_secs(2)).unwrap();
+        BEFORE_AUTHORITY_WAIT.set(Some(Box::new(move || waiting.send(()).unwrap())));
+        let _scope = AuthorityDeadline::admit(Kind::Ordinary)
+            .limit_child(Instant::now() + Duration::from_secs(1))
+            .enter();
+        let fault = deadline_lock(&lock).err().unwrap();
+        assert_eq!(fault.code, "runtime");
+        assert!(fault.detail.contains("poisoned"));
+        assert!(worker.join().is_err());
+    }
+
+    #[test]
+    #[ignore = "GB10 A/A and AB/BA timing fixture"]
+    fn perf14_authority_timing() {
+        use crate::action::mono_ns;
+        use std::{rc::Rc, sync::mpsc, thread};
+
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut service = Service::new(&display.work).unwrap();
+        service.incarnation = "h".into();
+        service.start_run("run-1", "s").unwrap();
+        let mut binding = program_fixture(&display, &actor);
+        actor
+            .change_window_attributes(
+                binding.w.xid,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let frame = binding.capture("s", "h").unwrap().0;
+        service.publish(display.identity().0, binding, json!({}), "s".into());
+        let binding = &service.live["s"].binding;
+        let mut body = modal_proposal(&frame, "perf14-replay", "");
+        body["decision"]["expectation"] = json!({"kind":"none","region":null});
+        let proposal = *Proposal::decode(&body.to_string()).unwrap();
+        let terminal = service
+            .job(&proposal)
+            .run(proposal.clone(), false)
+            .unwrap()
+            .0;
+        assert_eq!(terminal["terminal"]["status"], "settled");
+        assert_eq!(terminal["terminal"]["dispatch_count"], 1);
+        assert_eq!(raster_events(&actor).len(), 2);
+
+        let measure = |job: Job, proposal: Proposal| {
+            let acquire = Rc::new(Cell::new(0));
+            let stamp = acquire.clone();
+            AFTER_JOB_LOCK.set(Some(Box::new(move || stamp.set(mono_ns()))));
+            let _timing = TimingRequest::start();
+            let start = mono_ns();
+            let reply = job.run(proposal, false).unwrap().0;
+            let wall = mono_ns() - start;
+            assert_eq!(reply, terminal);
+            let queue = native_timing().and_then(|timing| {
+                timing["stages"]
+                    .as_array()?
+                    .iter()
+                    .find(|row| row[0] == "queue_wait")?[2]
+                    .as_u64()
+            });
+            (acquire.get(), queue, wall)
+        };
+        for sample in 0..20 {
+            let held = binding.lock().unwrap();
+            let job = service.job(&proposal);
+            let queued = proposal.clone();
+            let (ready, waiting) = mpsc::channel();
+            let (wait, release, (acquire, queue, wall)) = thread::scope(|scope| {
+                let flight = scope.spawn(|| {
+                    BEFORE_AUTHORITY_WAIT
+                        .set(Some(Box::new(move || ready.send(mono_ns()).unwrap())));
+                    measure(job, queued)
+                });
+                let wait = waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+                thread::sleep(Duration::from_millis(5));
+                let release = mono_ns();
+                drop(held);
+                (wait, release, flight.join().unwrap())
+            });
+            println!(
+                "PERF14 {}",
+                json!({
+                    "sample":sample, "route":"contended", "wait_ns":wait, "release_ns":release,
+                    "acquire_ns":acquire, "queue_wait_ns":queue, "wall_ns":wall,
+                })
+            );
+            let (_, queue, wall) = measure(service.job(&proposal), proposal.clone());
+            assert!(queue.is_none());
+            println!(
+                "PERF14 {}",
+                json!({
+                    "sample":sample, "route":"sequential", "queue_wait_ns":queue, "wall_ns":wall,
+                })
+            );
+        }
+        assert!(raster_events(&actor).is_empty());
+        assert_eq!(service.ledger.read("run-1").unwrap().entries.len(), 1);
     }
 
     #[test]
@@ -8858,6 +9801,54 @@ mod tests {
         b
     }
 
+    #[test]
+    fn x86c_only_an_attempted_click_fault_revokes_with_click_provenance() {
+        let display = TestDisplay::new();
+        let actor = display.connect();
+        let mut binding = program_fixture(&display, &actor);
+        let mut lost = Fault::refuse("cdp_read_failed");
+        lost.detail = "rpc_mouse_move_ack_timeout_t250_b250".into();
+        let before = binding
+            .finish_browser_input(Err(lost.clone()), false, true, "pre_hover")
+            .unwrap_err();
+        assert_eq!(before.code, "cdp_read_failed");
+        assert_eq!(
+            before.detail,
+            "cdp_read_failed_pre_hover_mouse_move_ack_timeout_t250_b250"
+        );
+        assert!(!binding.uncertain);
+
+        binding.grant = Some(("frame".into(), (binding.geometry, binding.control)));
+        let mut lost_press = Fault::refuse("cdp_read_failed");
+        lost_press.detail = "cdp_read_failed_press_mouse_press_ack_timeout".into();
+        let after = binding
+            .finish_browser_input(Err(lost_press.clone()), true, true, "pre_input")
+            .unwrap_err();
+        assert_eq!(after.code, "delivery_uncertain");
+        assert_eq!(after.detail, lost_press.detail);
+        assert!(binding.uncertain);
+        assert!(binding.grant.is_none());
+
+        let mut lost_release = Fault::refuse("cdp_read_failed");
+        lost_release.detail = "cdp_read_failed_release_mouse_release_ack_timeout".into();
+        let after = binding
+            .finish_browser_input(Err(lost_release.clone()), true, true, "pre_input")
+            .unwrap_err();
+        assert_eq!(after.code, "delivery_uncertain");
+        assert_eq!(after.detail, lost_release.detail);
+
+        let misleading = binding
+            .finish_browser_input(Err(before), true, true, "pre_hover")
+            .unwrap_err();
+        assert_eq!(misleading.code, "delivery_uncertain");
+        assert_eq!(misleading.detail, "cdp_read_failed");
+        let other = binding
+            .finish_browser_input(Err(lost), true, false, "pre_input")
+            .unwrap_err();
+        assert_eq!(other.code, "delivery_uncertain");
+        assert_eq!(other.detail, "delivery_uncertain");
+    }
+
     pub(super) fn mw1_binding(display: &TestDisplay, actor: &X) -> Binding {
         let mut b = program_fixture(display, actor);
         b.dead.program = Some(ProgramWindows::start(&b.x, &b.w).unwrap());
@@ -8905,7 +9896,7 @@ mod tests {
 
     pub(super) struct RasterFixture {
         pub(super) actor: Arc<X>,
-        pub(super) binding: Arc<Mutex<Binding>>,
+        pub(super) binding: Arc<AuthorityLock<Binding>>,
         ledger: Arc<Ledger>,
         pub(super) drawable: u32,
         pub(super) _display: TestDisplay,
@@ -8932,7 +9923,7 @@ mod tests {
                 .unwrap();
             Self {
                 actor,
-                binding: Arc::new(Mutex::new(binding)),
+                binding: Arc::new(AuthorityLock::new(binding)),
                 ledger: modal_ledger(&display),
                 drawable,
                 _display: display,
@@ -9096,7 +10087,10 @@ mod tests {
         ledger
     }
 
-    pub(super) fn modal_job(ledger: &Arc<Ledger>, binding: Option<&Arc<Mutex<Binding>>>) -> Job {
+    pub(super) fn modal_job(
+        ledger: &Arc<Ledger>,
+        binding: Option<&Arc<AuthorityLock<Binding>>>,
+    ) -> Job {
         Job {
             ledger: ledger.clone(),
             binding: binding.cloned(),
@@ -9191,5 +10185,2387 @@ mod tests {
             binding.browser_publication("unused").unwrap_err().code,
             "retired_session"
         );
+    }
+}
+
+pub mod grounding {
+    //! Retained decisions from an authenticated resident frame publication.
+    pub use json::{Json, parse_json};
+
+    use crate::{Fault, Result, frame, require};
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashSet;
+
+    pub const MAX_METADATA: usize = 4 * 1024 * 1024;
+    const MAX_REPLY: usize = 256 * 1024;
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Binding {
+        pub run_id: String,
+        pub surface_id: String,
+        pub window_id: String,
+        pub generation: u64,
+        pub control_epoch: u64,
+        pub capsule_generation: String,
+    }
+
+    impl Binding {
+        fn admits(&self, publication: &Self) -> bool {
+            self.generation > 0
+                && self.generation <= publication.generation
+                && self.control_epoch > 0
+                && self.control_epoch == publication.control_epoch
+                && self.run_id == publication.run_id
+                && self.surface_id == publication.surface_id
+                && self.window_id == publication.window_id
+                && self.capsule_generation == publication.capsule_generation
+                && [
+                    &self.run_id,
+                    &self.surface_id,
+                    &self.window_id,
+                    &self.capsule_generation,
+                ]
+                .into_iter()
+                .all(|id| valid_id(id))
+        }
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct FrameIdentity {
+        pub binding: Binding,
+        pub frame_id: String,
+        pub seq: u64,
+        pub sha256_rgb24: String,
+        pub width: u16,
+        pub height: u16,
+        pub stride: usize,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Identity {
+        pub attempt_id: String,
+        pub observation_id: String,
+        pub lease_id: String,
+        pub publication: Binding,
+        pub frame: FrameIdentity,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Choice {
+        pub element_id: String,
+        pub label: String,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Observation {
+        task: String,
+        identity: Identity,
+        view_publication: Binding,
+        describe: Json,
+        targets: Vec<Json>,
+        #[serde(default)]
+        trace_steps: Vec<Json>,
+        #[serde(default)]
+        marks: Vec<Json>,
+        #[serde(default = "empty_object")]
+        lane_status: Json,
+        feedback: Option<Json>,
+    }
+
+    fn empty_object() -> Json {
+        Json::Object(Vec::new())
+    }
+
+    fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 256
+            && id.chars().all(|c| !c.is_control())
+            && !id.trim().is_empty()
+    }
+
+    pub fn prepare_retained(
+        task: String,
+        identity: Identity,
+        describe: Json,
+        rgb: &[u8],
+        targets: Vec<Json>,
+        choices: Vec<Choice>,
+    ) -> Result<Retained> {
+        let metadata = serde_json::to_vec(&Observation {
+            task,
+            view_publication: identity.publication.clone(),
+            identity: identity.clone(),
+            describe,
+            targets,
+            trace_steps: vec![],
+            marks: vec![],
+            lane_status: empty_object(),
+            feedback: None,
+        })?;
+
+        require(metadata.len() <= MAX_METADATA, "metadata_limit")?;
+        let mut observation: Observation =
+            serde_json::from_slice(&metadata).map_err(|_| Fault::refuse("invalid_observation"))?;
+        let id = &observation.identity;
+        let f = &id.frame;
+        require(
+            id == &identity
+                && [
+                    &id.attempt_id,
+                    &id.observation_id,
+                    &id.lease_id,
+                    &f.frame_id,
+                ]
+                .into_iter()
+                .all(|id| valid_id(id))
+                && f.seq > 0
+                && f.binding.admits(&id.publication)
+                && observation.view_publication == id.publication,
+            "unbound_observation",
+        )?;
+        require(
+            f.stride == usize::from(f.width) * 3 && frame::extent(f.width, f.height)? == rgb.len(),
+            "unbound_rgb_extent",
+        )?;
+        require(frame::digest(rgb) == f.sha256_rgb24, "unbound_rgb_digest")?;
+        require(
+            observation.describe.string("schema") == Some("ve.cu_describe/v1")
+                && observation.describe.get("width").and_then(Json::u64)
+                    == Some(u64::from(f.width))
+                && observation.describe.get("height").and_then(Json::u64)
+                    == Some(u64::from(f.height))
+                && observation.describe.string("frame_sha256") == Some(f.sha256_rgb24.as_str())
+                && observation
+                    .describe
+                    .get("sha256_rgb24")
+                    .is_none_or(|v| v.text() == Some(&f.sha256_rgb24)),
+            "unbound_describe",
+        )?;
+        let mut choice_ids = HashSet::new();
+        require(
+            choices
+                .iter()
+                .all(|c| valid_id(&c.element_id) && choice_ids.insert(&c.element_id)),
+            "invalid_verified_choices",
+        )?;
+        drop(observation.describe.take("timing_us"));
+        let targets = targets::targets(&observation.targets, (f.width, f.height))?;
+        let fitted = inventory::build(&observation, &targets, &choices)?;
+        check_output_size(observation, &fitted)?;
+        let (inventory, published_ids) = inventory::public_records(&fitted.elements, &targets)?;
+        let sha256 = frame::digest(&serde_json::to_vec(&inventory)?);
+        Ok(Retained {
+            identity,
+            targets,
+            inventory,
+            published_ids,
+            sha256,
+        })
+    }
+
+    fn check_output_size(observation: Observation, inventory: &inventory::Inventory) -> Result<()> {
+        // The former text lane capped the encoded request at 2 MiB. Keep its exact
+        // fixed framing cost, including the schema and text suffix, and count the
+        // escaped JSON without retaining a model prompt.
+        const FRAMING_BYTES: usize = 2255;
+        const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+
+        struct Size(usize);
+        impl std::io::Write for Size {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() + 3 * bytes.iter().filter(|&&b| b == b'@').count();
+                if self.0 > MAX_OUTPUT {
+                    return Err(std::io::Error::other("prompt_limit"));
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let view = Json::object([
+            ("describe", privacy::project(observation.describe)),
+            (
+                "elements",
+                privacy::project(Json::Array(inventory.elements.clone())),
+            ),
+            ("trace_steps", Json::Array(vec![])),
+            ("lane_status", empty_object()),
+            ("element_table", inventory.table.clone()),
+        ]);
+        let mut goal = vec![("goal".into(), observation.task.into())];
+        if !inventory.recency.is_empty() {
+            goal.push((
+                "top_candidates".into(),
+                Json::Array(inventory.recency.clone()),
+            ));
+        }
+        let mut size = Size(FRAMING_BYTES);
+        json::dump(&view, &mut size, false, false)
+            .and_then(|_| {
+                json::dump(
+                    &privacy::project(Json::Object(goal)),
+                    &mut size,
+                    false,
+                    false,
+                )
+            })
+            .map_err(|_| Fault::refuse("prompt_limit"))
+    }
+
+    /// Public inventory and the frame-bound authority that can decode its decisions.
+    pub struct Retained {
+        identity: Identity,
+        targets: Vec<targets::Target>,
+        inventory: serde_json::Value,
+        published_ids: HashSet<String>,
+        sha256: String,
+    }
+
+    impl Retained {
+        pub fn identity(&self) -> &Identity {
+            &self.identity
+        }
+
+        pub fn inventory(&self) -> &serde_json::Value {
+            &self.inventory
+        }
+
+        pub fn inventory_sha256(&self) -> &str {
+            &self.sha256
+        }
+
+        pub fn decode_live(&self, reply: &[u8]) -> Result<Json> {
+            decision::decode(self, reply)
+        }
+    }
+
+    mod targets {
+        use super::{Json, valid_id};
+        use crate::{Fault, Result, require};
+
+        pub(super) const FLAGS: [&str; 12] = [
+            "busy", "checked", "current", "disabled", "expanded", "hidden", "pressed", "selected",
+            "visible", "focused", "read", "acked",
+        ];
+        const AX_FLAGS: [&str; 13] = [
+            "busy",
+            "checked",
+            "current",
+            "disabled",
+            "expanded",
+            "hidden",
+            "pressed",
+            "selected",
+            "focused",
+            "actionable",
+            "visible",
+            "enabled",
+            "value_nonempty",
+        ];
+        const DISABLED: usize = 3;
+        const HIDDEN: usize = 5;
+        const VISIBLE: usize = 8;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) struct Rect(pub i64, pub i64, pub i64, pub i64);
+
+        impl Rect {
+            pub fn parse(value: &Json, extent: (u16, u16)) -> Result<Self> {
+                let invalid = || Fault::refuse("invalid_bounds");
+                let v = ["x", "y", "w", "h"].map(|key| value.get(key).and_then(Json::i64));
+                let [Some(x), Some(y), Some(w), Some(h)] = v else {
+                    return Err(invalid());
+                };
+                Self::checked(x, y, w, h, extent)
+            }
+
+            fn from_box(value: &Json, extent: (u16, u16)) -> Result<Self> {
+                if let Some([x, y, w, h]) = value.array()
+                    && let (Some(x), Some(y), Some(w), Some(h)) =
+                        (x.i64(), y.i64(), w.i64(), h.i64())
+                {
+                    return Self::checked(x, y, w, h, extent);
+                }
+                Self::parse(value, extent)
+            }
+
+            fn checked(
+                x: i64,
+                y: i64,
+                w: i64,
+                h: i64,
+                (width, height): (u16, u16),
+            ) -> Result<Self> {
+                require(
+                    x >= 0
+                        && y >= 0
+                        && x < i64::from(width)
+                        && y < i64::from(height)
+                        && w > 0
+                        && h > 0
+                        && w <= i64::from(width) - x
+                        && h <= i64::from(height) - y,
+                    "invalid_bounds",
+                )?;
+                Ok(Self(x, y, w, h))
+            }
+
+            pub fn center(self) -> (i64, i64) {
+                (self.0 + self.2 / 2, self.1 + self.3 / 2)
+            }
+
+            pub fn area(self) -> i64 {
+                self.2 * self.3
+            }
+
+            pub fn intersection(self, other: Self) -> i64 {
+                let width = (self.0 + self.2).min(other.0 + other.2) - self.0.max(other.0);
+                let height = (self.1 + self.3).min(other.1 + other.3) - self.1.max(other.1);
+                width.max(0) * height.max(0)
+            }
+
+            pub fn json(self) -> Json {
+                Json::object([
+                    ("x", self.0.into()),
+                    ("y", self.1.into()),
+                    ("w", self.2.into()),
+                    ("h", self.3.into()),
+                ])
+            }
+        }
+
+        #[derive(Debug)]
+        pub(super) struct Target {
+            pub id: String,
+            pub name: String,
+            pub rect: Option<Rect>,
+            pub actionable: bool,
+            pub flags: [Option<bool>; FLAGS.len()],
+        }
+
+        impl Target {
+            pub fn eligible(&self) -> bool {
+                self.actionable
+                    && self.flags[VISIBLE] == Some(true)
+                    && self.flags[DISABLED] != Some(true)
+                    && self.flags[HIDDEN] != Some(true)
+            }
+        }
+
+        fn bool_flag(value: &Json) -> Option<bool> {
+            match value {
+                Json::Bool(value) => Some(*value),
+                _ => None,
+            }
+        }
+
+        fn flag(value: Option<&Json>) -> Option<bool> {
+            match value? {
+                Json::String(value) if value == "false" => Some(false),
+                Json::String(value) if matches!(value.as_str(), "true" | "mixed") => Some(true),
+                value => bool_flag(value),
+            }
+        }
+
+        pub(super) fn lane_flags(states: Option<&Json>) -> [Option<bool>; FLAGS.len()] {
+            FLAGS.map(|key| {
+                states
+                    .and_then(|v| v.get(key))
+                    .map_or_else(|| (key == "visible").then_some(true), bool_flag)
+            })
+        }
+
+        fn state(source: &Json) -> Result<[Option<bool>; FLAGS.len()]> {
+            let container = |key| -> Result<Option<&Json>> {
+                let value = source.get(key).filter(|v| **v != Json::Null);
+                require(
+                    value.is_none_or(|v| v.fields().is_some()),
+                    "invalid_target_states",
+                )?;
+                Ok(value)
+            };
+            let states = container("states")?;
+            let flags = container("state_flags")?;
+            let props = container("props")?;
+            let layout = if props.is_some() {
+                &AX_FLAGS[..]
+            } else {
+                &FLAGS[..]
+            };
+            let word = source
+                .get("state_word")
+                .map(|w| {
+                    w.u64()
+                        .filter(|w| *w < (1 << layout.len()))
+                        .ok_or_else(|| Fault::refuse("invalid_state_word"))
+                })
+                .transpose()?;
+            let bit = |key| {
+                word.zip(layout.iter().position(|k| *k == key))
+                    .map(|(w, i)| w & (1 << i) != 0)
+            };
+            let reports = |key| {
+                [Some(source), flags, states, props]
+                    .into_iter()
+                    .map(move |record| flag(record.and_then(|v| v.get(key))))
+                    .chain(std::iter::once(bit(key)))
+            };
+            let mut projected = FLAGS.map(|key| {
+                if let Some(value) = source.get(key).and_then(bool_flag) {
+                    return Some(value);
+                }
+                if let Some(value) = flags
+                    .and_then(|v| v.get(key))
+                    .or_else(|| states.and_then(|v| v.get(key)))
+                {
+                    return bool_flag(value);
+                }
+                bit(key)
+                    .or_else(|| {
+                        props
+                            .and_then(|v| v.get(key))
+                            .map(|v| flag(Some(v)) == Some(true))
+                    })
+                    .or_else(|| (key == "visible" && source.get(key).is_none()).then_some(true))
+            });
+            if reports("enabled").any(|v| v == Some(false))
+                || reports("disabled").any(|v| v == Some(true))
+            {
+                projected[DISABLED] = Some(true);
+            }
+            if reports("hidden").any(|v| v == Some(true)) {
+                projected[HIDDEN] = Some(true);
+            }
+            if reports("visible").any(|v| v == Some(false)) {
+                projected[VISIBLE] = Some(false);
+            }
+            Ok(projected)
+        }
+
+        fn target_name(value: &Json) -> &str {
+            match value.get("accessible_name") {
+                Some(Json::Null) => "",
+                accessible => accessible
+                    .and_then(Json::text)
+                    .or_else(|| value.string("name"))
+                    .unwrap_or(""),
+            }
+        }
+
+        pub(super) fn targets(values: &[Json], extent: (u16, u16)) -> Result<Vec<Target>> {
+            values
+                .iter()
+                .map(|value| {
+                    let id = value
+                        .string("id")
+                        .filter(|id| valid_id(id))
+                        .ok_or_else(|| Fault::refuse("invalid_target"))?;
+                    let mut rect = None;
+                    for key in ["bbox_px", "bbox", "box"] {
+                        if let Some(v) = value.get(key).filter(|v| **v != Json::Null) {
+                            let found = Rect::from_box(v, extent)?;
+                            require(
+                                rect.is_none_or(|previous| previous == found),
+                                "inconsistent_target_bounds",
+                            )?;
+                            rect = Some(found);
+                        }
+                    }
+                    if ["x", "y", "w", "h"]
+                        .into_iter()
+                        .any(|key| value.get(key).is_some())
+                    {
+                        let found = Rect::parse(value, extent)?;
+                        require(
+                            rect.is_none_or(|previous| previous == found),
+                            "inconsistent_target_bounds",
+                        )?;
+                        rect = Some(found);
+                    }
+                    let actionable = match value.get("actionable") {
+                        None | Some(Json::Bool(true)) => true,
+                        Some(Json::Bool(false)) => false,
+                        _ => return Err(Fault::refuse("invalid_target")),
+                    };
+                    Ok(Target {
+                        id: id.into(),
+                        name: target_name(value).into(),
+                        rect,
+                        actionable,
+                        flags: state(value)?,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    mod decision {
+        use super::{Json, MAX_REPLY, Retained, parse_json, targets::Rect};
+        use crate::{Fault, Result, require};
+        use std::sync::OnceLock;
+
+        pub(super) fn schema() -> &'static Json {
+            static SCHEMA: OnceLock<Json> = OnceLock::new();
+            SCHEMA.get_or_init(|| {
+                parse_json(include_bytes!("../contracts/cu_action.schema.json"))
+                    .expect("valid shipped C3 schema")
+            })
+        }
+
+        fn type_matches(value: &Json, kind: &str) -> bool {
+            match kind {
+                "object" => value.fields().is_some(),
+                "string" => value.text().is_some(),
+                "integer" => value.i64().is_some() || value.u64().is_some(),
+                "number" => value.number().is_some_and(f64::is_finite),
+                "boolean" => matches!(value, Json::Bool(_)),
+                "null" => *value == Json::Null,
+                _ => false,
+            }
+        }
+
+        fn check(value: &Json, rule: &Json) -> Result<()> {
+            for (name, argument) in rule.fields().expect("C3 schema object") {
+                let ok = match name.as_str() {
+                    "$schema" | "title" | "properties" => true,
+                    "type" => match argument {
+                        Json::String(kind) => type_matches(value, kind),
+                        Json::Array(kinds) => kinds
+                            .iter()
+                            .any(|k| k.text().is_some_and(|k| type_matches(value, k))),
+                        _ => false,
+                    },
+                    "const" => value == argument,
+                    "enum" => argument.array().unwrap().contains(value),
+                    "minimum" => {
+                        *value == Json::Null
+                            || value
+                                .number()
+                                .zip(argument.number())
+                                .is_some_and(|(x, n)| x >= n)
+                    }
+                    "maximum" => {
+                        *value == Json::Null
+                            || value
+                                .number()
+                                .zip(argument.number())
+                                .is_some_and(|(x, n)| x <= n)
+                    }
+                    "minLength" => {
+                        *value == Json::Null
+                            || value.text().is_some_and(|s| {
+                                s.chars().count() as u64 >= argument.u64().unwrap()
+                            })
+                    }
+                    "required" => {
+                        *value == Json::Null
+                            || argument
+                                .array()
+                                .unwrap()
+                                .iter()
+                                .all(|k| value.get(k.text().unwrap()).is_some())
+                    }
+                    "additionalProperties" => {
+                        *value == Json::Null
+                            || *argument != Json::Bool(false)
+                            || value.fields().is_some_and(|fields| {
+                                fields.iter().all(|(key, _)| {
+                                    rule.get("properties").and_then(|p| p.get(key)).is_some()
+                                })
+                            })
+                    }
+                    _ => false,
+                };
+                require(ok, "invalid_c3_schema")?;
+            }
+            if let Some(fields) = value.fields()
+                && let Some(properties) = rule.get("properties")
+            {
+                for (key, value) in fields {
+                    if let Some(property) = properties.get(key) {
+                        check(value, property)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn decode(prepared: &Retained, bytes: &[u8]) -> Result<Json> {
+            require(bytes.len() <= MAX_REPLY, "reply_limit")?;
+            let mut reply = parse_json(bytes)?;
+            require(
+                reply.string("observation") == Some(&prepared.identity.observation_id),
+                "unbound_observation",
+            )?;
+            let allowed: &[&str] = match reply.get("action").and_then(|a| a.string("kind")) {
+                Some("click") => &["x", "y", "element_id", "mark_id"],
+                Some("key") => &["keysym"],
+                Some("type") => &["text"],
+                Some("wait") => &["ms"],
+                Some("done") => &[],
+                _ => return Err(Fault::refuse("invalid_c3_kind")),
+            };
+            check(&reply, schema())?;
+
+            let fields = match &mut reply {
+                Json::Object(fields) => fields,
+                _ => unreachable!(),
+            };
+            fields.retain(|(_, v)| *v != Json::Null);
+            let extent = (
+                prepared.identity.frame.width,
+                prepared.identity.frame.height,
+            );
+            for (key, value) in fields {
+                let kind = value.string("kind").unwrap_or("");
+                match key.as_str() {
+                    "action" => {
+                        let point = match kind {
+                            "click" => Some(resolve_click(prepared, value)?),
+                            "key" | "type" | "wait" => {
+                                require(kind != "wait", "action_outside_capabilities")?;
+                                require(
+                                    value.get(allowed[0]).is_some_and(|v| *v != Json::Null),
+                                    "missing_c3_payload",
+                                )?;
+                                None
+                            }
+                            _ => None,
+                        };
+                        let Json::Object(slots) = value else {
+                            unreachable!()
+                        };
+                        slots.retain(|(_, v)| *v != Json::Null);
+                        require(
+                            slots
+                                .iter()
+                                .all(|(key, _)| key == "kind" || allowed.contains(&key.as_str())),
+                            "unrelated_c3_payload",
+                        )?;
+                        if let Some((x, y)) = point {
+                            slots.extend([("x".into(), x.into()), ("y".into(), y.into())]);
+                        }
+                    }
+                    "expectation" => {
+                        if let Some(region) = value.get("region").filter(|v| **v != Json::Null) {
+                            Rect::parse(region, extent)?;
+                        } else {
+                            require(kind != "changed_region", "missing_changed_region")?;
+                            value.take("region");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(reply)
+        }
+
+        fn resolve_click(prepared: &Retained, action: &Json) -> Result<(i64, i64)> {
+            let get = |key| action.get(key).filter(|v| **v != Json::Null);
+            let (x, y, element, mark) = (get("x"), get("y"), get("element_id"), get("mark_id"));
+            require(
+                x.is_some() == y.is_some() && [x, element, mark].into_iter().flatten().count() == 1,
+                "invalid_click_grounding",
+            )?;
+            let id = element
+                .and_then(Json::text)
+                .ok_or_else(|| Fault::refuse("live_click_requires_element"))?;
+            let mut matches = prepared.targets.iter().filter(|target| target.id == id);
+            let target = matches
+                .next()
+                .ok_or_else(|| Fault::refuse("unknown_element"))?;
+            require(matches.next().is_none(), "ambiguous_element")?;
+            require(target.eligible(), "ineligible_element")?;
+            let rect = target
+                .rect
+                .ok_or_else(|| Fault::refuse("unbound_element"))?;
+            require(prepared.published_ids.contains(id), "unpublished_element")?;
+            Ok(rect.center())
+        }
+    }
+
+    mod inventory {
+        use super::{
+            Choice, Json, Observation,
+            json::dump,
+            privacy,
+            targets::{FLAGS, Rect, Target, lane_flags},
+            unicode,
+        };
+        use crate::{Fault, Result, frame, require};
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        const SCHEMA: &str = "vqa.element-table/v1";
+        const MAX_ROWS: usize = 30;
+        const MAX_BYTES: usize = 1200;
+        const MAX_SEB_TARGETS: usize = 19;
+        const MAX_RECENCY: usize = 15;
+        const ABSTAIN: &str = "No safely grounded visible option; hand off for reasoning.";
+        const INPUTS: &[&str] = &[
+            "textbox",
+            "searchbox",
+            "combobox",
+            "input",
+            "textarea",
+            "password",
+        ];
+        const ACTIONS: &[&str] = &[
+            "click", "type", "key", "scroll", "select", "toggle", "focus",
+        ];
+        const BLOCKED: &[&str] = &[
+            "upgrade",
+            "mejorar",
+            "plan",
+            "billing",
+            "facturacion",
+            "facturación",
+            "try pro",
+            "subscribe",
+            "suscribirse",
+            "account",
+            "cuenta",
+            "settings",
+            "ajustes",
+            "configuracion",
+            "configuración",
+            "logout",
+            "log out",
+            "cerrar sesion",
+            "cerrar sesión",
+        ];
+
+        pub(super) struct Inventory {
+            pub elements: Vec<Json>,
+            pub table: Json,
+            pub recency: Vec<Json>,
+        }
+
+        /// Project the fitted lane to records with exactly one eligible, bounded target.
+        /// The legacy table and its receipt retain their original encoding.
+        pub(super) fn public_records(
+            elements: &[Json],
+            targets: &[Target],
+        ) -> Result<(serde_json::Value, HashSet<String>)> {
+            let mut counts = HashMap::new();
+            for target in targets {
+                *counts.entry(target.id.as_str()).or_insert(0) += 1;
+            }
+            let publishable: HashSet<_> = targets
+                .iter()
+                .filter(|t| t.rect.is_some() && t.eligible() && counts[t.id.as_str()] == 1)
+                .map(|t| t.id.as_str())
+                .collect();
+            let mut ids = HashSet::new();
+            let records = elements
+                .iter()
+                .filter_map(|row| {
+                    let id = row.string("id").filter(|id| publishable.contains(id))?;
+                    ids.insert(id.to_owned()).then(|| row.clone())
+                })
+                .collect();
+            let mut records = serde_json::to_value(privacy::project(Json::Array(records)))?;
+            records.sort_all_objects();
+            Ok((records, ids))
+        }
+
+        struct Row {
+            option: String,
+            stable: String,
+            target: usize,
+            role: String,
+            name: String,
+            canon: String,
+            region: usize,
+            scope: Option<String>,
+            header: Option<Json>,
+            anchor: Option<String>,
+            flags: [Option<bool>; FLAGS.len()],
+            value_len: Option<usize>,
+            actions: String,
+            rect: Option<Rect>,
+            change: Option<Json>,
+            priority: usize,
+            ordinal: Option<(usize, usize)>,
+            line: String,
+            tail: Option<usize>,
+        }
+
+        impl Row {
+            fn key(&self) -> (usize, i64, i64, &str, &str) {
+                (
+                    self.region,
+                    self.rect.map_or(i64::MAX, |r| r.1),
+                    self.rect.map_or(i64::MAX, |r| r.0),
+                    &self.stable,
+                    &self.option,
+                )
+            }
+
+            fn location(&self) -> String {
+                self.rect.map_or_else(
+                    || " absent".into(),
+                    |r| {
+                        let (x, y) = r.center();
+                        format!(" @({x},{y})")
+                    },
+                )
+            }
+
+            fn render(&mut self) {
+                use std::fmt::Write as _;
+                let mut line = format!("{}: ", self.option);
+                let name = if self.name.is_empty() {
+                    "absent"
+                } else {
+                    &self.name
+                };
+                write!(
+                    &mut line,
+                    "{} {}",
+                    self.role,
+                    encoded(&Json::from(name), false, false)
+                )
+                .unwrap();
+                if let Some((k, n)) = self.ordinal {
+                    write!(&mut line, " [{k}-of-{n}]").unwrap();
+                    if let Some(scope) = &self.scope
+                        && !scope.is_empty()
+                    {
+                        write!(&mut line, " scope={scope}").unwrap();
+                    }
+                    if let Some(header) = &self.header
+                        && let Some(fields) = header.fields()
+                    {
+                        for (key, value) in fields {
+                            write!(
+                                &mut line,
+                                " {key}={}",
+                                value
+                                    .text()
+                                    .map_or_else(|| encoded(value, false, false), str::to_owned)
+                            )
+                            .unwrap();
+                        }
+                    }
+                    for (i, flag) in self.flags.iter().enumerate() {
+                        if *flag == Some(true) && FLAGS[i] != "visible" {
+                            write!(&mut line, " [{}]", FLAGS[i]).unwrap();
+                        }
+                    }
+                    let wl = Json::Array(vec![
+                        self.role.clone().into(),
+                        self.canon.clone().into(),
+                        self.scope.clone().map_or(Json::Null, Json::from),
+                        self.header.clone().unwrap_or(Json::Null),
+                        k.into(),
+                    ]);
+                    let digest = frame::digest(encoded(&wl, false, true).as_bytes());
+                    write!(&mut line, " wl={}", &digest[..8]).unwrap();
+                }
+                write!(&mut line, " {}", self.actions).unwrap();
+                line.push_str(&self.location());
+                let head_len = line.len();
+                if let Some(Rect(x, y, w, h)) = self.rect {
+                    write!(&mut line, " [bbox={x},{y},{w},{h}]").unwrap();
+                }
+                if let Some(change) = &self.change
+                    && change.fields().is_some_and(|fields| !fields.is_empty())
+                {
+                    write!(&mut line, " {}", encoded(change, true, true)).unwrap();
+                }
+                self.tail = (head_len != line.len()).then_some(head_len);
+                self.line = line;
+            }
+        }
+
+        fn encoded(value: &Json, compact: bool, ascii: bool) -> String {
+            let mut bytes = Vec::new();
+            dump(value, &mut bytes, compact, ascii).expect("write to vector");
+            String::from_utf8(bytes).unwrap()
+        }
+
+        fn rank(region: &str) -> usize {
+            match region {
+                "composer" => 0,
+                "answer:last" => 1,
+                "main" => 2,
+                "dialog" => 3,
+                "menu" => 4,
+                "toolbar" => 6,
+                "nav" | "navigation" => 7,
+                "sidebar" => 8,
+                "footer" => 9,
+                _ => 5,
+            }
+        }
+
+        fn reject_blend(value: &Json) -> Result<()> {
+            match value {
+                Json::Object(fields) => {
+                    require(
+                        !matches!(value.get("confidence"), Some(Json::Number(n)) if n.is_f64()),
+                        "blended_confidence_prohibited",
+                    )?;
+                    for (key, v) in fields {
+                        if !matches!(key.as_str(), "raw_ax" | "value") {
+                            reject_blend(v)?;
+                        }
+                    }
+                }
+                Json::Array(values) => {
+                    for value in values {
+                        reject_blend(value)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn sort_object(mut value: Json) -> Json {
+            match &mut value {
+                Json::Object(fields) => {
+                    fields.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, v) in fields {
+                        *v = sort_object(std::mem::replace(v, Json::Null));
+                    }
+                }
+                Json::Array(values) => {
+                    for v in values {
+                        *v = sort_object(std::mem::replace(v, Json::Null));
+                    }
+                }
+                _ => {}
+            }
+            value
+        }
+
+        fn no_float(value: &Json) -> bool {
+            match value {
+                Json::Number(n) => !n.is_f64(),
+                Json::Object(fields) => fields.iter().all(|(_, v)| no_float(v)),
+                Json::Array(v) => v.iter().all(no_float),
+                _ => true,
+            }
+        }
+
+        fn richer_fields(source: &Json) -> Result<(Option<String>, Option<Json>, Option<Json>)> {
+            let scope = source
+                .string("container_scope")
+                .map(privacy::clean)
+                .or_else(|| {
+                    source
+                        .get("container")
+                        .and_then(|v| v.get("ordinal"))
+                        .and_then(Json::i64)
+                        .map(|i| format!("container:{i}_actions"))
+                });
+            let header = source
+                .get("row_col_header")
+                .filter(|v| **v != Json::Null)
+                .map(|v| {
+                    let fields = v
+                        .fields()
+                        .ok_or_else(|| Fault::refuse("invalid_row_header"))?;
+                    Ok::<_, Fault>(sort_object(Json::Object(
+                        fields
+                            .iter()
+                            .filter(|(k, _)| {
+                                matches!(k.as_str(), "row" | "col" | "row_key" | "header")
+                            })
+                            .map(|(key, value)| {
+                                let value = if value.i64().is_some() {
+                                    value.clone()
+                                } else {
+                                    privacy::clean(
+                                        value.text().unwrap_or(&encoded(value, false, false)),
+                                    )
+                                    .into()
+                                };
+                                (key.clone(), value)
+                            })
+                            .collect(),
+                    )))
+                })
+                .transpose()?;
+            let change = source
+                .get("change_tag")
+                .filter(|v| **v != Json::Null)
+                .map(|v| {
+                    require(no_float(v), "invalid_change_tag")?;
+                    let fields = v
+                        .fields()
+                        .ok_or_else(|| Fault::refuse("invalid_change_tag"))?;
+                    Ok::<_, Fault>(sort_object(Json::Object(
+                        fields
+                            .iter()
+                            .filter(|(k, _)| {
+                                matches!(k.as_str(), "cls" | "kind" | "mv" | "edge_ppm" | "novelty")
+                            })
+                            .map(|(k, v)| {
+                                (
+                                    k.clone(),
+                                    v.text().map_or_else(
+                                        || privacy::project(v.clone()),
+                                        |s| privacy::clean(s).into(),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    )))
+                })
+                .transpose()?;
+            Ok((scope, header, change))
+        }
+
+        fn canonical_name(name: &str) -> String {
+            let mut canon = unicode::fold(name);
+            let label = "investigando";
+            let mut from = 0;
+            while let Some(relative) = canon[from..].find(label) {
+                let i = from + relative;
+                from = i + label.len();
+                if canon[..i].chars().next_back().is_some_and(unicode::word) {
+                    continue;
+                }
+                let tail = &canon[from..];
+                let number = tail.trim_start_matches(unicode::space);
+                let end = number.find(|c| !unicode::digit(c)).unwrap_or(number.len());
+                let Some(suffix) = number[end..]
+                    .trim_start_matches(unicode::space)
+                    .strip_prefix('s')
+                else {
+                    continue;
+                };
+                if number.len() == tail.len()
+                    || end == 0
+                    || suffix.chars().next().is_some_and(unicode::word)
+                {
+                    continue;
+                }
+                let stop = canon.len() - suffix.len();
+                canon.replace_range(from..stop, " <n>");
+                from += " <n>".len();
+            }
+            canon
+        }
+
+        fn semantic_rows<'a>(
+            sources: impl IntoIterator<Item = (&'a Json, &'a Target)>,
+            stripped: bool,
+            goal_words: &HashSet<&str>,
+        ) -> Result<(Vec<Row>, usize, usize)> {
+            let mut rows = Vec::new();
+            let mut hidden = 0;
+            let mut blocked = 0;
+            for (index, (source, target)) in sources.into_iter().enumerate() {
+                reject_blend(source)?;
+                let name = if stripped {
+                    source.string("name").unwrap_or("").to_owned()
+                } else {
+                    privacy::clean(&target.name)
+                };
+                let region = privacy::clean(
+                    source
+                        .string("region_landmark")
+                        .or_else(|| source.string("region"))
+                        .unwrap_or("main"),
+                );
+                let folded = unicode::fold(&name);
+                if matches!(region.as_str(), "navigation" | "sidebar" | "nav")
+                    && !matches!(folded.as_str(), "nuevo" | "new" | "new thread" | "new chat")
+                {
+                    hidden += 1;
+                    continue;
+                }
+                if BLOCKED
+                    .iter()
+                    .any(|label| unicode::whole_word(&folded, label))
+                {
+                    blocked += 1;
+                    continue;
+                }
+                if !target.eligible()
+                    || privacy::project(target.id.as_str().into()).text() != Some(&target.id)
+                {
+                    continue;
+                }
+                let mut flags = if stripped {
+                    lane_flags(source.get("states"))
+                } else {
+                    target.flags
+                };
+                let role = source
+                    .string("role")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("visual_unknown");
+                let role = privacy::project(role.into()).text().unwrap().to_owned();
+                let canon = canonical_name(&name);
+                if canon.contains("investigando <n>") {
+                    flags[0] = Some(true);
+                }
+                let ordinal = source
+                    .get("ordinal")
+                    .map_or(Some(0), Json::u64)
+                    .ok_or_else(|| Fault::refuse("invalid_ordinal"))?;
+                let original_id = source
+                    .string("stable_id")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&target.id);
+                let stable = if original_id.len() == 16
+                    && original_id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    original_id.to_owned()
+                } else {
+                    frame::digest(format!("{role}\0{canon}\0{ordinal}").as_bytes())[..16].into()
+                };
+                let input = INPUTS.contains(&role.as_str());
+                let mut actions = match source
+                    .get("action_kind")
+                    .and_then(Json::array)
+                    .filter(|a| !a.is_empty())
+                {
+                    Some(a) => a
+                        .iter()
+                        .filter_map(Json::text)
+                        .filter(|k| ACTIONS.contains(k))
+                        .collect::<Vec<_>>(),
+                    None if input => vec!["type", "focus"],
+                    None => vec!["click"],
+                };
+                actions.sort_unstable();
+                actions.dedup();
+                let length = source
+                    .get("value_len")
+                    .filter(|v| **v != Json::Null)
+                    .map(|v| {
+                        v.u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| Fault::refuse("invalid_value_len"))
+                    })
+                    .transpose()?;
+                let value_len = if input {
+                    length.or_else(|| {
+                        source.get("value").filter(|v| **v != Json::Null).map(|v| {
+                            v.text().map_or_else(
+                                || encoded(v, false, false).encode_utf16().count(),
+                                |s| s.encode_utf16().count(),
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                let (scope, header, change) = richer_fields(source)?;
+                let priority = if matches!(region.as_str(), "composer" | "answer:last")
+                    || unicode::words(&canon).any(|word| goal_words.contains(word))
+                {
+                    0
+                } else if region == "main" {
+                    1
+                } else {
+                    2
+                };
+                rows.push(Row {
+                    option: privacy::clean(&target.id),
+                    stable,
+                    target: index,
+                    role,
+                    name,
+                    canon,
+                    region: rank(&region),
+                    scope,
+                    header,
+                    anchor: source.string("anchor_id").map(str::to_owned),
+                    flags,
+                    value_len,
+                    actions: actions.join("/"),
+                    rect: target.rect,
+                    change,
+                    priority,
+                    ordinal: None,
+                    line: String::new(),
+                    tail: None,
+                });
+            }
+            rows.sort_by(|a, b| a.key().cmp(&b.key()));
+            for (index, row) in rows.iter_mut().enumerate() {
+                row.option = format!("e{index}");
+            }
+            Ok((rows, hidden, blocked))
+        }
+
+        fn root(parents: &mut [usize], mut i: usize) -> usize {
+            while parents[i] != i {
+                parents[i] = parents[parents[i]];
+                i = parents[i];
+            }
+            i
+        }
+
+        fn prefix_collision(rows: &[Row], group: &[usize]) -> bool {
+            [48, 8].into_iter().any(|limit| {
+                let mut seen = HashSet::new();
+                group.iter().any(|i| {
+                    let head = head(&rows[*i]).as_bytes();
+                    !seen.insert(&head[..limit.min(head.len())])
+                })
+            })
+        }
+
+        fn head(row: &Row) -> &str {
+            row.line.split_once(": ").map_or("", |(_, head)| head)
+        }
+
+        fn render_rows(rows: &mut [Row]) -> bool {
+            let mut parents: Vec<_> = (0..rows.len()).collect();
+            let mut labels = HashMap::new();
+            for (i, a) in rows.iter().enumerate().filter(|(_, a)| !a.canon.is_empty()) {
+                if let Some(previous) = labels.insert((&a.role, &a.canon), i) {
+                    let p = root(&mut parents, i);
+                    parents[p] = root(&mut parents, previous);
+                }
+                for (j, b) in rows[..i]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| !b.canon.is_empty())
+                {
+                    let nested_anchor =
+                        a.anchor
+                            .as_ref()
+                            .zip(b.anchor.as_ref())
+                            .is_some_and(|(x, y)| {
+                                x.strip_prefix(y).is_some_and(|s| s.starts_with('.'))
+                                    || y.strip_prefix(x).is_some_and(|s| s.starts_with('.'))
+                            });
+                    let nested_bounds = a.rect.zip(b.rect).is_some_and(|(x, y)| {
+                        let smaller = x.area().min(y.area());
+                        x.area().max(y.area()) >= 2 * smaller
+                            && x.intersection(y) * 1000 >= 850 * smaller
+                            && (a.canon.contains(&b.canon) || b.canon.contains(&a.canon))
+                    });
+                    if nested_anchor || nested_bounds {
+                        let p = root(&mut parents, i);
+                        parents[p] = root(&mut parents, j);
+                    }
+                }
+            }
+            let mut groups = BTreeMap::<_, Vec<usize>>::new();
+            for i in 0..rows.len() {
+                groups.entry(root(&mut parents, i)).or_default().push(i);
+            }
+            groups.retain(|_, group| {
+                group.len() > 1 || {
+                    let row = &rows[group[0]];
+                    row.role == "gridcell"
+                        && !row.canon.is_empty()
+                        && row.canon.chars().all(unicode::digit)
+                }
+            });
+            for group in groups.values_mut() {
+                group.sort_by(|&a, &b| rows[a].key().cmp(&rows[b].key()));
+                for (index, &i) in group.iter().enumerate() {
+                    rows[i].ordinal = Some((index + 1, group.len()));
+                }
+            }
+            for row in rows.iter_mut() {
+                row.render();
+            }
+            let mut unresolved = false;
+            for group in groups.values() {
+                if prefix_collision(rows, group) {
+                    for &i in group {
+                        let row = &mut rows[i];
+                        let (k, n) = row.ordinal.unwrap();
+                        let ordinal = format!("[{k}-of-{n}] ");
+                        row.line.insert_str(row.option.len() + 2, &ordinal);
+                        if let Some(tail) = &mut row.tail {
+                            *tail += ordinal.len();
+                        }
+                    }
+                }
+                unresolved |= prefix_collision(rows, group);
+            }
+            unresolved
+        }
+
+        fn line_cost(rows: &[Row]) -> usize {
+            rows.iter().map(|r| r.line.len()).sum::<usize>() + rows.len().saturating_sub(1)
+        }
+
+        fn lane(row: &Row, target: &Target, source: &Json, choices: &[Choice]) -> Json {
+            let mut fields = vec![
+                ("id".into(), target.id.clone().into()),
+                ("role".into(), row.role.clone().into()),
+                (
+                    "name".into(),
+                    if row.name.is_empty() {
+                        Json::Null
+                    } else {
+                        row.name.clone().into()
+                    },
+                ),
+            ];
+            if let Some(rect) = row.rect {
+                fields.push(("bbox".into(), rect.json()));
+            }
+            if let Some(length) = row.value_len {
+                fields.push(("value_len".into(), length.into()));
+            }
+            let input_states = source.get("states");
+            if input_states.is_some()
+                || (row.role == "combobox" && source.string("purpose") == Some("form-choice"))
+            {
+                let mut states: Vec<(String, Json)> = input_states
+                    .and_then(Json::fields)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|(k, _)| k != "choice_label")
+                    .cloned()
+                    .collect();
+                if row.role == "combobox" && source.string("purpose") == Some("form-choice") {
+                    let label = choices
+                        .iter()
+                        .find(|c| c.element_id == target.id)
+                        .map_or("unverified", |c| &c.label);
+                    states.push(("choice_label".into(), label.into()));
+                }
+                fields.push(("states".into(), Json::Object(states)));
+            }
+            for key in ["actionable", "parent"] {
+                if let Some(v) = source.get(key) {
+                    fields.push((key.into(), v.clone()));
+                }
+            }
+            Json::Object(fields)
+        }
+
+        pub(super) fn build(
+            observation: &Observation,
+            targets: &[Target],
+            choices: &[Choice],
+        ) -> Result<Inventory> {
+            let goal = unicode::fold(&privacy::clean(&observation.task));
+            let goal_words = unicode::words(&goal).collect::<HashSet<_>>();
+            let (mut rows, hidden, blocked) =
+                semantic_rows(observation.targets.iter().zip(targets), false, &goal_words)?;
+            let eligible = rows.len();
+            let (unresolved, cost, downgraded) = render_and_fit(&mut rows);
+            let mut canonical: Vec<_> = rows.iter().collect();
+            canonical.sort_by(|a, b| a.key().cmp(&b.key()));
+            let mut selected: Vec<_> = rows.iter().take(MAX_SEB_TARGETS).collect();
+            selected.sort_by(|a, b| a.key().cmp(&b.key()));
+            if unresolved {
+                selected.clear();
+            }
+            let mut seb: Vec<_> = selected
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (char::from(b'A' + i as u8).to_string(), head(r).into()))
+                .collect();
+            seb.push((
+                char::from(b'A' + selected.len() as u8).to_string(),
+                ABSTAIN.into(),
+            ));
+            let canonical_targets = canonical
+                .iter()
+                .map(|r| {
+                    let target =
+                        Json::object([("element_id", targets[r.target].id.clone().into())]);
+                    (r.option.clone(), target)
+                })
+                .collect();
+            let options = canonical.iter().map(|r| r.line.clone().into()).collect();
+            let receipt = Json::object([
+                ("total_nodes", targets.len().into()),
+                ("eligible_nodes", eligible.into()),
+                ("retained_options", rows.len().into()),
+                ("omitted_count", (eligible - rows.len()).into()),
+                ("marks_count", 0_usize.into()),
+                ("unmatched_marks", 0_usize.into()),
+                ("sidebar_hidden", hidden.into()),
+                ("blocked_control_present", blocked.into()),
+                ("tokenizer_id", "byte_bound_v1".into()),
+                ("head_tokens", cost.into()),
+                ("truncated", (rows.len() < eligible).into()),
+                ("downgraded_count", downgraded.into()),
+                ("collision_unresolved", unresolved.into()),
+                ("seb_omitted_count", (rows.len() - selected.len()).into()),
+            ]);
+            let table = privacy::project(Json::object([
+                ("schema", SCHEMA.into()),
+                ("targets", Json::Object(canonical_targets)),
+                ("options", Json::Array(options)),
+                ("seb_options", Json::Object(seb)),
+                ("inventory_receipt", receipt),
+                ("image_worthy", false.into()),
+            ]));
+            let recency = rows
+                .iter()
+                .filter(|r| r.priority == 0)
+                .take(MAX_RECENCY)
+                .map(|r| r.line.clone().into())
+                .collect();
+
+            // Wender renders the stripped lane with its own order and row budget.
+            // Reuse the same table mechanics against its safe projected fields.
+            let retained_by_index: HashMap<_, _> =
+                canonical.iter().map(|r| (r.target, r)).collect();
+            let mut lane_sources: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, target)| {
+                    retained_by_index
+                        .get(&i)
+                        .map(|row| (lane(row, target, &observation.targets[i], choices), target))
+                })
+                .collect();
+            let (mut render_rows_lane, _, _) = semantic_rows(
+                lane_sources
+                    .iter()
+                    .map(|(source, target)| (source, *target)),
+                true,
+                &goal_words,
+            )?;
+            render_and_fit(&mut render_rows_lane);
+            render_rows_lane.sort_by(|a, b| a.key().cmp(&b.key()));
+            let elements = render_rows_lane
+                .iter()
+                .map(|r| std::mem::replace(&mut lane_sources[r.target].0, Json::Null))
+                .collect();
+            Ok(Inventory {
+                elements,
+                table,
+                recency,
+            })
+        }
+
+        fn render_and_fit(rows: &mut Vec<Row>) -> (bool, usize, usize) {
+            let unresolved = render_rows(rows);
+            rows.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.key().cmp(&b.key()))
+            });
+            rows.truncate(MAX_ROWS);
+            let mut cost = line_cost(rows);
+            for row in rows.iter_mut().rev() {
+                if cost <= MAX_BYTES {
+                    break;
+                }
+                if let Some(index) = row.tail {
+                    cost -= row.line.len() - index;
+                    row.line.truncate(index);
+                }
+            }
+            while cost > MAX_BYTES {
+                cost -= rows.pop().expect("positive row cost").line.len()
+                    + usize::from(!rows.is_empty());
+            }
+            let downgraded = rows
+                .iter()
+                .filter(|row| row.tail == Some(row.line.len()))
+                .count();
+            (unresolved, cost, downgraded)
+        }
+    }
+
+    mod json {
+        use crate::{Fault, Result};
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde::ser::{SerializeMap, SerializeSeq};
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+        use serde_json::Number;
+        use std::{collections::HashSet, fmt, io::Write};
+
+        /// An ordered JSON value. Duplicates are refused even in otherwise unused objects.
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Json {
+            Null,
+            Bool(bool),
+            Number(Number),
+            String(String),
+            Array(Vec<Json>),
+            Object(Vec<(String, Json)>),
+        }
+
+        impl Json {
+            pub fn object<const N: usize>(entries: [(&str, Self); N]) -> Self {
+                Self::Object(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+            }
+
+            pub fn fields(&self) -> Option<&[(String, Self)]> {
+                match self {
+                    Self::Object(fields) => Some(fields),
+                    _ => None,
+                }
+            }
+
+            pub fn get(&self, key: &str) -> Option<&Self> {
+                self.fields()?
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v)
+            }
+
+            pub(super) fn take(&mut self, key: &str) -> Option<Self> {
+                let Self::Object(fields) = self else {
+                    return None;
+                };
+                let index = fields.iter().position(|(k, _)| k == key)?;
+                Some(fields.remove(index).1)
+            }
+
+            pub fn text(&self) -> Option<&str> {
+                match self {
+                    Self::String(value) => Some(value),
+                    _ => None,
+                }
+            }
+
+            pub fn string(&self, key: &str) -> Option<&str> {
+                self.get(key)?.text()
+            }
+
+            pub fn array(&self) -> Option<&[Self]> {
+                match self {
+                    Self::Array(values) => Some(values),
+                    _ => None,
+                }
+            }
+
+            pub fn i64(&self) -> Option<i64> {
+                match self {
+                    Self::Number(n) => n.as_i64(),
+                    _ => None,
+                }
+            }
+
+            pub fn u64(&self) -> Option<u64> {
+                match self {
+                    Self::Number(n) => n.as_u64(),
+                    _ => None,
+                }
+            }
+
+            pub fn number(&self) -> Option<f64> {
+                match self {
+                    Self::Number(n) => n.as_f64(),
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<&str> for Json {
+            fn from(value: &str) -> Self {
+                Self::String(value.into())
+            }
+        }
+        impl From<String> for Json {
+            fn from(value: String) -> Self {
+                Self::String(value)
+            }
+        }
+        impl From<bool> for Json {
+            fn from(value: bool) -> Self {
+                Self::Bool(value)
+            }
+        }
+        impl From<usize> for Json {
+            fn from(value: usize) -> Self {
+                Self::Number(value.into())
+            }
+        }
+        impl From<i64> for Json {
+            fn from(value: i64) -> Self {
+                Self::Number(value.into())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Json {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct Ordered;
+                impl<'de> Visitor<'de> for Ordered {
+                    type Value = Json;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("finite JSON with unique keys")
+                    }
+                    fn visit_unit<E: Error>(self) -> std::result::Result<Json, E> {
+                        Ok(Json::Null)
+                    }
+                    fn visit_bool<E: Error>(self, v: bool) -> std::result::Result<Json, E> {
+                        Ok(v.into())
+                    }
+                    fn visit_i64<E: Error>(self, v: i64) -> std::result::Result<Json, E> {
+                        Ok(v.into())
+                    }
+                    fn visit_u64<E: Error>(self, v: u64) -> std::result::Result<Json, E> {
+                        Ok(Json::Number(v.into()))
+                    }
+                    fn visit_f64<E: Error>(self, v: f64) -> std::result::Result<Json, E> {
+                        Number::from_f64(v)
+                            .map(Json::Number)
+                            .ok_or_else(|| E::custom("nonfinite JSON number"))
+                    }
+                    fn visit_str<E: Error>(self, v: &str) -> std::result::Result<Json, E> {
+                        Ok(v.into())
+                    }
+                    fn visit_string<E: Error>(self, v: String) -> std::result::Result<Json, E> {
+                        Ok(v.into())
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut a: A,
+                    ) -> std::result::Result<Json, A::Error> {
+                        let mut values = Vec::new();
+                        while let Some(value) = a.next_element()? {
+                            values.push(value);
+                        }
+                        Ok(Json::Array(values))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut a: A,
+                    ) -> std::result::Result<Json, A::Error> {
+                        let mut seen = HashSet::new();
+                        let mut fields = Vec::new();
+                        while let Some(key) = a.next_key::<String>()? {
+                            if !seen.insert(key.clone()) {
+                                return Err(A::Error::custom("duplicate JSON field"));
+                            }
+                            fields.push((key, a.next_value()?));
+                        }
+                        Ok(Json::Object(fields))
+                    }
+                }
+                d.deserialize_any(Ordered)
+            }
+        }
+
+        impl Serialize for Json {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                match self {
+                    Self::Null => s.serialize_unit(),
+                    Self::Bool(v) => s.serialize_bool(*v),
+                    Self::Number(v) => v.serialize(s),
+                    Self::String(v) => s.serialize_str(v),
+                    Self::Array(values) => {
+                        let mut seq = s.serialize_seq(Some(values.len()))?;
+                        for value in values {
+                            seq.serialize_element(value)?;
+                        }
+                        seq.end()
+                    }
+                    Self::Object(fields) => {
+                        let mut map = s.serialize_map(Some(fields.len()))?;
+                        for (key, value) in fields {
+                            map.serialize_entry(key, value)?;
+                        }
+                        map.end()
+                    }
+                }
+            }
+        }
+
+        pub fn parse_json(bytes: &[u8]) -> Result<Json> {
+            std::str::from_utf8(bytes).map_err(|_| Fault::refuse("invalid_utf8"))?;
+            serde_json::from_slice(bytes).map_err(|_| Fault::refuse("invalid_json"))
+        }
+
+        pub(super) fn dump(
+            value: &Json,
+            output: &mut impl Write,
+            compact: bool,
+            ascii: bool,
+        ) -> std::io::Result<()> {
+            match value {
+                Json::Null => output.write_all(b"null"),
+                Json::Bool(v) => output.write_all(if *v { b"true" } else { b"false" }),
+                Json::Number(v) if v.is_f64() => {
+                    let text = format!("{:?}", v.as_f64().expect("finite JSON float"));
+                    if let Some((mantissa, exponent)) = text.split_once('e') {
+                        write!(
+                            output,
+                            "{mantissa}e{:+03}",
+                            exponent.parse::<i32>().expect("float exponent")
+                        )
+                    } else {
+                        output.write_all(text.as_bytes())
+                    }
+                }
+                Json::Number(v) => write!(output, "{v}"),
+                Json::String(v) => quoted(v, output, ascii),
+                Json::Array(values) => {
+                    output.write_all(b"[")?;
+                    for (i, v) in values.iter().enumerate() {
+                        if i > 0 {
+                            output.write_all(if compact { b"," } else { b", " })?;
+                        }
+                        dump(v, output, compact, ascii)?;
+                    }
+                    output.write_all(b"]")
+                }
+                Json::Object(fields) => {
+                    output.write_all(b"{")?;
+                    for (i, (k, v)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            output.write_all(if compact { b"," } else { b", " })?;
+                        }
+                        quoted(k, output, ascii)?;
+                        output.write_all(if compact { b":" } else { b": " })?;
+                        dump(v, output, compact, ascii)?;
+                    }
+                    output.write_all(b"}")
+                }
+            }
+        }
+
+        fn quoted(value: &str, output: &mut impl Write, ascii: bool) -> std::io::Result<()> {
+            if !ascii {
+                return serde_json::to_writer(output, value).map_err(std::io::Error::other);
+            }
+            output.write_all(b"\"")?;
+            let mut start = 0;
+            for (index, c) in value
+                .char_indices()
+                .filter(|(_, c)| !matches!(c, ' '..='!' | '#'..='[' | ']'..='~'))
+            {
+                output.write_all(&value.as_bytes()[start..index])?;
+                match c {
+                    '"' => output.write_all(b"\\\"")?,
+                    '\\' => output.write_all(b"\\\\")?,
+                    '\x08' => output.write_all(b"\\b")?,
+                    '\x0c' => output.write_all(b"\\f")?,
+                    '\n' => output.write_all(b"\\n")?,
+                    '\r' => output.write_all(b"\\r")?,
+                    '\t' => output.write_all(b"\\t")?,
+                    _ => {
+                        for unit in c.encode_utf16(&mut [0; 2]) {
+                            write!(output, "\\u{unit:04x}")?;
+                        }
+                    }
+                }
+                start = index + c.len_utf8();
+            }
+            output.write_all(&value.as_bytes()[start..])?;
+            output.write_all(b"\"")
+        }
+    }
+
+    mod privacy {
+        use super::{Json, unicode};
+
+        const UNPUBLISHED: &[&str] = &[
+            "raw_ax",
+            "html",
+            "value",
+            "url",
+            "href",
+            "backend_id",
+            "backendDOMNodeId",
+            "image_b64",
+            "base64",
+            "pixels",
+            "rgb",
+            "rgb24",
+        ];
+
+        fn private_key(key: &str) -> bool {
+            let lower = key.to_ascii_lowercase();
+            let bare: String = lower
+                .chars()
+                .filter(|c| !matches!(c, '_' | '-' | '.'))
+                .collect();
+            matches!(
+                bare.as_str(),
+                "secret"
+                    | "token"
+                    | "password"
+                    | "authorization"
+                    | "cookie"
+                    | "apikey"
+                    | "accesstoken"
+                    | "refreshtoken"
+                    | "authtoken"
+                    | "sessiontoken"
+                    | "credentials"
+                    | "privatekey"
+            ) || (lower.starts_with("api") && lower.ends_with("key") && lower.chars().count() == 7)
+        }
+
+        pub(super) fn project(value: Json) -> Json {
+            match value {
+                Json::Object(fields) => {
+                    let typed = fields
+                        .iter()
+                        .any(|(k, v)| k == "kind" && v.text() == Some("type"));
+                    Json::Object(
+                        fields
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                !UNPUBLISHED.contains(&k.as_str())
+                                    && !private_key(k)
+                                    && !(typed && k == "text")
+                            })
+                            .map(|(key, value)| (key, project(value)))
+                            .collect(),
+                    )
+                }
+                Json::Array(values) => Json::Array(values.into_iter().map(project).collect()),
+                Json::String(text) => {
+                    redact(&text.replace("\r\n", "\n").replace('\r', "\n"), false).into()
+                }
+                other => other,
+            }
+        }
+
+        pub(super) fn clean(text: &str) -> String {
+            let safe = redact(text, true);
+            let normalized = unicode::nfc(&safe);
+            normalized
+                .split(unicode::space)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect()
+        }
+
+        fn strip_prefix<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+            text.get(..word.len())
+                .filter(|p| p.eq_ignore_ascii_case(word))
+                .map(|_| &text[word.len()..])
+        }
+
+        fn skip_space(text: &str) -> usize {
+            text.len() - text.trim_start_matches(unicode::space).len()
+        }
+
+        fn secret_start(text: &str) -> Option<(usize, bool)> {
+            if let Some(tail) = strip_prefix(text, "bearer") {
+                let space = skip_space(tail);
+                if space > 0 {
+                    return Some((6 + space, false));
+                }
+            }
+            for keyword in [
+                "token",
+                "secret",
+                "password",
+                "api_key",
+                "api-key",
+                "apikey",
+                "authorization",
+            ] {
+                let Some(tail) = strip_prefix(text, keyword) else {
+                    continue;
+                };
+                let separator = keyword.len() + skip_space(tail);
+                if text[separator..].starts_with(['=', ':']) {
+                    let tail = &text[separator + 1..];
+                    let authorization = keyword == "authorization";
+                    let space = if authorization {
+                        until(tail, |c| !matches!(c, ' ' | '\t'))
+                    } else {
+                        skip_space(tail)
+                    };
+                    return Some((separator + 1 + space, authorization));
+                }
+            }
+            None
+        }
+
+        fn until(text: &str, delimiter: impl FnMut(char) -> bool) -> usize {
+            text.find(delimiter).unwrap_or(text.len())
+        }
+
+        fn authorization_len(text: &str) -> usize {
+            let mut end = until(text, |c| matches!(c, '\r' | '\n'));
+            while let Some(tail) = text[end..]
+                .strip_prefix("\r\n")
+                .or_else(|| text[end..].strip_prefix(['\r', '\n']))
+                .filter(|line| line.starts_with([' ', '\t']))
+            {
+                end = text.len() - tail.len() + until(tail, |c| matches!(c, '\r' | '\n'));
+            }
+            end
+        }
+
+        fn redact(text: &str, name: bool) -> String {
+            let mut out = String::with_capacity(text.len());
+            let mut i = 0;
+            let mut word_before = false;
+            while i < text.len() {
+                let rest = &text[i..];
+                let url = strip_prefix(rest, "https://").or_else(|| strip_prefix(rest, "http://"));
+                let image = strip_prefix(rest, "data:image/");
+                let hidden = if let Some(tail) = url {
+                    let len = until(tail, unicode::space);
+                    let replacement = if name { "[REDACTED]" } else { "[REDACTED URL]" };
+                    (len > 0).then_some((rest.len() - tail.len() + len, replacement, 0))
+                } else if let Some(tail) = image {
+                    let len = until(tail, |c| unicode::space(c) || c == '"');
+                    (len > 0).then_some((rest.len() - tail.len() + len, "[REDACTED IMAGE]", 0))
+                } else if !word_before && rest.starts_with("sk-") {
+                    let len = until(&rest[3..], |c| {
+                        !(c == '-'
+                            || c == '_'
+                            || if name {
+                                unicode::word(c)
+                            } else {
+                                c.is_ascii_alphanumeric()
+                            })
+                    });
+                    (len > 0).then_some((3 + len, "[REDACTED]", 0))
+                } else if !word_before && let Some((start, authorization)) = secret_start(rest) {
+                    let tail = &rest[start..];
+                    let len = if authorization {
+                        authorization_len(tail)
+                    } else {
+                        until(tail, |c| unicode::space(c) || matches!(c, ',' | ';'))
+                    };
+                    (len > 0).then_some((start + len, "[REDACTED]", if name { 0 } else { start }))
+                } else {
+                    None
+                };
+                if let Some((len, replacement, keep)) = hidden {
+                    out.push_str(&rest[..keep]);
+                    out.push_str(replacement);
+                    word_before = rest[..len].chars().next_back().is_some_and(unicode::word);
+                    i += len;
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                    word_before = unicode::word(c);
+                }
+            }
+            out
+        }
+    }
+
+    mod unicode {
+        use std::io::Read;
+        use std::sync::OnceLock;
+
+        // CPython 3.12 unicodedata (Unicode 15.0.0) as varint columns, raw deflate and base64:
+        // single-step canonical decompositions with a composition flag, case folds, combining
+        // classes, and isalnum/isdigit ranges. The lab generator uses its Unicode DB.
+        const DATA: &str = concat!(
+            "7XwJQFRHtmidU3W3Xu5tGmjZpHFXXDAuaDQK0YnJZDMxk+VlXmKSmSyTkdbkzWgmM29EVAREMYqK",
+            "uBMX3EANrlFxC0lQwV2jIC6EQRMFlxCjRn/dXqBBUMwy/7//rNO36tSpU6dOVZ2qW9VV3RMsW4Ho",
+            "zuVXI1jt1ZtSTfM4JLe7ahqtzsGq4/VlqU8Id82ImYTUoUHdDLSh3HVKEGvFk5FLilBcROBCA130",
+            "QJey7QlQrrLBbnMhTchvuS66GPQqH2sVkOmMzgCwHGIStnDT/0w0As9hc85xFpBHIrsT8vcRIi/+",
+            "n4RM0IsuRYUxZlKAgOzjRIeU+AN3tC3PAZsE8v+qA/ariRYb6MY7mMsdefX2bAz/vbaAO8Dbxkad",
+            "MVQrAarRBUiJg1hDCenGsAkEIYINDMRtaqLT57ZDOrubpDdZpVUYoMYhgG5LLrAp5gaTdH3oqEmU",
+            "3HdefQE1vc4bjPwSrYP/Nu37uyylli2Cq7vdblc4qHFAZjJygc8k14HcEBdWuhV8wenn7mb3zeC+",
+            "a3iC+1/s3JM1/CqNgG5Xg6GT2iCjN9t99+t3fi34WWJux2p8byIhXkXf8+jT32Y/x9Tvu/9fFjV3",
+            "dQ3PL/db775r2MW5N/P6klHmj8FpLyY9ZmkwhQyNjuLQ2+lHRffhEOWGemhYHentTtL9B71wV1gj",
+            "ROfsrWfU0eeju0a/HR3B/a7RBeBOHxo9RsBtQvRmjO7BoUrAt9fSQvmR6Aeis4BLCo4+r+fu4X66",
+            "ugvUn/48+cXopzj9NEQ/HL0Lo2+KuEyKnmjAlv6z4bpyDPYbPzFuMvJdu0nu93pAgMxYyxYBRpNs",
+            "JfFAaGBbavOPFggd0IPa3sDNEP0EF9s9Og9xLHXXtWv0QcTvMfo5p7a6iusl0u/hAdOwTfPlikXs",
+            "jWgwoFVeieQJDIpHU380hK7nTf0EnoR3EGLxEqi8pa/yLd8ivmsU9gt+BoOh+xu8w3A09HNGluLW",
+            "9ow7eRBjKI4a4m7BfIj+DKtbsojPDTiTcixews+kWp3VJ3o3RH+Objx1BB4aUd0PHi5nk2dxNfAH",
+            "6u7CvSPwow+cDAUUDRj3F5z9gVc/RkWXUT7vLGG1+rSPl1G0CBBZMruuM2z39OiN4bh5OIITNg7H",
+            "dX/z1MWVPGsElvzN3ZPVxJUj8Ku/uPMAThc46Qqrjq8Q3GyVJjInxkkqiSEXXNjiGLJWx76PIfEO",
+            "Hu6IIftdKVMcJMNRhzvbQba4aJdjSJyT30H26+E4B5nmSjniKHcQMtdBslzxCge56cEUq+bnY/MN",
+            "CzJbJEPpkDpzd/M68TfqxK/rkn50KIakYV8OI8Tf9sx8U9rff3D4WOcMOzUsMDQ4ZC8njx9Gmv/X",
+            "oOavE9K0/D1CLg4jpu7NiWx6gpCOrS8aNxq/NK3/x9cOg3Js2Ir3WvXq2u2scdZ/4yfvfWq+AtNG",
+            "A2MfyPQNg9iZdVKZODUBvkiANvMTgO1OAAxCkYPKn0gTslewLUZzvRZ1xyN+Rf6sxomMqUR0w5+y",
+            "IKTBtMn6S8o27TwungrL58Jo+fyIzXFQZruQhWTqDIw9DVMuQpxW1Lzs2fUtrwRVCTdYVuiMdFht",
+            "uqEmmbY8fKzbxObFK7DMd86rWSELnjk9eOZoXPv4zhez1DXpMOcfEwOXLIT0ZosCF9gWjEgZi6fl",
+            "Arb70TkB10KyfHNaJgUsh0Wh8a2uWaYZjk+FMrrdsj+g6qGqjvuePv855Aes/+smy7qeewMrB55r",
+            "u/kqpKqnIydq59jWnpNY5msXJ+CltVC8Eezz5sNOtSwg4fGz7U9lQFnI1dGQeBmKIg9bzj21X1qV",
+            "CF9Mh+8XwMGodQNufri46cFXNy+Etda8Dyd13x5Y8vdvU6AwGaa0LhiZ+N9Jj55PhyrDVqh8efez",
+            "k2x5za4Ff3Id0oXTfpf8Vwdfanu0Zfz716zHLI6vV+LhZ05bD6fA8R2w3nQScgyTw3fLseY4/4OW",
+            "KuVCr4q25zoUmL4eg2mYI08bdmXwXmlbNhxlyWpZ2Lx+H7WYPxmWhhX5LpJ2KsufvoCnOxzFokfH",
+            "+C6AeXRGBuZlQvJrCX4rjsCa32YqmR0yIKfVfp80e7nPlV6xnTIeSiyF3Vvgy4lY+lwlzPJfKxzz",
+            "nycsMOVbZ8Wcmolx/VP3wYwZWNQ1o3/sWNi8BS6Ji4JPdrw5HjZ8hLul5c2KWlexHOGaZXvIeimr",
+            "9fJWLQ+3WO732USsitnwbtnwScadj+zvV26bpKQUQXnAxmc2hCyFUuHjNnvkm+9mX4Jv98H3O+DN",
+            "LV2OWeLfmT8WVg84EDgxA4qD43qO7lqxFBZGxlpzDDk9lw1KGwtb1VLlN+rvJo7IfvemcWngbt9Y",
+            "/yRaag96Kc26rOvqJh/NwktsN1wVIo9BmrIfdsJKaS9cVf12WzLpk1/ARvMiPIHlUqlvHk5iaco1",
+            "vCCd8DmGNrCY1NewFOPgJiuXw4edZotwr5SGZJN0yZqMh4VhOeK7RYYxeDhoPftgfAlcStSWjVbP",
+            "FMIcdQYUSknS8InCW3mGFEiAyVCprIYMDJvFkulBVZ2HCXCYfQvjIRl/vwDHwDxxJQxJYJtYHsrD",
+            "8yxxMFHMEe1ZcJXOEy4FnPG/AlUwUViK7+6k7DA277IcfNPEfGkOq8KtdDWmChNpunkjpqqTpCQI",
+            "28/e/48hQrM0yIAbwkn5CitgG2mypQDKIAkfC3gty5hqLcowGTM6VZzUqnz6zfvCMjE8PgHm3lSn",
+            "wdky1sWHbD0kkYv8ca9ImdNjyFxYO8nPem6pzPzSEJfKpFQg5CbFq+adJwVU9dVDjj7qAX+cYFKs",
+            "23eZR39ungVBE6ES+s6CiFPD1uepXx0wq2Gt8wvMn21Ti95/8kaB+V8F5qBs41aj9WCs9cAtn5DP",
+            "/7L+r7aXDDv+WjqcRXawYfM/Wqxd/Pir89gx8/dlpl3vhyecMFcUm03hK3EXhEX/JRO6xUNYPxLe",
+            "0hKaKcxlGWw8HfCVT0FwLnuyy2gsQN6IlZXmMxVmQ2hbSywkf2ceA9cvm18NmA2zsGIChKRNgiEk",
+            "9Zo58ao5PDQg/4Z51Q2zmm4+Zdo2GbZMgZAF8GbWWHVbnJoXp1aMUoXm+YBfT4NZ0+GF8JcmpMH2",
+            "BdqEBVp5Gohi20lTrIsnW8smqaRkjHnzeCBrZsDpf2k7N0FFosWakg4X0uEtv99MwgmzoXflbIid",
+            "oc5IU+NQZvQ/2z4WbHu1rdzNNgYyYcBVuDpHnT1XHQVHIXI7pM/TIxugx3cLoSoTwvs+MTUT8pZB",
+            "r01L1T2Z6lJWjCXLoXIFfJQFjxa9LB5+/nPIeGfxZbiRDLLpQ/+Tq9TLp7TTq+EspNO39marm7PV",
+            "YjhHz6+B/LWwHSbCDazKVlOy1bGfwuRNkLxWXbhGHb8JvtgEL0figk/V0cNPjDiyUS3apv6Qq4bs",
+            "ghP4zPt/fiY0aPUW9UCuWkX/+R0fZXkgpW5Vs3eo54STueprKblqGXQXEvOhPB/eMg6p3GfKLTRt",
+            "2qlO2KHO+UIdm6cGRVYWqCkFavjW/eoW+sl+tfnmA3DpAHx1AMicwxAe3jYJig/D5KOwoEitOK5m",
+            "Fqs7itQTK82zs8wZZWqnNEzZZgk4ehxu/kuFp7stKVeRvDC/CBYUQ2IxzIOJBZbZFeo/YmFfCcQf",
+            "ssy9rCZ8p77wzRV1PXx/GjJKwc9w7IZ6mJGLN9UjZ2B/meXLW6q4owxWn7Ucv6meKYdJZ0HplZyk",
+            "fZag7TgLyd/A8HiY/y2UX7f0PX7dEnvTsnmClpCi7Zuo5YNt6RRtMoydok2aqlWkaid2mads0TZe",
+            "5kOy4jKUXYGP0qH0E0vIjr1gXZNnFnMiv16Ou6+CseWBXLiRC8xv0PL52or52rBkSIUpmIO/Ownj",
+            "2AVgYTnz+StqGR6Y45N8C9iA8o3arg3apMXa7MU+8rwlPtvZnhU++aMxwMZi4eFkfDEL50M8RBbH",
+            "Y2oCRqckYEEiignrtblrNXVfEiaNxx/3YlmKtRIL832sq1MwHTbiNLpom/ZDrtYhB9ZDZZ52qIhe",
+            "LDc2fafoG+OUcuMXkHNMi1x1SNsI0RuPaguPahvZFsR1cE3omV+iFX+lfZONO1dibIk2f6J14yc4",
+            "vxROfw07y7Wl9Mgcq+XgGjxYqWUvtH6x2Dr1kkYeSq/SFl/Witfit+vwBkR+ULIed262fhprKWLX",
+            "sHgr9r2yDQsmWJYVWtP3WiezeFyWYvnyM8zLQ4Pqpz6eNNMSK44S48TRYoKYJC4WXbGE6nC0WJPu",
+            "oY0Sf0qeBHEMh3gOmRxGOelx4jgOyW7wpOs0nUen6Twe2mIOcU65o2vJGuek6qm6VD3Uc3rjHu7x",
+            "HOryePLqcU/oXUISBz2fXlKcGxKcOT26z3RDch3QJeh8Oh7LYYwXeHh0qTXxUc62jXWGHkjh8BGH",
+            "xoaL3KDL87Sap1Q97sFH1QMJ7prdHtN70tWLuobxTqhN0cuPd4Oe0xN6QC8zoQ54aHr7emgHTAc5",
+            "HHL6Omyy1gdbfI/4bnKBXw0ctm2xHbFt4nCkyRYOR5ocDjgUeCjwcOB27m8J2hJ0JCg/uDA4P7gk",
+            "eJ3dA2vsl0KvhMbadfCmZoWtiawPFooLnS35MYdVHDy24InrLb6Cg6cndXwlB48de3pC59drrPNn",
+            "cdB5PO3tkaWHOr+O63K8y/Iu05OW4OypGgsa5wZvOd75vcFb1gIOuj7ecvVRofN45Os0b1meuD5C",
+            "PLJWOeeIJDdXIgePjeu4LlHnrkvTW8rDr8fry6PjH7uhsXLvxO+pmXe5U8TU6tpu53CneEP43fL9",
+            "HLmpTvzu8mJrwWe/MsRzO3Nh292xWDfuobm0cOnuSt9ejXlT9XrUpKRW614jY/2vBjNevzOk1/Pc",
+            "He6cK8e4zrjNuN35rDOuN266B9hgzHXCxvnM9VmcoX+2LGJHFrGNS9jKJWzzEpa9TP+sXM2+zpD4",
+            "50KGVJEhVWZIFzOkS06Ki+ii888148MNfjP6suGO90NI2J1OAgFqHwXdfobkPh8C1+0CJ0Jd50mE",
+            "ZyfOkyNCpVpnVeh1uFNzttSA07MiuE+cqiAcqCy68zVYJ8J8TE49aumKxOnds+tcVyXljqdqdarY",
+            "yDPXxmmSZmvc0biw1HVLKc7HQ5Lu6ZrIVvxlD6t/wgmg4tZGdvqGWjFPiO6W9lAt934hxnOcSatR",
+            "wW0johfFgy1BSsSOdaT4rhYbLGGles/G5qqW8+qW/BNuOcjA9lxqIM23VmycO6R3FmhwGzXjTU1r",
+            "9yp4nwTrqChAyDXxFz7b2TrH3fr6oQ1JlBtk/ExppMSExpwqz4J6Jpbad+vIOfO9V+d8k7swxC67",
+            "m3rzvrt7BX769Y/GJPxaVz1+llz6k5L+J7v/cTduXIf8v4raSCm94+2kRjjqatQalFIXwkMX4pV2",
+            "/ybSv9ly9E64f8/sri66wXdCgXGP8Y4vjel4rKE3Swr1vqFdKpxp4PL/ZbjCRcxgm6T5lKTTGTSN",
+            "kul0Fl+64xSOM5nOpQsowyVc2mq6inqelZRkU5JDP6HEdfB9m+QJ4iS+8t8Bg96vp9ixGF+9hj6Y",
+            "CQcy4XOctgz2ZMI4Oomx8U5xZfA16P5MfbUSCaS9T4Mt4d9GfcLgZ+7kRYoxNZHiQLOM5QUtqHsf",
+            "e/BdXsd97mGFEBL80xZKrzaK62MY834jBRa+5wzGv45WRkDtXDBOGHv43m5lx0X8cgvB4g9sDB+4",
+            "OeLUiKMf3GNWn0bwjHXwN8hkhxelwmOEmmd1Xic+rE7cdMthFOHGUDIayKihpguO6w5fFa7oMn90",
+            "SCDA8mFkHZCLDlAY5AwjhUD2QzH8yyGbochBGDnrOMB2mC/BzlFQd5nYtEuDmne4x9Z4pWIxZAwZ",
+            "NWTvYl7BDZnQtz9uyQRyiz+xS/7v37hMzGRJmS4z25cq7E/1nmkSpwr+sp/wx4jwcxnCZs/u6vWF",
+            "qcK0IZfcmeaX/NK/HJgy3vnKD4ByvoWy+scfaXg7bfkFi21EV3S5d6lRP1OrRjTuJsNMZafhFFbg",
+            "DziO9ppszDQsMmQYNirkDJ7BRHqGU8/gWJwQkxLzUcyUmKkx02NmxMyMqRvfE1MYsy/mQMyhmCMx",
+            "X8Ucvz3uKHTscxxwHHIccXzlOO6oGz/vsAQV8wFmsXznYLazcBYYO4UXUdfsPJzizw9cG13H41yb",
+            "H/gzdqi93QScgHY7EU1EJCZE1tRHM6dLsb/wvvZunTvF+T5LvKcvrFw3tB/z+jqhXhN90/v3QOjU",
+            "pEXoHbab1aoqAaT2ry+deHtCHnKTwn9KZR+y6G/Tty2d+1gcHEY6LBJ50xJDLP+IIc4fNw5xBU+S",
+            "YIAeBATnVz+60L7DgAwq5PEciYTOBsMuSOH040Ae9fN8xdP5jnq8qbX2oJGkl5H0T4M6TO4IEynJ",
+            "+7lT495aaybmvYa42UT/zeVrdxGw1DX2/kQOfuP1C8cw8gxJxVbT4fZ1w4OEtBpsqnDewScCgW5V",
+            "sHIOjKprynuk0zDVWbvJZmjLVVsIZLNewGjKZZMBNZwP6F/IQDv1QfKIbl19n1TeJauBM1kCXAzO",
+            "Su0B2uQP5DqQfw4n/zUBSRwSNguesz67kMbxnnuWL/5WTHeW19uVa4NCls+AvHbVEqq/6XPbv26e",
+            "qTzHp8ENGBR66M6UP3ps9nvUV143dJkn3ZN2jCsog8ZCORS5oRyOVuNFkM+hPrw2OJ0nUld0JX+8",
+            "U2pjrli5OzwL5zh4/MYoXnQbdqKODt6K1vCdgFLuG4wms6pZfKy+vn7+tiYBgXqytW4Zofaw4JCm",
+            "3G/WvHYFasQVQYs76+dha1lWSw2PWh6/htn7qU9oETS+d71LKWowveguMotu8z05eeuU1alUTTZJ",
+            "8dB1TFJ04J/f/Z4H3L39tvJn7oYPVz7kzqPHURgFcTCGPx7QBSgu6TyjpwBdQhnvyhPVraI0bCH1",
+            "2UJRvToX1aN9DSjOGrjwegXqOHhGRf2a1MTPwWHn4Cr7xaCcN0gpl3nMOaJqjAWqOapRcCfePnyV",
+            "n6vFMa5DOe+Ykxxk+c68zl5srB0rknJ7eypKUFmDw77hLnYZTNEdR0NRrX51W5lSbQGK06Il56fB",
+            "+kn64zJ890fx+ABeHeMCUeQD4KhOP+1EXFBUT53K6qnZvw/KnRN3WYN68eHzjdDZYn9MQoq0iX0P",
+            "DTTygS1QJgIFv+cmwyJoIw4N7Rxlxj9ossUCvf6gdhWEQIUzawG2P/S0SmaDr0JtEhUtZhTNkqxH",
+            "EMOYZLQ6UcmqCVajCw1F0eADMhWRL4KFZv6hMm1iDWIo+EiMowbJjoKBZwu3CNTsa/ALULBVUGez",
+            "1hlBCACDAQXF2MJul/uO6GtRRCqLAaC1FrD9HhT4zrad0EwPtAeFZ2z2F+XzzCf0KZ/QMLvZ5wVG",
+            "Nbs2WGwuDHyknRZhj7AP1myvRBm6hD8bZeqidWjPRCbcgukotZFk3qth3SVKFUHxoX+jBst7DA1U",
+            "/1sBZpJlSBETYbyQqJwD0YC88L4Wu+RyLxyiwZoo/56+LLd/zTwwoo3cqXMB3upauAIiUjCib9hw",
+            "wzu/QQixUNZCe/ipZjJgRESLxy1CYBQ1aoG0C6UiBDAfVZL4p73vSC37xaCcfhWYAlYFDGYBEJPh",
+            "Bj78ykhhBljsLX/PC21lCvJFS0Q89Pztd2CPDu3QPMLOC54LWps2EVFGTUL+/CaXbybE8Kck6MAw",
+            "IKxjT1+x5eDe/n0YbW23R8nN/KKa2Du/MDLqwe7ZaI8YGBEWGhXR/OlQan7Sbu1iRrmVqY9qZKHW",
+            "9tESMM0S5efuWVMGDJDVsP4oZ8OLbfobI3pIURFaLsyFVxWUsTWoA5VICDF08jdGWwtR6a41mwAS",
+            "9lI0ETtKudgMzH0Ga1G3pJEptqFb5S32W4/mMrs2UIuI0gxS4HYhFwb2exJDbkXcUioeYRKuwqZM",
+            "Nab4D9W07A72kXPh+Ue54TITSA8LshTCBCodwsBAuxuUVWrLJCyESNm8jbd1CbVXCBJDLQ96Ps7m",
+            "ib3pwI57gQUjgoGByPQv2d3f7PItl8QYGPypcJBV+KfIt/ZgblgJpHQsHHRLK2ytBAbq6zy0hX5J",
+            "jXyVyvTTWyS+g5JgIbQibYNouAJvEP2XR01fIuFA/PlyL8DQRGjXnW9hFE0Cf1FfZQIaBSLwiF42",
+            "0RuNo1weKERn4SigIhIBqX4CikZiktCm6RsmTuWowhlAARn5ihkVq+DTRCaiEgGiAoQ1IbpPFEp8",
+            "pRYs3CBQLs1ElFZ8k7QbKVegLQ3TA7Un7eerPS98wyyBjxt8rD4m7KqrqbzEmpFHQtuw9oEGWzdF",
+            "IZ0kpWmPFkpnORypACQXpqLQStAXtaHdRIIiFUwogmAw8dzOTTo1UEYe7O3ftJRPKIQX3IPYRLcj",
+            "KDP2PP4HDX+F2jVFUhU1t2vyCuiYjMGdQgfKb0Vx7TWkNqHrAwrfOLSyhXQysIC2KCk2vgnQmwn5",
+            "lCAIohhufl/5+EVb5/P4J5FX2KS3yp/PYVR3I4sH3lcvcS40BlpBNX/YoSeEdA5q0bRV0xYSmw1K",
+            "ixZtuhpUEfRnLfpLQjtZIO2B2EJbyVYIC+zh24liiBxql4JZd/+gQPGxLl3aKaHtoI0/9Qm2dWsK",
+            "pEOA0kIhpDmJoAbi6xMAepsqnRR3FxLWjSoYAUTpRCOIEk6UIKPYfpDEu5hvuRRJ3/+1IaQjeUxu",
+            "SUKaityAFAHsRLESUzOF+M2QHDvgtWxZyGPrWajytNI0giqin/WFx4kJyPcRhxQ+pUKG/ncodDx9",
+            "1yQrvr4BvxvALYYaiRhNJTGY94J4AAMCQt0gPRAq9OkgKqRpeyWYT6Wg7gS5P1F6Ie2g0iC+c1Hc",
+            "W0OsPmmmIuUmakFmMSkle3BDWDGM6riy12yW37ok7LnOo0BcZEyBQlhIR3rcn0YOnIsDjwpVcsQa",
+            "TIRs4JPD4BTQ5srUWCL5+r5uUKqYokz9EbKFiEKwD55L5y6CFONcY4WQjRepbyI8MgPmYgmOvIVD",
+            "h2bTobf4PD0wm6ZM0+X8eBQuWrPpLVoiZ2sV/tzalduczB+DCyWCIssy39ZxvzqdKl6RGveA4sz3",
+            "fwA=",
+        );
+        static TABLES: OnceLock<Tables> = OnceLock::new();
+        const HANGUL: u32 = 0xac00;
+        const L_BASE: u32 = 0x1100;
+        const V_BASE: u32 = 0x1161;
+        const T_BASE: u32 = 0x11a7;
+        const T_COUNT: u32 = 28;
+        const SYLLABLE_BLOCK: u32 = 21 * T_COUNT;
+
+        struct Tables {
+            decompose: Vec<(u32, String)>,
+            fold: Vec<(u32, String)>,
+            combining: Vec<(u32, u32)>,
+            compose: Vec<((u32, u32), u32)>,
+            alnum: Vec<(u32, u32)>,
+            digit: Vec<(u32, u32)>,
+        }
+
+        struct Reader(std::vec::IntoIter<u8>);
+
+        impl Reader {
+            fn int(&mut self) -> u32 {
+                let mut n = 0;
+                for shift in (0..).step_by(7) {
+                    let b = self.0.next().unwrap();
+                    n |= u32::from(b & 0x7f) << shift;
+                    if b < 0x80 {
+                        break;
+                    }
+                }
+                n
+            }
+
+            fn ints(&mut self, n: usize) -> Vec<u32> {
+                (0..n).map(|_| self.int()).collect()
+            }
+
+            fn signed(&mut self) -> i64 {
+                let v = self.int();
+                i64::from(v >> 1) ^ -i64::from(v & 1)
+            }
+
+            fn keys(&mut self) -> Vec<u32> {
+                let mut key = u32::MAX;
+                (0..self.int())
+                    .map(|_| {
+                        key = key.wrapping_add(self.int() + 1);
+                        key
+                    })
+                    .collect()
+            }
+
+            fn ranges(&mut self) -> Vec<(u32, u32)> {
+                let starts = self.keys();
+                starts.into_iter().map(|s| (s, s + self.int())).collect()
+            }
+        }
+
+        fn expand(c: u32, single: &[(u32, Vec<u32>)], out: &mut String) {
+            match single.binary_search_by_key(&c, |e| e.0) {
+                Ok(i) => single[i].1.iter().for_each(|&x| expand(x, single, out)),
+                Err(_) => out.push(char_from(c)),
+            }
+        }
+
+        fn load() -> Tables {
+            const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let (mut packed, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+            for v in DATA
+                .bytes()
+                .filter_map(|b| B64.iter().position(|&x| x == b))
+            {
+                acc = acc << 6 | v as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    packed.push((acc >> bits) as u8);
+                }
+            }
+            let mut data = Vec::new();
+            flate2::read::DeflateDecoder::new(&packed[..])
+                .read_to_end(&mut data)
+                .unwrap();
+            let r = &mut Reader(data.into_iter());
+
+            let keys = r.keys();
+            let tags = r.ints(keys.len());
+            let mut first = 0;
+            let firsts: Vec<i64> = keys
+                .iter()
+                .map(|_| {
+                    first += r.signed();
+                    first
+                })
+                .collect();
+            let single: Vec<_> = keys
+                .iter()
+                .zip(&tags)
+                .zip(firsts)
+                .map(|((&c, &tag), first)| {
+                    let mut v = vec![first as u32];
+                    v.extend((tag > 0).then(|| r.int()));
+                    (c, v)
+                })
+                .collect();
+            let decompose = keys
+                .iter()
+                .map(|&c| {
+                    let mut out = String::new();
+                    expand(c, &single, &mut out);
+                    (c, out)
+                })
+                .collect();
+            let mut compose: Vec<_> = single
+                .iter()
+                .zip(&tags)
+                .filter(|(_, tag)| **tag == 1)
+                .map(|((c, v), _)| ((v[0], v[1]), *c))
+                .collect();
+            compose.sort_unstable();
+
+            let keys = r.keys();
+            let lens = r.ints(keys.len());
+            let mut offset = 0;
+            let firsts: Vec<i64> = keys
+                .iter()
+                .map(|&c| {
+                    offset += r.signed();
+                    i64::from(c) + offset
+                })
+                .collect();
+            let fold = keys
+                .into_iter()
+                .zip(lens)
+                .zip(firsts)
+                .map(|((c, len), first)| {
+                    let rest = (1..len).map(|_| first + r.signed());
+                    (
+                        c,
+                        std::iter::once(first)
+                            .chain(rest)
+                            .map(|x| char_from(x as u32))
+                            .collect(),
+                    )
+                })
+                .collect();
+
+            let keys = r.keys();
+            let classes = r.ints(keys.len());
+            Tables {
+                decompose,
+                fold,
+                combining: keys.into_iter().zip(classes).collect(),
+                compose,
+                alnum: r.ranges(),
+                digit: r.ranges(),
+            }
+        }
+
+        fn tables() -> &'static Tables {
+            TABLES.get_or_init(load)
+        }
+
+        fn mapped(c: char, rows: &'static [(u32, String)]) -> Option<&'static str> {
+            let i = rows.binary_search_by_key(&(c as u32), |r| r.0).ok()?;
+            Some(&rows[i].1)
+        }
+
+        fn char_from(c: u32) -> char {
+            char::from_u32(c).unwrap()
+        }
+
+        fn class(c: char) -> u32 {
+            let rows = &tables().combining;
+            rows.binary_search_by_key(&(c as u32), |r| r.0)
+                .map_or(0, |i| rows[i].1)
+        }
+
+        fn compose(a: char, b: char) -> Option<char> {
+            let (a, b) = (a as u32, b as u32);
+            if (L_BASE..L_BASE + 19).contains(&a) && (V_BASE..V_BASE + 21).contains(&b) {
+                return Some(char_from(
+                    HANGUL + (a - L_BASE) * SYLLABLE_BLOCK + (b - V_BASE) * T_COUNT,
+                ));
+            }
+            if (HANGUL..=0xd7a3).contains(&a)
+                && (a - HANGUL).is_multiple_of(T_COUNT)
+                && (T_BASE + 1..T_BASE + T_COUNT).contains(&b)
+            {
+                return Some(char_from(a + b - T_BASE));
+            }
+            let rows = &tables().compose;
+            let index = rows.binary_search_by_key(&(a, b), |r| r.0).ok()?;
+            Some(char_from(rows[index].1))
+        }
+
+        pub fn nfc(text: &str) -> String {
+            if text.is_ascii() {
+                return text.into();
+            }
+            let mut decomposed = Vec::new();
+            for c in text.chars() {
+                if (HANGUL..=0xd7a3).contains(&(c as u32)) {
+                    let syllable = c as u32 - HANGUL;
+                    for x in [
+                        L_BASE + syllable / SYLLABLE_BLOCK,
+                        V_BASE + (syllable % SYLLABLE_BLOCK) / T_COUNT,
+                    ] {
+                        decomposed.push((char_from(x), 0));
+                    }
+                    if !syllable.is_multiple_of(T_COUNT) {
+                        decomposed.push((char_from(T_BASE + syllable % T_COUNT), 0));
+                    }
+                } else if let Some(decomposition) = mapped(c, &tables().decompose) {
+                    decomposed.extend(decomposition.chars().map(|x| (x, class(x))));
+                } else {
+                    decomposed.push((c, class(c)));
+                }
+            }
+            for run in decomposed.chunk_by_mut(|_, next| next.1 != 0) {
+                run.sort_by_key(|(_, class)| *class);
+            }
+            let mut out = Vec::with_capacity(decomposed.len());
+            let mut starter = None;
+            let mut previous_class = 0;
+            for (c, class) in decomposed {
+                if (previous_class == 0 || previous_class < class)
+                    && let Some(i) = starter
+                    && let Some(composed) = compose(out[i], c)
+                {
+                    out[i] = composed;
+                    continue;
+                }
+                if class == 0 {
+                    starter = Some(out.len());
+                }
+                out.push(c);
+                previous_class = class;
+            }
+            out.into_iter().collect()
+        }
+
+        pub fn fold(text: &str) -> String {
+            if text.is_ascii() {
+                return text.to_ascii_lowercase();
+            }
+            let mut out = String::new();
+            for c in text.chars() {
+                if let Some(expansion) = mapped(c, &tables().fold) {
+                    out.push_str(expansion);
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        fn in_ranges(c: char, rows: &[(u32, u32)]) -> bool {
+            let c = c as u32;
+            let index = rows.partition_point(|r| r.0 <= c);
+            index > 0 && c <= rows[index - 1].1
+        }
+
+        pub fn word(c: char) -> bool {
+            c == '_' || in_ranges(c, &tables().alnum)
+        }
+
+        pub fn digit(c: char) -> bool {
+            in_ranges(c, &tables().digit)
+        }
+
+        pub fn space(c: char) -> bool {
+            c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+        }
+
+        pub fn words(text: &str) -> impl Iterator<Item = &str> {
+            text.split(|c| !word(c)).filter(|word| !word.is_empty())
+        }
+
+        pub fn whole_word(text: &str, phrase: &str) -> bool {
+            !phrase.is_empty()
+                && text.match_indices(phrase).any(|(i, part)| {
+                    !text[..i].chars().next_back().is_some_and(word)
+                        && !text[i + part.len()..].chars().next().is_some_and(word)
+                })
+        }
     }
 }

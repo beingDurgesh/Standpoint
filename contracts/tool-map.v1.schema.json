@@ -20,17 +20,50 @@
     "operations": {
       "type": "object",
       "minProperties": 1,
-      "propertyNames": {"pattern": "^(standpoint[.]|endpoint_)[a-z][a-z0-9._-]*$"},
-      "additionalProperties": {"$ref": "#/$defs/Operation"}
+      "propertyNames": {"pattern": "^(standpoint[.]|endpoint_)[a-z][a-z0-9._-]*$"}
     },
     "remedies": {
       "type": "object",
       "minProperties": 1,
       "additionalProperties": {"$ref": "#/$defs/Remedy"}
     },
-    "deferred": {"type": "array", "items": {"$ref": "#/$defs/Deferred"}}
+    "deferred": {"type": "array", "items": {"$ref": "#/$defs/Deferred"}},
+    "authoring": {"$ref": "#/$defs/AuthoringTables"}
   },
+  "oneOf": [{"$ref": "#/$defs/Expanded"}, {"$ref": "#/$defs/Authoring"}],
   "$defs": {
+    "Expanded": {
+      "not": {"required": ["authoring"]},
+      "properties": {"operations": {"additionalProperties": {"$ref": "#/$defs/Operation"}}}
+    },
+    "Authoring": {
+      "required": ["authoring"],
+      "properties": {"operations": {"additionalProperties": {"$ref": "#/$defs/AuthoredOperation"}}}
+    },
+    "AuthoringTables": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defaults", "templates"],
+      "properties": {
+        "defaults": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/VariantFields",
+            "not": {"required": ["profiles"]},
+            "unevaluatedProperties": false
+          }
+        },
+        "templates": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[a-z][a-z0-9_-]*$"},
+          "additionalProperties": {
+            "$ref": "#/$defs/VariantFields",
+            "required": ["profiles"],
+            "unevaluatedProperties": false
+          }
+        }
+      }
+    },
     "Text": {"type": "string", "minLength": 1, "pattern": "\\S"},
     "Texts": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/Text"}},
     "Profile": {"enum": ["D", "P", "P-viewer", "R", "R-program", "E", "CLI"]},
@@ -76,8 +109,17 @@
       "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/Proof"}
     },
     "Operation": {
+      "$ref": "#/$defs/OperationFields",
+      "properties": {"variants": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Variant"}}},
+      "unevaluatedProperties": false
+    },
+    "AuthoredOperation": {
+      "$ref": "#/$defs/OperationFields",
+      "properties": {"variants": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AuthoredVariant"}}},
+      "unevaluatedProperties": false
+    },
+    "OperationFields": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["mcp_name", "aliases", "purpose", "lane_profiles", "variants"],
       "properties": {
         "mcp_name": {"oneOf": [{"type": "string", "pattern": "^(standpoint|endpoint)_[a-z][a-z_]*$"}, {"type": "null"}]},
@@ -89,7 +131,6 @@
         },
         "cli": {"$ref": "#/$defs/Texts", "minItems": 1, "maxItems": 2},
         "related_ops": {"$ref": "#/$defs/Texts", "minItems": 1},
-        "variants": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Variant"}},
         "actions": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Action"}},
         "planned": {
           "type": "array",
@@ -108,10 +149,19 @@
       }
     },
     "Variant": {
-      "type": "object",
-      "additionalProperties": false,
+      "$ref": "#/$defs/VariantFields",
+      "unevaluatedProperties": false,
       "required": ["profiles", "schema_refs", "handler", "guards", "prerequisites", "consent", "live_offers",
-                   "grant_spent", "proof", "remedies", "recovery", "cleanup_owner", "limits", "cost", "refusal_tests", "lifecycle"],
+                   "grant_spent", "proof", "remedies", "recovery", "cleanup_owner", "limits", "cost", "refusal_tests", "lifecycle"]
+    },
+    "AuthoredVariant": {
+      "$ref": "#/$defs/VariantFields",
+      "required": ["profiles"],
+      "properties": {"template": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*$"}},
+      "unevaluatedProperties": false
+    },
+    "VariantFields": {
+      "type": "object",
       "properties": {
         "profiles": {"$ref": "#/$defs/Profiles"},
         "description": {"$ref": "#/$defs/Text"},

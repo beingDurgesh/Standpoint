@@ -6,9 +6,10 @@ mod effect;
 pub mod environment;
 pub mod frame;
 pub mod ipc;
-pub mod planner;
 pub mod profile;
 pub mod provider;
+pub mod run_protocol;
+pub mod run_reactor;
 pub mod vision;
 pub mod vm;
 pub mod x11;
@@ -507,6 +508,11 @@ pub mod budget {
 
         pub fn calibration(&self) -> Calibration {
             self.calibration
+        }
+
+        /// Includes time spent before admission, including a rewound wire budget.
+        pub(crate) fn ingress(&self) -> Instant {
+            self.started
         }
 
         pub fn scaled(&self, seconds: f64) -> Duration {

@@ -1,4 +1,9 @@
-use crate::{Fault, Result, action::PointerAction, frame, require};
+use crate::{
+    Fault, Result,
+    action::PointerAction,
+    frame, require,
+    run_reactor::{AppLiveness, HoverQualifier, Stamp, StepWindow},
+};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::{net::sockopt::socket_peercred, process::getuid};
 use serde::Serialize;
@@ -12,6 +17,7 @@ use std::{
 use std::{io, os::fd::AsFd};
 use x11rb::{
     connection::{Connection, RequestConnection, SequenceNumber},
+    errors::{ConnectionError, ReplyError},
     protocol::{Event, res, xinput, xproto::*, xtest},
     rust_connection::{DefaultStream, RustConnection},
 };
@@ -751,6 +757,47 @@ fn capture_rectangle(
     (width, height): (u16, u16),
     (depth, visual): (u8, u32),
 ) -> Result<(Vec<u8>, u8, u64, u64)> {
+    let raw = capture_image(
+        x,
+        w,
+        drawable,
+        (left, top),
+        (width, height),
+        (depth, visual),
+    )?;
+    let now = Instant::now();
+    let rgb = frame::normalize(
+        width,
+        height,
+        raw.format,
+        raw.visual,
+        raw.order,
+        &raw.reply.data,
+    )?;
+    Ok((
+        rgb,
+        raw.format.bits_per_pixel,
+        raw.capture_ns,
+        frame::ns(now),
+    ))
+}
+
+struct DrawableImage {
+    reply: GetImageReply,
+    format: Format,
+    visual: Visualtype,
+    order: ImageOrder,
+    capture_ns: u64,
+}
+
+fn capture_image(
+    x: &X,
+    w: &Witness,
+    drawable: u32,
+    (left, top): (i16, i16),
+    (width, height): (u16, u16),
+    (depth, visual): (u8, u32),
+) -> Result<DrawableImage> {
     frame::extent(width, height)?;
     let now = Instant::now();
     let image = x
@@ -807,9 +854,140 @@ fn capture_rectangle(
     } else {
         v
     };
-    let now = Instant::now();
-    let rgb = frame::normalize(width, height, *fmt, *v, setup.image_byte_order, &image.data)?;
-    Ok((rgb, fmt.bits_per_pixel, capture, frame::ns(now)))
+    Ok(DrawableImage {
+        reply: image,
+        format: *fmt,
+        visual: *v,
+        order: setup.image_byte_order,
+        capture_ns: capture,
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct HoverImageLayout {
+    extent: (u16, u16),
+    depth: u8,
+    visual: u32,
+    order: ImageOrder,
+    masks: [u32; 3],
+    pixel_bytes: usize,
+    stride: usize,
+}
+
+pub(crate) struct HoverBaseline {
+    layout: HoverImageLayout,
+    data: Vec<u8>,
+}
+
+impl HoverBaseline {
+    pub(crate) fn capture(x: &X, w: &Witness) -> Result<Self> {
+        // GetImage can return a valid subrectangle of a larger window.
+        let geometry = x.get_geometry(w.xid)?;
+        let extent = (w.width, w.height);
+        let raw = capture_image(x, w, w.xid, (0, 0), extent, (w.depth, w.visual))?;
+        let geometry = geometry.reply()?;
+        require(
+            (geometry.width, geometry.height) == extent && geometry.depth == w.depth,
+            "stale_geometry",
+        )?;
+        Self::from_image(extent, raw)
+    }
+
+    fn from_image(extent: (u16, u16), raw: DrawableImage) -> Result<Self> {
+        let Format {
+            depth,
+            bits_per_pixel,
+            scanline_pad,
+        } = raw.format;
+        require(
+            raw.visual.class == VisualClass::TRUE_COLOR
+                && matches!(raw.order, ImageOrder::LSB_FIRST | ImageOrder::MSB_FIRST)
+                && matches!(bits_per_pixel, 16 | 24 | 32)
+                && matches!(scanline_pad, 8 | 16 | 32)
+                && depth > 0
+                && depth <= bits_per_pixel
+                && raw.reply.depth == depth,
+            "unsupported_layout",
+        )?;
+        let masks = [
+            raw.visual.red_mask,
+            raw.visual.green_mask,
+            raw.visual.blue_mask,
+        ];
+        for (i, &mask) in masks.iter().enumerate() {
+            require(
+                mask != 0
+                    && mask.leading_zeros() >= 32 - u32::from(bits_per_pixel)
+                    && (mask >> mask.trailing_zeros())
+                        .checked_add(1)
+                        .is_some_and(|bits| bits.is_power_of_two())
+                    && masks[..i].iter().all(|other| mask & other == 0),
+                "unsupported_visual",
+            )?;
+        }
+        let pixel_bytes = usize::from(bits_per_pixel / 8);
+        let stride =
+            (usize::from(extent.0) * pixel_bytes).next_multiple_of(usize::from(scanline_pad / 8));
+        let len = stride * usize::from(extent.1);
+        require(
+            raw.reply.data.len() == len.next_multiple_of(4),
+            "invalid_stride",
+        )?;
+        Ok(Self {
+            layout: HoverImageLayout {
+                extent,
+                depth,
+                visual: raw.reply.visual,
+                order: raw.order,
+                masks,
+                pixel_bytes,
+                stride,
+            },
+            data: raw.reply.data,
+        })
+    }
+
+    pub(crate) fn matches(&self, x: &X, w: &Witness) -> bool {
+        Self::capture(x, w).is_ok_and(|fresh| self.same_rgb(&fresh))
+    }
+
+    fn same_rgb(&self, fresh: &Self) -> bool {
+        let layout = &self.layout;
+        if *layout != fresh.layout {
+            return false;
+        }
+        // Identical replies can use a byte comparison. If unused bits or padding
+        // differ, compare only the bits that belong to a pixel's RGB channels.
+        if self.data == fresh.data {
+            return true;
+        }
+        let bytes = layout.pixel_bytes;
+        let word_mask = layout.masks[0] | layout.masks[1] | layout.masks[2];
+        let mask = if layout.order == ImageOrder::LSB_FIRST {
+            word_mask.to_le_bytes()
+        } else {
+            (word_mask << (8 * (4 - bytes))).to_be_bytes()
+        };
+        let row_bytes = usize::from(layout.extent.0) * bytes;
+        let len = layout.stride * usize::from(layout.extent.1);
+        self.data[..len]
+            .chunks_exact(layout.stride)
+            .zip(fresh.data[..len].chunks_exact(layout.stride))
+            .all(|(before, after)| {
+                let before = &before[..row_bytes];
+                let after = &after[..row_bytes];
+                before == after
+                    || before
+                        .chunks_exact(bytes)
+                        .zip(after.chunks_exact(bytes))
+                        .all(|(a, b)| {
+                            a.iter()
+                                .zip(b)
+                                .zip(mask)
+                                .all(|((&a, &b), m)| (a ^ b) & m == 0)
+                        })
+            })
+    }
 }
 pub(crate) fn disconnect(x: &X) {
     x.stream().1.store(true, Ordering::Relaxed);
@@ -863,13 +1041,20 @@ pub(crate) fn input_idle(x: &X, id: u32) -> Result<[u16; 4]> {
     let k = x.ungrab_keyboard(time)?;
     let ungrab_keyboard = k.sequence_number() as u16;
     k.check().inspect_err(|_| disconnect(x))?;
+    let [pointer, ungrab_pointer] = pointer_idle(x, id)?;
+    Ok([keyboard, ungrab_keyboard, pointer, ungrab_pointer])
+}
+
+fn pointer_idle(x: &X, id: u32) -> Result<[u16; 2]> {
+    let mode = GrabMode::ASYNC;
+    let time = x11rb::CURRENT_TIME;
     let p = x.grab_pointer(false, id, EventMask::NO_EVENT, mode, mode, 0u32, 0u32, time)?;
     let pointer = p.sequence_number() as u16;
     require(p.reply()?.status == GrabStatus::SUCCESS, "stale_focus")?;
     let p = x.ungrab_pointer(time)?;
     let ungrab_pointer = p.sequence_number() as u16;
     p.check().inspect_err(|_| disconnect(x))?;
-    Ok([keyboard, ungrab_keyboard, pointer, ungrab_pointer])
+    Ok([pointer, ungrab_pointer])
 }
 pub struct Stroke {
     codes: Vec<u8>,
@@ -1011,6 +1196,39 @@ impl Hit {
     }
 }
 
+const MAX_PENDING_X_EVENTS: usize = 128;
+const HOVER_DWELL: Duration = Duration::from_millis(450);
+
+fn wait_x_event(
+    x: &X,
+    until: Instant,
+    window: Option<&StepWindow<'_>>,
+) -> Result<Option<(Event, SequenceNumber)>> {
+    let until = END.get().map_or(until, |end| end.min(until));
+    let mut fds = [PollFd::from_borrowed_fd(
+        x.stream().0.as_fd(),
+        PollFlags::IN,
+    )];
+    while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+        if let Some(window) = window {
+            window.check()?;
+        }
+        if let Some(event) = x.poll_for_event_with_sequence()? {
+            return Ok(Some(event));
+        }
+        let slice = window.map_or(remaining, |_| remaining.min(Duration::from_millis(10)));
+        let timeout = slice.try_into().map_err(Fault::runtime)?;
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => (),
+            Err(error) => return Err(Fault::runtime(error)),
+        }
+    }
+    if let Some(window) = window {
+        window.check()?;
+    }
+    Ok(None)
+}
+
 /// One pre-motion DAMAGE subscription on the deepest paintable window of an
 /// already owner-checked hit. Only server events for this subscription count.
 pub(crate) struct HoverDamage<'a> {
@@ -1076,46 +1294,67 @@ impl<'a> HoverDamage<'a> {
     }
 
     pub(crate) fn wait(&self, until: Instant, pending: &mut Vec<Event>) -> Result<bool> {
-        let mut fds = [PollFd::from_borrowed_fd(
-            self.x.stream().0.as_fd(),
-            PollFlags::IN,
-        )];
-        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
-            if pending.len() == 128 {
-                // Preserve authority events for its usual drain and finish with the bounded wait.
-                break;
+        self.wait_checked(until, pending, None)
+    }
+
+    fn wait_checked(
+        &self,
+        until: Instant,
+        pending: &mut Vec<Event>,
+        window: Option<&StepWindow<'_>>,
+    ) -> Result<bool> {
+        loop {
+            if pending.len() >= MAX_PENDING_X_EVENTS {
+                // PERF9 always replays the prefix and treats the cap as the
+                // end of its bounded wait. Run needs explicit loss of coverage.
+                if let Some(window) = window {
+                    window.check()?;
+                    return Err(Fault::refuse("event_overflow"));
+                }
+                return Ok(false);
             }
-            if let Some((event, sequence)) = self.x.poll_for_event_with_sequence()? {
-                if let Event::Unknown(bytes) = &event
-                    && bytes.len() == 32
+            let Some((event, sequence)) = wait_x_event(self.x, until, window)? else {
+                return Ok(false);
+            };
+            if self.retain_or_wake(event, sequence, pending) {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn own_damage<'e>(&self, event: &'e Event) -> Option<&'e [u8]> {
+        match event {
+            Event::Unknown(bytes)
+                if bytes.len() == 32
                     && bytes[0] == self.event_type
                     && bytes[1] & 0x7f == 0
                     && wire_u32(bytes, 4) == self.drawable
-                    && wire_u32(bytes, 8) == self.id
-                {
-                    if sequence >= self.motion {
-                        let left = i32::from(wire_u16(bytes, 16) as i16);
-                        let top = i32::from(wire_u16(bytes, 18) as i16);
-                        let right = left + i32::from(wire_u16(bytes, 20));
-                        let bottom = top + i32::from(wire_u16(bytes, 22));
-                        let (x, y) = (i32::from(self.local.0), i32::from(self.local.1));
-                        if (left..right).contains(&x) && (top..bottom).contains(&y) {
-                            return Ok(true);
-                        }
-                    }
-                } else {
-                    pending.push(event);
-                }
-                continue;
+                    && wire_u32(bytes, 8) == self.id =>
+            {
+                Some(bytes)
             }
-            let timeout = remaining.try_into().map_err(Fault::runtime)?;
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(0) => break,
-                Ok(_) | Err(rustix::io::Errno::INTR) => (),
-                Err(error) => return Err(Fault::runtime(error)),
-            }
+            _ => None,
         }
-        Ok(false)
+    }
+
+    fn retain_or_wake(
+        &self,
+        event: Event,
+        sequence: SequenceNumber,
+        pending: &mut Vec<Event>,
+    ) -> bool {
+        if let Some(bytes) = self.own_damage(&event) {
+            let left = i32::from(wire_u16(bytes, 16) as i16);
+            let top = i32::from(wire_u16(bytes, 18) as i16);
+            let right = left + i32::from(wire_u16(bytes, 20));
+            let bottom = top + i32::from(wire_u16(bytes, 22));
+            return self.motion != 0
+                && sequence >= self.motion
+                && (left..right).contains(&i32::from(self.local.0))
+                && (top..bottom).contains(&i32::from(self.local.1));
+        }
+        pending.push(event);
+        false
     }
 }
 
@@ -1130,6 +1369,174 @@ impl Drop for HoverDamage<'_> {
             request.ignore_error();
         }
     }
+}
+
+/// One Run hover attempt on the authority reader. Arm and move under the
+/// caller's input grab, then qualify after ungrabbing. Replay pending events
+/// even on error. Recheck the full baseline and the proof crop under the final grab.
+pub struct HoverQualification<'a> {
+    damage: HoverDamage<'a>,
+    witness: &'a Witness,
+    pixel: (u16, u16),
+    hit: Hit,
+    geometry: Vec<[i32; 5]>,
+    baseline: HoverBaseline,
+    pending: &'a mut Vec<Event>,
+    motion: Option<(Stamp, Instant)>,
+    #[cfg(test)]
+    sample: Option<Duration>,
+}
+
+impl<'a> HoverQualification<'a> {
+    /// Arm and capture before the one checked motion. Unsupported DAMAGE
+    /// leaves the full hover dwell to the caller.
+    pub fn arm(
+        x: &'a X,
+        witness: &'a Witness,
+        pixel: (u16, u16),
+        owned: impl Fn(u32) -> bool,
+        pending: &'a mut Vec<Event>,
+        window: &StepWindow<'_>,
+    ) -> Result<Option<Self>> {
+        window.check()?;
+        let _deadline = XDeadline::cap(window.deadline());
+        live_identity(x, witness)?;
+        let hit = program_hit(x, witness, pixel.0, pixel.1, owned)?;
+        let geometry = hit.geometry(x)?;
+        let Some(damage) = HoverDamage::arm(x, &hit)? else {
+            window.check()?;
+            return Ok(None);
+        };
+        let baseline = HoverBaseline::capture(x, witness)?;
+        window.check()?;
+        Ok(Some(Self {
+            damage,
+            witness,
+            pixel,
+            hit,
+            geometry,
+            baseline,
+            pending,
+            motion: None,
+            #[cfg(test)]
+            sample: None,
+        }))
+    }
+
+    /// Bind the reader's local motion stamp to the checked XTEST wire sequence.
+    pub fn move_pointer(&mut self, stamp: Stamp, window: &StepWindow<'_>) -> Result<Instant> {
+        window.check()?;
+        let _deadline = XDeadline::cap(window.deadline());
+        require(self.damage.motion == 0, "already_dispatched")?;
+        self.damage.move_pointer(self.hit.point)?;
+        let moved = Instant::now();
+        self.motion = Some((stamp, moved));
+        window.check()?;
+        Ok(moved)
+    }
+
+    pub fn take_pending(&mut self) -> Vec<Event> {
+        std::mem::take(self.pending)
+    }
+
+    /// The caller also rechecks the receiver and proof crop before dispatch.
+    pub fn baseline_matches(&self, window: &StepWindow<'_>) -> Result<bool> {
+        window.check()?;
+        let _deadline = XDeadline::cap(window.deadline());
+        let matches = self.baseline.matches(self.damage.x, self.witness);
+        window.check()?;
+        Ok(matches)
+    }
+}
+
+impl<'a> HoverQualifier for HoverQualification<'a> {
+    // The caller's terminal witness must owe its authority to the eligible
+    // profile for this receiver and motion. X11 silence and PING cannot supply it.
+    type Target = dyn Fn(Stamp, &StepWindow<'_>) -> Result<bool> + 'a;
+
+    fn qualify_hover(
+        &mut self,
+        terminal: &Self::Target,
+        motion: Stamp,
+        window: &StepWindow<'_>,
+    ) -> Result<bool> {
+        window.check()?;
+        let (stamp, moved) = self
+            .motion
+            .take()
+            .ok_or_else(|| Fault::refuse("stale_probe"))?;
+        require(stamp == motion, "stale_probe")?;
+        let cutoff = moved + HOVER_DWELL;
+        let _deadline = XDeadline::cap(window.deadline());
+        let until = cutoff.min(window.deadline());
+        if !self
+            .damage
+            .wait_checked(until, self.pending, Some(window))?
+        {
+            window.check()?;
+            return Ok(false);
+        }
+
+        let x = self.damage.x;
+        #[cfg(test)]
+        let woke = Instant::now();
+        let fresh = HoverBaseline::capture(x, self.witness)?;
+        #[cfg(test)]
+        {
+            self.sample = Some(woke.elapsed());
+        }
+        window.check()?;
+        if !self.baseline.same_rgb(&fresh) || !terminal(motion, window)? {
+            window.check()?;
+            return Ok(false);
+        }
+        window.check()?;
+        live_identity(x, self.witness)?;
+        let hit = hit_path(x, self.witness, self.pixel.0, self.pixel.1)?;
+        let pointer = x.query_pointer(root(x))?.reply()?;
+        require(
+            hit == self.hit
+                && hit.geometry(x)? == self.geometry
+                && pointer.same_screen
+                && (pointer.root_x, pointer.root_y) == self.hit.point,
+            "stale_geometry",
+        )?;
+
+        // A probe can buffer newer invalidations. Keep the receiver's ordered
+        // events in the same queue and veto early release on interference.
+        let mut more_paint = false;
+        loop {
+            window.check()?;
+            require(self.pending.len() < MAX_PENDING_X_EVENTS, "event_overflow")?;
+            let Some((event, sequence)) = x.poll_for_event_with_sequence()? else {
+                break;
+            };
+            more_paint |= self.damage.retain_or_wake(event, sequence, self.pending);
+        }
+        let interference = self.pending.iter().any(|event| match event {
+            Event::Unknown(bytes) => bytes
+                .first()
+                .is_some_and(|ty| ty & 0x7f == self.damage.event_type),
+            Event::ConfigureNotify(_)
+            | Event::DestroyNotify(_)
+            | Event::UnmapNotify(_)
+            | Event::MapNotify(_)
+            | Event::ReparentNotify(_)
+            | Event::FocusIn(_)
+            | Event::FocusOut(_) => true,
+            _ => false,
+        });
+        window.check()?;
+        Ok(!more_paint && !interference && Instant::now() < cutoff)
+    }
+}
+
+fn live_identity(x: &X, witness: &Witness) -> Result<()> {
+    require(
+        process_identity(witness.pid)? == (witness.start_time, witness.executable.clone()),
+        "stale_process",
+    )?;
+    live(x, witness, false)
 }
 
 pub(crate) fn program_hit(
@@ -1182,6 +1589,59 @@ pub(crate) fn position(x: &X, w: &Witness, px: u16, py: u16) -> Result<()> {
         hit(x, w, px, py, |pid| pid == w.pid)?,
     )
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoverMotion {
+    X11,
+    Cdp,
+}
+
+/// Move on the owned display with no button injection and prove the root landing.
+pub(crate) fn owned_hover_motion(
+    x: &X,
+    w: &Witness,
+    center: [i64; 2],
+    authority_live: impl FnOnce() -> Result<()>,
+) -> Result<HoverMotion> {
+    grabbed(x, || {
+        require(
+            !browser_surface(x, w)?
+                .iter()
+                .any(|&rect| covers(rect, center)),
+            "stale_browser_target",
+        )?;
+        let [px, py] =
+            center.map(|coord| u16::try_from(coord).map_err(|_| Fault::refuse("stale_geometry")));
+        let (px, py) = (px?, py?);
+        let point = hit(x, w, px, py, |pid| pid == w.pid)?;
+        let root = root(x);
+        let pointer = x.query_pointer(root)?.reply()?;
+        require(
+            pointer.same_screen
+                && u16::from(pointer.mask) == 0
+                && x.query_keymap()?.reply()?.keys == [0; 32],
+            "stale_focus",
+        )?;
+        pointer_idle(x, w.xid)?;
+        let use_cdp = (pointer.root_x, pointer.root_y) == point
+            || x.extension_information(xtest::X11_EXTENSION_NAME)?
+                .is_none();
+        authority_live()?;
+        if use_cdp {
+            return Ok(HoverMotion::Cdp);
+        }
+        position(x, w, px, py)?;
+        let after = x.query_pointer(root)?.reply()?;
+        require(
+            after.same_screen
+                && (after.root_x, after.root_y) == point
+                && u16::from(after.mask) == 0,
+            "stale_geometry",
+        )?;
+        Ok(HoverMotion::X11)
+    })
+}
+
 /// Move inside the witnessed window, then press and always release button 1.
 pub fn click(x: &X, w: &Witness, px: u16, py: u16) -> Result<()> {
     click_at(x, hit(x, w, px, py, |pid| pid == w.pid)?)
@@ -1501,14 +1961,17 @@ const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_RECORD_REPLIES: usize = 256;
 const XVFB_HEADER_ONLY_RELEASE: u32 = 12_101_011;
 
-struct RecordDeadline(Option<Instant>);
-impl RecordDeadline {
+struct XDeadline(Option<Instant>);
+impl XDeadline {
     fn limit() -> Self {
-        let until = Instant::now() + Duration::from_secs(1);
+        Self::cap(Instant::now() + Duration::from_secs(1))
+    }
+
+    fn cap(until: Instant) -> Self {
         Self(END.with(|end| end.replace(Some(end.get().map_or(until, |limit| limit.min(until))))))
     }
 }
-impl Drop for RecordDeadline {
+impl Drop for XDeadline {
     fn drop(&mut self) {
         END.set(self.0);
     }
@@ -1538,6 +2001,406 @@ fn record_payload(packet: &[u8]) -> Result<&[u8]> {
     Ok(&packet[32..])
 }
 
+fn record_opcode(observer: &X) -> Result<u8> {
+    let opcode = observer
+        .extension_information("RECORD")?
+        .ok_or_else(|| Fault::refuse("record_unavailable"))?
+        .major_opcode;
+    let mut query = extension_request::<8>(opcode, 0);
+    query[4..6].copy_from_slice(&1u16.to_ne_bytes());
+    query[6..8].copy_from_slice(&13u16.to_ne_bytes());
+    let version = observer
+        .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
+        .raw_reply()?;
+    require(
+        record_payload(&version)?.is_empty()
+            && wire_u16(&version, 8) == 1
+            && wire_u16(&version, 10) >= 13,
+        "record_unavailable",
+    )?;
+    Ok(opcode)
+}
+
+/// EWMH PING liveness for a witnessed window on the owned display. The
+/// observer factory opens disposable authenticated connections to the same X
+/// server using the active X deadline. Reuse this hook for a receiver's lifetime
+/// so consecutive requests cannot reuse a server timestamp.
+pub struct WmPing<'a, F> {
+    x: &'a X,
+    witness: &'a Witness,
+    connect: F,
+    last_stamp: Option<u32>,
+}
+
+impl<'a, F> WmPing<'a, F> {
+    pub fn new(x: &'a X, witness: &'a Witness, connect: F) -> Self {
+        Self {
+            x,
+            witness,
+            connect,
+            last_stamp: None,
+        }
+    }
+}
+
+impl<F: FnMut() -> Result<X>> AppLiveness for WmPing<'_, F> {
+    fn round_trip(&mut self, last_press: Instant, window: &StepWindow<'_>) -> Result<()> {
+        window.check()?;
+        require(last_press <= Instant::now(), "ping_unproved")?;
+        let _deadline = XDeadline::cap(window.deadline());
+        let result = self.ping(window);
+        window.check()?;
+        result
+    }
+}
+
+impl<F: FnMut() -> Result<X>> WmPing<'_, F> {
+    fn observer(&mut self) -> Result<X> {
+        let observer = {
+            let _restore = XDeadline(END.get());
+            (self.connect)()?
+        };
+        require(
+            socket_peercred(self.x.stream().0.as_fd())
+                .map_err(Fault::runtime)?
+                .pid
+                == socket_peercred(observer.stream().0.as_fd())
+                    .map_err(Fault::runtime)?
+                    .pid
+                && observer.setup().roots[0].root == root(self.x),
+            "display_peer_mismatch",
+        )?;
+        Ok(observer)
+    }
+
+    fn ping(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        let deadline = END.get().unwrap_or(window.deadline());
+        // Reserve room to disable and free the observer context on silence.
+        let wait_until = deadline
+            .checked_sub(Duration::from_millis(10))
+            .ok_or_else(|| Fault::refuse("deadline"))?;
+        window.check()?;
+        require(Instant::now() < wait_until, "deadline")?;
+        let work_deadline = XDeadline::cap(wait_until);
+        let x = self.x;
+        let w = self.witness;
+        let root = root(x);
+        live_identity(x, w)?;
+        let protocols = x.intern_atom(true, b"WM_PROTOCOLS")?.reply()?.atom;
+        let ping = x.intern_atom(true, b"_NET_WM_PING")?.reply()?.atom;
+        require(protocols != 0 && ping != 0, "ping_unavailable")?;
+        let advertised = x
+            .get_property(false, w.xid, protocols, AtomEnum::ATOM, 0, 256)?
+            .reply()?;
+        require(
+            advertised.bytes_after == 0
+                && advertised
+                    .value32()
+                    .is_some_and(|mut atoms| atoms.any(|atom| atom == ping)),
+            "ping_unavailable",
+        )?;
+        let clients = res::query_clients(x)?.reply()?.clients;
+        let mut owners = clients
+            .iter()
+            .filter(|row| w.xid & !row.resource_mask == row.resource_base);
+        let owner = owners
+            .next()
+            .ok_or_else(|| Fault::refuse("target_mismatch"))?
+            .resource_base;
+        require(owners.next().is_none(), "target_mismatch")?;
+
+        window.check()?;
+        require(Instant::now() < wait_until, "deadline")?;
+        let observer = self.observer()?;
+        let stamp = ping_timestamp(&observer, self.last_stamp, wait_until, window)?;
+        self.last_stamp = Some(stamp);
+
+        observer
+            .change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            )?
+            .check()?;
+        observer
+            .change_window_attributes(
+                w.xid,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )?
+            .check()?;
+        let host = x.setup().resource_id_base;
+        require(host != owner, "target_mismatch")?;
+        // The RECORD data stream and the ordinary event observer have separate
+        // connections. The latter remains available for the post-echo fence.
+        window.check()?;
+        require(Instant::now() < wait_until, "deadline")?;
+        let recorder = self.observer()?;
+        let record = PingRecord::start(&recorder, host, owner)?;
+        let words = [ping, stamp, w.xid, 0, 0];
+        let message = ClientMessageEvent::new(32, w.xid, protocols, words);
+        let echoed = (|| {
+            live_identity(x, w)?;
+            window.check()?;
+            require(Instant::now() < wait_until, "deadline")?;
+            x.send_event(false, w.xid, EventMask::NO_EVENT, message)?
+                .check()?;
+            for _ in 0..MAX_PENDING_X_EVENTS {
+                let Some((event, _)) = wait_x_event(&observer, wait_until, Some(window))? else {
+                    break;
+                };
+                ping_receiver_live(&event, w.xid)?;
+                if matches!(event, Event::ClientMessage(e)
+                    if e.response_type == (CLIENT_MESSAGE_EVENT | 0x80) && e.window == root
+                        && e.type_ == protocols && e.format == 32 && e.data.as_data32() == words)
+                {
+                    return Ok(());
+                }
+            }
+            Err(Fault::refuse("ping_unproved"))
+        })();
+        drop(work_deadline);
+        let disabled = record.control(x, 6);
+        let proved = echoed
+            .and(disabled)
+            .and_then(|()| record.prove(message, root, window));
+        let freed = record.control(x, 7);
+        proved.and(freed)?;
+        live_identity(x, w)?;
+        observer.get_input_focus()?.reply()?;
+        for _ in 0..MAX_PENDING_X_EVENTS {
+            window.check()?;
+            let Some(event) = observer.poll_for_event()? else {
+                return Ok(());
+            };
+            ping_receiver_live(&event, w.xid)?;
+        }
+        Err(Fault::refuse("ping_unproved"))
+    }
+}
+
+fn ping_receiver_live(event: &Event, xid: u32) -> Result<()> {
+    let changed = match event {
+        Event::DestroyNotify(e) => e.window == xid,
+        Event::UnmapNotify(e) => e.window == xid,
+        Event::ReparentNotify(e) => e.window == xid,
+        Event::ConfigureNotify(e) => e.window == xid,
+        _ => false,
+    };
+    require(!changed, "stale_geometry")
+}
+
+fn ping_timestamp(
+    x: &X,
+    previous: Option<u32>,
+    until: Instant,
+    window: &StepWindow<'_>,
+) -> Result<u32> {
+    window.check()?;
+    require(Instant::now() < until, "ping_unproved")?;
+    let id = x.generate_id().map_err(Fault::runtime)?;
+    x.create_window(
+        0,
+        id,
+        root(x),
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?
+    .check()?;
+    let stamp = ping_stamp_loop(
+        previous,
+        until,
+        window,
+        Instant::now,
+        std::thread::sleep,
+        || {
+            let marker = x
+                .change_property8(
+                    PropMode::REPLACE,
+                    id,
+                    AtomEnum::WM_NAME,
+                    AtomEnum::STRING,
+                    b"time",
+                )
+                .map_err(|error| ping_marker_error(error.into(), until, window))?;
+            let fence = marker.sequence_number();
+            marker
+                .check()
+                .map_err(|error| ping_marker_error(error, until, window))?;
+            let Some((Event::PropertyNotify(e), sequence)) = wait_x_event(x, until, Some(window))?
+            else {
+                return Err(Fault::refuse("ping_unproved"));
+            };
+            require(
+                sequence >= fence
+                    && e.response_type == PROPERTY_NOTIFY_EVENT
+                    && e.window == id
+                    && e.atom == u32::from(AtomEnum::WM_NAME),
+                "ping_unproved",
+            )?;
+            Ok(e.time)
+        },
+    )?;
+    x.destroy_window(id)?.check()?;
+    Ok(stamp)
+}
+
+fn ping_stamp_loop(
+    previous: Option<u32>,
+    until: Instant,
+    window: &StepWindow<'_>,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut read: impl FnMut() -> Result<u32>,
+) -> Result<u32> {
+    loop {
+        window.check()?;
+        require(now() < until, "ping_unproved")?;
+        let stamp = read()?;
+        window.check()?;
+        let remaining = until
+            .checked_duration_since(now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| Fault::refuse("ping_unproved"))?;
+        if stamp != 0 && previous != Some(stamp) {
+            return Ok(stamp);
+        }
+        // X timestamps have millisecond resolution. Budget the next tick.
+        sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+fn ping_marker_error(error: ReplyError, until: Instant, window: &StepWindow<'_>) -> Fault {
+    if let Err(fault) = window.check() {
+        return fault;
+    }
+    if Instant::now() >= until
+        && matches!(&error, ReplyError::ConnectionError(ConnectionError::IoError(io))
+            if io.kind() == io::ErrorKind::TimedOut)
+    {
+        return Fault::refuse("ping_unproved");
+    }
+    error.into()
+}
+
+/// ClientMessage carries no sender. RECORD independently attributes the
+/// SendEvent requests to the authority client and the receiver's XRes client.
+struct PingRecord<'a> {
+    observer: &'a X,
+    host: u32,
+    owner: u32,
+    opcode: u8,
+    context: u32,
+    sequence: SequenceNumber,
+}
+
+impl<'a> PingRecord<'a> {
+    fn start(observer: &'a X, host: u32, owner: u32) -> Result<Self> {
+        let opcode = record_opcode(observer)?;
+        let context = observer.generate_id().map_err(Fault::runtime)?;
+        let mut create = extension_request::<52>(opcode, 1);
+        create[4..8].copy_from_slice(&context.to_ne_bytes());
+        create[12..16].copy_from_slice(&2u32.to_ne_bytes());
+        create[16..20].copy_from_slice(&1u32.to_ne_bytes());
+        create[20..24].copy_from_slice(&host.to_ne_bytes());
+        create[24..28].copy_from_slice(&owner.to_ne_bytes());
+        create[28..30].fill(SEND_EVENT_REQUEST);
+        observer
+            .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
+            .check()?;
+        let mut enable = extension_request::<8>(opcode, 5);
+        enable[4..8].copy_from_slice(&context.to_ne_bytes());
+        let enabled =
+            observer.send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
+        let sequence = enabled.sequence_number();
+        let start = enabled.raw_reply()?;
+        require(
+            record_payload(&start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
+            "record_unavailable",
+        )?;
+        Ok(Self {
+            observer,
+            host,
+            owner,
+            opcode,
+            context,
+            sequence,
+        })
+    }
+
+    fn control(&self, x: &X, request: u8) -> Result<()> {
+        let mut command = extension_request::<8>(self.opcode, request);
+        command[4..8].copy_from_slice(&self.context.to_ne_bytes());
+        x.send_request_without_reply(&[io::IoSlice::new(&command)], vec![])?
+            .check()?;
+        Ok(())
+    }
+
+    fn prove(&self, message: ClientMessageEvent, root: u32, window: &StepWindow<'_>) -> Result<()> {
+        let mut sent = false;
+        let mut replied = false;
+        let mut bytes = 0;
+        for _ in 0..MAX_RECORD_REPLIES {
+            window.check()?;
+            let packet = self.observer.wait_for_reply_or_error(self.sequence)?;
+            bytes += packet.len();
+            require(
+                bytes <= MAX_RECORD_BYTES && packet.len() >= 32,
+                "ping_unproved",
+            )?;
+            let data = record_payload(&packet)?;
+            require(packet[8] == 0 && packet[9] == 0, "ping_unproved")?;
+            if packet[1] == RECORD_END {
+                return require(data.is_empty() && sent && replied, "ping_unproved");
+            }
+            require(packet[1] == RECORD_FROM_CLIENT, "ping_unproved")?;
+            let client = wire_u32(&packet, 12);
+            let (requests, remainder) = data.as_chunks::<44>();
+            require(remainder.is_empty(), "ping_unproved")?;
+            for request in requests {
+                require(
+                    request[0] == SEND_EVENT_REQUEST && wire_u16(request, 2) == 11,
+                    "ping_unproved",
+                )?;
+                if request[12] & 0x7f != CLIENT_MESSAGE_EVENT
+                    || request[13] != 32
+                    || wire_u32(request, 20) != message.type_
+                    || !(0..5).all(|index| {
+                        wire_u32(request, 24 + 4 * index) == message.data.as_data32()[index]
+                    })
+                {
+                    continue;
+                }
+                let destination = wire_u32(request, 4);
+                let mask = wire_u32(request, 8);
+                let event_window = wire_u32(request, 16);
+                if client == self.host
+                    && destination == message.window
+                    && event_window == destination
+                    && mask == 0
+                {
+                    sent = true;
+                }
+                let substructure =
+                    u32::from(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT);
+                if sent
+                    && client == self.owner
+                    && destination == root
+                    && event_window == root
+                    && mask & substructure != 0
+                {
+                    replied = true;
+                }
+            }
+        }
+        Err(Fault::refuse("ping_unproved"))
+    }
+}
+
 pub(crate) struct InputRecord {
     observer: X,
     opcode: u8,
@@ -1549,15 +2412,12 @@ pub(crate) struct InputRecord {
 
 impl InputRecord {
     pub(crate) fn start(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
-        let _deadline = RecordDeadline::limit();
+        let _deadline = XDeadline::limit();
         let observer = connect()?;
         let setup = observer.setup();
         let delivery_headers_only = setup.vendor == b"The X.Org Foundation"
             && setup.release_number == XVFB_HEADER_ONLY_RELEASE;
-        let opcode = observer
-            .extension_information("RECORD")?
-            .ok_or_else(|| Fault::refuse("record_unavailable"))?
-            .major_opcode;
+        let opcode = record_opcode(&observer)?;
         let xi = observer
             .extension_information(xinput::X11_EXTENSION_NAME)?
             .ok_or_else(|| Fault::refuse("record_unavailable"))?
@@ -1582,19 +2442,6 @@ impl InputRecord {
             }],
         )?
         .check()?;
-        let mut query = extension_request::<8>(opcode, 0);
-        query[4..6].copy_from_slice(&1u16.to_ne_bytes());
-        query[6..8].copy_from_slice(&13u16.to_ne_bytes());
-        let version = observer
-            .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
-            .raw_reply()?;
-        require(
-            record_payload(&version)?.is_empty()
-                && wire_u16(&version, 8) == 1
-                && wire_u16(&version, 10) >= 13,
-            "record_unavailable",
-        )?;
-
         let context = observer.generate_id().map_err(Fault::runtime)?;
         let mut create = extension_request::<48>(opcode, 1);
         create[4..8].copy_from_slice(&context.to_ne_bytes());
@@ -1788,7 +2635,7 @@ impl RecordedInput {
     }
 
     pub(crate) fn prove(self) -> Result<()> {
-        let _deadline = RecordDeadline::limit();
+        let _deadline = XDeadline::limit();
         let end = self
             .end
             .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
@@ -2192,6 +3039,79 @@ pub(crate) mod tests {
         time::Duration,
     };
 
+    #[test]
+    fn hover_baseline_compares_rgb_and_rejects_mismatched_images() {
+        for (depth, bpp, masks, order, ignored, changed) in [
+            (
+                15,
+                16,
+                [0x7c00, 0x03e0, 0x001f],
+                ImageOrder::MSB_FIRST,
+                0,
+                1,
+            ),
+            (
+                24,
+                24,
+                [0xff0000, 0xff00, 0xff],
+                ImageOrder::LSB_FIRST,
+                3,
+                0,
+            ),
+            (
+                24,
+                32,
+                [0xff0000, 0xff00, 0xff],
+                ImageOrder::LSB_FIRST,
+                3,
+                0,
+            ),
+            (
+                24,
+                32,
+                [0xff0000, 0xff00, 0xff],
+                ImageOrder::MSB_FIRST,
+                0,
+                3,
+            ),
+        ] {
+            let image = |visual, data| DrawableImage {
+                reply: GetImageReply {
+                    depth,
+                    visual,
+                    data,
+                    ..Default::default()
+                },
+                format: Format {
+                    depth,
+                    bits_per_pixel: bpp,
+                    scanline_pad: 32,
+                },
+                visual: Visualtype {
+                    class: VisualClass::TRUE_COLOR,
+                    red_mask: masks[0],
+                    green_mask: masks[1],
+                    blue_mask: masks[2],
+                    ..Default::default()
+                },
+                order,
+                capture_ns: 0,
+            };
+            let extent = (1, 2);
+            let before = HoverBaseline::from_image(extent, image(1, vec![0; 8])).unwrap();
+            let mut fresh = vec![0; 8];
+            fresh[4 + ignored] = 0x80;
+            let ignored_bits = HoverBaseline::from_image(extent, image(1, fresh.clone())).unwrap();
+            assert!(before.same_rgb(&ignored_bits));
+            fresh[4 + changed] = 1;
+            let changed_rgb = HoverBaseline::from_image(extent, image(1, fresh)).unwrap();
+            assert!(!before.same_rgb(&changed_rgb));
+            let other_visual = HoverBaseline::from_image(extent, image(2, vec![0; 8])).unwrap();
+            assert!(!before.same_rgb(&other_visual));
+            assert!(HoverBaseline::from_image(extent, image(1, vec![0; 4])).is_err());
+        }
+    }
+
     static XVFB: Mutex<()> = Mutex::new(());
     pub(crate) const XMESSAGE: &str = "/usr/bin/xmessage";
 
@@ -2327,7 +3247,7 @@ pub(crate) mod tests {
 
     #[test]
     fn record_deadline_caps_and_restores_end() {
-        let _restore = RecordDeadline(super::END.get());
+        let _restore = XDeadline(super::END.get());
         let cap = Duration::from_secs(1);
         for prior in [
             None,
@@ -2337,13 +3257,13 @@ pub(crate) mod tests {
             super::END.set(prior);
             let earliest = Instant::now() + cap;
             {
-                let _limit = RecordDeadline::limit();
+                let _limit = XDeadline::limit();
                 let latest = Instant::now() + cap;
                 let observed = super::END.get().expect("record wait must have a deadline");
                 let bound = |until| prior.map_or(until, |prior| prior.min(until));
                 assert!((bound(earliest)..=bound(latest)).contains(&observed));
                 let unwind = std::panic::catch_unwind(|| {
-                    let _nested = RecordDeadline::limit();
+                    let _nested = XDeadline::limit();
                     super::END.set(None);
                     std::panic::resume_unwind(Box::new(()));
                 });

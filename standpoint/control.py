@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from contracts import standpoint_l1 as wire
+from contracts import wire
 from standpoint.computer_use import (
     ActionEvidence, AlreadySatisfied, UnsettledAction, _program_terminal, _program_window, _wire_action,
     cancel_frame, cancel_native_frame, describe_native_frame, native_status, observation_targets, validate_proposal_reply,

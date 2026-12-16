@@ -29,6 +29,12 @@ class _Contracts:
         contracts = Path(__file__).resolve().parents[1] / "contracts"
         tool_map = (contracts / "tool-map.v1.json").read_bytes()
         self.tool_map = json.loads(tool_map)
+        if "authoring" in self.tool_map:
+            from runpy import run_path
+
+            compiler = run_path(str(contracts.parent / "tools/tool_map.py"))
+            tool_map = compiler["compile_map"](tool_map)
+            self.tool_map = json.loads(tool_map)
         self.tool_map_sha256 = sha256(tool_map).hexdigest()
         self.documents = {
             name: json.loads((contracts / name).read_bytes())

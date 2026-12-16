@@ -59,21 +59,9 @@ jobs:
         shell: bash
         run: |
           GOBIN="${RUNNER_TEMP}/standpoint-tools" go install github.com/zricethezav/gitleaks/v8@v8.28.0
-          cat > "${RUNNER_TEMP}/standpoint-gitleaks.toml" <<'EOF'
-          [extend]
-          useDefault = true
-
-          [[allowlists]]
-          description = "Public fixture storage key names"
-          condition = "AND"
-          paths = ['''(^|/)profiles/public/tasks\.json$''']
-          regexTarget = "line"
-          regexes = ['''^\s*"readback_storage_key"\s*:\s*"standpoint\.fixture\.B[1-5]"\s*,?\s*$''']
-          EOF
           mkdir -p "${RUNNER_TEMP}/standpoint-source"
           git archive HEAD | tar -xf - -C "${RUNNER_TEMP}/standpoint-source"
-          "${RUNNER_TEMP}/standpoint-tools/gitleaks" dir --redact --no-banner \
-            --config "${RUNNER_TEMP}/standpoint-gitleaks.toml" "${RUNNER_TEMP}/standpoint-source"
+          "${RUNNER_TEMP}/standpoint-tools/gitleaks" dir --redact --no-banner "${RUNNER_TEMP}/standpoint-source"
 
       - name: Allow unprivileged user namespaces for Bubblewrap
         if: ${{ runner.environment == 'github-hosted' }}

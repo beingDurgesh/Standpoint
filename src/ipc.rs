@@ -1,6 +1,6 @@
 use crate::{
     Fault, Result,
-    authority::{Operation, Service},
+    authority::{Operation, Output, Service},
     budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
     frame::{self, Frame, MAX_BODY},
     require, token,
@@ -47,7 +47,8 @@ fn request_budget(kind: Kind) -> RequestBudget {
 }
 
 fn peer(s: &UnixStream, uid: u32) -> Result<UnixCredentials> {
-    // A client outside this PID namespace can have a kernel-reported PID of zero.
+    // Linux can report PID zero for a same-UID peer outside this PID namespace.
+    // rustix::net::UCred cannot represent that PID.
     let p = getsockopt(s, PeerCredentials).map_err(Fault::runtime)?;
     require(p.uid() == uid, "peer_uid_mismatch")?;
     Ok(p)
@@ -265,11 +266,13 @@ impl Request {
     }
 }
 fn envelope(op: &Operation, id: &str) -> Result<Value> {
-    let mut h = serde_json::to_value(op)?;
-    h["version"] = json!(1);
-    h["request_id"] = json!(id);
-    h["body_len"] = json!(0);
-    Ok(h)
+    Ok(request_header(serde_json::to_value(op)?, id))
+}
+fn request_header(mut request: Value, id: &str) -> Value {
+    request["version"] = json!(1);
+    request["request_id"] = json!(id);
+    request["body_len"] = json!(0);
+    request
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,23 +287,15 @@ struct Reply<T> {
 }
 /// Bytes an ordinary reply header leaves for its result value.
 pub(crate) fn result_room() -> usize {
-    let empty = Reply::<()> {
-        version: 1,
-        request_id: "0".repeat(48),
-        body_len: 0,
-        result: None,
-        error: None,
-        native_timing: None,
-    };
-    let frame = serde_json::to_vec(&empty).map_or(HEADER, |h| h.len());
+    let frame = encode_reply(&"0".repeat(48), Ok((Value::Null, vec![])), None)
+        .map_or(HEADER, |(header, _)| header.len());
     HEADER.saturating_sub(frame) + "null".len()
 }
-fn reply(
-    s: &mut UnixStream,
+fn encode_reply(
     id: &str,
-    result: Result<(Value, Vec<u8>)>,
-    end: Instant,
-) -> Result<()> {
+    result: Result<Output>,
+    native_timing: Option<Value>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let (v, e, body) = match result {
         Ok((v, body)) => (Some(v), None, body),
         Err(e) => (None, Some(e), vec![]),
@@ -311,9 +306,7 @@ fn reply(
         body_len: body.len(),
         result: v,
         error: e,
-        native_timing: (!body.is_empty())
-            .then(crate::authority::native_timing)
-            .flatten(),
+        native_timing,
     };
     let mut header = serde_json::to_vec(&envelope)?;
     if header.len() > HEADER {
@@ -328,6 +321,15 @@ fn reply(
             header = serde_json::to_vec(&envelope)?;
         }
     }
+    Ok((header, body))
+}
+fn reply(s: &mut UnixStream, id: &str, result: Result<Output>, end: Instant) -> Result<()> {
+    let native_timing = result
+        .as_ref()
+        .is_ok_and(|(_, body)| !body.is_empty())
+        .then(crate::authority::native_timing)
+        .flatten();
+    let (header, body) = encode_reply(id, result, native_timing)?;
     send_header(s, &header, &body, end)
 }
 fn receive(s: &mut UnixStream, id: &str, end: Instant, capture: Option<&str>) -> Result<Received> {
@@ -610,7 +612,7 @@ fn put_budget(request: &mut Value, budget: &RequestBudget) -> Result<()> {
 fn wire_call(
     path: &Path,
     pin: Option<PeerPin>,
-    mut request: Value,
+    request: Value,
     capture: Option<(&str, bool)>,
     proposing: bool,
     budget: Option<&RequestBudget>,
@@ -626,9 +628,7 @@ fn wire_call(
         .map_err(|error| budget.annotate(error, "connect"))?;
     let end = budget.ipc_deadline();
     let id = token()?;
-    request["version"] = json!(1);
-    request["request_id"] = json!(id);
-    request["body_len"] = json!(0);
+    let mut request = request_header(request, &id);
     if request["op"] != "identity" {
         put_budget(&mut request, budget)?;
     }
@@ -1288,9 +1288,9 @@ fn handle_queued<'a>(
     let operation_end = budget.operation_deadline();
     let end = budget.ipc_deadline();
     let operation_fault = |error| budget.annotate(error, "operation");
-    let respond = |s: &mut UnixStream, result: Result<_>| {
-        reply(s, &req.request_id, result.map_err(operation_fault), end)
-    };
+    let queue_refusal = |error| Err(budget.annotate(error, "queue"));
+    let send_reply = |s: &mut UnixStream, result| reply(s, &req.request_id, result, end);
+    let respond = |s, result: Result<_>| send_reply(s, result.map_err(operation_fault));
     if req.op == "identity" {
         req.validate()?;
         require(
@@ -1312,7 +1312,7 @@ fn handle_queued<'a>(
         let stopped = Fault::refuse("host_stopping");
         // A checked close can distinguish this refusal from a lost teardown reply.
         if req.custody.is_some() && req.operation().is_ok() {
-            return reply(&mut s, &req.request_id, Err(stopped), end);
+            return send_reply(&mut s, Err(stopped));
         }
         return Err(stopped);
     }
@@ -1336,25 +1336,18 @@ fn handle_queued<'a>(
             Ok(request) => request,
             Err(e) => {
                 drop(guard);
-                return reply(&mut s, &req.request_id, Err(e), end);
+                return send_reply(&mut s, Err(e));
             }
         };
         match guard.1.pending_endpoint(&request.command) {
             Ok(Some(pending)) => match await_open(shared, guard, &pending, stop, operation_end) {
                 Ok(ready) => guard = ready,
-                Err(error) => {
-                    return reply(
-                        &mut s,
-                        &req.request_id,
-                        Err(budget.annotate(error, "queue")),
-                        end,
-                    );
-                }
+                Err(error) => return send_reply(&mut s, queue_refusal(error)),
             },
             Ok(None) => {}
             Err(e) => {
                 drop(guard);
-                return reply(&mut s, &req.request_id, Err(e), end);
+                return send_reply(&mut s, Err(e));
             }
         }
         if let vm_endpoint::Operation::Open { selector } = request.command {
@@ -1374,7 +1367,7 @@ fn handle_queued<'a>(
                 Ok(reservation) => reservation,
                 Err(e) => {
                     drop(guard);
-                    return reply(&mut s, &req.request_id, Err(e), end);
+                    return send_reply(&mut s, Err(e));
                 }
             };
             drop(guard);
@@ -1490,23 +1483,11 @@ fn handle_queued<'a>(
     if let Some(pending) = session.and_then(|id| guard.1.opening.get(id)).cloned() {
         if !scoped && pending.selector.is_some() && !matches!(op, Operation::ViewStatus { .. }) {
             drop(guard);
-            return reply(
-                &mut s,
-                &req.request_id,
-                Err(Fault::refuse("endpoint_scope_required")),
-                end,
-            );
+            return send_reply(&mut s, Err(Fault::refuse("endpoint_scope_required")));
         }
         guard = match await_open(shared, guard, &pending, stop, operation_end) {
             Ok(ready) => ready,
-            Err(error) => {
-                return reply(
-                    &mut s,
-                    &req.request_id,
-                    Err(budget.annotate(error, "queue")),
-                    end,
-                );
-            }
+            Err(error) => return send_reply(&mut s, queue_refusal(error)),
         };
     }
     let (state, flights) = &mut *guard;
@@ -1533,7 +1514,7 @@ fn handle_queued<'a>(
         })();
         if let Err(error) = scope {
             drop(guard);
-            return reply(&mut s, &req.request_id, Err(error), end);
+            return send_reply(&mut s, Err(error));
         }
     }
     if display
@@ -1547,7 +1528,7 @@ fn handle_queued<'a>(
                 .rollback_open(&record.handle, Some(viewer), fault);
         }
         drop(guard);
-        return reply(&mut s, &req.request_id, Err(fault), end);
+        return send_reply(&mut s, Err(fault));
     }
     if let Some(expected) = &req.custody {
         let mut drain = None;
@@ -1605,11 +1586,9 @@ fn handle_queued<'a>(
             Ok(pair) => pair,
             Err(error) => return respond(&mut s, Err(error)),
         };
-        reply(
+        send_reply(
             &mut s,
-            &req.request_id,
             Ok((json!({"holder":"human","control_epoch":epoch}), vec![])),
-            end,
         )?;
         loop {
             wait_message(&s, stop)?;
@@ -1621,26 +1600,22 @@ fn handle_queued<'a>(
             if let Some(wire) = request.budget.as_ref() {
                 budget = wire.admit(began, began_ns, budget);
             }
-            if let Err(error) = remaining(budget.operation_deadline()) {
-                return reply(
-                    &mut s,
-                    &request.request_id,
-                    Err(budget.annotate(error, "operation")),
-                    budget.ipc_deadline(),
-                );
-            }
-            crate::x11::deadline(budget.operation_deadline());
-            let Operation::HumanInput { epoch, input } = request.operation()? else {
-                return Err(Fault::refuse("invalid_control_channel"));
-            };
-            if lease.reply(epoch, input, |result| {
+            let mut respond = |result: Result<Output>| {
                 reply(
                     &mut s,
                     &request.request_id,
                     result.map_err(|error| budget.annotate(error, "operation")),
                     budget.ipc_deadline(),
                 )
-            })? {
+            };
+            if let Err(error) = remaining(budget.operation_deadline()) {
+                return respond(Err(error));
+            }
+            crate::x11::deadline(budget.operation_deadline());
+            let Operation::HumanInput { epoch, input } = request.operation()? else {
+                return Err(Fault::refuse("invalid_control_channel"));
+            };
+            if lease.reply(epoch, input, respond)? {
                 return Ok(());
             }
         }
@@ -1713,12 +1688,7 @@ fn handle_queued<'a>(
     }
     if creates && p.pid() <= 0 {
         drop(guard);
-        return reply(
-            &mut s,
-            &req.request_id,
-            Err(Fault::refuse("peer_pid_unavailable")),
-            end,
-        );
+        return send_reply(&mut s, Err(Fault::refuse("peer_pid_unavailable")));
     }
     let enrollment = flights.enrollment.as_ref().and_then(|_| match &op {
         Operation::OpenAct { run, .. } | Operation::OpenFixture { run, .. } => Some(run.clone()),
@@ -1816,7 +1786,7 @@ fn handle_queued<'a>(
                 expired = true;
                 return Err(error);
             }
-            reply(&mut s, &req.request_id, result, end)
+            send_reply(&mut s, result)
         });
         return match outcome {
             Err(error) if expired => respond(&mut s, Err(error)),
@@ -1868,7 +1838,7 @@ fn settle_lease(
     frame: &str,
     stop: &AtomicBool,
     sent: Result<()>,
-    settle: impl FnOnce() -> Result<(Value, Vec<u8>)>,
+    settle: impl FnOnce() -> Result<Output>,
 ) -> Result<()> {
     let released = (|| {
         sent?;
@@ -2053,7 +2023,7 @@ pub(super) fn input_reply(
     session: &str,
     stream: &mut UnixStream,
     id: &str,
-    result: Result<(Value, Vec<u8>)>,
+    result: Result<Output>,
     end: Instant,
 ) -> Result<()> {
     let delivered = result.is_ok();

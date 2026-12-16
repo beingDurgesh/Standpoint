@@ -141,8 +141,51 @@ enum Verb {
     Uninstall,
 }
 
+// Keep the fixture-free inventory aligned with wheel_backend.SOURCE_FILES.
+const PRODUCT_FILES: &[&str] = &[
+    "Cargo.lock",
+    "LICENSE",
+    "contracts/control-v2.schema.json",
+    "contracts/cu_action.schema.json",
+    "contracts/decision-v1.schema.json",
+    "contracts/launch-v1.schema.json",
+    "contracts/observation-v1.schema.json",
+    "contracts/planner-adapter-v1.schema.json",
+    "contracts/timing-v1.schema.json",
+    "contracts/tool-map.v1.json",
+    "contracts/tool-map.v1.schema.json",
+    "contracts/wire.py",
+    "install/linux/wheel_backend.py",
+    "lab.lock",
+    "profiles/linux.json",
+    "pyproject.toml",
+    "standpoint/__init__.py",
+    "standpoint/__main__.py",
+    "standpoint/cli.py",
+    "standpoint/computer_use.py",
+    "standpoint/control.py",
+    "standpoint/coordinator.py",
+    "standpoint/decision_source.py",
+    "standpoint/discovery.py",
+    "standpoint/effects.py",
+    "standpoint/goal_readback.py",
+    "standpoint/mcp.py",
+    "standpoint/measurement.py",
+    "standpoint/observation.py",
+    "standpoint/outcome.py",
+    "standpoint/planner_adapter.py",
+    "standpoint/prepared_vm.py",
+    "standpoint/program.py",
+    "standpoint/protocol.py",
+    "standpoint/runtime_identity.py",
+    "standpoint/session.py",
+    "standpoint/task_profiles.py",
+    "tools/check_pins.py",
+];
+const LEGACY_CATALOGUE: &str = "profiles/public/tasks.json";
+
 impl Release {
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    fn parse(bytes: &[u8], reopen_installed: bool) -> Result<Self> {
         let release: Self = serde_json::from_slice(bytes)?;
         require(
             release.schema == "standpoint.native-release/v1"
@@ -161,14 +204,12 @@ impl Release {
             "invalid_release_abi",
         )?;
         let product_suffix = format!("-{}.whl", release.abi.tag);
-        require(
-            release
-                .wheel
-                .filename
-                .strip_suffix(&product_suffix)
-                .is_some_and(|s| s.starts_with("standpoint-") && s.len() > "standpoint-".len()),
-            "wrong_wheel_platform",
-        )?;
+        let dist = release
+            .wheel
+            .filename
+            .strip_suffix(&product_suffix)
+            .filter(|s| s.starts_with("standpoint-") && s.len() > "standpoint-".len())
+            .ok_or_else(|| Fault::refuse("wrong_wheel_platform"))?;
         let mut wheels = BTreeSet::new();
         for wheel in std::iter::once(&release.wheel).chain(&release.dependencies) {
             require(
@@ -195,22 +236,41 @@ impl Release {
             )?;
         }
         let extension = format!("standpoint/_native{}", release.abi.ext_suffix);
-        for path in [
-            "standpoint/__init__.py",
-            "standpoint/cli.py",
-            "standpoint/mcp.py",
-            "contracts/standpoint_l1.py",
-            "profiles/public/tasks.json",
-            "LICENSE",
-            "Cargo.lock",
-            &extension,
-        ] {
+        let platlib = &release.abi.platlib;
+        require(members.contains("bin/standpoint-host"), "missing_resident")?;
+        if reopen_installed && members.contains(format!("{platlib}/{LEGACY_CATALOGUE}").as_str()) {
+            for path in [
+                "standpoint/__init__.py",
+                "standpoint/cli.py",
+                "standpoint/mcp.py",
+                "LICENSE",
+                "Cargo.lock",
+                &extension,
+            ] {
+                require(
+                    members.contains(format!("{platlib}/{path}").as_str()),
+                    "missing_product_resource",
+                )?;
+            }
             require(
-                members.contains(format!("{}/{path}", release.abi.platlib).as_str()),
+                members.contains(format!("{platlib}/contracts/wire.py").as_str())
+                    || members.contains(format!("{platlib}/contracts/standpoint_l1.py").as_str()),
                 "missing_product_resource",
             )?;
+        } else {
+            let mut expected = BTreeSet::from(["bin/standpoint-host".to_string()]);
+            expected.extend(PRODUCT_FILES.iter().map(|path| format!("{platlib}/{path}")));
+            expected.insert(format!("{platlib}/{extension}"));
+            expected.extend(
+                ["METADATA", "WHEEL", "entry_points.txt"]
+                    .map(|path| format!("{platlib}/{dist}.dist-info/{path}")),
+            );
+            require(
+                expected.iter().all(|path| members.contains(path.as_str())),
+                "missing_product_resource",
+            )?;
+            require(members.len() == expected.len(), "invalid_product_inventory")?;
         }
-        require(members.contains("bin/standpoint-host"), "missing_resident")?;
         Ok(release)
     }
 
@@ -318,10 +378,31 @@ fn check_row(file: &mut File, expected: &FileRow, path: &str) -> Result<()> {
 }
 
 fn check_artifact_mode(path: &str, expected: u32, observed: u32) -> Result<()> {
-    if expected & !0o777 != 0 || (expected | observed) & 0o6022 != 0 {
+    let prohibited = ((expected | observed) & 0o6022) | (expected & !0o777);
+    if prohibited != 0 {
+        let mut reasons: Vec<_> = [
+            (0o4000, "setuid"),
+            (0o2000, "setgid"),
+            (0o0020, "group-write"),
+            (0o0002, "other-write"),
+            (0o1000, "sticky"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| prohibited & bit != 0)
+        .map(|(_, reason)| reason.to_owned())
+        .collect();
+        let unsupported = prohibited & !0o7022;
+        if unsupported != 0 {
+            reasons.push(format!("unsupported pinned bits (0o{unsupported:04o})"));
+        }
+        let acceptable = if path.ends_with(".whl") { 0o644 } else { 0o755 };
         return Err(mismatch(
             "artifact_mode",
-            format_args!("{path}: expected {expected:04o}, observed {observed:04o}"),
+            format_args!(
+                "{path}: expected {expected:04o}, observed {observed:04o}. \
+                 Prohibited mode bits are {}. Use mode {acceptable:04o}.",
+                reasons.join(", ")
+            ),
         ));
     }
     Ok(())
@@ -491,7 +572,8 @@ fn reopen(
         pin.is_none_or(|pin| pin == digest),
         "installed_release_pin_mismatch",
     )?;
-    let release = Release::parse(&bytes)?;
+    // Reopen previous generations against the member inventory recorded in their release.
+    let release = Release::parse(&bytes, pin.is_none())?;
     let cfg = native::input_bytes(
         open_at(generation_fd, "app/pyvenv.cfg", READ, Mode::empty())
             .map_err(|e| lookup_error("invalid_venv_configuration", "app/pyvenv.cfg", e))?,
@@ -995,10 +1077,16 @@ def wheel(archive, product=False, pin=None):
             if product:
                 expected = {physical(app / item['path']): item['row'] for item in release['files']}
                 assert layout == expected, 'product wheel inventory'
-                catalogue = json.loads(pack.read('profiles/public/tasks.json'))
-                for path, digest in catalogue['fixture_lock']['files'].items():
-                    if path != 'fixtures/replay/joined-episode.json':
-                        assert expected[physical(lib / 'profiles/public' / path)]['sha256'] == digest, 'fixture closure'
+                profile = json.loads(pack.read('profiles/linux.json'))
+                pins = {'task_map_sha256', 'public_stimuli_sha256'}
+                if 'profiles/public/tasks.json' in members:
+                    assert pins <= profile.keys(), 'legacy fixture pins missing'
+                    catalogue = json.loads(pack.read('profiles/public/tasks.json'))
+                    for path, digest in catalogue['fixture_lock']['files'].items():
+                        if path != 'fixtures/replay/joined-episode.json':
+                            assert expected[physical(lib / 'profiles/public' / path)]['sha256'] == digest, 'fixture closure'
+                else:
+                    assert not pins & profile.keys(), 'missing legacy fixture catalogue'
             entries = configparser.ConfigParser(interpolation=None)
             entries.optionxform = str
             if info + 'entry_points.txt' in members:
@@ -1711,7 +1799,7 @@ fn run() -> Result<()> {
             "install_record_too_large",
         )?;
         native::check_pin(&bytes, pin, "release_pin_mismatch")?;
-        let release = Release::parse(&bytes)?;
+        let release = Release::parse(&bytes, false)?;
         verify_installer(&release.installer)?;
         Some((source, pin, bytes, release))
     } else {
@@ -1850,4 +1938,69 @@ fn main() {
 #[test]
 fn prefix_creation_mode_is_owner_only() {
     assert_eq!(PRIVATE, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+}
+
+#[test]
+fn release_inventory_distinguishes_current_and_installed_legacy() {
+    let platlib = "lib/python3.12/site-packages";
+    let soabi = format!("cpython-312-{ARCH}-linux-gnu");
+    let extension = format!("standpoint/_native.{soabi}.so");
+    let tag = format!("cp312-cp312-linux_{ARCH}");
+    let dist = concat!("standpoint-", env!("CARGO_PKG_VERSION"));
+    let row = serde_json::json!({"mode": 420, "bytes": 0, "sha256": "0".repeat(64)});
+    let member = |path| serde_json::json!({"path": path, "row": row});
+    let product_member = |path: &str| member(format!("{platlib}/{path}"));
+    let resident = member("bin/standpoint-host".into());
+    let mut files = vec![resident.clone(), product_member(&extension)];
+    files.extend(PRODUCT_FILES.iter().map(|path| product_member(path)));
+    files.extend(
+        ["METADATA", "WHEEL", "entry_points.txt"]
+            .map(|path| product_member(&format!("{dist}.dist-info/{path}"))),
+    );
+    let manifest = |files: &[serde_json::Value]| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "standpoint.native-release/v1",
+            "revision": "0".repeat(40),
+            "arch": ARCH,
+            "abi": {"tag": tag, "soabi": soabi, "ext_suffix": format!(".{soabi}.so"), "platlib": platlib},
+            "interpreter": row, "installer": row, "helper": row,
+            "wheel": {"filename": format!("{dist}-{tag}.whl"), "row": row},
+            "dependencies": [], "files": files,
+        }))
+        .unwrap()
+    };
+    let refusal = |files: &[serde_json::Value], legacy| {
+        Release::parse(&manifest(files), legacy).err().unwrap().code
+    };
+
+    assert!(Release::parse(&manifest(&files), false).is_ok());
+    for extra in [LEGACY_CATALOGUE, "unrelated.txt"] {
+        let mut added = files.clone();
+        added.push(product_member(extra));
+        assert_eq!(
+            refusal(&added, false),
+            "invalid_product_inventory",
+            "{extra}"
+        );
+    }
+    files.retain(|file| file["path"] != format!("{platlib}/profiles/linux.json"));
+    assert_eq!(refusal(&files, false), "missing_product_resource");
+
+    let mut legacy = vec![resident, product_member(&extension)];
+    legacy.extend(
+        [
+            "standpoint/__init__.py",
+            "standpoint/cli.py",
+            "standpoint/mcp.py",
+            "Cargo.lock",
+            "contracts/standpoint_l1.py",
+            LEGACY_CATALOGUE,
+            "LICENSE",
+        ]
+        .map(product_member),
+    );
+    assert!(Release::parse(&manifest(&legacy), true).is_ok());
+    assert_eq!(refusal(&legacy, false), "missing_product_resource");
+    legacy.pop();
+    assert_eq!(refusal(&legacy, true), "missing_product_resource");
 }

@@ -1025,7 +1025,8 @@ def open_program(allocation, argv):
     allocation._check_paths()
     allocation.resources["host"] = host = {}
     client, _, allocation.incarnation = allocation.host.enter_context(
-        cli._owned_host(allocation.run, runtime=runtime, display_reservation=(display, reservation), evidence=host))
+        cli._owned_host(allocation.run, runtime=runtime, display_reservation=(display, reservation),
+                        evidence=host, temp_root=allocation.temp_root))
     allocation._record("resident.json", status="starting")
     allocation._check_paths()
     allocation._check_reservation(reservation)

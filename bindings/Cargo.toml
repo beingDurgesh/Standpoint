@@ -1,6 +1,6 @@
 [package]
 name = "standpoint-bindings"
-version = "0.0.14"
+version = "0.0.15"
 edition = "2024"
 description = "Python bindings for Standpoint's Linux session engine"
 license = "AGPL-3.0-only"
@@ -16,7 +16,5 @@ crate-type = ["cdylib"]
 standpoint-engine = { path = ".." }
 pyo3 = "0.30"
 pythonize = "0.30"
-libc = "0.2"
-png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

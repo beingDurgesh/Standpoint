@@ -168,6 +168,10 @@ def canonical_sha256(value):
 
 
 def expected_tools(tool_map, profile):
+    if "authoring" in tool_map:
+        # The extended Lab harness also passes the source document to this oracle.
+        generator = runpy.run_path(str(ROOT / "tools/tool_map.py"))
+        tool_map = generator["expand_map"](tool_map)
     return {row["mcp_name"]: variant for row in tool_map["operations"].values()
             if row["mcp_name"] is not None for variant in row["variants"] if profile in variant["profiles"]}
 
@@ -567,7 +571,9 @@ def install(inputs, report, row, stack):
     row["stage"] = "identity"
     command(app / "bin/python", "-IB", *pip, "check", label="installed dependency check")
     command(*entry, "--help", label="installed help")
-    command(*entry, "tasks", label="installed tasks")
+    retired = subprocess.run([*entry, "tasks"], cwd=SEAT, capture_output=True, timeout=15)
+    require((retired.returncode, retired.stdout, retired.stderr) == (2, b"", b"standpoint: TASKS_RETIRED\n"),
+            "installed task catalogue did not report retirement")
     check_cli_usage(entry)
     doctor = json_command(*entry, "doctor", "--runs", RUNS, label="installed doctor")
     extension = doctor["extension"]
@@ -675,8 +681,8 @@ class Rpc:
 
 
 @contextmanager
-def mcp(*argv, expected_exit=0):
-    with child(*argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr) as proc:
+def mcp(*argv, expected_exit=0, env=None):
+    with child(*argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, env=env) as proc:
         try:
             yield Rpc(proc)
         finally:
@@ -846,11 +852,17 @@ def browser_click_diagnostic(reply):
     delivery = result.get("delivery") or {}
     effect = result.get("effect")
     count = delivery.get("dispatch_count")
+    detail = reply.get("error_detail") or {}
+    reason = delivery.get("reason")
+    if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+        reason = detail.get("reason") if detail.get("stage") == "browser_input" else None
+        if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+            reason = None
     return {
         "delivery": {
             "status": token(delivery.get("status")),
             "dispatch_count": count if type(count) is int and count in (0, 1) else None,
-            "reason": token(delivery.get("reason")),
+            "reason": reason,
         },
         "effect": {"kind": token(effect.get("kind")), "status": token(effect.get("status"))} if effect else None,
     }
@@ -905,7 +917,10 @@ def browser_case(rpc, inputs, report):
                                                       for t in event["targets"]))
             target, = [t for t in seen["targets"] if t["name"] == "Smoke field" and "click" in t["actions"]]
             try:
-                session.propose(seen, "click", element_id=target["id"], diagnose_click=True)
+                clicked = session.propose(seen, "click", element_id=target["id"], diagnose_click=True)
+                require(clicked["delivery"] == {"status": "delivered", "dispatch_count": 1}
+                        and clicked["effect"]["kind"] == "structured-field-focus",
+                        "browser click did not prove exactly one field-focus action")
             except SmokeError as error:
                 samples = snapshot()
                 sample = samples[-1] if samples else {}
@@ -913,6 +928,9 @@ def browser_case(rpc, inputs, report):
                 # Preserve the last event under the release logger's reason limit.
                 detail = json.dumps(diagnostic)
                 if len(str(error)) + 1 + len(detail) > 1024:
+                    detail = json.dumps(diagnostic, separators=(",", ":"))
+                while len(str(error)) + 1 + len(detail) > 1024 and len(diagnostic["events"]) > 1:
+                    diagnostic["events"].pop(0)
                     detail = json.dumps(diagnostic, separators=(",", ":"))
                 raise SmokeError(f"{error} {detail}") from error
             row["stage"] = "type"
@@ -948,6 +966,28 @@ def browser_case(rpc, inputs, report):
                 stale["actual_readback_digest"] = sha256(after[-1]["value"].encode()).hexdigest()
             row["stage"] = "close"
             session.close()
+
+
+def browser_private_tmpdir_case(entry, inputs, report):
+    with case(report, "browser-private-tmpdir", "fresh Chrome uses and cleans its private TMPDIR") as row:
+        with tempfile.TemporaryDirectory(prefix="sp-t-", dir=SEAT) as path, page() as (url, _):
+            root = Path(path)
+            env = os.environ | {"TMPDIR": path}
+            previous = set(RUNS.glob("s*"))
+            with mcp(*entry, "mcp", "--runs", RUNS, env=env) as rpc:
+                rpc.initialize(inputs)
+                row["stage"] = "open"
+                session = Session(rpc, dict(kind="browser", executable="google-chrome", url=url,
+                                            profile={"mode": "fresh"}), inputs, report_row=row)
+                row["stage"] = "socket"
+                run, = set(RUNS.glob("s*")) - previous
+                marker, = run.glob("host/e-*/chrome/SingletonSocket")
+                socket_path = marker.readlink()
+                require(socket_path.is_relative_to(root) and socket_path.is_socket(),
+                        "Chrome singleton socket escaped its private TMPDIR")
+                row["stage"] = "close"
+                session.close()
+                require(not any(root.iterdir()), "private TMPDIR retained session objects")
 
 
 def editor_case(rpc, inputs, report):
@@ -1084,20 +1124,43 @@ def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
 
 
 def gui_cases(entry, inputs, report, installed_tool_map):
-    data = json.loads((SOURCE / "contracts/tool-map.v1.json").read_bytes())
+    generator = runpy.run_path(str(SOURCE / "tools/tool_map.py"))
+    expanded = generator["load_map_bytes"]()
+    require(installed_tool_map.read_bytes() == expanded, "installed tool map bytes differ from source expansion")
+    data = json.loads(expanded)
     with mcp(*entry, "mcp", "--runs", RUNS) as rpc:
         parity_case(entry, rpc, inputs, report, data, installed_tool_map)
         browser_case(rpc, inputs, report)
         if not inputs["inject_failure"]:
             editor_case(rpc, inputs, report)
     if not inputs["inject_failure"]:
-        catalog = json.loads((SOURCE / "profiles/public/tasks.json").read_bytes())
-        task, = [item["text"] for item in catalog["tasks"] if item["id"] == "P1"]
-        for viewer, profile in (("none", "P"), ("private", "P-viewer")):
-            with case(report, f"installed-{profile}-parity", "task-bound CLI selects the expected viewer manifest"):
-                with mcp(*entry, "mcp", task, "--viewer", viewer, "--runs", RUNS) as rpc:
+        browser_private_tmpdir_case(entry, inputs, report)
+        provisioned_parity(entry, inputs, report, data)
+
+
+def provisioned_parity(entry, inputs, report, data):
+    # Exercise the installed provisioned transport projections without opening a task.
+    script = """
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+from standpoint.control import BoundControl
+from standpoint.mcp import serve
+
+viewer = sys.argv[2] == "P-viewer"
+lane = BoundControl(Path(sys.argv[1]), request=object(), view=Mock() if viewer else None, private_view=viewer)
+try:
+    serve(lane, sys.stdin.buffer, sys.stdout.buffer)
+finally:
+    lane.shutdown()
+"""
+    for profile in ("P", "P-viewer"):
+        with case(report, f"installed-{profile}-parity", "installed provisioned MCP tool manifest"):
+            with tempfile.TemporaryDirectory(prefix="projection-", dir=RUNS) as state:
+                with mcp(*entry[:2], "-c", script, state, profile) as rpc:
                     errors = tool_errors(expected_tools(data, profile), rpc.initialize(inputs))
                     require(not errors, "; ".join(errors))
+
 
 
 def process_ids():
@@ -1153,10 +1216,11 @@ def isolated(acceptance=None, *, extra_cleanup=()):
             if entry is not None:
                 release_contrast(report)
                 with case(report, "native-parity", "all native gestures are mapped or deferred with a reason") as row:
-                    tool_map = SOURCE / "contracts/tool-map.v1.json"
-                    errors = native_errors(SOURCE, json.loads(tool_map.read_bytes()))
+                    generator = runpy.run_path(str(SOURCE / "tools/tool_map.py"))
+                    tool_map = generator["load_map_bytes"]()
+                    errors = native_errors(SOURCE, json.loads(tool_map))
                     require(not errors, "; ".join(errors))
-                    row["actual_readback_digest"] = digest(tool_map)
+                    row["actual_readback_digest"] = sha256(tool_map).hexdigest()
                 with case(report, "transport", "installed MCP reaches EOF and cleans up its sessions") as transport:
                     transport["stage"] = "stdio"
                     gui_cases(entry, inputs, report, installed_tool_map)
@@ -1191,7 +1255,8 @@ def isolated(acceptance=None, *, extra_cleanup=()):
                         "resident close receipt did not prove owned objects absent")
             row["cleanup"] = "verified"
         for item in report["cases"]:
-            if item["case"] in {"runtime", "transport", "browser", "stale", "gedit", *extra_cleanup} and item["status"] != "skip":
+            if (item["case"] in {"runtime", "transport", "browser", "browser-private-tmpdir", "stale", "gedit",
+                                  *extra_cleanup} and item["status"] != "skip"):
                 item["cleanup"] = row["cleanup"] or "unproved"
         (SEAT / "report.json").write_text(json.dumps(report))
 

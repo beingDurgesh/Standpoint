@@ -1,14 +1,6 @@
 //! Native passive X11 presentation. Only an acknowledged take opens an input channel.
-use font8x8::{BASIC_FONTS, UnicodeFonts};
-use pixels::{
-    Pixels, SurfaceTexture,
-    raw_window_handle::{HasWindowHandle, RawWindowHandle},
-};
 use serde_json::json;
-use signal_hook::{
-    consts::{SIGINT, SIGTERM},
-    iterator::Signals,
-};
+use signal_hook::consts::{SIGINT, SIGTERM};
 use standpoint_engine::{
     Fault, Result,
     action::mono_ns,
@@ -28,9 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     io::Write,
-    os::unix::process::CommandExt,
     path::PathBuf,
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -39,28 +29,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use winit::{
-    application::ApplicationHandler,
-    dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{Key, NamedKey},
-    platform::{
-        scancode::PhysicalKeyExtScancode,
-        x11::{EventLoopBuilderExtX11, WindowAttributesExtX11},
-    },
-    window::{Window, WindowId},
-};
 use x11rb::{
     connection::Connection,
-    errors::ReplyError,
-    protocol::{
-        ErrorKind,
-        xproto::{
-            ChangeWindowAttributesAux, ConnectionExt, CreateGCAux, ImageFormat, InputFocus,
-            MapState,
-        },
-    },
+    errors::{ConnectionError, ReplyError},
+    protocol::{ErrorKind, Event, xkb, xproto::*},
+    rust_connection::{PollMode, Stream},
+    wrapper::ConnectionExt as _,
 };
 
 const BAR: u32 = 32;
@@ -68,19 +42,14 @@ const BAR: u32 = 32;
 const OBSERVE: Duration = Duration::from_secs(3);
 /// Receipt lines that may wait behind a stalled stdout reader.
 const RECEIPT_QUEUE: usize = 1024;
-struct Surface {
-    window: Arc<Window>,
-    pixels: Pixels<'static>,
-    xid: u32,
-    width: u32,
-    height: u32,
-}
+const POLL: Duration = Duration::from_millis(80);
+const EVENT_BATCH: usize = 128;
 type PendingPaint = (serde_json::Value, u16, u16, bool);
 
 struct Viewer {
     socket: PathBuf,
     session: String,
-    origin: (i32, i32),
+    origin: (i16, i16),
     x: X,
     /// The observation's own connection to display `display`, opened on first use and again after a
     /// runtime fault; `x` restores focus and never carries an observation.
@@ -91,13 +60,14 @@ struct Viewer {
     frame: Option<Frame>,
     control: Option<Control>,
     prior_focus: Option<u32>,
-    pointer: Option<(u16, u16)>,
+    held_keys: BTreeSet<u8>,
     pressed_button: Option<bool>,
     viewport_buttons: BTreeSet<u8>,
     viewport_pointer: Option<(u16, u16)>,
     status: String,
     dirty: bool,
-    probe_redraw: bool,
+    try_early: bool,
+    invalidated: Option<&'static str>,
     paints: u64,
     coalesced: u64,
     steals: u64,
@@ -109,14 +79,6 @@ struct Viewer {
     measurement: Option<ipc::events::Sink>,
     stop: Arc<AtomicBool>,
     poll: Instant,
-    failure: Option<Fault>,
-}
-fn paint_row(dst: &mut [[u8; 4]], rgb: &[[u8; 3]]) {
-    let (content, gutter) = dst.split_at_mut(rgb.len());
-    for (pixel, &[r, g, b]) in content.iter_mut().zip(rgb) {
-        *pixel = [r, g, b, 255];
-    }
-    gutter.fill([48, 54, 57, 255]);
 }
 /// Window size of a `width`×`height` frame: content, a gutter up to 300 pixels wide, and the bar.
 fn surface(width: u16, height: u16) -> (u32, u32) {
@@ -315,13 +277,15 @@ fn settle(
     if early && (seen.is_err() || Instant::now() >= end) {
         return None;
     }
-    let seen = seen.map_err(|e| {
-        if e.rc == 1 && Instant::now() >= end {
-            "observation_timeout".into()
-        } else {
-            e.code
-        }
-    });
+    let seen = seen
+        .and_then(|()| require(Instant::now() < end, "observation_timeout"))
+        .map_err(|e| {
+            if e.rc == 1 && Instant::now() >= end {
+                "observation_timeout".into()
+            } else {
+                e.code
+            }
+        });
     if seen.is_ok() {
         shown.0.fill(0);
     }
@@ -350,24 +314,6 @@ fn paint_event(f: &Frame, sampled_ns: u64, submitted_ns: u64) -> serde_json::Val
         "submitted_ns": submitted_ns,
     })
 }
-fn redraw_requested(
-    owned: bool,
-    probe_redraw: &mut bool,
-    dirty: &mut bool,
-    pending: bool,
-    end: Instant,
-) -> bool {
-    if !owned {
-        return false;
-    }
-    if std::mem::take(probe_redraw) {
-        pending && Instant::now() < end
-    } else {
-        *dirty = true;
-        false
-    }
-}
-
 /// One poll: settle the pending paint by the X11 deadline armed for it, then start the update on a
 /// full budget, so a slow or timed-out observation never shortens a geometry change or focus restore.
 fn poll_step<S, T>(
@@ -402,26 +348,385 @@ fn on_observer<C, T>(
     result
 }
 
-fn text(pixels: &mut [u8], stride: usize, x: usize, y: usize, label: &str) {
-    for (i, c) in label.chars().enumerate() {
-        let start = x + 8 * i;
-        if start + 8 > stride {
-            break;
+struct ImageLayout {
+    depth: u8,
+    bytes: usize,
+    pad: usize,
+    masks: [u32; 3],
+    order: ImageOrder,
+}
+
+impl ImageLayout {
+    fn new(format: Format, visual: Visualtype, order: ImageOrder) -> Result<Self> {
+        let masks = [visual.red_mask, visual.green_mask, visual.blue_mask];
+        require(
+            visual.class == VisualClass::TRUE_COLOR
+                && matches!(format.bits_per_pixel, 16 | 24 | 32)
+                && matches!(format.scanline_pad, 8 | 16 | 32)
+                && matches!(order, ImageOrder::LSB_FIRST | ImageOrder::MSB_FIRST),
+            "unsupported_layout",
+        )?;
+        for (i, &mask) in masks.iter().enumerate() {
+            require(
+                mask != 0
+                    && mask.leading_zeros() >= 32 - u32::from(format.bits_per_pixel)
+                    && (mask >> mask.trailing_zeros())
+                        .checked_add(1)
+                        .is_some_and(u32::is_power_of_two)
+                    && masks[..i].iter().all(|other| mask & other == 0),
+                "unsupported_visual",
+            )?;
         }
-        if let Some(glyph) = BASIC_FONTS.get(c) {
-            for (dy, row) in glyph.into_iter().enumerate() {
-                for dx in 0..8 {
-                    if row & (1 << dx) != 0 {
-                        let j = 4 * ((y + dy) * stride + start + dx);
-                        pixels[j..j + 4].copy_from_slice(&[244, 247, 250, 255]);
-                    }
-                }
+        Ok(Self {
+            depth: format.depth,
+            bytes: usize::from(format.bits_per_pixel / 8),
+            pad: usize::from(format.scanline_pad / 8),
+            masks,
+            order,
+        })
+    }
+
+    fn stride(&self, width: usize) -> usize {
+        (width * self.bytes).next_multiple_of(self.pad)
+    }
+
+    fn pixel(&self, rgb: [u8; 3]) -> u32 {
+        rgb.into_iter()
+            .zip(self.masks)
+            .fold(0, |pixel, (channel, mask)| {
+                let shift = mask.trailing_zeros();
+                let max = u64::from(mask >> shift);
+                pixel | ((((u64::from(channel) * max + 127) / 255) as u32) << shift)
+            })
+    }
+
+    fn row(&self, rgb: &[u8], dst: &mut [u8]) {
+        let rgb = rgb.as_chunks::<3>().0;
+        if self.bytes == 4
+            && self.order == ImageOrder::LSB_FIRST
+            && self.masks == [0xff0000, 0xff00, 0xff]
+        {
+            for (pixel, &[r, g, b]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(rgb) {
+                *pixel = [b, g, r, 0];
+            }
+            return;
+        }
+        let little = self.order == ImageOrder::LSB_FIRST;
+        for (pixel, &channels) in dst.chunks_exact_mut(self.bytes).zip(rgb) {
+            let word = self.pixel(channels);
+            if little {
+                pixel.copy_from_slice(&word.to_le_bytes()[..self.bytes]);
+            } else {
+                pixel.copy_from_slice(&word.to_be_bytes()[4 - self.bytes..]);
             }
         }
     }
 }
+
+struct Surface {
+    xid: Window,
+    gc: Gcontext,
+    width: u16,
+    height: u16,
+    layout: ImageLayout,
+    protocols: Atom,
+    delete: Atom,
+}
+
+impl Surface {
+    fn new(x: &X, width: u16, height: u16, passive: Option<(i16, i16)>) -> Result<Self> {
+        let screen = &x.setup().roots[0];
+        let depth = screen.root_depth;
+        let format = x.setup().pixmap_formats.iter().find(|f| f.depth == depth);
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == depth)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual_id == screen.root_visual);
+        let (Some(format), Some(visual)) = (format, visual) else {
+            return Err(Fault::refuse("unsupported_visual"));
+        };
+        let layout = ImageLayout::new(*format, *visual, x.setup().image_byte_order)?;
+        let xid = x.generate_id().map_err(Fault::runtime)?;
+        let gc = x.generate_id().map_err(Fault::runtime)?;
+        let font = x.generate_id().map_err(Fault::runtime)?;
+        let (left, top) = passive.unwrap_or_default();
+        let mut events = EventMask::EXPOSURE
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::KEY_PRESS
+            | EventMask::KEY_RELEASE;
+        if passive.is_some() {
+            events |= EventMask::VISIBILITY_CHANGE
+                | EventMask::FOCUS_CHANGE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION;
+        }
+        let background = layout.pixel(if passive.is_some() {
+            [48, 54, 57]
+        } else {
+            FORM_BG
+        });
+        x.create_window(
+            depth,
+            xid,
+            screen.root,
+            left,
+            top,
+            width,
+            height,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new()
+                .override_redirect(u32::from(passive.is_some()))
+                .background_pixel(background)
+                .event_mask(events),
+        )?
+        .check()?;
+        let title: &[u8] = if passive.is_some() {
+            b"Standpoint"
+        } else {
+            b"Standpoint endpoints"
+        };
+        x.change_property8(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title,
+        )?
+        .check()?;
+        x.change_property8(
+            PropMode::REPLACE,
+            xid,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"standpoint-viewer\0Standpoint\0",
+        )?
+        .check()?;
+        let protocols = x.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
+        let delete = x.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
+        x.change_property32(PropMode::REPLACE, xid, protocols, AtomEnum::ATOM, &[delete])?
+            .check()?;
+        if passive.is_none() {
+            // Fixed size, with the same minimum and maximum size hints as the original form.
+            let mut hints = [0; 18];
+            hints[0] = (1 << 4) | (1 << 5);
+            hints[5..9].copy_from_slice(&[
+                width.into(),
+                height.into(),
+                width.into(),
+                height.into(),
+            ]);
+            x.change_property32(
+                PropMode::REPLACE,
+                xid,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )?
+            .check()?;
+        }
+        let mut options = CreateGCAux::new()
+            .background(background)
+            .foreground(layout.pixel([244, 247, 250]))
+            .graphics_exposures(0);
+        let fixed = match x.open_font(font, b"fixed")?.check() {
+            Ok(()) => true,
+            Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Name => false,
+            Err(error) => return Err(error.into()),
+        };
+        if fixed {
+            options = options.font(font);
+        }
+        x.create_gc(gc, xid, &options)?.check()?;
+        if fixed {
+            x.close_font(font)?.check()?;
+        }
+        Ok(Self {
+            xid,
+            gc,
+            width,
+            height,
+            layout,
+            protocols,
+            delete,
+        })
+    }
+
+    fn closes(&self, event: &Event) -> bool {
+        matches!(event, Event::DestroyNotify(e) if e.window == self.xid)
+            || matches!(event, Event::ClientMessage(e) if e.window == self.xid
+                && e.type_ == self.protocols && e.format == 32 && e.data.as_data32()[0] == self.delete)
+    }
+
+    fn point(&self, x: i16, y: i16) -> Option<(u16, u16)> {
+        let (x, y) = (u16::try_from(x).ok()?, u16::try_from(y).ok()?);
+        (x < self.width && y < self.height).then_some((x, y))
+    }
+
+    fn put_rgb(&self, x: &X, width: u16, height: u16, rgb: &[u8], limit: usize) -> Result<()> {
+        let (w, h) = (usize::from(width), usize::from(height));
+        let limit = limit / 4 * 4;
+        // Core request length includes the 24-byte PutImage header and final protocol padding.
+        let columns = w.min((limit / self.layout.pad * self.layout.pad) / self.layout.bytes);
+        require(columns > 0, "image_request_too_small")?;
+        let rows = h.min(limit / self.layout.stride(columns));
+        require(rows > 0, "image_request_too_small")?;
+        // Tile origins are signed. At the far edge a full tile may overlap its predecessor.
+        let (last_x, last_y) = (w - columns, h - rows);
+        require(
+            last_x.max(last_y) <= i16::MAX as usize,
+            "presentation_geometry_changed",
+        )?;
+        let stride = self.layout.stride(columns);
+        let mut packed = vec![0; rows * stride];
+        let mut uploads = Vec::new();
+        let mut y = 0;
+        loop {
+            let mut left = 0;
+            loop {
+                for (line, dst) in packed.chunks_exact_mut(stride).enumerate() {
+                    let start = 3 * ((y + line) * w + left);
+                    self.layout.row(&rgb[start..start + 3 * columns], dst);
+                }
+                uploads.push(x.put_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.xid,
+                    self.gc,
+                    columns as u16,
+                    rows as u16,
+                    left as i16,
+                    y as i16,
+                    0,
+                    self.layout.depth,
+                    &packed,
+                )?);
+                if left == last_x {
+                    break;
+                }
+                left = (left + columns).min(last_x);
+            }
+            if y == last_y {
+                break;
+            }
+            y = (y + rows).min(last_y);
+        }
+        // One barrier covers all tiles, including their protocol errors.
+        x.sync()?;
+        for upload in uploads {
+            upload.check()?;
+        }
+        Ok(())
+    }
+
+    fn fill(&self, x: &X, color: [u8; 3], rect: Rectangle) -> Result<()> {
+        x.change_gc(
+            self.gc,
+            &ChangeGCAux::new().foreground(self.layout.pixel(color)),
+        )?;
+        x.poly_fill_rectangle(self.xid, self.gc, &[rect])?;
+        Ok(())
+    }
+
+    fn bar(&self, x: &X, f: &Frame, human: bool, status: &str) -> Result<()> {
+        let y =
+            i16::try_from(f.height).map_err(|_| Fault::refuse("presentation_geometry_changed"))?;
+        let half = self.width / 2;
+        let gray = [48, 54, 57];
+        let blue = [37, 86, 107];
+        let [left, right] = if human { [gray, blue] } else { [blue, gray] };
+        if f.width < self.width {
+            self.fill(
+                x,
+                gray,
+                Rectangle {
+                    x: f.width as i16,
+                    y: 0,
+                    width: self.width - f.width,
+                    height: f.height,
+                },
+            )?;
+        }
+        self.fill(
+            x,
+            left,
+            Rectangle {
+                x: 0,
+                y,
+                width: half,
+                height: BAR as u16,
+            },
+        )?;
+        self.fill(
+            x,
+            right,
+            Rectangle {
+                x: half as i16,
+                y,
+                width: self.width - half,
+                height: BAR as u16,
+            },
+        )?;
+        x.change_gc(
+            self.gc,
+            &ChangeGCAux::new().foreground(self.layout.pixel([244, 247, 250])),
+        )?;
+        for (left, top, label) in [
+            (8, 14, "Tomar el mando"),
+            (half as i16 + 8, 14, "Devolver a la IA"),
+            (8, 27, status),
+        ] {
+            let mut data = vec![0, 0];
+            data.extend(
+                label
+                    .chars()
+                    .take(254)
+                    .map(|c| if c.is_ascii_graphic() { c as u8 } else { b' ' }),
+            );
+            data[0] = (data.len() - 2) as u8;
+            x.poly_text8(self.xid, self.gc, left, y.saturating_add(top), &data)?;
+        }
+        x.sync()?;
+        Ok(())
+    }
+}
+
+fn wait_events(x: &X, end: Instant) -> Result<()> {
+    x11::deadline(end);
+    match x.stream().poll(PollMode::Readable) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn detectable_repeat(x: &X) -> Result<()> {
+    use xkb::ConnectionExt as _;
+    let version = match x.xkb_use_extension(1, 0) {
+        Ok(version) => version.reply()?,
+        Err(ConnectionError::UnsupportedExtension) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if version.supported {
+        let flag = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        x.xkb_per_client_flags(
+            xkb::ID::USE_CORE_KBD.into(),
+            flag,
+            flag,
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+        )?
+        .reply()?;
+    }
+    Ok(())
+}
+
 impl Viewer {
-    fn update(&mut self, el: &ActiveEventLoop, budget: &RequestBudget) -> Result<()> {
+    fn update(&mut self, budget: &RequestBudget) -> Result<()> {
         let sampled_ns = mono_ns();
         let mut sample = ipc::call_pinned_with_budget(
             &self.socket,
@@ -449,39 +754,16 @@ impl Viewer {
             .ok_or_else(|| Fault::refuse("missing_credit"))?
             .release()?;
         let (width, height) = surface(f.width, f.height);
-        if self.surface.is_none() {
-            let attrs = Window::default_attributes()
-                .with_title("Standpoint")
-                .with_active(false)
-                .with_visible(false)
-                .with_override_redirect(true)
-                .with_resizable(false)
-                .with_position(PhysicalPosition::new(self.origin.0, self.origin.1))
-                .with_inner_size(PhysicalSize::new(width, height));
-            let window = Arc::new(el.create_window(attrs).map_err(Fault::runtime)?);
-            let xid = window_xid(&window)?;
-            require(
-                self.x
-                    .get_window_attributes(xid)?
-                    .reply()?
-                    .override_redirect,
-                "passive_hint_missing",
-            )?;
-            let pixels = Pixels::new(
-                width,
-                height,
-                SurfaceTexture::new(width, height, window.clone()),
-            )
-            .map_err(Fault::runtime)?;
-            eprintln!("viewer xid={xid} adapter={:?}", pixels.adapter().get_info());
-            self.surface = Some(Surface {
-                window,
-                pixels,
-                xid,
-                width,
-                height,
-            });
-            emit(json!({"event": "ready", "xid": xid, "pid": std::process::id()}));
+        require(
+            width <= i16::MAX as u32 && height <= i16::MAX as u32,
+            "presentation_geometry_changed",
+        )?;
+        let (width, height) = (width as u16, height as u16);
+        let fresh = self.surface.is_none();
+        if fresh {
+            let surface = Surface::new(&self.x, width, height, Some(self.origin))?;
+            emit(json!({"event": "ready", "xid": surface.xid, "pid": std::process::id()}));
+            self.surface = Some(surface);
         }
         if self.frame.as_ref().is_some_and(|old| {
             old.geometry_epoch != f.geometry_epoch || (old.width, old.height) != (f.width, f.height)
@@ -495,24 +777,6 @@ impl Viewer {
             self.dirty = true;
         }
         let s = self.surface.as_mut().unwrap();
-        if (width, height) != (s.width, s.height) {
-            let _ = s
-                .window
-                .request_inner_size(PhysicalSize::new(width, height));
-            s.pixels
-                .resize_buffer(width, height)
-                .map_err(Fault::runtime)?;
-            s.pixels
-                .resize_surface(width, height)
-                .map_err(Fault::runtime)?;
-            s.width = width;
-            s.height = height;
-        }
-        require(
-            s.window.inner_size() == PhysicalSize::new(width, height),
-            "presentation_geometry_changed",
-        )?;
-        let stride = width as usize;
         let changed = self.frame.as_ref().is_none_or(|old| {
             old.sha256 != f.sha256 || old.width != f.width || old.height != f.height
         });
@@ -524,45 +788,45 @@ impl Viewer {
             self.frame = Some(f);
             return Ok(());
         }
-        let buf = s.pixels.frame_mut();
-        if changed {
-            for (dst, src) in buf
-                .chunks_exact_mut(4 * stride)
-                .zip(sample.bytes.chunks_exact(f.stride))
-            {
-                paint_row(dst.as_chunks_mut::<4>().0, src.as_chunks::<3>().0);
-            }
+        let size = self.x.get_geometry(s.xid)?.reply()?;
+        if (width, height) != (size.width, size.height) {
+            self.x
+                .configure_window(
+                    s.xid,
+                    &ConfigureWindowAux::new()
+                        .width(u32::from(width))
+                        .height(u32::from(height)),
+                )?
+                .check()?;
+            let actual = self.x.get_geometry(s.xid)?.reply()?;
+            require(
+                (actual.width, actual.height) == (width, height),
+                "presentation_geometry_changed",
+            )?;
         }
-        let y = usize::from(f.height);
-        for (i, p) in buf[4 * y * stride..]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let enabled = (i % stride < stride / 2) == self.control.is_none();
-            p.copy_from_slice(if enabled {
-                &[37, 86, 107, 255]
-            } else {
-                &[48, 54, 57, 255]
-            });
-        }
-        text(buf, stride, 8, y + 5, "Tomar el mando");
-        text(buf, stride, stride / 2 + 8, y + 5, "Devolver a la IA");
-        text(buf, stride, 8, y + 18, &self.status);
-        if self.frame.is_none() {
-            s.window.set_visible(true);
+        s.width = width;
+        s.height = height;
+        if fresh || self.x.get_window_attributes(s.xid)?.reply()?.map_state == MapState::UNMAPPED {
+            self.x.map_window(s.xid)?.check()?;
         }
         let submitted_ns = mono_ns();
-        s.pixels.render().map_err(Fault::runtime)?;
+        let limit = usize::from(self.x.setup().maximum_request_length) * 4;
+        s.put_rgb(
+            &self.x,
+            f.width,
+            f.height,
+            &sample.bytes,
+            limit.saturating_sub(24),
+        )?;
+        s.bar(&self.x, &f, self.control.is_some(), &self.status)?;
         self.pending = Some((
             paint_event(&f, sampled_ns, submitted_ns),
             f.width,
             f.height,
             self.shown.contains(&f.sha256),
         ));
-        self.probe_redraw = true;
-        s.window.request_redraw();
+        self.invalidated = None;
+        self.try_early = true;
         self.paints += 1;
         if let Some(sink) = &mut self.measurement {
             sink.view("viewer.paint_frame", self.paints, &f);
@@ -580,12 +844,16 @@ impl Viewer {
         };
         let xid = surface.xid;
         let (observer, display, cookie) = (&mut self.observer, self.display, &self.cookie);
+        let invalidated = self.invalidated;
         if let Some(paint) = settle(
             &mut self.pending,
             end,
             &mut self.shown,
             early,
             |sha, width, height| {
+                if let Some(reason) = invalidated {
+                    return Err(Fault::refuse(reason));
+                }
                 on_observer(
                     observer,
                     || x11::connect(display, cookie, None),
@@ -598,6 +866,7 @@ impl Viewer {
     }
     fn teardown(&mut self) -> Result<()> {
         self.control.take();
+        self.held_keys.clear();
         self.pressed_button = None;
         self.viewport_buttons.clear();
         self.viewport_pointer = None;
@@ -681,92 +950,109 @@ impl Viewer {
         }
         Ok(())
     }
-    fn input(&mut self, id: WindowId, event: WindowEvent) -> Result<()> {
-        let Some(s) = self.surface.as_ref() else {
+    fn invalidate(&mut self, reason: &'static str) {
+        self.dirty = true;
+        self.pressed_button = None;
+        if self.pending.is_some() {
+            self.invalidated = Some(reason);
+        }
+    }
+
+    fn input(&mut self, event: Event) -> Result<()> {
+        let Some(s) = &self.surface else {
             return Ok(());
         };
-        let Some(frame) = &self.frame else {
-            return Ok(());
-        };
+        let xid = s.xid;
         match event {
-            WindowEvent::RedrawRequested => {
-                let end = self.poll;
-                if redraw_requested(
-                    s.window.id() == id,
-                    &mut self.probe_redraw,
-                    &mut self.dirty,
-                    self.pending.is_some(),
-                    end,
-                ) {
-                    x11::deadline(end);
-                    self.witness(end, true);
+            Event::Expose(e) if e.window == xid && e.count == 0 => self.dirty = true,
+            Event::ConfigureNotify(e)
+                if e.window == xid && (e.width, e.height) != (s.width, s.height) =>
+            {
+                self.invalidate("presentation_geometry_changed");
+                self.teardown()?;
+            }
+            Event::UnmapNotify(e) if e.window == xid => {
+                self.invalidate("window_not_viewable");
+                self.teardown()?;
+            }
+            Event::VisibilityNotify(e) if e.window == xid => {
+                if e.state == Visibility::UNOBSCURED {
+                    self.dirty = true;
+                } else {
+                    self.invalidate("drawable_obscured");
                 }
             }
-            WindowEvent::Focused(true) if self.control.is_none() => {
-                // Only an acknowledged take sets `control` before it focuses the window.
+            Event::FocusIn(e)
+                if e.event == xid
+                    && self.control.is_none()
+                    && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
+            {
                 self.steals += 1;
                 emit(json!({"event": "steal", "ns": mono_ns()}));
             }
-            WindowEvent::Focused(false) if self.control.is_some() => {
+            Event::FocusOut(e)
+                if e.event == xid
+                    && self.control.is_some()
+                    && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
+            {
                 self.dirty = true;
-                // Losing the active seat disconnects the stream and fences its lease.
                 self.teardown()?;
                 self.status = "Focus lost".into();
             }
-            WindowEvent::CursorLeft { .. } => self.pointer = None,
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = if position.x >= 0.
-                    && position.y >= 0.
-                    && position.x < f64::from(s.width)
-                    && position.y < f64::from(s.height)
+            _ => {}
+        }
+        let Some(frame) = &self.frame else {
+            return Ok(());
+        };
+        let Some(s) = &self.surface else {
+            return Ok(());
+        };
+        let content = |x, y| {
+            s.point(x, y)
+                .filter(|&(x, y)| x < frame.width && y < frame.height)
+        };
+        match event {
+            Event::MotionNotify(e) if e.event == xid && e.response_type & 0x80 == 0 => {
+                if let (Some((x, y)), Some(lease)) =
+                    (content(e.event_x, e.event_y), &mut self.control)
                 {
-                    Some((position.x as u16, position.y as u16))
-                } else {
-                    None
-                };
-                if let (Some((x, y)), Some(lease)) = (self.pointer, &mut self.control)
-                    && x < frame.width
-                    && y < frame.height
-                {
+                    x11::focus(&self.x, xid)?;
                     lease.input(Input::Motion { x, y })?;
                     self.viewport_pointer = Some((x, y));
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let down = state == ElementState::Pressed;
-                let bar = self
-                    .pointer
+            Event::ButtonPress(e) | Event::ButtonRelease(e)
+                if e.event == xid && e.response_type & 0x80 == 0 && (1..=3).contains(&e.detail) =>
+            {
+                let down = e.response_type == BUTTON_PRESS_EVENT;
+                let number = e.detail;
+                let bar = s
+                    .point(e.event_x, e.event_y)
                     .filter(|&(_, y)| y >= frame.height)
-                    .map(|(x, _)| u32::from(x) < s.width / 2);
-                let content = self
-                    .pointer
-                    .filter(|&(x, y)| x < frame.width && y < frame.height);
-                let previous_bar = if button == MouseButton::Left {
+                    .map(|(x, _)| x < s.width / 2);
+                let content = content(e.event_x, e.event_y);
+                let previous_bar = if number == 1 {
                     std::mem::replace(&mut self.pressed_button, if down { bar } else { None })
                 } else {
                     None
-                };
-                let number = match button {
-                    MouseButton::Left => 1,
-                    MouseButton::Middle => 2,
-                    MouseButton::Right => 3,
-                    _ => return Ok(()),
                 };
                 if !down && self.viewport_buttons.contains(&number) {
                     let (x, y) = content
                         .or(self.viewport_pointer)
                         .expect("acknowledged press position");
+                    x11::focus(&self.x, xid)?;
                     self.control.as_mut().unwrap().input(Input::Button {
                         button: number,
                         down,
-                        x: x.min(frame.width - 1),
-                        y: y.min(frame.height - 1),
+                        x,
+                        y,
                     })?;
                     self.viewport_buttons.remove(&number);
                 } else if down
                     && let Some((x, y)) = content
                     && let Some(lease) = &mut self.control
                 {
+                    x11::focus(&self.x, xid)?;
                     lease.input(Input::Button {
                         button: number,
                         down,
@@ -783,98 +1069,103 @@ impl Viewer {
                     self.button(take)?;
                 }
             }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } if !event.repeat => {
+            Event::KeyPress(e) | Event::KeyRelease(e)
+                if e.event == xid && e.response_type & 0x80 == 0 =>
+            {
                 if let Some(lease) = &mut self.control {
-                    x11::focus(&self.x, s.xid)?;
-                    let code = event
-                        .physical_key
-                        .to_scancode()
-                        .and_then(|v| v.checked_add(8))
-                        .and_then(|v| u8::try_from(v).ok())
-                        .ok_or_else(|| Fault::refuse("unsupported_key"))?;
-                    let symbols = self.x.get_keyboard_mapping(code, 1)?.reply()?.keysyms;
-                    lease.input(Input::Key {
-                        code,
-                        symbols,
-                        down: event.state == ElementState::Pressed,
-                    })?;
+                    let code = e.detail;
+                    let down = e.response_type == KEY_PRESS_EVENT;
+                    if if down {
+                        self.held_keys.insert(code)
+                    } else {
+                        self.held_keys.remove(&code)
+                    } {
+                        x11::focus(&self.x, xid)?;
+                        let symbols = self.x.get_keyboard_mapping(code, 1)?.reply()?.keysyms;
+                        lease.input(Input::Key {
+                            code,
+                            symbols,
+                            down,
+                        })?;
+                    }
                 }
             }
             _ => (),
         }
         Ok(())
     }
-}
-impl ApplicationHandler for Viewer {
-    fn resumed(&mut self, _: &ActiveEventLoop) {}
-    fn user_event(&mut self, el: &ActiveEventLoop, (): ()) {
-        el.exit();
+
+    fn events(&mut self) -> Result<(bool, bool)> {
+        for _ in 0..EVENT_BATCH {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok((false, true));
+            }
+            x11::deadline(Instant::now() + OBSERVE);
+            let Some(event) = self.x.poll_for_event()? else {
+                return Ok((true, false));
+            };
+            if self.surface.as_ref().is_some_and(|s| s.closes(&event)) {
+                return Ok((false, true));
+            }
+            if let Event::Error(e) = event {
+                return Err(Fault::runtime(format!("{e:?}")));
+            }
+            if let Err(e) = self.input(event) {
+                if e.rc == 3 {
+                    return Err(e);
+                }
+                self.report(&e);
+                if self.prior_focus.is_some()
+                    && !retryable_delivery(&e)
+                    && !(e.rc == 2
+                        && matches!(e.code.as_str(), "already_acquired" | "unsupported_key"))
+                {
+                    x11::deadline(Instant::now() + OBSERVE);
+                    self.teardown()?;
+                }
+            }
+        }
+        Ok((false, false))
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if !matches!(event, WindowEvent::RedrawRequested) {
-            x11::deadline(Instant::now() + Duration::from_secs(3));
-            if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
-                el.exit();
-                return;
+    fn run(&mut self) -> Result<()> {
+        loop {
+            let (drained, closing) = self.events()?;
+            if closing {
+                return Ok(());
             }
-        }
-        if let Err(e) = self.input(id, event) {
-            if e.rc == 3 {
-                eprintln!("focus cleanup {e}");
-                self.failure = Some(e);
-                el.exit();
-                return;
-            }
-            self.report(&e);
-            if self.prior_focus.is_some()
-                && !retryable_delivery(&e)
-                && !(e.rc == 2 && matches!(e.code.as_str(), "already_acquired" | "unsupported_key"))
-                && let Err(cleanup) = self.teardown()
-            {
-                eprintln!("focus cleanup {cleanup}");
-                self.failure = Some(cleanup);
-                el.exit();
+            if Instant::now() >= self.poll {
+                if let Err(e) = poll_step(
+                    self,
+                    x11::deadline,
+                    |viewer, end| viewer.witness(end, false),
+                    Viewer::update,
+                ) && !matches!(
+                    e.code.as_str(),
+                    "session_busy" | "late_frame" | "view_credit_exhausted"
+                ) {
+                    return Err(e);
+                }
+                self.poll = Instant::now() + POLL;
+            } else if drained {
+                // Keep a slow expose probe within the idle time before the next capture.
+                if std::mem::take(&mut self.try_early) && self.invalidated.is_none() {
+                    let end = self.poll.min(Instant::now() + Duration::from_millis(25));
+                    x11::deadline(end);
+                    self.witness(end, true);
+                }
+                wait_events(&self.x, self.poll)?;
             }
         }
     }
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.stop.load(Ordering::Acquire) {
-            el.exit();
-            return;
-        }
-        if Instant::now() >= self.poll {
-            if let Err(e) = poll_step(
-                self,
-                x11::deadline,
-                |viewer, end| viewer.witness(end, false),
-                |viewer, budget| viewer.update(el, budget),
-            ) && !matches!(
-                e.code.as_str(),
-                "session_busy" | "late_frame" | "view_credit_exhausted"
-            ) {
-                self.failure = Some(e);
-                el.exit();
-                return;
-            }
-            self.poll = Instant::now() + Duration::from_millis(80);
-        }
-        el.set_control_flow(ControlFlow::WaitUntil(self.poll));
-    }
-    fn exiting(&mut self, _: &ActiveEventLoop) {
+
+    fn finish(&mut self) -> Result<()> {
         eprintln!(
             "standpoint.viewer paints={} coalesced={}",
             self.paints, self.coalesced
         );
-        x11::deadline(Instant::now() + Duration::from_secs(3));
-        if let Err(e) = self.teardown() {
-            eprintln!("focus cleanup {e}");
-            self.failure.get_or_insert(e);
-        }
+        x11::deadline(Instant::now() + OBSERVE);
+        let cleanup = self.teardown();
         let end = Instant::now() + OBSERVE;
         x11::deadline(end);
         self.witness(end, false);
@@ -884,27 +1175,20 @@ impl ApplicationHandler for Viewer {
             "coalesced": self.coalesced,
             "steals": self.steals,
         }));
+        cleanup
     }
 }
 
-fn window_xid(window: &Window) -> Result<u32> {
-    match window.window_handle().map_err(Fault::runtime)?.as_raw() {
-        RawWindowHandle::Xlib(h) => u32::try_from(h.window).map_err(Fault::runtime),
-        RawWindowHandle::Xcb(h) => Ok(h.window.get()),
-        _ => Err(Fault::refuse("x11_required")),
-    }
-}
-
-const FORM_WIDTH: u32 = 720;
-const FORM_HEIGHT: u32 = 394;
-const FORM_BG: u32 = 0x151c22;
+const FORM_WIDTH: u16 = 720;
+const FORM_HEIGHT: u16 = 394;
+const FORM_BG: [u8; 3] = [0x15, 0x1c, 0x22];
 
 struct EndpointForm {
     socket: PathBuf,
     pin: ipc::PeerPin,
     host: String,
     x: X,
-    surface: Option<(Arc<Window>, u32, u32)>,
+    surface: Surface,
     records: Vec<endpoint::Record>,
     choice: usize,
     target_field: bool,
@@ -912,7 +1196,6 @@ struct EndpointForm {
     target: String,
     key: Option<String>,
     message: String,
-    failure: Option<Fault>,
 }
 
 impl EndpointForm {
@@ -935,26 +1218,26 @@ impl EndpointForm {
         Ok(())
     }
 
-    fn key(&mut self, el: &ActiveEventLoop, event: winit::event::KeyEvent, xid: u32) -> Result<()> {
+    fn key(&mut self, symbol: u32, text: Option<char>) -> Result<bool> {
         use endpoint::Operation::*;
         let input = if self.target_field {
             &mut self.target
         } else {
             &mut self.label
         };
-        match event.logical_key {
-            Key::Named(NamedKey::Tab) => self.target_field = !self.target_field,
-            Key::Named(NamedKey::Backspace) => {
+        match symbol {
+            0xff09 | 0xfe20 => self.target_field = !self.target_field,
+            0xff08 => {
                 if input.pop().is_some() {
                     self.key = None;
                 }
             }
-            Key::Named(NamedKey::ArrowUp) => self.choice = self.choice.saturating_sub(1),
-            Key::Named(NamedKey::ArrowDown) => {
+            0xff52 | 0xff97 => self.choice = self.choice.saturating_sub(1),
+            0xff54 | 0xff99 => {
                 self.choice = (self.choice + 1).min(self.records.len().saturating_sub(1))
             }
-            Key::Named(NamedKey::F5) => self.refresh()?,
-            Key::Named(NamedKey::Enter) => {
+            0xffc2 => self.refresh()?,
+            0xff0d | 0xff8d => {
                 let key = match &self.key {
                     Some(key) => key.clone(),
                     None => {
@@ -981,9 +1264,9 @@ impl EndpointForm {
                     self.choice = position;
                 }
                 self.message = format!("Saved {}", record.label);
-                println!("{saved}");
+                emit(saved);
             }
-            Key::Named(key @ (NamedKey::F2 | NamedKey::F3)) => {
+            0xffbf | 0xffc0 => {
                 let record = self
                     .records
                     .get(self.choice)
@@ -992,18 +1275,18 @@ impl EndpointForm {
                     handle: record.handle.clone(),
                     revision: record.revision,
                 };
-                if key == NamedKey::F2 {
-                    x11::deadline(Instant::now() + Duration::from_secs(3));
-                    self.x.unmap_window(xid)?.check()?;
+                if symbol == 0xffbf {
+                    x11::deadline(Instant::now() + OBSERVE);
+                    self.x.unmap_window(self.surface.xid)?.check()?;
                     let opened = self.request(Open { selector });
                     if opened.is_err() {
-                        x11::deadline(Instant::now() + Duration::from_secs(3));
-                        self.x.map_window(xid)?.check()?;
+                        x11::deadline(Instant::now() + OBSERVE);
+                        self.x.map_window(self.surface.xid)?.check()?;
                     }
-                    println!("{}", opened?);
-                    el.exit();
+                    emit(opened?);
+                    return Ok(true);
                 } else {
-                    println!("{}", self.request(Retire { selector })?);
+                    emit(self.request(Retire { selector })?);
                     self.refresh()?;
                     self.message = "Endpoint retired".into();
                 }
@@ -1014,29 +1297,25 @@ impl EndpointForm {
                 } else {
                     endpoint::LABEL_LIMIT
                 };
-                if let Some(text) = event.text
-                    && !text.is_empty()
-                    && input.len() + text.len() <= limit
-                    && text.bytes().all(|b| (b' '..=b'~').contains(&b))
+                if let Some(c) = text
+                    && input.len() < limit
                 {
-                    input.push_str(&text);
+                    input.push(c);
                     self.key = None;
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn paint(&self) -> Result<()> {
-        let Some((_, xid, gc)) = self.surface.as_ref() else {
-            return Ok(());
-        };
-        x11::deadline(Instant::now() + Duration::from_secs(3));
-        self.x.clear_area(false, *xid, 0, 0, 0, 0)?;
+        let Surface { xid, gc, .. } = self.surface;
+        x11::deadline(Instant::now() + OBSERVE);
+        self.x.clear_area(false, xid, 0, 0, 0, 0)?;
         let text = |y, label: &str| -> Result<()> {
             let bytes = label.as_bytes();
             self.x
-                .image_text8(*xid, *gc, 18, y, &bytes[..bytes.len().min(110)])?;
+                .image_text8(xid, gc, 18, y, &bytes[..bytes.len().min(110)])?;
             Ok(())
         };
         let cursor = |target| {
@@ -1070,96 +1349,101 @@ impl EndpointForm {
     }
 }
 
-impl ApplicationHandler for EndpointForm {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        let create = || -> Result<_> {
-            let window = Arc::new(
-                el.create_window(
-                    Window::default_attributes()
-                        .with_title("Standpoint endpoints")
-                        .with_resizable(false)
-                        .with_inner_size(PhysicalSize::new(FORM_WIDTH, FORM_HEIGHT)),
-                )
-                .map_err(Fault::runtime)?,
-            );
-            x11::deadline(Instant::now() + Duration::from_secs(3));
-            let xid = window_xid(&window)?;
-            let gc = self.x.generate_id().map_err(Fault::runtime)?;
-            let font = self.x.generate_id().map_err(Fault::runtime)?;
-            self.x.open_font(font, b"fixed")?.check()?;
-            self.x
-                .change_window_attributes(
-                    xid,
-                    &ChangeWindowAttributesAux::new().background_pixel(FORM_BG),
-                )?
-                .check()?;
-            self.x
-                .create_gc(
-                    gc,
-                    xid,
-                    &CreateGCAux::new()
-                        .font(font)
-                        .background(FORM_BG)
-                        .foreground(0xf4f7fa),
-                )?
-                .check()?;
-            self.x.close_font(font)?.check()?;
-            Ok((window, xid, gc))
-        };
-        match create() {
-            Ok(surface) => {
-                surface.0.request_redraw();
-                self.surface = Some(surface);
-            }
-            Err(error) => {
-                self.failure = Some(error);
-                el.exit();
-            }
-        }
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some((window, xid)) = self
-            .surface
-            .as_ref()
-            .map(|(window, xid, _)| (window.clone(), *xid))
-        else {
-            return;
-        };
-        if window.id() != id {
-            return;
-        }
-        match event {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::RedrawRequested => {
-                if let Err(error) = self.paint() {
-                    self.failure = Some(error);
-                    el.exit();
+// Core key events carry the XKB group in bits 13–14. The core map has the first
+// two levels of groups one and two first, then the remaining levels and groups.
+fn form_key(x: &X, event: KeyPressEvent) -> Result<(u32, Option<char>)> {
+    let keys = x.get_keyboard_mapping(event.detail, 1)?.reply()?.keysyms;
+    let state = u16::from(event.state);
+    let group = usize::from((state >> 13) & 3);
+    let pair = |i| keys.get(i).copied().unwrap_or(0);
+    let base = group * 2;
+    let first = pair(base);
+    let (first, second) = if first != 0 {
+        (first, pair(base + 1))
+    } else {
+        (pair(0), pair(1))
+    };
+    let ascii = |symbol| char::from_u32(symbol).filter(char::is_ascii);
+    let shift = event.state.contains(KeyButMask::SHIFT);
+    let caps = event.state.contains(KeyButMask::LOCK);
+    let alpha = ascii(first).is_some_and(|c| c.is_ascii_alphabetic());
+    let mut symbol = if shift ^ (caps && alpha) && second != 0 {
+        second
+    } else {
+        first
+    };
+    let mut text = ascii(symbol);
+    if (0xffb0..=0xffb9).contains(&second) || matches!(second, 0xffae | 0xffac) {
+        let modifiers = x.get_modifier_mapping()?.reply()?;
+        let width = modifiers.keycodes.len() / 8;
+        if width != 0 {
+            for (i, codes) in modifiers.keycodes.chunks_exact(width).enumerate() {
+                if state & (1 << i) == 0 {
+                    continue;
+                }
+                for &code in codes.iter().filter(|&&c| c != 0) {
+                    if x.get_keyboard_mapping(code, 1)?
+                        .reply()?
+                        .keysyms
+                        .contains(&0xff7f)
+                    {
+                        symbol = if shift { first } else { second };
+                    }
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
-                if let Err(error) = self.key(el, event, xid) {
-                    self.message = error.code.clone();
-                    eprintln!("{error}");
-                }
-                window.request_redraw();
-            }
-            _ => {}
         }
+        text = match symbol {
+            0xffb0..=0xffb9 => char::from_u32(symbol - 0xffb0 + u32::from(b'0')),
+            0xffae => Some('.'),
+            0xffac => Some(','),
+            _ => None,
+        };
+    } else if let Some(c) = text
+        && alpha
+        && second == 0
+        && shift ^ caps
+    {
+        text = Some(c.to_ascii_uppercase());
+    } else {
+        text = text.or(match symbol {
+            0xff80 => Some(' '),
+            0xffaa => Some('*'),
+            0xffab => Some('+'),
+            0xffad => Some('-'),
+            0xffaf => Some('/'),
+            0xffbd => Some('='),
+            _ => None,
+        });
     }
+    Ok((
+        symbol,
+        text.filter(|c| !event.state.contains(KeyButMask::CONTROL) && matches!(c, ' '..='~')),
+    ))
 }
 
-fn run_endpoints(el: EventLoop<()>, x: X, socket: PathBuf) -> Result<()> {
+fn run_endpoints(x: X, socket: PathBuf, stop: &AtomicBool) -> Result<()> {
     let pin = ipc::pin_peer(&socket)?;
     let host = ipc::identify(&socket, Some(pin))?;
+    x11::deadline(Instant::now() + OBSERVE);
+    let surface = Surface::new(&x, FORM_WIDTH, FORM_HEIGHT, None)?;
+    x.change_window_attributes(
+        surface.xid,
+        &ChangeWindowAttributesAux::new().event_mask(
+            EventMask::EXPOSURE
+                | EventMask::STRUCTURE_NOTIFY
+                | EventMask::KEY_PRESS
+                | EventMask::KEY_RELEASE
+                | EventMask::FOCUS_CHANGE,
+        ),
+    )?
+    .check()?;
+    let xid = surface.xid;
     let mut form = EndpointForm {
         socket,
         pin,
         host,
         x,
-        surface: None,
+        surface,
         records: vec![],
         choice: 0,
         target_field: false,
@@ -1167,15 +1451,50 @@ fn run_endpoints(el: EventLoop<()>, x: X, socket: PathBuf) -> Result<()> {
         target: String::new(),
         key: None,
         message: String::new(),
-        failure: None,
     };
     form.refresh()?;
-    el.run_app(&mut form).map_err(Fault::runtime)?;
-    form.failure.map_or(Ok(()), Err)
+    x11::deadline(Instant::now() + OBSERVE);
+    form.x.map_window(xid)?.check()?;
+    let mut pressed = BTreeSet::new();
+    while !stop.load(Ordering::Acquire) {
+        x11::deadline(Instant::now() + OBSERVE);
+        let Some(event) = form.x.poll_for_event()? else {
+            wait_events(&form.x, Instant::now() + POLL)?;
+            continue;
+        };
+        if form.surface.closes(&event) {
+            break;
+        }
+        match event {
+            Event::Error(e) => return Err(Fault::runtime(format!("{e:?}"))),
+            Event::Expose(e) if e.window == xid && e.count == 0 => form.paint()?,
+            Event::ConfigureNotify(e) if e.window == xid => form.paint()?,
+            Event::FocusOut(e) if e.event == xid => pressed.clear(),
+            Event::KeyRelease(e) if e.event == xid && e.response_type & 0x80 == 0 => {
+                pressed.remove(&e.detail);
+            }
+            Event::KeyPress(e)
+                if e.event == xid && e.response_type & 0x80 == 0 && pressed.insert(e.detail) =>
+            {
+                let (symbol, text) = form_key(&form.x, e)?;
+                match form.key(symbol, text) {
+                    Ok(true) => break,
+                    Ok(false) => (),
+                    Err(error) => {
+                        form.message = error.code.clone();
+                        eprintln!("{error}");
+                    }
+                }
+                form.paint()?;
+            }
+            _ => (),
+        }
+    }
+    Ok(())
 }
 
 /// Root coordinates `X,Y` of the passive window, each in 0..=32767.
-fn origin(v: &str) -> Result<(i32, i32)> {
+fn origin(v: &str) -> Result<(i16, i16)> {
     let coordinate = |s: &str| {
         s.parse::<i16>()
             .ok()
@@ -1185,7 +1504,7 @@ fn origin(v: &str) -> Result<(i32, i32)> {
         .split_once(',')
         .map(|(x, y)| (coordinate(x), coordinate(y)))
     {
-        Some((Some(x), Some(y))) => Ok((x.into(), y.into())),
+        Some((Some(x), Some(y))) => Ok((x, y)),
         _ => Err(Fault::refuse("invalid_origin")),
     }
 }
@@ -1231,45 +1550,51 @@ fn run() -> Result<()> {
     )?;
     let origin = opts.get("--origin").map_or(Ok((0, 0)), |v| origin(v))?;
     let n = local_display(&opts["--display"])?;
-    let display = format!(":{n}");
     let auth = PathBuf::from(&opts["--xauthority"]);
     require(auth.is_absolute(), "invalid_authority")?;
     x11::deadline(Instant::now() + Duration::from_secs(12));
     let cookie = x11::cookie(&auth, n)?;
     let x = x11::connect(n, &cookie, None)?;
-    if env::var("DISPLAY").as_deref() != Ok(display.as_str())
-        || env::var_os("XAUTHORITY").as_deref() != Some(auth.as_os_str())
-    {
-        return Err(Command::new(env::current_exe()?)
-            .args(env::args_os().skip(1))
-            .env("DISPLAY", display)
-            .env("XAUTHORITY", auth)
-            .env_remove("WAYLAND_DISPLAY")
-            .exec()
-            .into());
-    }
-    let el = EventLoop::builder()
-        .with_x11()
-        .build()
-        .map_err(Fault::runtime)?;
-    if endpoints {
-        return run_endpoints(el, x, opts["--socket"].clone().into());
-    }
     let stop = Arc::new(AtomicBool::new(false));
-    let mut signals = Signals::new([SIGTERM, SIGINT])?;
-    let handle = signals.handle();
-    let proxy = el.create_proxy();
-    let stopping = stop.clone();
-    let signal_worker = thread::Builder::new().spawn(move || {
-        for _ in signals.forever() {
-            stopping.store(true, Ordering::Release);
-            let _ = proxy.send_event(());
-        }
-    })?;
+    signal_hook::flag::register(SIGTERM, stop.clone())?;
+    signal_hook::flag::register(SIGINT, stop.clone())?;
+    detectable_repeat(&x)?;
+    Receipts::open(std::io::stdout());
+    let socket = PathBuf::from(&opts["--socket"]);
+    let result = if endpoints {
+        run_endpoints(x, socket, &stop)
+    } else {
+        run_viewer(
+            x,
+            socket,
+            opts["--session"].clone(),
+            origin,
+            n,
+            cookie,
+            stop,
+        )
+    };
+    let (dropped, delivered) = Receipts::close(Duration::from_secs(1));
+    if dropped > 0 || !delivered {
+        eprintln!("standpoint.viewer receipts_dropped={dropped} receipts_delivered={delivered}");
+    }
+    result
+}
+
+fn run_viewer(
+    x: X,
+    socket: PathBuf,
+    session: String,
+    origin: (i16, i16),
+    display: u16,
+    cookie: Vec<u8>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
     let mut viewer = Viewer {
         stop,
         dirty: true,
-        probe_redraw: false,
+        try_early: false,
+        invalidated: None,
         paints: 0,
         coalesced: 0,
         steals: 0,
@@ -1281,94 +1606,47 @@ fn run() -> Result<()> {
                 &PathBuf::from(grant),
                 &run,
                 "standpoint.viewer",
-                &opts["--session"],
+                &session,
                 None,
             )
             .ok()
         }),
         trace: env::var_os("STANDPOINT_VIEWER_TRACE").is_some(),
-        socket: opts["--socket"].clone().into(),
-        session: opts["--session"].clone(),
+        socket,
+        session,
         origin,
         x,
         observer: None,
-        display: n,
+        display,
         cookie,
         surface: None,
         frame: None,
         control: None,
         prior_focus: None,
-        pointer: None,
+        held_keys: BTreeSet::new(),
         pressed_button: None,
         viewport_buttons: BTreeSet::new(),
         viewport_pointer: None,
         status: "Passive".into(),
         poll: Instant::now(),
-        failure: None,
     };
-    Receipts::open(std::io::stdout());
-    let result = el
-        .run_app(&mut viewer)
-        .map_err(Fault::runtime)
-        .and_then(|()| viewer.failure.take().map_or(Ok(()), Err));
-    let (dropped, delivered) = Receipts::close(Duration::from_secs(1));
-    if dropped > 0 || !delivered {
-        eprintln!("standpoint.viewer receipts_dropped={dropped} receipts_delivered={delivered}");
-    }
+    let result = viewer.run();
+    let cleanup = viewer
+        .finish()
+        .inspect_err(|e| eprintln!("focus cleanup {e}"));
+    let result = cleanup.and(result);
     if let Some(sink) = viewer.measurement.take() {
         let outcome = sink.finish(result.is_ok());
         if outcome != "sealed" {
             eprintln!("standpoint.viewer measurement_close={outcome}");
         }
     }
-    handle.close();
-    let _ = signal_worker.join();
     result
 }
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(i32::from(e.rc));
-    }
-}
-
-#[test]
-fn external_redraw_marks_dirty_without_a_probe() {
-    let end = Instant::now() + OBSERVE;
-    let mut dirty = false;
-    let mut armed = false;
-    assert!(!redraw_requested(true, &mut armed, &mut dirty, false, end));
-    assert!(
-        dirty,
-        "an owned Expose must repaint even with no pending paint"
-    );
-
-    dirty = false;
-    armed = true;
-    assert!(!redraw_requested(false, &mut armed, &mut dirty, true, end));
-    assert!(
-        armed && !dirty,
-        "a foreign redraw changed the owned surface"
-    );
-
-    assert!(redraw_requested(true, &mut armed, &mut dirty, true, end));
-    assert!(!armed && !dirty);
-    assert!(!redraw_requested(true, &mut armed, &mut dirty, true, end));
-    assert!(
-        dirty,
-        "an external redraw with a pending paint must repaint"
-    );
-
-    for (pending, end) in [(false, end), (true, Instant::now())] {
-        dirty = false;
-        armed = true;
-        assert!(!redraw_requested(
-            true, &mut armed, &mut dirty, pending, end
-        ));
-        assert!(
-            !armed && !dirty,
-            "a finished or expired probe must be consumed"
-        );
     }
 }
 

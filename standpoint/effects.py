@@ -3,7 +3,7 @@
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
-from contracts.standpoint_l1 import Binding, Frame, sha256 as valid_sha256
+from contracts.wire import Binding, Frame, sha256 as valid_sha256
 
 
 _EDIT_LIMIT = 8192

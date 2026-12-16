@@ -9,25 +9,19 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
 import hashlib
-import html
-import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
 import json
 import logging
-import mimetypes
 import os
 from pathlib import Path
 import re
 import socket
 import sys
 import stat
-import threading
 from urllib.parse import urlsplit
-import urllib.request
 from uuid import uuid4
 
-from contracts import standpoint_l1 as wire
+from contracts import wire
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 100
@@ -56,10 +50,11 @@ def identifier(value):
 
 
 class LaunchPrerequisiteError(wire.WireError):
-    """Keep local diagnostics separate from the path-free launch reply."""
+    """Keep local diagnostics separate from public recovery instructions."""
 
-    def __init__(self, message, reason, next_action, **fields):
+    def __init__(self, message, reason, next_action, *, code=None, **fields):
         super().__init__(message)
+        self.code = code
         self.error_detail = {"stage": "allocation", "reason": reason, "next_action": next_action, **fields}
 
 
@@ -324,73 +319,26 @@ def _fixture_options(data, browser):
     return {"open_file": fields.get("open_on_start")}
 
 
-class LinuxProfiles:
-    def __init__(self, root=ROOT):
-        self.root = Path(root)
-        manifest = read(self.root / "profiles/linux.json")
-        public = read(self.root / "profiles/public/tasks.json")
-        tasks = public["tasks"]
-        self.files = {k: v for k, v in public["fixture_lock"]["files"].items()
-                      if k.startswith(("fixtures/browser/", "fixtures/program/"))}
-        self.stimuli = {t["id"]: t for t in tasks}
-        require(manifest["platform"] == "linux/arm64"
-                and digest(json_bytes(tasks)) == manifest["task_map_sha256"]
-                and digest(json_bytes(self.files)) == manifest["public_stimuli_sha256"],
-                "task map or public stimulus identity differs")
-        self.tasks = {}
-        self.surface = None
-        self.external_input = None
-        self.profiles = {}
-        self.policies = manifest["profiles"]
-        for name, spec in self.policies.items():
-            kind = spec["kind"]
-            if kind == "browser":
-                origin = urlsplit(spec["fixture_origin"])
-                require(origin.scheme == "http" and origin.hostname == "127.0.0.1"
-                        and origin.port and spec["fixture_origin"] == f"http://127.0.0.1:{origin.port}",
-                        "browser fixture origin is not the admitted loopback")
-            else:
-                require(spec["fixture_origin"] is None, "program endpoints are forbidden")
-            self.profiles[name] = wire.Profile(spec["id"], kind, None, "arm64", None, spec["program"])
-        for row in tasks:
-            task, name, task_id, entry = row["text"], row["profile_class"], row["id"], row.get("entry")
-            require(task not in self.tasks and name in self.profiles, "ambiguous task or profile")
-            self.tasks[task] = (name, task_id, entry)
+class AttachedFixture:
+    """Admit one explicit fixture for a recorded or borrowed native run."""
 
-    def with_surface(self, task, profile_id, directory, *, entry=None, storage_key=None, open_file=None):
-        """Admit explicit surface inputs for private staging."""
-        require(task not in self.tasks, "explicit surface cannot replace a frozen task")
-        matches = [name for name, profile in self.profiles.items() if profile.profile_id == profile_id]
-        require(len(matches) == 1 and task.strip(), "explicit surface needs a profile and task")
-        name, = matches
-        browser = self.profiles[name].kind == "browser"
-        require(bool(entry and storage_key) if browser else entry is None and storage_key is None,
-                "browser needs an entry and storage key")
-        require(not browser or open_file is None, "browser cannot open a program seed")
-        if storage_key is not None:
-            require(re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", storage_key), "invalid browser storage key")
-        directory = Path(directory).absolute()
-        if not browser:
-            with _input_directory(directory, "fixture directory") as fd:
-                files = _fixture_snapshot(fd, (), program=True, allow_declaration=False)
-            require(files and (open_file is None or open_file in files), "surface entry or seed unavailable")
-            self._admit_surface(task, name, files, open_file=open_file)
-            return self
-        require(directory.resolve(strict=True) == directory and directory.is_dir(), "invalid surface payload directory")
-        suffixes = {".html", ".js", ".css", ".txt", ".svg", ".png", ".jpg"}
-        files = {}
-        for path in sorted(directory.iterdir()):
-            require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*[.][a-z]+", path.name)
-                    and path.suffix in suffixes and path.resolve(strict=True) == path and path.is_file()
-                    and path.stat().st_size <= 1024 * 1024, "unsupported surface payload file")
-            files[path.name] = path.read_bytes()
-        require(files and len(files) <= 64 and entry in files, "surface entry or seed unavailable")
-        require(entry.endswith(".html"), "browser entry must be HTML")
-        self._admit_surface(task, name, files, entry=entry, storage_key=storage_key)
-        return self
-
-    def with_task_file(self, task_file, directory, name):
-        require(name in self.profiles, "--task-file requires --profile Browser or Program")
+    def __init__(self, root, task_file, directory, name):
+        manifest = read(Path(root) / "profiles/linux.json")
+        require(manifest["platform"] == "linux/arm64", "invalid attachment profile platform")
+        profiles = manifest["profiles"]
+        require(name in profiles, "--task-file requires --profile Browser or Program")
+        spec = profiles[name]
+        kind = spec["kind"]
+        origin = spec["fixture_origin"]
+        if kind == "browser":
+            parsed = urlsplit(origin)
+            require(parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+                    and parsed.port and origin == f"http://127.0.0.1:{parsed.port}",
+                    "browser fixture origin is not the admitted loopback")
+        else:
+            require(origin is None, "program endpoints are forbidden")
+        self.profile = wire.Profile(spec["id"], kind, None, "arm64", None, spec["program"])
+        self.origin = origin
         require(task_file.name, "task file unavailable")
         with _input_directory(task_file.parent, "task file directory") as fd:
             raw_task = _input_file(fd, task_file.name, TASK_FILE_LIMIT, "task file")
@@ -400,7 +348,7 @@ class LinuxProfiles:
             raise wire.WireError("task file must be UTF-8") from exc
         require(task, "task file is empty")
         require("\0" not in task, "task file contains NUL")
-        browser = self.profiles[name].kind == "browser"
+        browser = kind == "browser"
         with _input_directory(directory, "fixture directory") as fd:
             source = fixture_manifest(_fixture_snapshot(fd, _BROWSER_ASSETS, program=not browser))
             files = _fixture_snapshot(fd, _BROWSER_ASSETS, program=not browser)
@@ -419,58 +367,28 @@ class LinuxProfiles:
         else:
             require(options["open_file"] is None or options["open_file"] in files,
                     "fixture open_on_start must name an admitted Program seed")
-        self._admit_surface(task, name, files, **options)
+        row = {"id": "request", "text": task, "entry": options.get("entry"),
+               "profile_class": name, "readback_storage_key": options.get("storage_key"),
+               "seed_files": tuple(sorted(files)), "open_on_start": options.get("open_file")}
+        self.surface = (task, name, files, row)
         self.external_input = {"task_sha256": digest(raw_task), "fixture_source_manifest": source}
-        return task
-
-    def _admit_surface(self, task, name, files, *, entry=None, storage_key=None, open_file=None):
-        self.surface = (task, name, files, {"id": "request", "text": task, "entry": entry,
-                        "profile_class": name, "readback_storage_key": storage_key, "seed_files": tuple(sorted(files)),
-                        "open_on_start": open_file})
 
     def stimulus(self, task):
-        if self.surface is not None and task == self.surface[0]:
-            return self.surface[3]
-        return self.stimuli[self.tasks[task][1]]
+        require(task == self.surface[0], "unknown task surface")
+        return self.surface[3]
 
-    def request(self, runs, run_id, task, *, profile_id=None, workspace=None, entry_url=None):
+    def request(self, runs, run_id, *, workspace=None):
         runs = Path(runs)
         private_directory(runs)
-        require(identifier(run_id) and (task in self.tasks or self.surface is not None and task == self.surface[0]),
-                "unknown run or task surface")
-        row = self.stimulus(task)
-        name, entry = row["profile_class"], row.get("entry")
-        profile = self.profiles[name]
-        require(profile_id in (None, profile.profile_id), "unknown or conflicting profile")
+        require(identifier(run_id), "unknown run or task surface")
         exchange = runs / run_id / "exchange"
-        _host_socket(exchange.parent)
         require(workspace is None or Path(workspace) == exchange, "foreign exchange")
-        origin = self.policies[name]["fixture_origin"]
-        require(entry_url is None or (origin and entry_url == f"{origin}/{entry}"),
-                "entry URL differs from the capsule fixture")
-        return wire.OpenRequest(run_id, task, profile, exchange, origin)
+        return wire.OpenRequest(run_id, self.surface[0], self.profile, exchange, self.origin)
 
     def fixture_files(self, task):
-        if self.surface is not None and task == self.surface[0]:
-            _, scope, files, row = self.surface
-            return ({name: files[name] for name in row["seed_files"]} if self.profiles[scope].kind == "program"
-                    else dict(files))
-        name, task_id, entry = self.tasks[task]
-        if self.profiles[name].kind == "browser":
-            folder, files = "fixtures/browser", [entry, "fixture.css", "storage.js"]
-            files.extend(self.stimuli[task_id].get("seed_files", []))
-        else:
-            folder, files = f"fixtures/program/{task_id}", self.stimuli[task_id]["seed_files"]
-        result = {}
-        for filename in files:
-            require(re.fullmatch(r"[a-zA-Z0-9_-]+[.][a-z]+", filename), "invalid fixture filename")
-            relative = f"{folder}/{filename}"
-            path = self.root / "profiles/public" / relative
-            require(path == path.resolve(strict=True), "foreign fixture file")
-            data = path.read_bytes()
-            require(digest(data) == self.files[relative], "public stimulus digest differs")
-            result[filename] = data
-        return result
+        row = self.stimulus(task)
+        files = self.surface[2]
+        return {name: files[name] for name in row["seed_files"]} if self.profile.kind == "program" else dict(files)
 
 
 @dataclass(frozen=True)
@@ -502,31 +420,6 @@ class Capture:
     # The host's ve.cu_describe/v1 projection of this publication, taken while its credit was held.
     description: dict = field(compare=False)
     program: ProgramWindow | None = None
-
-
-class FixtureRefused(wire.WireError):
-    """An integrity refusal raised before the host holds any fixture binding."""
-
-    rc = 2
-
-    def __init__(self, code):
-        super().__init__(code)
-        self.code = code
-
-
-def stage_fixture(exchange, files):
-    """Write the admitted fixture exclusively, then return the digests reread from the stage."""
-    with _input_directory(exchange, "staged fixture directory") as fd:
-        for filename, data in files.items():
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            with os.fdopen(os.open(filename, flags, 0o600, dir_fd=fd), "wb") as stream:
-                stream.write(data)
-        with os.scandir(fd) as members:
-            staged = {item.name: _input_file(fd, item.name, FIXTURE_FILE_LIMIT, "staged fixture member")
-                      for item in members}
-    if fixture_manifest(staged) != fixture_manifest(files):
-        raise FixtureRefused("fixture_seed_mismatch")
-    return {name: digest(data) for name, data in staged.items()}
 
 
 def program_seed_name(name):
@@ -564,77 +457,6 @@ def stage_program(exchange, fd, files):
                     for name, data in staged.items())
             and os.path.samestat(pin, exchange.lstat()), "Program seed handoff changed")
     return {"path": str(exchange), "dev": pin.st_dev, "ino": pin.st_ino, "manifest_sha256": digest(manifest)}
-
-
-class FixtureServer:
-    """Serve only the admitted in-memory fixture bytes on the loopback fixture origin."""
-
-    def __init__(self, origin, files):
-        self.origin = origin
-        types = mimetypes.MimeTypes()
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                name = self.path.removeprefix("/")
-                data = files.get(name) if self.path.startswith("/") else None
-                if data is None:
-                    self.send_error(404)
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", types.guess_type(name)[0] or "application/octet-stream")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, *args):
-                pass
-
-        try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", urlsplit(origin).port), Handler)
-        except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
-                raise FixtureRefused("fixture_origin_busy") from exc
-            raise
-        self.thread = threading.Thread(target=self.server.serve_forever, name="standpoint-fixture", daemon=True)
-        self.thread.start()
-
-    def probe(self, name):
-        """The SHA-256 of what the origin serves for name, fetched without any proxy."""
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(f"{self.origin}/{name}", timeout=5) as response:
-                return digest(response.read())
-        except (OSError, http.client.HTTPException) as exc:
-            raise FixtureRefused("fixture_seed_mismatch") from exc
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
-
-
-def serve_fixture(request, entry, files):
-    """Stage and serve the admitted fixture and witness its entry bytes before the host opens anything.
-
-    Return the server, the staged digests and the title the host must find on the entry document.
-    """
-    seeds = stage_fixture(request.exchange, files)
-    title = re.search(rb"<title>([^<]+)</title>", files[entry])
-    try:
-        # The host compares the page's document.title: entities decoded, ASCII whitespace collapsed.
-        title = title and re.sub(r"[\t\n\f\r ]+", " ", html.unescape(title[1].decode("utf-8"))).strip(" ")
-    except UnicodeDecodeError:
-        title = None
-    require(title, "browser entry lacks a UTF-8 title")
-    server = FixtureServer(request.fixture_origin, files)
-    try:
-        if server.probe(entry) != seeds[entry]:
-            raise FixtureRefused("fixture_seed_mismatch")
-    except BaseException:
-        server.close()
-        raise
-    return server, seeds, title
 
 
 class _LocalFault(Exception):

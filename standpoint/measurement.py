@@ -1,5 +1,4 @@
-"""Reconcile trusted episode evidence and write Medición's native sealed rows."""
-from collections.abc import Mapping
+"""Write and seal native measurement rows and resident evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -12,14 +11,12 @@ from pathlib import Path
 import re
 import stat
 import time
-from types import MappingProxyType
 from typing import Literal
 
-from contracts import standpoint_l1 as wire
+from contracts import wire
 
 
 SCHEMA = "vp.meas.row.v0"
-IDENTITY_FIELDS = {"build", "model", "planner", "fixture", "parameters"}
 HARNESS_FIELDS = {
     "VP_MEAS_PAIR": "pair_id", "VP_MEAS_ARM": "arm",
     "VP_MEAS_ORDER": "order", "VP_MEAS_BLOCK": "block",
@@ -40,203 +37,11 @@ def count(value):
     return type(value) is int and value >= 0
 
 
-def verify_identity(identity):
-    if (not isinstance(identity, Mapping) or identity.keys() != IDENTITY_FIELDS
-            or not all(wire.sha256(value) for value in identity.values())):
-        raise ValueError("invalid qualification identity")
-
-
 def verify_companion(data: bytes, expected_sha256: str) -> bytes:
     """Check original companion bytes against a separately frozen registration pin."""
     if not wire.sha256(expected_sha256) or digest(data) != expected_sha256:
         raise ValueError("companion digest mismatch")
     return data
-
-
-@dataclass(frozen=True)
-class Qualification:
-    run_id: str
-    task_id: str
-    profile_id: str
-    identity_sha256: Mapping[str, str]
-
-    def __post_init__(self):
-        if not all(map(identifier, (self.run_id, self.task_id, self.profile_id))):
-            raise ValueError("incomplete run/task/profile identity")
-        verify_identity(self.identity_sha256)
-        object.__setattr__(self, "identity_sha256", MappingProxyType(dict(self.identity_sha256)))
-
-
-@dataclass(frozen=True)
-class OracleReadback:
-    """Evidence from the independent verifier under the receiver's custody."""
-
-    qualification: Qualification
-    output_sha256: str
-    oracle_verdict: Literal["PASS", "FAIL"]
-
-
-@dataclass(frozen=True)
-class ActionEvidence:
-    proposal: wire.Proposal
-    dispatch: wire.Dispatch
-    verification: wire.Verification
-
-
-def reconcile_episode(
-    episode: wire.Episode, *,
-    qualification: Qualification, expected: Qualification,
-    active: wire.Binding, viewer_window_id: str, events, paint_observations,
-    actions: tuple[ActionEvidence, ...], oracle: OracleReadback,
-    focus_complete: bool, focus_steals: int, terminal_reason: str,
-) -> bool:
-    """Join independent observations to the active lease and frozen qualification.
-
-    The caller supplies authoritative paint observations, oracle and expected
-    qualification. A well-formed FAIL remains a failed episode.
-    """
-    verify_identity(qualification.identity_sha256)
-    if (qualification != expected or qualification != oracle.qualification
-            or qualification.run_id != active.run_id
-            or qualification.profile_id != episode.session.profile.profile_id):
-        raise ValueError("episode qualification mismatch")
-    if (oracle.oracle_verdict not in ("PASS", "FAIL")
-            or oracle.output_sha256 != episode.output_sha256):
-        raise ValueError("oracle verdict or output digest mismatch")
-    if not identifier(terminal_reason):
-        raise ValueError("missing terminal reason")
-    if focus_complete is not True or type(focus_steals) is not int or focus_steals != 0:
-        raise ValueError("focus witness invalid")
-
-    events = tuple(events)
-    actions = tuple(actions)
-    disposition = wire.replay_frame_stream(events, active, viewer_window_id, paint_observations)
-    frames = {
-        event["frame_id"]: wire.Frame(
-            wire.Binding(**event["binding"]), event["frame_id"],
-            event["seq"], event["sha256_rgb24"],
-        )
-        for event in events if event["event"] == "accepted"
-    }
-    trusted_paint = paint_observations.get(episode.first_paint.witness_id)
-    if trusted_paint is None or not disposition["presented"]:
-        raise ValueError("missing trusted first paint")
-    first = frames[disposition["presented"][0]]
-    wire.verify_episode(active, first, viewer_window_id, trusted_paint, episode)
-    presented = set(disposition["presented"])
-    retained = set(disposition["verifier_retained"])
-    if any(info["reason"] == "coalesced" and info["replacement"] not in presented
-           for info in disposition["dropped"].values()):
-        raise ValueError("coalescing replacement not presented")
-
-    if oracle.oracle_verdict == "PASS" and terminal_reason == "completed" and not actions:
-        raise ValueError("completed episode lacks action evidence")
-    seen = (set(), set(), set(), set())
-    frames_used = set()
-    prior_settled_seq = 0
-    for action in actions:
-        proposal, dispatch, verification = action.proposal, action.dispatch, action.verification
-        ids = (proposal.observation.observation_id, proposal.proposal_id,
-               dispatch.dispatch_id, verification.verification_id)
-        for value, prior in zip(ids, seen):
-            if not identifier(value) or value in prior:
-                raise ValueError("absent or reused action identifier")
-            prior.add(value)
-        ground = dispatch.frame
-        settled = verification.frame
-        if ground.frame_id not in presented or frames[ground.frame_id] != ground:
-            raise ValueError("dispatch frame not presented")
-        if ground.frame_id in frames_used:
-            raise ValueError("dispatch frame reused")
-        if ground.seq < prior_settled_seq:
-            raise ValueError("dispatch frame predates prior settlement")
-        frames_used.add(ground.frame_id)
-        if settled.frame_id not in retained or frames[settled.frame_id] != settled:
-            raise ValueError("verifier frame missing")
-        wire.verify_settlement(active, proposal, dispatch, verification)
-        prior_settled_seq = settled.seq
-    return oracle.oracle_verdict == "PASS" and terminal_reason == "completed"
-
-
-def check_joined_episode(episode, expected):
-    """Validate the public L2 replay against its digest-pinned original."""
-    try:
-        _check_joined_episode(episode, expected)
-    except (KeyError, TypeError, AttributeError) as error:
-        raise ValueError("incomplete synthetic episode") from error
-
-
-def _check_joined_episode(episode, expected):
-    if episode.get("schema") != "standpoint.synthetic-joined-episode/v1" or episode.get("synthetic") is not True:
-        raise ValueError("synthetic replay schema mismatch")
-    verify_identity(episode.get("identity_sha256"))
-    identity_fields = ("run_id", "task_id", "profile_id", "identity_sha256")
-    if (not all(identifier(episode.get(key)) for key in identity_fields[:3])
-            or any(episode.get(key) != expected[key] for key in identity_fields)):
-        raise ValueError("episode qualification mismatch")
-    run = episode["run_id"]
-    binding, frames, viewer = episode["binding"], episode["frames"], episode["viewer"]
-    dispatch, evidence, verifier, stop = (
-        episode["dispatch"], episode["evidence"], episode["verifier"], episode["stop"],
-    )
-    if evidence["run_id"] != run:
-        raise ValueError("foreign run")
-    if not identifier(evidence.get("effect_readback")):
-        raise ValueError("missing effect readback")
-    if (binding.keys() != {"surface_id", "window_id", "generation", "epoch"}
-            or not all(map(identifier, binding.values())) or dispatch["binding"] != binding
-            or binding != expected["binding"]):
-        raise ValueError("dispatch binding mismatch")
-    if not all(identifier(dispatch.get(key)) for key in (
-        "observation_id", "proposal_id", "dispatch_id", "verification_id",
-    )):
-        raise ValueError("absent action identifier")
-    if evidence["binding"] != binding or evidence["verification_id"] != dispatch["verification_id"]:
-        raise ValueError("verification binding mismatch")
-    focus = episode.get("focus", {})
-    if focus.get("coverage") != "complete" or type(focus.get("steals")) is not int or focus["steals"] != 0:
-        raise ValueError("focus witness invalid")
-
-    accepted = viewer["accepted"]
-    accounted = viewer["presented"] + viewer["dropped"] + list(viewer["coalesced"]) + viewer["queued"]
-    if sorted(accounted) != sorted(accepted) or len(accepted) != len(frames) or set(accepted) != set(frames):
-        raise ValueError("frame conservation mismatch")
-    if viewer["paint_frame"] not in viewer["presented"]:
-        raise ValueError("paint frame missing from presented set")
-    if viewer["paint_frame"] != viewer["presented"][0]:
-        raise ValueError("paint frame is not the first presented frame")
-    if verifier["read_frame"] not in verifier["retained"] or set(verifier["retained"]) - frames.keys():
-        raise ValueError("verifier frame missing")
-
-    width, height = episode["frame_width"], episode["frame_height"]
-    if not wire.positive(width) or not wire.positive(height):
-        raise ValueError("invalid frame extent")
-    for index, frame_id in enumerate(accepted, start=1):
-        frame = frames[frame_id]
-        rgb = bytes.fromhex(frame["rgb_hex"])
-        if (type(frame["sequence"]) is not int or frame["sequence"] != index
-                or len(rgb) != 3 * width * height or digest(rgb) != frame["rgb_sha256"]):
-            raise ValueError("frame identity mismatch")
-    for replaced, replacement in viewer["coalesced"].items():
-        if (replacement not in viewer["presented"]
-                or frames[replaced]["sequence"] >= frames[replacement]["sequence"]):
-            raise ValueError("invalid coalescing witness")
-    if dispatch["frame_id"] not in viewer["presented"]:
-        raise ValueError("dispatch frame not presented")
-    ground = frames[dispatch["frame_id"]]
-    if ground["rgb_sha256"] != dispatch["rgb_sha256"]:
-        raise ValueError("dispatch frame mismatch")
-    if frames[verifier["read_frame"]]["sequence"] <= ground["sequence"]:
-        raise ValueError("settlement frame is not fresh")
-    if (digest(evidence["output_text"].encode("utf-8")) != evidence["output_sha256"]
-            or evidence["output_sha256"] != expected["evidence"]["output_sha256"]):
-        raise ValueError("output digest mismatch")
-    if evidence.get("oracle_verdict") != "PASS" or evidence["oracle_verdict"] != expected["evidence"]["oracle_verdict"]:
-        raise ValueError("oracle verdict mismatch")
-    if not identifier(stop.get("terminal_reason")) or stop["terminal_reason"] != expected["stop"]["terminal_reason"]:
-        raise ValueError("missing or foreign terminal reason")
-    if stop["run_id"] != run or stop["binding"] != binding or stop.get("removed_verified") is not True:
-        raise ValueError("owned stop unverified")
 
 
 def _safe_name(value):
@@ -246,59 +51,6 @@ def _safe_name(value):
 def _native_label(value):
     return (identifier(value) and value.isprintable() and not value.lstrip().startswith("/")
             and not any(prefix in value for prefix in ("/home/", "/Users/", "/root/")))
-
-
-def read_bound_frame(exchange: Path, filename: str, expected: wire.Frame,
-                     active: wire.Binding, width: int, height: int) -> bytes:
-    """Read RGB24 from a run-owned exchange using a trusted frame reference."""
-    if expected.binding != active:
-        raise ValueError("GENERATION_WIRE_BOUND: frame binding differs")
-    if not _safe_name(filename) or not wire.positive(width) or not wire.positive(height):
-        raise ValueError("invalid exchange frame reference")
-    size = 3 * width * height
-    root = os.open(exchange, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=root)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
-                raise ValueError("exchange frame is not an isolated RGB24 file")
-            rgb = handle.read(size + 1)
-    finally:
-        os.close(root)
-    if len(rgb) != size or digest(rgb) != expected.sha256_rgb24:
-        raise ValueError("exchange frame digest mismatch")
-    return rgb
-
-
-@dataclass(frozen=True)
-class Assignment:
-    block_id: str
-    stratum: str
-    arm: str
-    numerator: int | None
-    denominator: int | None
-    excluded: bool
-
-    def rows(self, at_ns, env, corr=None):
-        """Echo the harness assignment and encode only known native operands."""
-        if (not all(map(identifier, (self.block_id, self.stratum, self.arm)))
-                or self.block_id != env.get("VP_MEAS_BLOCK") or self.arm != env.get("VP_MEAS_ARM")):
-            raise ValueError("assignment does not match harness block and arm")
-        if type(self.excluded) is not bool:
-            raise ValueError("invalid exclusion flag")
-        if (any(value is not None and not count(value) for value in (self.numerator, self.denominator))
-                or (self.numerator is not None and self.denominator is not None
-                    and self.numerator > self.denominator)):
-            raise ValueError("invalid assignment operands")
-        return tuple(
-            Sample(at_ns, "gauge", name, {"value": value, "unit": unit}, corr)
-            for name, value, unit in (
-                ("numerator", self.numerator, "episodes"),
-                ("denominator", self.denominator, "episodes"),
-                ("excluded", int(self.excluded), "flag"),
-            ) if value is not None
-        )
 
 
 @dataclass(frozen=True)
@@ -342,39 +94,6 @@ class Sample:
                     raise ValueError("invalid request correlation")
             row["corr"] = dict(self.corr)
         return row
-
-
-def episode_outcome_samples(at_ns, succeeded):
-    """Count every known start. Unknown or invalid evidence cannot score."""
-    if succeeded is not None and type(succeeded) is not bool:
-        raise ValueError("invalid episode outcome")
-    return (
-        Sample(at_ns, "gauge", "all_started", {"value": 1, "unit": "episodes"}),
-        Sample(at_ns, "gauge", "all_succeeded", {
-            "value": int(succeeded is True), "unit": "episodes",
-        }),
-    )
-
-
-def resource_samples(at_ns, scope, peak_bytes, events_before, events_after):
-    """Encode raw readings for an identified cgroup, omitting uncovered counters."""
-    if not _safe_name(scope) or (peak_bytes is not None and not count(peak_bytes)):
-        raise ValueError("invalid memory reading attribution")
-    readings = []
-    if peak_bytes is not None:
-        readings.append(Sample(at_ns, "gauge", f"{scope}.memory.peak", {
-            "value": peak_bytes, "unit": "bytes",
-        }))
-    for event in ("high", "max", "oom", "oom_kill"):
-        before, after = events_before.get(event), events_after.get(event)
-        if before is None or after is None:
-            continue
-        if not count(before) or not count(after) or after < before:
-            raise ValueError("invalid memory event delta")
-        readings.append(Sample(at_ns, "gauge", f"{scope}.memory.events.{event}", {
-            "value": after - before, "unit": "events",
-        }))
-    return tuple(readings)
 
 
 @dataclass(frozen=True)
@@ -698,6 +417,37 @@ def movement_join(offer, reads, assigned, clocks):
 HOOK_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError)
 WRITERS = {"standpoint", "standpoint.planner", "standpoint.surface", "standpoint.vision", "standpoint.viewer"}
 
+# SHA-256 of the entire frozen public tasks catalogue. Enrollment uses only
+# its resident admission rules and also checks this pin in the writer registry.
+_CATALOGUE_SHA256 = "e35234825432d0689a3353f177e0d5f6a946e84eb0d998acf896fb4588182fb9"
+_WORKLOAD_FIELDS = {
+    "schema", "run_id", "planned_run_id", "episode_id", "attempt_id", "catalogue_sha256",
+    "argv_sha256", "reset", "writers", "readers", "registry_sha256", "labels", "clock_basis",
+    "surface_process", "surface_argv_sha256", "proposal_ids", "offer_keys",
+}
+_NATIVE_FIELDS = ("task_sha256", "fixture_sha256", "replay_sha256")
+_EPISODES = {
+    "editor-save": {"entry": "standpoint run", "profile": "Program",
+                    "decisions": ("type", "key", "done"), "freeze": _NATIVE_FIELDS},
+    "background-link": {"entry": "standpoint run", "profile": "Browser",
+                        "decisions": ("click",), "freeze": _NATIVE_FIELDS},
+    "resident-control": {
+        "entry": ("standpoint control --resident-lane", "standpoint mcp --resident-lane",
+                  "standpoint doctor --resident-lane"),
+        "freeze": ("replay_sha256", "lane_sha256", "transport_argv", "transport_attempts"),
+    },
+    "structured-toggle": {
+        "entry": ("ax_private_toggle", "ax_ack_without_effect", "byo_supplied_gui", "byo_ack_without_effect"),
+        "freeze": ("fixture_sha256",),
+    },
+    "connected-viewport": {"entry": ("live_v.py vnc connected", "live_v.py spice connected"),
+                           "freeze": ("fixture_sha256",)},
+    "passive-paint": {"entry": ("simulated_passive_focus_and_paint", "occluded backing render"),
+                      "freeze": ("fixture_sha256",)},
+    "frame-readback": {"entry": "standpoint run", "profile": "Program",
+                       "readers": ("coordinator.rgb_digest",), "freeze": _NATIVE_FIELDS},
+}
+
 
 def enroll_transport(env, control, transport, argv):
     """Pin the logical invocation and this process before serving an assigned lane."""
@@ -710,9 +460,11 @@ def enroll_transport(env, control, transport, argv):
            and a["lane_sha256"] == digest(encode_line(control.config))
            and a["transport_argv"].get(transport) == digest(encode_line(argv)), "transport_assignment")
     now = time.monotonic_ns()
+    clock = _clock(transport, now, now)
+    _check(all(clock[k] == v for k, v in a["clock_basis"].items()), "clock_basis")
     record = {"transport": transport, "run_id": control.run, "assignment_sha256": hook.pin,
               "lane_sha256": a["lane_sha256"], "argv_sha256": a["transport_argv"][transport],
-              "clock": _clock(transport, now, now)}
+              "clock": clock}
     lock, _ = _lock_sink(hook.root)
     try:
         _check(not os.path.lexists(hook.root / (control.run + ".manifest.json")), "already_closed")
@@ -739,13 +491,11 @@ class HookAssignment:
         self.env = {k: env[k] for k in (*HARNESS_FIELDS, "VP_MEAS_RUN", "VP_MEAS_DIR") if k in env}
         _check(a.get("schema") == "standpoint.hook-assignment/v1" and a.get("planned_run_id") == a.get("run_id") == run
                and all(_safe_name(a.get(k)) for k in ("episode_id", "attempt_id")), "foreign_measurement_run")
-        self.catalogue = digest(raw_catalogue := (Path(__file__).resolve().parents[1] / "profiles/public/tasks.json").read_bytes())
-        public = _object(raw_catalogue)["resident_workload"]
-        episodes = {e["id"]: e for e in public["episodes"]}
-        self.episode = episodes.get(a["episode_id"])
-        _check(public["protocol"] == "standpoint.resident-workloads/v1" and self.episode
-               and set(public["freeze"]) <= a.keys() and set(self.episode["freeze"]) <= a.keys()
-               and a["catalogue_sha256"] == self.catalogue and a["reset"] in public["reset"], "public_workload")
+        episode = _EPISODES.get(a["episode_id"])
+        _check(episode and _WORKLOAD_FIELDS <= a.keys() and all(key in a for key in episode["freeze"])
+               and a["catalogue_sha256"] == _CATALOGUE_SHA256 and a["reset"] in ("cold", "warm"),
+               "public_workload")
+        self.episode = episode.copy()
         writers = a["writers"]
         _check(isinstance(writers, dict) and "standpoint.surface" in writers and writers.keys() <= WRITERS
                and all(map(wire.sha256, writers.values())), "writer_roster")
@@ -783,7 +533,7 @@ class HookAssignment:
                   "corr_sources", "consumers", "workload_and_assignment", "oracle_and_sidecar_pins", "golden_fixture",
                   "negative_control", "expected_in_runs"}
         _check(all(r.keys() == fields and isinstance(r["oracle_and_sidecar_pins"], dict)
-                   and r["oracle_and_sidecar_pins"].get("public-catalogue") == self.catalogue for r in rows),
+                   and r["oracle_and_sidecar_pins"].get("public-catalogue") == _CATALOGUE_SHA256 for r in rows),
                "registry_invalid")
         _check(len(rows) == len(a["writers"]) and
                {r["component"]: r["build_pin"] for r in rows if r["expected_in_runs"] == [self.run]
@@ -794,7 +544,7 @@ class HookAssignment:
     def close_resident(self, terminal, removed, *, entry, argv, stop, processes=(), fixture_sha256=None):
         a = self.assignment
         entries = self.episode["entry"]
-        _check(entry in (entries if isinstance(entries, list) else [entries, self.episode.get("contrast")])
+        _check(entry in (entries if isinstance(entries, tuple) else (entries,))
                and self.episode.get("profile") is None and digest(encode_line(argv)) == a["argv_sha256"]
                and a.get("fixture_sha256") == fixture_sha256,
                "resident_workload")
@@ -981,13 +731,13 @@ class NativeRun(HookAssignment):
                and a["argv_sha256"] == digest(encode_line(receipt["argv"])), "workload_mismatch")
         _check(self.episode.get("entry") == "standpoint run" and self.episode.get("profile") == profile
                and receipt["argv"][:1] == ["run"] and a["proposal_ids"] == [f"step-{n+1}" for n in range(len(source.rows))]
-               and ("readers" not in self.episode or a["readers"] == self.episode["readers"]), "public_episode")
+               and ("readers" not in self.episode or tuple(a["readers"]) == self.episode["readers"]), "public_episode")
         writers = a["writers"]
         _check(profile != "Browser" or ("standpoint.vision" not in writers and not a["readers"]), "browser_roster")
         if decisions := self.episode.get("decisions"):
             recorded = (source.loads(row["stdout"]) for row in source.rows) if source.mode == "command" else source.rows
-            _check([row.get("action", {}).get("kind") if isinstance(row, dict) and isinstance(row.get("action"), dict)
-                    else None for row in recorded] == decisions, "episode_decisions")
+            _check(tuple(row["action"].get("kind") if isinstance(row, dict) and isinstance(row.get("action"), dict)
+                         else None for row in recorded) == decisions, "episode_decisions")
         _check({"standpoint", "standpoint.planner", "standpoint.surface"} <= writers.keys()
                <= {"standpoint", "standpoint.planner", "standpoint.surface", "standpoint.vision"}
                and all(map(wire.sha256, writers.values())), "writer_roster")

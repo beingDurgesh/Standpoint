@@ -1,5 +1,112 @@
 {
   "version": "standpoint.tool-map/v1",
+  "authoring": {
+    "defaults": {
+      "D": {
+        "grant_spent": "none",
+        "cleanup_owner": "TransportCoordinator and owned SessionActor",
+        "cost": "One MCP call. No input dispatch.",
+        "lifecycle": "active"
+      },
+      "P P-viewer": {
+        "prerequisites": ["A provisioned task and its owned legacy lane context."],
+        "consent": "The action stays within the authenticated caller's owned binding.",
+        "cleanup_owner": "BoundControl and its private run owner",
+        "limits": [],
+        "cost": "One MCP call. No input dispatch.",
+        "lifecycle": "compatibility"
+      },
+      "R R-program": {
+        "prerequisites": ["A provisioned task and its owned legacy lane context."],
+        "consent": "The action stays within the authenticated caller's owned binding.",
+        "grant_spent": "none",
+        "cleanup_owner": "ResidentControl and the provisioned resident owner",
+        "limits": [],
+        "cost": "One MCP call. No input dispatch.",
+        "lifecycle": "compatibility"
+      },
+      "P-viewer": {
+        "handler": "standpoint.control:BoundControl._window",
+        "prerequisites": ["A provisioned task and its owned legacy lane context."],
+        "consent": "The action stays within the authenticated caller's owned binding.",
+        "grant_spent": "none",
+        "remedies": ["NO_LEASE", "REFUSED"],
+        "cleanup_owner": "BoundControl and its private run owner",
+        "limits": [],
+        "cost": "One MCP call. No input dispatch.",
+        "lifecycle": "compatibility",
+        "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
+      },
+      "E": {
+        "schema_refs": [],
+        "handler": "standpoint.mcp:EndpointControl.dispatch_mcp",
+        "prerequisites": ["Live endpoint selected by its saved handle and revision; verified endpoint peer."],
+        "consent": "Use only the explicitly selected endpoint and owned guest viewer.",
+        "cleanup_owner": "EndpointControl releases frame credit on EOF. The endpoint owner detaches the viewer.",
+        "lifecycle": "active"
+      },
+      "CLI": {
+        "schema_refs": [],
+        "consent": "Explicit invocation and authority for the selected binding.",
+        "grant_spent": "according to the selected route",
+        "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
+        "recovery": "Inspect the terminal before retrying an operation with effects.",
+        "limits": [],
+        "cost": "One invocation. Transport entry points defer work to subsequent requests.",
+        "refusal_tests": ["invalid_cli_binding"],
+        "lifecycle": "active"
+      }
+    },
+    "templates": {
+      "dynamic-owned": {
+        "profiles": ["D"],
+        "prerequisites": [],
+        "consent": "The action stays within the authenticated caller's owned binding."
+      },
+      "dynamic-launch": {
+        "profiles": ["D"],
+        "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
+        "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch."
+      },
+      "endpoint-read": {
+        "profiles": ["E"],
+        "limits": [],
+        "input_sha256": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f"
+      },
+      "endpoint-action": {
+        "profiles": ["E"],
+        "limits": ["Keep run, proposal_id, host, session, frame, target and decision.", "Guest keys are one printable ASCII byte."],
+        "input_sha256": "b4391c808f1265730218fb2d92313d51ebce45628a97da60f9dcf17e03cf8e4e"
+      },
+      "cli-main": {
+        "profiles": ["CLI"],
+        "guards": ["parse command and options"],
+        "prerequisites": ["Private runtime selected for live commands."],
+        "cleanup_owner": "CLI process or the selected lane owner."
+      },
+      "cli-profile": {
+        "profiles": ["CLI"],
+        "handler": "standpoint.cli:_profile_request",
+        "guards": ["parse command and options", "connect to selected resident", "match command binding"],
+        "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
+        "cleanup_owner": "Resident owns the operation until close or detach."
+      },
+      "cli-session": {
+        "profiles": ["CLI"],
+        "handler": "standpoint.session:host_request",
+        "guards": ["parse command and options", "connect to selected resident", "match command binding"],
+        "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
+        "cleanup_owner": "Resident owns the operation until close or detach."
+      },
+      "cli-endpoint": {
+        "profiles": ["CLI"],
+        "handler": "standpoint.cli:_endpoint_request",
+        "guards": ["parse command and options", "connect to selected resident", "match command binding"],
+        "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
+        "cleanup_owner": "Resident owns the operation until close or detach."
+      }
+    }
+  },
   "lanes": {
     "visual": "Owned raster, fresh geometry and an owned point or focused receiver.",
     "atspi": "Program semantic target or uniquely bound editable.",
@@ -15,13 +122,11 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/0", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._capabilities",
           "guards": ["transport principal", "valid request"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Inspect current tools and runtime limits."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "read_only",
@@ -31,11 +136,8 @@
           ],
           "remedies": ["-32602"],
           "recovery": "Retry the inventory query on the same connection.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["malformed_capabilities"],
-          "lifecycle": "active",
           "description": "Show lanes and limits. Set detail for the full map.",
           "input_sha256": "d45156a4855c4850810c119fd9ce0ac48ac5f14dc42a76bd877aa66e2c9911fe"
         }
@@ -49,13 +151,11 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-launch",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/1", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._launch_list",
           "guards": ["transport principal", "scope and cursor match"],
-          "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
-          "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch.",
           "live_offers": ["Discover launchable Program, Browser or prepared VM candidates.", "Request Chrome profile metadata with an explicit root or include_profiles."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "read_only",
@@ -65,11 +165,8 @@
           ],
           "remedies": ["INVALID_BROWSER_QUERY", "INVALID_CURSOR", "LAUNCH_INVENTORY_UNAVAILABLE", "UNSUPPORTED_CAPABILITY"],
           "recovery": "Refresh discovery and restart pagination when scope changes.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": ["The adapter selector remains in the schema and is refused by the current dispatcher."],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_cursor", "stale_cursor", "foreign_vm_record"],
-          "lifecycle": "active",
           "description": "Find launch candidates. Use an absolute query to select a Chrome profile root.",
           "input_sha256": "f8297b4899ee87a995fc7df524fac1619df0d3ff3c05880fc3d7d0843a2cdd88"
         }
@@ -83,13 +180,11 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-launch",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm"],
           "handler": "standpoint.coordinator:SessionActor.open",
           "guards": ["transport principal", "approved launch or task", "owned binding and lease publication"],
-          "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
-          "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch.",
           "live_offers": ["Open an owned session and request a ready view with ready_include and optional ocr_languages.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "custody_verified",
@@ -99,11 +194,8 @@
           ],
           "remedies": ["HOLD", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "VM_IDENTITY_UNPROVED", "CLEANUP_UNPROVED"],
           "recovery": "Repeat the original request while pending. Retain the allocation when teardown is unproved.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
-          "lifecycle": "active",
           "description": "Open an owned session.",
           "input_sha256": "49e8faa92251d3365780e06d7b160e856737466f9f1560979c0574deb653aff1",
           "branches": {
@@ -115,8 +207,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/0", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:BoundControl._open",
           "guards": ["private task binding", "transport principal", "approved launch or task", "owned binding and lease publication"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Open a task-free or provisioned session."],
           "grant_spent": "none",
           "proof": [
@@ -128,11 +218,7 @@
           ],
           "remedies": ["HOLD", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "CLEANUP_UNPROVED"],
           "recovery": "Repeat the original request while pending. Retain the allocation when teardown is unproved.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["unowned_window", "wrong_provisioned_lane"],
-          "lifecycle": "compatibility",
           "description": "Open the provisioned session.",
           "input_sha256": "f5d462e1ce5027ec7a5098e167897129c9110afeef69f770b3cec6fa2cde0ac3"
         },
@@ -141,10 +227,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/0", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:ResidentControl._open",
           "guards": ["resident registration and authenticated peer", "transport principal", "approved launch or task", "owned binding and lease publication"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Open a task-free or provisioned session."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "custody_verified",
@@ -154,11 +237,7 @@
           ],
           "remedies": ["HOLD", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "CLEANUP_UNPROVED"],
           "recovery": "Repeat the original request while pending. Retain the allocation when teardown is unproved.",
-          "cleanup_owner": "ResidentControl and the provisioned resident owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["unowned_window", "wrong_provisioned_lane"],
-          "lifecycle": "compatibility",
           "description": "Open the provisioned session.",
           "input_sha256": "f5d462e1ce5027ec7a5098e167897129c9110afeef69f770b3cec6fa2cde0ac3"
         }
@@ -172,13 +251,11 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/3", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._list",
           "guards": ["transport principal", "lane scope"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["List sessions scoped to the current lane."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "read_only",
@@ -188,11 +265,8 @@
           ],
           "remedies": ["NO_LEASE", "-32602"],
           "recovery": "Refresh on the owning connection.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_session_list"],
-          "lifecycle": "active",
           "description": "List your sessions.",
           "input_sha256": "1698dde2cbcb4ae335df83314031a36cc8ed60a48a1f09216a89d39ee68433c1"
         },
@@ -201,8 +275,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/1", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:BoundControl._list",
           "guards": ["private task binding", "transport principal", "lane scope"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["List sessions scoped to the current lane."],
           "grant_spent": "none",
           "proof": [
@@ -214,11 +286,7 @@
           ],
           "remedies": ["NO_LEASE", "-32602"],
           "recovery": "Refresh on the owning connection.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_session_list"],
-          "lifecycle": "compatibility",
           "description": "List sessions on this lane.",
           "input_sha256": "81844eee213fe93df8a95fa51a066272c3d2d0883ec4b68d6f9b04029623c6c4"
         },
@@ -227,10 +295,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/1", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:ResidentControl._list",
           "guards": ["resident registration and authenticated peer", "transport principal", "lane scope"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["List sessions scoped to the current lane."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "read_only",
@@ -240,11 +305,7 @@
           ],
           "remedies": ["NO_LEASE", "-32602"],
           "recovery": "Refresh on the owning connection.",
-          "cleanup_owner": "ResidentControl and the provisioned resident owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_session_list"],
-          "lifecycle": "compatibility",
           "description": "List sessions on this lane.",
           "input_sha256": "81844eee213fe93df8a95fa51a066272c3d2d0883ec4b68d6f9b04029623c6c4"
         }
@@ -258,11 +319,10 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/4", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.close",
           "guards": ["transport principal", "owned session", "retirement and cleanup checks"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Close the owned session and prove removal. Dynamic MCP accepts the session binding in context or as top-level fields."],
           "grant_spent": "retire the current grant",
           "proof": [
@@ -274,11 +334,8 @@
           ],
           "remedies": ["-32602", "NO_LEASE", "CLEANUP_UNPROVED"],
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": ["Use one session binding form per request. Mixed nested and flat bindings are refused."],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
-          "lifecycle": "active",
           "description": "Close the session.",
           "input_sha256": "3f3fbc539da1adbd936e116de150f3212a8c6894ee8c5c6250fdf47dc24a8122"
         },
@@ -287,8 +344,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:BoundControl._close",
           "guards": ["private task binding", "transport principal", "owned session", "retirement and cleanup checks"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Close the owned session and prove removal."],
           "grant_spent": "retire the current grant",
           "proof": [
@@ -300,11 +355,7 @@
           ],
           "remedies": ["NO_LEASE", "CLEANUP_UNPROVED"],
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
-          "lifecycle": "compatibility",
           "description": "Close the owned session.",
           "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
         },
@@ -313,8 +364,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:ResidentControl._close",
           "guards": ["resident registration and authenticated peer", "transport principal", "owned session", "retirement and cleanup checks"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Close the owned session and prove removal."],
           "grant_spent": "retire the current grant",
           "proof": [
@@ -326,11 +375,7 @@
           ],
           "remedies": ["NO_LEASE", "CLEANUP_UNPROVED"],
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
-          "cleanup_owner": "ResidentControl and the provisioned resident owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
-          "lifecycle": "compatibility",
           "description": "Close the owned session.",
           "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
         }
@@ -344,11 +389,10 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json"],
           "handler": "standpoint.coordinator:SessionActor.observe",
           "guards": ["transport principal", "owned session", "current frame and inventory"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
           "grant_spent": "retire the superseded frame",
           "proof": [
@@ -360,11 +404,9 @@
           ],
           "remedies": ["-32602", "NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
           "recovery": "Recapture after frame replacement or a lost image.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": ["ocr_languages accepts one to four distinct language IDs."],
           "cost": "One MCP call with capture and optional OCR or PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
-          "lifecycle": "active",
           "description": "Observe the session.",
           "input_sha256": "2cafff14838dd783d72f9aa78e091c4179969476ff712319fc43905d4cadda9a"
         },
@@ -373,8 +415,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/3", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json"],
           "handler": "standpoint.control:BoundControl._observe",
           "guards": ["private task binding", "transport principal", "owned session", "current frame and inventory"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Refresh an owned observation and publish its current offers."],
           "grant_spent": "retire the superseded frame",
           "proof": [
@@ -386,11 +426,8 @@
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME"],
           "recovery": "Recapture after frame replacement or a lost image.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
           "cost": "One MCP call with capture and optional or guest PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
-          "lifecycle": "compatibility",
           "description": "Observe the bound session.",
           "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
         },
@@ -399,8 +436,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/3", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.control:ResidentControl._observe",
           "guards": ["resident registration and authenticated peer", "transport principal", "owned session", "current frame and inventory"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Refresh an owned observation and publish its current offers."],
           "grant_spent": "retire the superseded frame",
           "proof": [
@@ -412,11 +447,8 @@
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME"],
           "recovery": "Recapture after frame replacement or a lost image.",
-          "cleanup_owner": "ResidentControl and the provisioned resident owner",
-          "limits": [],
           "cost": "One MCP call with capture and optional or guest PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
-          "lifecycle": "compatibility",
           "description": "Observe the bound session.",
           "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
         }
@@ -430,11 +462,10 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
@@ -446,11 +477,9 @@
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME", "STALE_WINDOW", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED", "CANCELLED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts letters, digits, arithmetic operators, Enter, navigation keys, F1–F12 and KP_* keypad keys. Optional Ctrl, Alt and Shift modifiers are written in that order. The private keymap determines the available physical keys and keypad state.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window"],
-          "lifecycle": "active",
           "description": "Act on a fresh observation using its context.",
           "input_sha256": "791cff82dc78770fc06c1a906083013eda14352bbcbe7a9f99e900de1db9d519",
           "branches": {
@@ -463,8 +492,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/4", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/control-v2.schema.json#/$defs/Propose"],
           "handler": "standpoint.control:BoundControl._propose",
           "guards": ["private task binding", "transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Use the supplied decision against the task's current owned observation."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
@@ -476,11 +503,8 @@
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
-          "lifecycle": "compatibility",
           "description": "Submit one decision for the bound observation.",
           "input_sha256": "f7cb54bdc8d10da2cf1b56f561ca8e966fb90b38dcd70121794985bea15fbfc4",
           "branches": {
@@ -1193,13 +1217,11 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/7", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.verify",
           "guards": ["transport principal", "original proposal or observation", "matching journal entry"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Recover verification by original_request_id or the legacy proposal lookup."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "read_only",
@@ -1209,11 +1231,8 @@
           ],
           "remedies": ["HOLD", "STALE_FRAME", "INPUT_UNCERTAIN"],
           "recovery": "Wait or rejoin the matching proposal without dispatching it again.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_proposal", "retired_observation"],
-          "lifecycle": "active",
           "description": "Wait for verification.",
           "input_sha256": "d4f5160322a3745dcd441d721620bcc793916923eea147814248464de724a0fc"
         },
@@ -1222,8 +1241,6 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/control-v2.schema.json#/$defs/WaitVerify"],
           "handler": "standpoint.control:BoundControl._verify",
           "guards": ["private task binding", "transport principal", "original proposal or observation", "matching journal entry"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Recover the original proposal's status and proof."],
           "grant_spent": "none",
           "proof": [
@@ -1235,11 +1252,8 @@
           ],
           "remedies": ["HOLD", "STALE_FRAME", "INPUT_UNCERTAIN"],
           "recovery": "Wait or rejoin the matching proposal without dispatching it again.",
-          "cleanup_owner": "BoundControl and its private run owner",
           "limits": ["Legacy verification can identify the claim by observation when proposal_id is absent."],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_proposal", "retired_observation"],
-          "lifecycle": "compatibility",
           "description": "Wait for verification of the observation's action.",
           "input_sha256": "c0dee114147b9d5b1fd05bc5c011f7fb2fc3a377225c28d9caad7ca880edb887"
         },
@@ -1248,10 +1262,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/control-v2.schema.json#/$defs/WaitVerify"],
           "handler": "standpoint.control:ResidentControl._verify",
           "guards": ["resident registration and authenticated peer", "transport principal", "original proposal or observation", "matching journal entry"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Recover the original proposal's status and proof."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "read_only",
@@ -1261,11 +1272,8 @@
           ],
           "remedies": ["HOLD", "STALE_FRAME", "INPUT_UNCERTAIN"],
           "recovery": "Wait or rejoin the matching proposal without dispatching it again.",
-          "cleanup_owner": "ResidentControl and the provisioned resident owner",
           "limits": ["Legacy verification can identify the claim by observation when proposal_id is absent."],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_proposal", "retired_observation"],
-          "lifecycle": "compatibility",
           "description": "Wait for verification of the observation's action.",
           "input_sha256": "c0dee114147b9d5b1fd05bc5c011f7fb2fc3a377225c28d9caad7ca880edb887"
         }
@@ -1279,11 +1287,10 @@
       "variants": [
         {
           "profiles": ["D"],
+          "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/Session", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.resume",
           "guards": ["transport principal", "matching lease", "human_return", "known delivery"],
-          "prerequisites": [],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Resume after a matching human return."],
           "grant_spent": "retire the prior grant",
           "proof": [
@@ -1295,11 +1302,8 @@
           ],
           "remedies": ["NO_LEASE", "INPUT_UNCERTAIN"],
           "recovery": "Recover the original delivery before resuming.",
-          "cleanup_owner": "TransportCoordinator and owned SessionActor",
           "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["no_human_return", "unknown_delivery"],
-          "lifecycle": "active",
           "description": "Resume after the viewer returns control.",
           "input_sha256": "7a11cd787dd906a04c0bae8fb68273c8aa958ef4f9c7fb756691e403f18ffcd4"
         }
@@ -1314,12 +1318,8 @@
         {
           "profiles": ["P-viewer"],
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
-          "handler": "standpoint.control:BoundControl._window",
           "guards": ["private task binding", "private viewer", "matching lease", "owned viewer and workspace"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Summon the owned passive viewer."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "custody_verified",
@@ -1327,15 +1327,9 @@
               "evidence": "absent"
             }
           ],
-          "remedies": ["NO_LEASE", "REFUSED"],
           "recovery": "Refresh viewer ownership and workspace before retrying.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_viewer", "wrong_workspace"],
-          "lifecycle": "compatibility",
-          "description": "Summon the owned viewer window.",
-          "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
+          "description": "Summon the owned viewer window."
         }
       ]
     },
@@ -1348,12 +1342,8 @@
         {
           "profiles": ["P-viewer"],
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/ProvisionedRequest/oneOf/7", "contracts/control-v2.schema.json#/$defs/Reply"],
-          "handler": "standpoint.control:BoundControl._window",
           "guards": ["private task binding", "private viewer", "matching lease", "owned viewer and summons workspace"],
-          "prerequisites": ["A provisioned task and its owned legacy lane context."],
-          "consent": "The action stays within the authenticated caller's owned binding.",
           "live_offers": ["Dismiss the owned passive viewer."],
-          "grant_spent": "none",
           "proof": [
             {
               "level": "custody_verified",
@@ -1361,15 +1351,9 @@
               "evidence": "absent"
             }
           ],
-          "remedies": ["NO_LEASE", "REFUSED"],
           "recovery": "Refresh viewer status before retrying.",
-          "cleanup_owner": "BoundControl and its private run owner",
-          "limits": [],
-          "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["retired_viewer", "wrong_summons_workspace"],
-          "lifecycle": "compatibility",
-          "description": "Dismiss the owned viewer window.",
-          "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
+          "description": "Dismiss the owned viewer window."
         }
       ]
     },
@@ -1381,11 +1365,8 @@
       "variants": [
         {
           "profiles": ["E"],
-          "schema_refs": [],
-          "handler": "standpoint.mcp:EndpointControl.dispatch_mcp",
+          "template": "endpoint-read",
           "guards": ["verified endpoint peer", "pinned selector", "matching live run and session"],
-          "prerequisites": ["Live endpoint selected by its saved handle and revision; verified endpoint peer."],
-          "consent": "Use only the explicitly selected endpoint and owned guest viewer.",
           "live_offers": ["Inspect the selected endpoint binding and live run."],
           "grant_spent": "retire credit on a foreign binding",
           "proof": [
@@ -1397,13 +1378,9 @@
           ],
           "remedies": ["foreign_endpoint_binding", "stale_endpoint_revision"],
           "recovery": "Refresh the saved selector and bind the current live endpoint.",
-          "cleanup_owner": "EndpointControl releases frame credit on EOF. The endpoint owner detaches the viewer.",
-          "limits": [],
           "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_endpoint_status"],
-          "lifecycle": "active",
-          "description": "Inspect the selected live endpoint and run.",
-          "input_sha256": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f"
+          "description": "Inspect the selected live endpoint and run."
         }
       ]
     },
@@ -1415,11 +1392,8 @@
       "variants": [
         {
           "profiles": ["E"],
-          "schema_refs": [],
-          "handler": "standpoint.mcp:EndpointControl.dispatch_mcp",
+          "template": "endpoint-read",
           "guards": ["verified endpoint peer", "pinned selector", "owned viewer and layout"],
-          "prerequisites": ["Live endpoint selected by its saved handle and revision; verified endpoint peer."],
-          "consent": "Use only the explicitly selected endpoint and owned guest viewer.",
           "live_offers": ["Capture a fresh guest frame and target."],
           "grant_spent": "release prior frame on replacement",
           "proof": [
@@ -1431,13 +1405,9 @@
           ],
           "remedies": ["viewer_not_ready", "retired_session"],
           "recovery": "Observe again on the owned endpoint after repairing the viewer or bridge.",
-          "cleanup_owner": "EndpointControl releases frame credit on EOF. The endpoint owner detaches the viewer.",
-          "limits": [],
           "cost": "One MCP call with capture and optional or guest PNG.",
           "refusal_tests": ["foreign_viewer", "replaced_layout"],
-          "lifecycle": "active",
-          "description": "Capture a fresh guest frame and one-use input target.",
-          "input_sha256": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f"
+          "description": "Capture a fresh guest frame and one-use input target."
         }
       ]
     },
@@ -1449,11 +1419,8 @@
       "variants": [
         {
           "profiles": ["E"],
-          "schema_refs": [],
-          "handler": "standpoint.mcp:EndpointControl.dispatch_mcp",
+          "template": "endpoint-action",
           "guards": ["verified endpoint peer", "selector and run", "session, frame and target", "checked guest gesture"],
-          "prerequisites": ["Live endpoint selected by its saved handle and revision; verified endpoint peer."],
-          "consent": "Use only the explicitly selected endpoint and owned guest viewer.",
           "live_offers": ["Dispatch a guest action to the selected live endpoint."],
           "grant_spent": "one endpoint frame and target credit",
           "proof": [
@@ -1465,13 +1432,9 @@
           ],
           "remedies": ["foreign_endpoint_binding", "viewer_not_ready", "INPUT_UNCERTAIN"],
           "recovery": "Rejoin the matching original proposal before deciding on another action.",
-          "cleanup_owner": "EndpointControl releases frame credit on EOF. The endpoint owner detaches the viewer.",
-          "limits": ["Keep run, proposal_id, host, session, frame, target and decision.", "Guest keys are one printable ASCII byte."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["foreign_guest_proposal", "rotated_layout", "guest_no_effect"],
-          "lifecycle": "active",
-          "description": "Submit a guest action against the issued frame and target.",
-          "input_sha256": "b4391c808f1265730218fb2d92313d51ebce45628a97da60f9dcf17e03cf8e4e"
+          "description": "Submit a guest action against the issued frame and target."
         }
       ],
       "actions": [
@@ -1523,11 +1486,8 @@
       "variants": [
         {
           "profiles": ["E"],
-          "schema_refs": [],
-          "handler": "standpoint.mcp:EndpointControl.dispatch_mcp",
+          "template": "endpoint-action",
           "guards": ["verified endpoint peer", "selector and run", "canonical proposal digest", "matching terminal binding"],
-          "prerequisites": ["Live endpoint selected by its saved handle and revision; verified endpoint peer."],
-          "consent": "Use only the explicitly selected endpoint and owned guest viewer.",
           "live_offers": ["Recover a terminal for the original endpoint proposal."],
           "grant_spent": "release credit on matching persisted terminal",
           "proof": [
@@ -1539,13 +1499,9 @@
           ],
           "remedies": ["foreign_endpoint_binding", "INPUT_UNCERTAIN"],
           "recovery": "Inspect the guest independently while delivery remains uncertain.",
-          "cleanup_owner": "EndpointControl releases frame credit on EOF. The endpoint owner detaches the viewer.",
-          "limits": ["Keep run, proposal_id, host, session, frame, target and decision.", "Guest keys are one printable ASCII byte."],
           "cost": "One MCP call. No input dispatch.",
           "refusal_tests": ["foreign_terminal", "intent_without_terminal"],
-          "lifecycle": "active",
-          "description": "Look up a terminal for the original proposal in this binding.",
-          "input_sha256": "b4391c808f1265730218fb2d92313d51ebce45628a97da60f9dcf17e03cf8e4e"
+          "description": "Look up a terminal for the original proposal in this binding."
         }
       ]
     },
@@ -1558,27 +1514,16 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
+          "template": "cli-main",
           "handler": "standpoint.cli:_serve_control",
-          "guards": ["parse command and options"],
-          "prerequisites": ["Private runtime selected for live commands."],
-          "consent": "Explicit invocation and authority for the selected binding.",
           "live_offers": ["Dispatch raw control on the selected task-free, provisioned or resident lane."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Dispatch raw control on the selected task-free, provisioned or resident lane.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "CLI process or the selected lane owner.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.capabilities", "standpoint.launch.list", "standpoint.session.open", "standpoint.session.list", "standpoint.session.close", "standpoint.observe", "standpoint.propose", "standpoint.wait_verify", "standpoint.session.resume", "standpoint.window.summon", "standpoint.window.dismiss"]
@@ -1592,27 +1537,16 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
+          "template": "cli-main",
           "handler": "standpoint.cli:_serve_control",
-          "guards": ["parse command and options"],
-          "prerequisites": ["Private runtime selected for live commands."],
-          "consent": "Explicit invocation and authority for the selected binding.",
           "live_offers": ["Serve public MCP over stdio on the selected task-free, provisioned or resident lane."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Serve public MCP over stdio on the selected task-free, provisioned or resident lane.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "CLI process or the selected lane owner.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.capabilities", "standpoint.launch.list", "standpoint.session.open", "standpoint.session.list", "standpoint.session.close", "standpoint.observe", "standpoint.propose", "standpoint.wait_verify", "standpoint.session.resume", "standpoint.window.summon", "standpoint.window.dismiss"]
@@ -1626,27 +1560,16 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
+          "template": "cli-main",
           "handler": "standpoint.cli:_doctor",
-          "guards": ["parse command and options"],
-          "prerequisites": ["Private runtime selected for live commands."],
-          "consent": "Explicit invocation and authority for the selected binding.",
           "live_offers": ["Check the native runtime and optional planner or resident lane."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Check the native runtime and optional planner or resident lane.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "CLI process or the selected lane owner.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -1659,27 +1582,16 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
+          "template": "cli-main",
           "handler": "standpoint.cli:_execute",
-          "guards": ["parse command and options"],
-          "prerequisites": ["Private runtime selected for live commands."],
-          "consent": "Explicit invocation and authority for the selected binding.",
           "live_offers": ["Run a task with the selected authorized profile and planner or replay source."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Run a task with the selected authorized profile and planner or replay source.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "CLI process or the selected lane owner.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -1692,27 +1604,16 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
+          "template": "cli-main",
           "handler": "standpoint.cli:main",
-          "guards": ["parse command and options"],
-          "prerequisites": ["Private runtime selected for live commands."],
-          "consent": "Explicit invocation and authority for the selected binding.",
           "live_offers": ["List the frozen task catalogue."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "List the frozen task catalogue.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "CLI process or the selected lane owner.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -1725,27 +1626,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_profile_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-profile",
           "live_offers": ["Discover Chrome profiles or gedit through the resident client."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Discover Chrome profiles or gedit through the resident client.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.launch.list"]
@@ -1759,27 +1648,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_profile_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-profile",
           "live_offers": ["Launch a private Chrome clone or attach for observation."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Launch a private Chrome clone or attach for observation.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.session.open"]
@@ -1793,27 +1670,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Open an owned editor with a seed file."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Open an owned editor with a seed file.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.session.open"]
@@ -1827,27 +1692,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Bind observation of a borrowed X11 client."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Bind observation of a borrowed X11 client.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -1860,27 +1713,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Observe the bound Chrome document."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Observe the bound Chrome document.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -1893,11 +1734,7 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Capture the bound drawable."],
           "grant_spent": "replace the prior frame grant",
           "proof": [
@@ -1906,14 +1743,7 @@
               "predicate": "Capture the bound drawable.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.observe"]
@@ -1927,11 +1757,7 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Append text to an owned editor using a frame grant."],
           "grant_spent": "one editor frame grant",
           "proof": [
@@ -1940,14 +1766,7 @@
               "predicate": "Verify the editor's exact appended bytes.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "actions": [
@@ -1982,11 +1801,7 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Save the owned editor using its Ctrl+S frame-granted command."],
           "grant_spent": "one editor frame grant",
           "proof": [
@@ -1995,14 +1810,7 @@
               "predicate": "Read the saved editor bytes independently.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "actions": [
@@ -2037,11 +1845,7 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Retire the selected frame grant."],
           "grant_spent": "retire the frame grant",
           "proof": [
@@ -2050,14 +1854,7 @@
               "predicate": "Retire the old frame grant before accepting new input.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2070,11 +1867,7 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Close the owned native session."],
           "grant_spent": "retire the owned grants",
           "proof": [
@@ -2083,14 +1876,7 @@
               "predicate": "Check the native owned-session removal result.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["standpoint.session.close"]
@@ -2104,11 +1890,7 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.session:host_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-session",
           "live_offers": ["Release observation of a borrowed native session."],
           "grant_spent": "retire observation credit",
           "proof": [
@@ -2117,14 +1899,7 @@
               "predicate": "Confirm the borrowed observation binding was retired.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2137,27 +1912,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["Save a VNC or SPICE endpoint with an idempotency key."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Save a VNC or SPICE endpoint with an idempotency key.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2170,27 +1933,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["List active saved endpoints."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "List active saved endpoints.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2203,27 +1954,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["Inspect the saved endpoint and live binding."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Inspect the saved endpoint and live binding.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["endpoint_status"]
@@ -2237,27 +1976,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["Open the saved endpoint on the resident."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Open the saved endpoint on the resident.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2270,27 +1997,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["Detach the selected endpoint from the resident."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Detach the selected endpoint from the resident.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2303,27 +2018,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["Retire the saved endpoint."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "custody_verified",
               "predicate": "Retire the saved endpoint.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ]
     },
@@ -2336,27 +2039,15 @@
       "variants": [
         {
           "profiles": ["CLI"],
-          "schema_refs": [],
-          "handler": "standpoint.cli:_endpoint_request",
-          "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-          "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-          "consent": "Explicit invocation and authority for the selected binding.",
+          "template": "cli-endpoint",
           "live_offers": ["Serve the selected endpoint's MCP tools over stdio."],
-          "grant_spent": "according to the selected route",
           "proof": [
             {
               "level": "read_only",
               "predicate": "Serve the selected endpoint's MCP tools over stdio.",
               "evidence": "absent"
             }
-          ],
-          "remedies": ["REFUSED", "UNSUPPORTED_CAPABILITY"],
-          "recovery": "Inspect the terminal before retrying an operation with effects.",
-          "cleanup_owner": "Resident owns the operation until close or detach.",
-          "limits": [],
-          "cost": "One invocation. Transport entry points defer work to subsequent requests.",
-          "refusal_tests": ["invalid_cli_binding"],
-          "lifecycle": "active"
+          ]
         }
       ],
       "related_ops": ["endpoint_status", "endpoint_observe", "endpoint_propose", "endpoint_rejoin"]

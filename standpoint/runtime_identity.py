@@ -15,7 +15,7 @@ import subprocess
 import sysconfig
 import types
 
-from contracts.standpoint_l1 import WireError
+from contracts.wire import WireError
 from tools.check_pins import contained_file, digest, read_json
 
 

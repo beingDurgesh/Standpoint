@@ -1,7 +1,6 @@
 {
   "schema": "standpoint.linux-profiles/v1",
   "platform": "linux/arm64",
-  "task_map_sha256": "c003c894b69a82cf2895193d887c53abdbae12d89c4919830cccacde5d4ba3bf",
   "effective_dependencies": {
     "schema": "standpoint.effective-dependencies/v1",
     "optional": ["ocr"]
@@ -19,6 +18,5 @@
       "program": "gedit",
       "fixture_origin": null
     }
-  },
-  "public_stimuli_sha256": "efdc416f6b37e7e381cce83988a4427fb865780eeaec5620e379db1ade2db4e6"
+  }
 }

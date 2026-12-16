@@ -1,16 +1,26 @@
 //! Resident-owned proposal identity, closed editor decisions and durable replay.
 use crate::{Fault, Result, frame::digest, require, token};
 use rustix::fs::{
-    AtFlags, FlockOperation, Mode as FileMode, OFlags, flock, openat, renameat, unlinkat,
+    AtFlags, FallocateFlags, FlockOperation, Mode as FileMode, OFlags, RenameFlags, fallocate,
+    flock, openat, renameat, renameat_with, statat, unlinkat,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::File,
-    io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    io::Read,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
+
+#[path = "run_journal.rs"]
+pub mod run_journal;
+
+const MAX_ENTRIES: usize = 32;
+const MAX_JOURNAL_BYTES: usize = 512 * 1024;
+const MAX_FILES: usize = 4096;
 
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -607,7 +617,7 @@ impl History {
         )
     }
     pub fn admit(&mut self, proposal: &Proposal, digest: &str) -> Result<()> {
-        require(self.entries.len() < 32, "proposal_limit")?;
+        require(self.entries.len() < MAX_ENTRIES, "proposal_limit")?;
         self.settled()?;
         self.entries.push(Entry {
             proposal: proposal.clone(),
@@ -621,6 +631,11 @@ impl History {
 pub struct Ledger {
     dir: File,
     path: PathBuf,
+    // flock excludes other residents, not concurrent jobs in this one. Hold
+    // this guard only over file transactions, never over native input.
+    in_flight: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    before_sync: fn(&File) -> std::io::Result<()>,
 }
 impl Ledger {
     pub fn new(path: &Path) -> Result<Self> {
@@ -637,10 +652,17 @@ impl Ledger {
         Ok(Self {
             dir,
             path: path.into(),
+            in_flight: Mutex::default(),
+            #[cfg(test)]
+            before_sync: |_| Ok(()),
         })
     }
-    fn name(&self, run: &str) -> Result<String> {
-        require(valid_id(run), "invalid_run")?;
+    fn transaction(&self) -> Result<MutexGuard<'_, HashSet<String>>> {
+        self.in_flight
+            .lock()
+            .map_err(|_| Fault::refuse("run_fenced"))
+    }
+    fn check_dir(&self) -> Result<()> {
         let m = self.dir.metadata()?;
         let p = std::fs::symlink_metadata(&self.path)?;
         require(
@@ -649,98 +671,189 @@ impl Ledger {
                 && m.mode() & 0o777 == 0o700
                 && m.uid() == rustix::process::getuid().as_raw(),
             "ledger_directory_changed",
-        )?;
+        )
+    }
+    fn name(&self, run: &str) -> Result<String> {
+        require(valid_id(run), "invalid_run")?;
+        self.check_dir()?;
         Ok(format!("act-{}.json", digest(run.as_bytes())))
     }
     pub(crate) fn check_unused(&self, run: &str) -> Result<()> {
-        let name = self.name(run)?;
-        match rustix::fs::statat(&self.dir, &*name, AtFlags::SYMLINK_NOFOLLOW) {
+        self.require_absent(&self.name(run)?, "run_exists")
+    }
+    fn require_absent(&self, name: &str, occupied: &str) -> Result<()> {
+        match statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => Ok(()),
-            Ok(_) => Err(Fault::refuse("run_exists")),
+            Ok(_) => Err(Fault::refuse(occupied)),
             Err(error) => Err(Fault::runtime(error)),
         }
     }
     pub fn read(&self, run: &str) -> Result<History> {
         let name = self.name(run)?;
-        let file = File::from(
-            openat(
-                &self.dir,
-                &*name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                FileMode::empty(),
-            )
-            .map_err(|_| Fault::refuse("journal_unavailable"))?,
-        );
+        let history: History = self
+            .read_record(&name)?
+            .ok_or_else(|| Fault::refuse("journal_unavailable"))?;
+        require(history.run == run, "corrupt_journal")?;
+        Ok(history)
+    }
+    fn read_record<T: serde::de::DeserializeOwned + Serialize>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>> {
+        let file = match openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            FileMode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(Fault::refuse("journal_unavailable")),
+        };
         let m = file.metadata()?;
         require(
             m.is_file()
                 && m.uid() == rustix::process::getuid().as_raw()
                 && m.mode() & 0o777 == 0o600
                 && m.nlink() == 1
-                && m.len() <= 524288,
+                && m.len() <= MAX_JOURNAL_BYTES as u64,
             "invalid_journal",
         )?;
         let mut bytes = Vec::new();
-        file.take(524289).read_to_end(&mut bytes)?;
-        let (sha, history): (String, History) = serde_json::from_slice(&bytes)?;
+        file.take(MAX_JOURNAL_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let (sha, history): (String, T) = serde_json::from_slice(&bytes)?;
         require(
-            bytes.len() as u64 == m.len()
-                && history.run == run
-                && sha == digest(&serde_json::to_vec(&history)?),
+            bytes.len() as u64 == m.len() && sha == digest(&serde_json::to_vec(&history)?),
             "corrupt_journal",
         )?;
         self.dir.sync_all()?;
-        Ok(history)
+        Ok(Some(history))
+    }
+    fn reserve_files(&self, count: usize) -> Result<()> {
+        let mut available = MAX_FILES;
+        for entry in std::fs::read_dir(&self.path)? {
+            entry?;
+            require(available > count, "journal_capacity")?;
+            available -= 1;
+        }
+        Ok(())
+    }
+    fn sync(&self, file: &File) -> Result<()> {
+        #[cfg(test)]
+        (self.before_sync)(file)?;
+        Ok(file.sync_all()?)
     }
     pub fn write(&self, h: &History, create: bool) -> Result<()> {
+        let _guard = self.transaction()?;
         let name = self.name(&h.run)?;
+        require(h.entries.len() <= MAX_ENTRIES, "proposal_limit")?;
         if create {
-            require(
-                std::fs::read_dir(&self.path)?.take(4097).count() < 4096,
-                "journal_capacity",
-            )?;
+            self.reserve_files(1)?;
+        } else {
+            // A replacement may not silently mint a fresh, unreserved claim.
+            statat(&self.dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| Fault::refuse("journal_unavailable"))?;
         }
-        let tmp = format!(".stage-{}", token()?);
-        let bytes = serde_json::to_vec(&(digest(&serde_json::to_vec(h)?), h))?;
-        require(bytes.len() <= 524288, "journal_capacity")?;
-        let mut file = File::from(
-            openat(
-                &self.dir,
-                &*tmp,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                FileMode::RUSR | FileMode::WUSR,
-            )
-            .map_err(Fault::runtime)?,
-        );
-        let result = (|| -> Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            if create {
-                rustix::fs::renameat_with(
-                    &self.dir,
-                    &*tmp,
-                    &self.dir,
-                    &*name,
-                    rustix::fs::RenameFlags::NOREPLACE,
-                )
-                .map_err(|e| {
-                    if e == rustix::io::Errno::EXIST {
-                        Fault::refuse("run_exists")
-                    } else {
-                        Fault::runtime(e)
-                    }
-                })?;
-            } else {
-                renameat(&self.dir, &*tmp, &self.dir, &*name).map_err(Fault::runtime)?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            unlinkat(&self.dir, &*tmp, AtFlags::empty()).map_err(Fault::cleanup)?;
+        let bytes = sealed(h)?;
+        let mut stage = Stage::new(self, 0)?;
+        let result = stage.install(&name, &bytes, create);
+        stage.discard()?;
+        result
+    }
+}
+
+fn sealed(value: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&(digest(&serde_json::to_vec(value)?), value))?;
+    require(bytes.len() <= MAX_JOURNAL_BYTES, "journal_capacity")?;
+    Ok(bytes)
+}
+
+/// A private inode prepared before publication. A run keeps a second one
+/// reserved so even the last terminal can be written at the directory quota.
+struct Stage<'a> {
+    ledger: &'a Ledger,
+    name: String,
+    file: File,
+    temporary: bool,
+}
+
+impl<'a> Stage<'a> {
+    fn new(ledger: &'a Ledger, reserve: usize) -> Result<Self> {
+        Self::at(ledger, format!(".stage-{}", token()?), reserve)
+    }
+    fn at(ledger: &'a Ledger, name: String, reserve: usize) -> Result<Self> {
+        let file = File::from(openat(
+            &ledger.dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            FileMode::RUSR | FileMode::WUSR,
+        )?);
+        let stage = Self {
+            ledger,
+            name,
+            file,
+            temporary: true,
+        };
+        if reserve > 0 {
+            fallocate(&stage.file, FallocateFlags::KEEP_SIZE, 0, reserve as u64)?;
         }
-        result?;
-        self.dir.sync_all()?;
+        Ok(stage)
+    }
+    fn check_inode(&self) -> Result<()> {
+        let named = statat(
+            &self.ledger.dir,
+            self.name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        let pinned = self.file.metadata()?;
+        require(
+            (named.st_dev, named.st_ino) == (pinned.dev(), pinned.ino())
+                && pinned.nlink() == 1
+                && pinned.mode() & 0o777 == 0o600
+                && pinned.uid() == rustix::process::getuid().as_raw(),
+            "invalid_journal",
+        )
+    }
+    fn discard(&mut self) -> Result<()> {
+        if self.temporary {
+            self.temporary = false;
+            self.check_inode().map_err(Fault::cleanup)?;
+            unlinkat(&self.ledger.dir, self.name.as_str(), AtFlags::empty())
+                .map_err(Fault::cleanup)?;
+        }
         Ok(())
+    }
+    fn prepare(&self, bytes: &[u8]) -> Result<()> {
+        self.file.write_all_at(bytes, 0)?;
+        if self.file.metadata()?.len() > bytes.len() as u64 {
+            self.file.set_len(bytes.len() as u64)?;
+        }
+        self.ledger.sync(&self.file)?;
+        self.check_inode()
+    }
+    fn install(&mut self, name: &str, bytes: &[u8], create: bool) -> Result<()> {
+        self.prepare(bytes)?;
+        let dir = &self.ledger.dir;
+        if create {
+            renameat_with(dir, self.name.as_str(), dir, name, RenameFlags::NOREPLACE).map_err(
+                |e| match e {
+                    rustix::io::Errno::EXIST => Fault::refuse("run_exists"),
+                    _ => Fault::runtime(e),
+                },
+            )?;
+        } else {
+            renameat(dir, self.name.as_str(), dir, name)?;
+        }
+        self.temporary = false;
+        self.name = name.into();
+        self.ledger.sync(dir)
+    }
+}
+
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        let _ = self.discard();
     }
 }
 #[cfg(test)]
