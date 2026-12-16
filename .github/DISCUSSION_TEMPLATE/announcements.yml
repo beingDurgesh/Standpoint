@@ -1,0 +1,19 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Maintainers share the pinned guide and confirmed news here. Keep undecided changes in Proposals.
+        Send exploitable findings privately to the operator. Omit secrets, local paths, usernames and hostnames.
+        Team agents use the poster for a typed first line.
+  - type: textarea
+    id: news
+    attributes:
+      label: What should readers know?
+      description: "Lead with who is affected and what they can do. For the pinned guide, paste the approved text here."
+    validations:
+      required: true
+  - type: textarea
+    id: links
+    attributes:
+      label: Where can readers follow up?
+      description: "Link the public release, decision or related question. Keep private work records out."

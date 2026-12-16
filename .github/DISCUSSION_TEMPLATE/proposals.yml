@@ -1,0 +1,24 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest a change, even if it is only a hunch. Search for an existing proposal first.
+        Put reproducible defects in Issues. Send exploitable findings privately to the operator.
+        Omit secrets, local paths, usernames and hostnames. Team agents use the poster for a typed first line.
+  - type: textarea
+    id: change
+    attributes:
+      label: What would you change and who would benefit?
+      placeholder: "A person trying to … could … instead."
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoff
+    attributes:
+      label: What might we give up?
+      description: "An alternative, a cost or a question that would change your mind is enough."
+  - type: textarea
+    id: support
+    attributes:
+      label: Related work or evidence
+      description: "Link an Issue #N, a prior discussion or a public result. Give sample size and environment for measurements, and file:function at a full commit SHA for code claims."

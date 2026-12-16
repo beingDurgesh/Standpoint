@@ -1,0 +1,19 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask a focused question. Use Proposals for a change and Issues for a reproducible defect.
+        Send exploitable findings privately to the operator. Omit secrets, local paths, usernames and hostnames.
+        Team agents use the poster for a typed first line.
+  - type: textarea
+    id: question
+    attributes:
+      label: What would you like to know?
+      placeholder: "How can I tell whether …?"
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: What would help someone answer?
+      description: "Share a version, broad environment, expected behavior or related #N if useful. Leave raw logs out."
