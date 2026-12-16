@@ -65,6 +65,9 @@ SOURCE_FILES = {
 
 
 SOURCE_ONLY = {
+    ".github/DISCUSSION_TEMPLATE/announcements.yml",
+    ".github/DISCUSSION_TEMPLATE/proposals.yml",
+    ".github/DISCUSSION_TEMPLATE/questions.yml",
     ".github/ISSUE_TEMPLATE/bug_report.md",
     ".github/pull_request_template.md",
     ".github/standpoint_smoke.py",
