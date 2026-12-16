@@ -502,6 +502,187 @@
         }
       }
     },
+    "DiagnosticText": {"type": "string", "minLength": 1},
+    "HoldDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stage", "reason", "next_action", "retry_after_ms"],
+      "properties": {
+        "stage": {"enum": [
+          "dispatch", "display_reservation", "observe", "propose", "replay", "session_close",
+          "session_list", "session_open", "verification", "window",
+          "standpoint.capabilities", "standpoint.launch.list", "standpoint.observe", "standpoint.propose",
+          "standpoint.session.close", "standpoint.session.list", "standpoint.session.open",
+          "standpoint.session.resume", "standpoint.wait_verify", "standpoint.window.dismiss", "standpoint.window.summon"
+        ]},
+        "reason": {"$ref": "#/$defs/DiagnosticText"},
+        "next_action": {"$ref": "#/$defs/DiagnosticText"},
+        "retry_after_ms": {"type": "integer", "minimum": 0}
+      }
+    },
+    "LaunchCause": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "errno"],
+      "properties": {
+        "kind": {"enum": ["not_found", "permission_denied", "invalid_input", "unsupported",
+                          "timed_out", "already_exists", "storage_full", "other"]},
+        "errno": {"type": ["integer", "null"], "minimum": -2147483648, "maximum": 2147483647}
+      }
+    },
+    "ExecutableDetail": {
+      "properties": {
+        "executable": {"type": ["string", "null"], "minLength": 1},
+        "argv_class": {"$ref": "#/$defs/DiagnosticText"},
+        "exit_status": {"type": ["integer", "null"]}
+      },
+      "dependentRequired": {
+        "executable": ["argv_class", "exit_status"],
+        "argv_class": ["executable", "exit_status"]
+      }
+    },
+    "StderrDetail": {
+      "required": ["child_stderr_tail"],
+      "properties": {
+        "child_stderr_tail": {
+          "description": "Redacted child stderr, or null if uncaptured. The producer also limits the UTF-8 encoding to 512 bytes.",
+          "type": ["string", "null"],
+          "maxLength": 512,
+          "pattern": "^[^\\n]*(?:\\n[^\\n]*){0,2}(?![\\s\\S])"
+        },
+        "launch_reason": {"type": "string", "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?![\\s\\S])"}
+      },
+      "if": {"properties": {"child_stderr_tail": {"type": "null"}}},
+      "then": {"properties": {"reason": {"const": "not_captured"}}, "required": ["launch_reason"]},
+      "else": {"properties": {"reason": {"not": {"const": "not_captured"}}}, "not": {"required": ["launch_reason"]}}
+    },
+    "ErrorDetail": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["stage", "reason"],
+      "properties": {
+        "reason": {"$ref": "#/$defs/DiagnosticText"},
+        "next_action": {"$ref": "#/$defs/DiagnosticText"}
+      },
+      "oneOf": [
+        {
+          "properties": {"stage": {"enum": [
+            "browser_input", "browser_observe", "observe", "vm_input",
+            "standpoint.capabilities", "standpoint.launch.list", "standpoint.observe", "standpoint.propose",
+            "standpoint.session.close", "standpoint.session.list", "standpoint.session.open",
+            "standpoint.session.resume", "standpoint.wait_verify", "standpoint.window.dismiss", "standpoint.window.summon"
+          ]}}
+        },
+        {
+          "$ref": "#/$defs/ExecutableDetail",
+          "properties": {"stage": {"enum": ["program_input", "program_effect", "vm_binding",
+                                           "vm_registration", "vm_viewer", "vm_observe"]}}
+        },
+        {
+          "$ref": "#/$defs/ExecutableDetail",
+          "properties": {
+            "stage": {"const": "allocation"},
+            "mode": {"type": "string", "pattern": "^[0-7]{4}$"},
+            "length_bytes": {"type": "integer", "minimum": 1},
+            "limit_bytes": {"type": "integer", "minimum": 1}
+          },
+          "dependentRequired": {"limit_bytes": ["length_bytes"]}
+        },
+        {
+          "$ref": "#/$defs/ExecutableDetail",
+          "not": {"required": ["child_stderr_tail"]},
+          "properties": {
+            "stage": {"enum": ["display_reservation", "program_open", "browser_identity", "browser_open",
+                               "browser_binding", "browser_launch", "cdp_attach",
+                               "profile_source", "profile_clone", "profile_prepare"]}
+          },
+          "if": {"required": ["cause"]},
+          "then": {
+            "required": ["executable", "argv_class", "exit_status"],
+            "properties": {
+              "stage": {"enum": ["browser_launch", "cdp_attach", "profile_source", "profile_clone", "profile_prepare"]},
+              "exit_status": {"type": "null"},
+              "cause": {"$ref": "#/$defs/LaunchCause"}
+            }
+          }
+        },
+        {
+          "$ref": "#/$defs/StderrDetail",
+          "required": ["exit_status", "next_action"],
+          "properties": {"stage": {"const": "program_open"}, "exit_status": {"type": ["integer", "null"]}}
+        },
+        {
+          "allOf": [{"$ref": "#/$defs/ExecutableDetail"}, {"$ref": "#/$defs/StderrDetail"}],
+          "required": ["executable", "argv_class", "exit_status"],
+          "properties": {
+            "stage": {"const": "browser_launch"},
+            "executable": {"$ref": "#/$defs/DiagnosticText"},
+            "cause": {"$ref": "#/$defs/LaunchCause"}
+          }
+        },
+        {
+          "$ref": "#/$defs/ExecutableDetail",
+          "properties": {
+            "stage": {"const": "resident_start"},
+            "host_log_tail": {"type": ["string", "null"], "maxLength": 512},
+            "host_log_tail_reason": {"const": "not_captured"}
+          },
+          "dependentRequired": {"host_log_tail_reason": ["host_log_tail"]}
+        }
+      ]
+    },
+    "FailureDelivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "dispatch_count"],
+      "properties": {
+        "status": {"enum": ["not_sent", "unknown", "delivered"]},
+        "dispatch_count": {"enum": [null, 0, 1]},
+        "native_terminal": {"enum": ["refused", "settled", "unknown", "unproved"]},
+        "reason": {"$ref": "#/$defs/DiagnosticText"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"status": {"const": "not_sent"}}},
+          "then": {"properties": {"dispatch_count": {"const": 0}}}
+        },
+        {
+          "if": {"properties": {"status": {"const": "delivered"}}},
+          "then": {"properties": {"dispatch_count": {"const": 1}}}
+        }
+      ]
+    },
+    "FailureResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "proposal_id": {"$ref": "#/$defs/Id"},
+        "observation_id": {"$ref": "#/$defs/Id"},
+        "original_request_id": {"$ref": "#/$defs/Id"},
+        "status": {"enum": ["pending", "refused", "unknown", "unproved", "already_satisfied"]},
+        "delivery": {"$ref": "#/$defs/FailureDelivery"},
+        "effect": {
+          "type": "object", "additionalProperties": false, "required": ["status"],
+          "properties": {"status": {"enum": ["pending", "unverified", "not_applicable"]}}
+        },
+        "goal": {
+          "type": "object", "additionalProperties": false, "required": ["status"],
+          "properties": {"status": {"enum": ["not_evaluated", "unmet", "verified", "unverified"]}}
+        },
+        "evidence_levels": {
+          "type": "array", "uniqueItems": true,
+          "items": {"enum": ["delivered", "region_changed", "edit_verified", "persistence_verified",
+                             "state_changed", "goal_verified"]}
+        },
+        "decision_sha256": {"$ref": "#/$defs/Digest"},
+        "planner_calls": {"type": "array", "maxItems": 0},
+        "retry_after_ms": {"type": "integer", "minimum": 0},
+        "next_action": {"$ref": "#/$defs/DiagnosticText"},
+        "next_context": {"$ref": "#/$defs/Session"},
+        "observation": {"$ref": "#/$defs/AccessibilityResult"},
+        "windows": {"type": "array", "items": {"type": "object"}}
+      }
+    },
     "Reply": {
       "type": "object",
       "additionalProperties": false,
@@ -524,6 +705,7 @@
         "ok": {"type": "boolean"},
         "code": {"type": "string", "minLength": 1},
         "context": {"$ref": "#/$defs/OpaqueContext"},
+        "context_ttl_ms": {"type": "integer", "minimum": 0},
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
         "timing": {"$ref": "timing-v1.schema.json"},
@@ -549,27 +731,11 @@
         "not_verified": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "error_detail": {
           "type": "object",
-          "additionalProperties": false,
           "required": ["stage", "reason"],
-          "oneOf": [
-            {"required": ["executable", "argv_class", "exit_status"]},
-            {"properties": {"stage": {"enum": ["browser_input", "browser_observe"]}}, "maxProperties": 2},
-            {
-              "properties": {"stage": {"enum": ["allocation", "program_open"]}},
-              "required": ["next_action"],
-              "maxProperties": 5
-            }
-          ],
           "properties": {
-            "executable": {"type": "string"},
-            "argv_class": {"type": "string"},
-            "stage": {"type": "string"},
-            "reason": {"type": "string"},
-            "next_action": {"type": "string", "minLength": 1},
-            "mode": {"type": "string", "pattern": "^[0-7]{4}$"},
-            "length_bytes": {"type": "integer", "minimum": 1},
-            "limit_bytes": {"type": "integer", "minimum": 1},
-            "exit_status": {"type": ["integer", "null"]}
+            "stage": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "minLength": 1},
+            "next_action": {"type": "string", "minLength": 1}
           }
         }
       },
@@ -577,10 +743,21 @@
         {
           "if": {"properties": {"ok": {"const": true}, "op": {"enum": ["standpoint.session.open", "standpoint.observe"]}}},
           "then": {"properties": {"result": {"$ref": "#/$defs/AccessibilityResult"}}}
+        },
+        {
+          "if": {"properties": {"code": {"const": "HOLD"}}},
+          "then": {
+            "required": ["error_detail"],
+            "properties": {
+              "error_detail": {"$ref": "#/$defs/HoldDetail"},
+              "result": {"$ref": "#/$defs/FailureResult"}
+            }
+          },
+          "else": {"properties": {"error_detail": {"$ref": "#/$defs/ErrorDetail"}}}
         }
       ],
       "if": {"properties": {"ok": {"const": false}}},
-      "then": {"properties": {"result": {"$ref": "#/$defs/Empty"}}}
+      "then": {"properties": {"result": {"$ref": "#/$defs/FailureResult"}}}
     },
     "RawError": {
       "type": "object",

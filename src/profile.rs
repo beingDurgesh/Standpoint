@@ -1532,6 +1532,7 @@ pub(crate) struct Candidate {
     pub dir: PathBuf,
     pub id: String,
     window_name: Option<String>,
+    fresh: bool,
     package: Option<ChromePackage>,
     sealed: Option<WindowSeal>,
 }
@@ -1690,9 +1691,16 @@ impl Candidate {
             root: root.into(),
             dir: dir.into(),
             window_name: None,
+            fresh: false,
             package,
             sealed: None,
         })
+    }
+
+    fn fresh(binary: &Path, root: &Path, package: Option<ChromePackage>) -> Result<Self> {
+        let mut candidate = Self::new(binary, root, &root.join("Default"), package)?;
+        candidate.fresh = true;
+        Ok(candidate)
     }
 
     pub fn recheck(&self) -> Result<()> {
@@ -1948,7 +1956,11 @@ impl Candidate {
             .as_ref()
             .ok_or_else(|| Fault::refuse("launcher_unqualified"))?;
         // The packaged shell launcher uses its own path to locate its sibling Chrome image.
-        let mut cmd = std::process::Command::new(&package.launcher.path);
+        self.command_for(&package.launcher.path)
+    }
+
+    fn command_for(&self, launcher: &Path) -> Result<std::process::Command> {
+        let mut cmd = std::process::Command::new(launcher);
         for (prefix, path) in self.switches()? {
             let mut arg = std::ffi::OsString::from(prefix);
             arg.push("=");
@@ -1962,6 +1974,9 @@ impl Candidate {
         ]);
         if let Some(name) = &self.window_name {
             cmd.arg(format!("--window-name={name}"));
+        }
+        if self.fresh {
+            cmd.arg(FRESH_BROWSER_BACKGROUNDING);
         }
         Ok(cmd)
     }
@@ -2534,11 +2549,147 @@ pub(crate) fn discover(app: Option<&str>, root: Option<&Path>) -> Result<Value> 
     };
     Ok(json!({"applications":[row],"effective_dependencies":dependencies}))
 }
+pub(crate) const FRESH_BROWSER_BACKGROUNDING: &str = "--disable-backgrounding-occluded-windows";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FreshRenderer {
+    SwiftShader,
+    DisableGpu,
+}
+
+pub(crate) fn fresh_renderer_policy() -> Option<FreshRenderer> {
+    renderer_for(Path::new("/dev/dri"), Path::new(CHROME_ROOT))
+}
+
+fn renderer_for(dri: &Path, chrome: &Path) -> Option<FreshRenderer> {
+    if !gpu_less(dri)? {
+        return None;
+    }
+    Some(if swiftshader_bundle(chrome).is_some() {
+        FreshRenderer::SwiftShader
+    } else {
+        FreshRenderer::DisableGpu
+    })
+}
+
+const RENDERER_SCAN_LIMIT: usize = 256;
+
+fn gpu_less(path: &Path) -> Option<bool> {
+    let dir = match open_directory(path, OFlags::RDONLY) {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) => {
+            // A dangling symlink or another ambiguous entry is not confirmed absent.
+            return matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+                .then_some(true);
+        }
+        Err(_) => return None,
+    };
+    for (index, entry) in entries(&dir).ok()?.enumerate() {
+        if index >= RENDERER_SCAN_LIMIT {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let number = name
+            .to_bytes()
+            .strip_prefix(b"renderD")
+            .or_else(|| name.to_bytes().strip_prefix(b"card"));
+        if !number.is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit)) {
+            continue;
+        }
+        let no_follow = AtFlags::SYMLINK_NOFOLLOW;
+        let stat = fd::statat(&dir, name, no_follow).ok()?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
+            return None;
+        }
+        if graphics_device_access(fd::accessat(
+            &dir,
+            name,
+            fd::Access::READ_OK | fd::Access::WRITE_OK,
+            AtFlags::EACCESS | no_follow,
+        ))? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn graphics_device_access(access: rustix::io::Result<()>) -> Option<bool> {
+    match access {
+        Ok(()) => Some(true),
+        Err(Errno::ACCESS | Errno::PERM) => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn swiftshader_bundle(root: &Path) -> Option<()> {
+    let mut manifest = None;
+    let mut library = None;
+    for (index, entry) in fs::read_dir(root).ok()?.enumerate() {
+        if index >= RENDERER_SCAN_LIMIT {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.contains("swiftshader")) else {
+            continue;
+        };
+        let slot = if name.starts_with("lib") && name.ends_with(".so") {
+            &mut library
+        } else if name.ends_with(".json") {
+            &mut manifest
+        } else {
+            continue;
+        };
+        if !entry.file_type().ok()?.is_file() || slot.replace(entry.path()).is_some() {
+            return None;
+        }
+    }
+    let reason = "swiftshader_bundle_unproved";
+    let manifest = manifest?;
+    let (manifest_id, contents) = FileIdentity::open(&manifest, root, reason).ok()?;
+    let library = library?;
+    let (library_id, mut file) = FileIdentity::open(&library, root, reason).ok()?;
+    if manifest_id.path != manifest
+        || library_id.path != library
+        || !swiftshader_manifest(
+            &bounded(contents, 4096).ok()?,
+            library.file_name()?.to_str()?,
+        )
+    {
+        return None;
+    }
+    crate::native::check_elf(&mut file, false).ok()?;
+    manifest_id.unchanged(reason).ok()?;
+    library_id.unchanged(reason).ok()
+}
+
+fn swiftshader_manifest(contents: &str, library: &str) -> bool {
+    let Ok(data) = serde_json::from_str::<Value>(contents) else {
+        return false;
+    };
+    let version = |value: &Value| {
+        value.as_str().is_some_and(|value| {
+            let mut parts = value.split('.');
+            (0..3).all(|_| {
+                parts.next().is_some_and(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            }) && parts.next().is_none()
+        })
+    };
+    version(&data["file_format_version"])
+        && version(&data["ICD"]["api_version"])
+        && data["ICD"]["library_path"]
+            .as_str()
+            .is_some_and(|path| path.strip_prefix("./").unwrap_or(path) == library)
+}
+
 /// The packaged Google Chrome on a fresh owned root, prepared for its startup window name.
 pub(crate) fn fixture(root: &Path) -> Result<Candidate> {
     let launcher = Path::new(LAUNCHER);
     let package = ChromePackage::resolve(launcher)?;
-    let mut p = Candidate::new(launcher, root, &root.join("Default"), Some(package))?;
+    let mut p = Candidate::fresh(launcher, root, Some(package))?;
     p.prepare()?;
     // A fresh profile can acquire credentials once its browser runs. Track the same private
     // staging directory as a clone, with the owner record outside the browser's user-data root.
@@ -2847,6 +2998,98 @@ mod unit_tests {
             );
         }
         assert!(check(&root.join("."), b"--profile-directory=Default").unwrap());
+    }
+
+    #[test]
+    fn x86g_fresh_command() {
+        let scratch = Scratch::new("fresh-command");
+        let dri = scratch.join("dri");
+        let chrome = scratch.join("chrome");
+        assert_eq!(renderer_for(&dri, &chrome), Some(FreshRenderer::DisableGpu));
+        private_dir(&dri).unwrap();
+        assert_eq!(gpu_less(&dri), Some(true));
+        assert_eq!(graphics_device_access(Ok(())), Some(true));
+        assert_eq!(graphics_device_access(Err(Errno::ACCESS)), Some(false));
+        assert_eq!(graphics_device_access(Err(Errno::PERM)), Some(false));
+        assert_eq!(graphics_device_access(Err(Errno::IO)), None);
+        private_write(dri.join("card0"), b"").unwrap();
+        assert_eq!(renderer_for(&dri, &chrome), None);
+        fs::remove_file(dri.join("card0")).unwrap();
+        std::os::unix::fs::symlink("missing", dri.join("renderD128")).unwrap();
+        assert_eq!(renderer_for(&dri, &chrome), None);
+        fs::remove_file(dri.join("renderD128")).unwrap();
+        for index in 0..=RENDERER_SCAN_LIMIT {
+            private_write(dri.join(format!("unrelated-{index}")), b"").unwrap();
+        }
+        assert_eq!(renderer_for(&dri, &chrome), None);
+
+        assert!(swiftshader_manifest(
+            r#"{"file_format_version":"1.0.0","ICD":{"api_version":"1.0.5","library_path":"./libvk_swiftshader.so"}}"#,
+            "libvk_swiftshader.so",
+        ));
+        for path in [
+            "../libvk_swiftshader.so",
+            "/libvk_swiftshader.so",
+            "other.so",
+        ] {
+            assert!(!swiftshader_manifest(
+                &json!({
+                    "file_format_version": "1.0.0",
+                    "ICD": {"api_version": "1.0.5", "library_path": path},
+                })
+                .to_string(),
+                "libvk_swiftshader.so"
+            ));
+        }
+        assert!(!swiftshader_manifest("{malformed", "libvk_swiftshader.so"));
+        let default = scratch.join("Default");
+        private_dir(&default).unwrap();
+        private_write(default.join("Preferences"), b"{}").unwrap();
+        let launcher = env::current_exe().unwrap();
+        for fresh in [false, true] {
+            let candidate = if fresh {
+                Candidate::fresh(&launcher, &scratch, None)
+            } else {
+                Candidate::new(&launcher, &scratch, &default, None)
+            }
+            .unwrap();
+            assert_eq!(
+                candidate.command().unwrap_err().code,
+                "launcher_unqualified"
+            );
+            for translate in [false, true] {
+                let mut cmd = candidate.command_for(&launcher).unwrap();
+                if translate {
+                    cmd.arg("--disable-features=Translate");
+                }
+                let count = |cmd: &std::process::Command, switch: &str| {
+                    cmd.get_args().filter(|arg| *arg == switch).count()
+                };
+                assert_eq!(
+                    count(&cmd, "--disable-backgrounding-occluded-windows"),
+                    usize::from(fresh)
+                );
+                let _pipe = crate::cdp::ProfilePort::pipe(&mut cmd).unwrap();
+                for switch in [
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--disable-background-timer-throttling",
+                ] {
+                    assert_eq!(count(&cmd, switch), usize::from(fresh), "{switch}");
+                }
+                assert_eq!(
+                    cmd.get_args()
+                        .filter_map(|arg| arg.to_str()?.strip_prefix("--disable-features="))
+                        .last(),
+                    match (fresh, translate) {
+                        (true, true) => Some("Translate,CalculateNativeWinOcclusion"),
+                        (true, false) => Some("CalculateNativeWinOcclusion"),
+                        (false, true) => Some("Translate"),
+                        (false, false) => None,
+                    }
+                );
+            }
+        }
     }
 
     #[test]

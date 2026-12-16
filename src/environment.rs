@@ -1,5 +1,6 @@
 use crate::{
     Fault, Result,
+    authority::{authority_live, deadline_display_lock},
     budget::{Kind, RequestBudget},
     frame::digest,
     require, token,
@@ -25,16 +26,150 @@ use std::{
     os::unix::{ffi::OsStrExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, TryLockError, mpsc},
     thread,
     time::{Duration, Instant},
 };
-use x11rb::protocol::{xproto::*, xtest};
+use x11rb::{
+    connection::Connection,
+    protocol::{Event, xproto::*, xtest},
+};
 
 const SYSTEM_BIN: &str = "/usr/bin";
 const SYSTEM_GAMES: &str = "/usr/games";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
 const BROWSER_WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
+
+struct BrowserWindowEvents {
+    x: X,
+    root: Window,
+    properties: [Atom; 4],
+}
+
+impl BrowserWindowEvents {
+    fn arm(x: X) -> Result<Self> {
+        let root = x11::root(&x);
+        let net_name = x.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+        let role = x.intern_atom(false, b"WM_WINDOW_ROLE")?.reply()?.atom;
+        x.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )?
+        .check()?;
+        Ok(Self {
+            x,
+            root,
+            properties: [
+                AtomEnum::WM_NAME.into(),
+                AtomEnum::WM_CLASS.into(),
+                net_name,
+                role,
+            ],
+        })
+    }
+
+    fn watch(self, group: Pid, until: Instant) -> io::Result<BrowserWindowWake> {
+        let Self {
+            x,
+            root,
+            properties,
+        } = self;
+        let x = Arc::new(x);
+        let observer = Arc::clone(&x);
+        let (send, ready) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new().spawn(move || {
+            let x = &*observer;
+            x11::deadline(until);
+            let owned = |window| {
+                x11::client_pid(x, window)
+                    .is_ok_and(|pid| pid.is_some_and(|pid| member(pid, group)))
+            };
+            while Instant::now() < until && !x11::disconnected(x) {
+                let Ok(event) = x.wait_for_event() else {
+                    break;
+                };
+                let window = match event {
+                    Event::CreateNotify(e)
+                        if e.response_type == CREATE_NOTIFY_EVENT
+                            && e.parent == root
+                            && !e.override_redirect
+                            && owned(e.window) =>
+                    {
+                        // Chrome can set the role or launch title after mapping.
+                        if let Ok(cookie) = x.change_window_attributes(
+                            e.window,
+                            &ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
+                        ) {
+                            let _ = cookie.check();
+                        }
+                        continue;
+                    }
+                    Event::MapNotify(e)
+                        if e.response_type == MAP_NOTIFY_EVENT
+                            && e.event == root
+                            && !e.override_redirect =>
+                    {
+                        e.window
+                    }
+                    Event::PropertyNotify(e)
+                        if e.response_type == PROPERTY_NOTIFY_EVENT
+                            && e.state == Property::NEW_VALUE
+                            && properties.contains(&e.atom) =>
+                    {
+                        e.window
+                    }
+                    _ => continue,
+                };
+                if owned(window) {
+                    let _ = send.try_send(());
+                }
+            }
+        })?;
+        Ok(BrowserWindowWake {
+            x,
+            ready,
+            worker: Some(worker),
+        })
+    }
+}
+
+struct BrowserWindowWake {
+    x: Arc<X>,
+    ready: mpsc::Receiver<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl BrowserWindowWake {
+    fn wait(&self, until: Instant) {
+        let now = Instant::now();
+        let until = until.min(crate::authority::child_deadline(
+            4.0,
+            until.saturating_duration_since(now),
+        ));
+        let tick = until.min(now + Duration::from_millis(25));
+        crate::authority::timed("poll_wait", || {
+            // Selected events are only hints. Keep the bounded retry for profile
+            // marker changes and any window event that precedes its subscription.
+            if self
+                .ready
+                .recv_timeout(tick.saturating_duration_since(Instant::now()))
+                == Err(mpsc::RecvTimeoutError::Disconnected)
+            {
+                thread::sleep(tick.saturating_duration_since(Instant::now()));
+            }
+        });
+    }
+}
+
+impl Drop for BrowserWindowWake {
+    fn drop(&mut self) {
+        x11::disconnect(&self.x);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 struct ProfileStartup {
     deadline: Instant,
@@ -1643,7 +1778,22 @@ struct BrowserClosePhases {
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_idle_after_owner_term: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    group_term_grace: Option<ClosePhase>,
+    group_term_grace: Option<GroupTermGrace>,
+}
+
+#[derive(Serialize)]
+struct GroupTermGrace {
+    #[serde(flatten)]
+    timing: ClosePhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    survivors: Option<Vec<TermSurvivor>>,
+}
+
+#[derive(Serialize)]
+struct TermSurvivor {
+    pid: i32,
+    class: &'static str,
+    name: Option<String>,
 }
 
 fn wait_idle(profile: &crate::profile::Candidate, timeout: Duration) -> ClosePhase {
@@ -2293,10 +2443,73 @@ impl Group {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.close_with_term_grace(&mut None)
+        self.close_with_term_grace(None)
     }
 
-    fn close_with_term_grace(&mut self, term_grace: &mut Option<ClosePhase>) -> Result<()> {
+    fn live_members(&self) -> io::Result<Vec<TermSurvivor>> {
+        let mut members = Vec::new();
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            // Linux can return zero for a process whose group belongs to an outer
+            // PID namespace. Use the raw return value before reading any stat data.
+            // SAFETY: getpgid takes a numeric PID and has no pointer arguments.
+            let pgid = unsafe { nix::libc::getpgid(pid) };
+            if pgid != self.pgid.as_raw_pid() {
+                continue;
+            }
+            let stat = match fs::read(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let stat = String::from_utf8_lossy(&stat);
+            let invalid = || io::Error::other("owned group member stat unreadable");
+            let (header, fields) = stat.rsplit_once(')').ok_or_else(invalid)?;
+            let (_, name) = header.split_once(" (").ok_or_else(invalid)?;
+            let mut fields = fields.split_whitespace();
+            let state = fields.next().ok_or_else(invalid)?;
+            let group = fields
+                .nth(1)
+                .and_then(|n| n.parse::<i32>().ok())
+                .ok_or_else(invalid)?;
+            let threads = fields
+                .nth(14)
+                .and_then(|n| n.parse::<u32>().ok())
+                .ok_or_else(invalid)?;
+            if self.pgid.as_raw_pid() != group || (matches!(state, "Z" | "X") && threads <= 1) {
+                continue;
+            }
+            // comm is mutable. Publish a simple name without paths or control characters.
+            let name = (!name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_')))
+            .then(|| name.to_owned());
+            members.push(TermSurvivor {
+                pid,
+                class: if pid == self.pgid.as_raw_pid() {
+                    "leader"
+                } else {
+                    "member"
+                },
+                name,
+            });
+        }
+        members.sort_unstable_by_key(|member| member.pid);
+        Ok(members)
+    }
+
+    fn close_with_term_grace(
+        &mut self,
+        term_grace: Option<&mut Option<GroupTermGrace>>,
+    ) -> Result<()> {
         if !self.reaped {
             // The unreaped direct child pins the process group ID through the last signal.
             require(
@@ -2319,12 +2532,34 @@ impl Group {
             };
             signal(Signal::TERM)?;
             let started = Instant::now();
-            let exited = self.wait_exit(
-                handle.as_ref(),
-                started + Duration::from_secs(2),
-                Duration::from_millis(10),
-            )?;
-            term_grace.get_or_insert_with(|| ClosePhase::waited(started, exited, "exited"));
+            let deadline = started + Duration::from_secs(2);
+            let leader_exited =
+                self.wait_exit(handle.as_ref(), deadline, Duration::from_millis(10))?;
+            if let Some(term_grace) = term_grace {
+                // Keep the leader unreaped while giving surviving browser members the
+                // remainder of the same grace period. A zombie cannot respond to TERM.
+                let (exited, survivors) = loop {
+                    let members = self.live_members().ok();
+                    if leader_exited && members.as_ref().is_some_and(Vec::is_empty) {
+                        break (true, None);
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !leader_exited || remaining.is_zero() {
+                        break (false, members);
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(25)));
+                };
+                // An escalation remains part of the receipt if cleanup has to be retried.
+                if term_grace
+                    .as_ref()
+                    .is_none_or(|phase| phase.timing.outcome != "expired")
+                {
+                    *term_grace = Some(GroupTermGrace {
+                        timing: ClosePhase::waited(started, exited, "exited"),
+                        survivors,
+                    });
+                }
+            }
             // Descendants can outlive a leader that exited during TERM grace.
             signal(Signal::KILL)?;
             if !self.wait_exit(
@@ -4451,9 +4686,16 @@ impl Owned {
             }
             Seat::Join(d, asked) => (d, asked, false),
         };
-        let mut c = d.lock().map_err(Fault::runtime)?;
+        let mut c = if fresh {
+            // This display has no other holders. Record it before checking the
+            // cutoff so rollback can remove the newly allocated server staging.
+            d.try_lock().map_err(Fault::runtime)?
+        } else {
+            deadline_display_lock(&d)?
+        };
         c.admit(&self.dir, asked)?;
         self.program = Some(Program::new(Some(d.clone()), baseline));
+        authority_live()?;
         self.program.as_mut().unwrap().audited_launcher =
             binary.as_ref().is_some_and(|b| b.launcher.is_some());
         let x = if fresh {
@@ -4583,7 +4825,7 @@ impl Owned {
         let (pid, start) = self.launch_application(&mut cmd)?;
         let group = self.children.last().unwrap().pgid;
         info["app"] = self.last_group();
-        let mut c = d.lock().map_err(Fault::runtime)?;
+        let mut c = deadline_display_lock(&d)?;
         c.members.insert(self.dir.clone(), Some(group));
         c.advance();
         drop(c);
@@ -4935,7 +5177,15 @@ impl Owned {
         self.remove_staging()?;
         let p = self.program.as_mut().unwrap();
         if let Some(d) = p.display.clone() {
-            let mut c = d.lock().map_err(Fault::cleanup)?;
+            // An expired rollback can still release an uncontended display.
+            // Waiting for a sibling must respect any active request cutoff.
+            let mut c = match d.try_lock() {
+                Ok(c) => c,
+                Err(TryLockError::WouldBlock) => {
+                    deadline_display_lock(&d).map_err(Fault::cleanup)?
+                }
+                Err(TryLockError::Poisoned(error)) => return Err(Fault::cleanup(error)),
+            };
             c.members.remove(&self.dir);
             c.advance();
             if c.members.is_empty() {
@@ -5014,10 +5264,11 @@ impl Owned {
         });
         self.profile = Some(p.clone());
         let mut dependencies = launch_dependencies();
-        let (x, auth) = if let Some(auth) = desktop {
+        let (x, auth, window_events) = if let Some(auth) = desktop {
             (
                 x11::connect(self.display, &x11::cookie(auth, self.display)?, None)?,
                 auth.to_owned(),
+                None,
             )
         } else {
             // A fixture entry opens at the measured legacy browser geometry.
@@ -5025,9 +5276,17 @@ impl Owned {
                 Some((_, screen)) => screen.unwrap_or("1280x900x24"),
                 None => "1024x768x24",
             };
-            let (x, auth, pid, start, _) = self.private_display(screen, deadline)?;
+            let (x, auth, pid, start, cookie) = self.private_display(screen, deadline)?;
             dependencies["xvfb"] = self.display_dependency(pid, start)?;
-            (x, auth)
+            let events = self
+                .owned_browser
+                .then(|| {
+                    x11::connect(self.display, &cookie, Some(pid))
+                        .and_then(BrowserWindowEvents::arm)
+                        .ok()
+                })
+                .flatten();
+            (x, auth, events)
         };
         let display = format!(":{}", self.display);
         let mut cmd = p.command()?;
@@ -5095,7 +5354,7 @@ impl Owned {
             *observer = Some(crate::cdp::ProfilePort::pipe(&mut cmd)?);
         }
         let until = deadline.min(Instant::now() + BROWSER_WINDOW_TIMEOUT);
-        let w = self.launch_profile(p, &x, cmd, until)?;
+        let w = self.launch_profile(p, &x, cmd, until, window_events)?;
         dependencies["chrome"] = p.witnessed_dependency(&w)?;
         require(Instant::now() < deadline, "browser_window_timeout")?;
         let mut info =
@@ -5473,8 +5732,8 @@ impl Owned {
     /// Only release the group and record its receipt after proving disappearance.
     fn reap_group(&mut self, index: usize) -> Result<()> {
         let group = &mut self.children[index];
-        if self.owned_browser && self.profile_child == Some(group.pgid) {
-            group.close_with_term_grace(&mut self.close_phases.group_term_grace)?;
+        if self.profile_child == Some(group.pgid) {
+            group.close_with_term_grace(Some(&mut self.close_phases.group_term_grace))?;
         } else {
             group.close()?;
         }
@@ -5567,6 +5826,7 @@ impl Owned {
         x: &X,
         mut cmd: Command,
         until: Instant,
+        window_events: Option<BrowserWindowEvents>,
     ) -> Result<Witness> {
         require(Instant::now() < until, "browser_window_timeout")?;
         let next = self.children.len();
@@ -5576,6 +5836,7 @@ impl Owned {
         launched?;
         drop(cmd);
         let group = self.children.last().unwrap();
+        let wake = window_events.and_then(|events| events.watch(group.pgid, until).ok());
         let mut saw_window = false;
         loop {
             require(!group.exited()?, "launcher_exited")?;
@@ -5631,7 +5892,11 @@ impl Owned {
                     return Ok(w);
                 }
             }
-            crate::authority::retry_poll(until);
+            if let Some(wake) = &wake {
+                wake.wait(until);
+            } else {
+                crate::authority::retry_poll(until);
+            }
         }
     }
 
@@ -5929,10 +6194,22 @@ impl Owned {
             return Err(e);
         }
         remove_optional_directory(&self.socket_dir)?;
-        let mut receipt = json!({"reaped":self.reaped,"display_clean":true,"close_method":if self.notified {"graceful"} else {"group_drain"}});
+        let forced = self
+            .close_phases
+            .group_term_grace
+            .as_ref()
+            .is_some_and(|phase| phase.timing.outcome == "expired");
+        let method = if self.notified && !forced {
+            "graceful"
+        } else {
+            "group_drain"
+        };
+        let mut receipt = json!({"reaped":self.reaped,"display_clean":true,"close_method":method});
+        if self.owned_browser || forced {
+            receipt["close_phases"] = json!(self.close_phases);
+        }
         if self.owned_browser {
             receipt["outcome"] = json!("closed");
-            receipt["close_phases"] = json!(self.close_phases);
             if let Some(access) = &self.source_access {
                 receipt["source_access"] = access.receipt();
             }
@@ -6764,7 +7041,7 @@ pub(crate) mod tests {
         let mut cmd = Command::new("/bin/sleep");
         cmd.env_clear().arg("30");
         let fault = expired
-            .launch_profile(&mut profile, &x, cmd, Instant::now())
+            .launch_profile(&mut profile, &x, cmd, Instant::now(), None)
             .unwrap_err();
         let spawned = !expired.children.is_empty();
         expired.rollback().unwrap();
@@ -6806,7 +7083,7 @@ pub(crate) mod tests {
             cmd.env_clear().args(["-c", command]);
             let started = Instant::now();
             let fault = owned
-                .launch_profile(&mut profile, &x, cmd, started + budget)
+                .launch_profile(&mut profile, &x, cmd, started + budget, None)
                 .unwrap_err();
             assert!(started.elapsed() < FIXTURE_READY);
             let child = owned.profile_group().unwrap();

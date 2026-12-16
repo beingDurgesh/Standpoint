@@ -13,6 +13,10 @@ from standpoint.program import LaunchUnavailable, resolve_program
 from standpoint.session import digest, json_bytes
 
 
+class InvalidCursor(ValueError):
+    """A continuation cannot be used with the current query or inventory."""
+
+
 def _program_match_rank(name, query):
     folded = name.casefold()
     if not query or folded == query:
@@ -48,7 +52,7 @@ class ProgramInventory:
                     names = names[index + 1:]
                     break
             else:
-                raise ValueError("invalid cursor")
+                raise InvalidCursor("invalid cursor")
         candidates = []
         for name in names[:limit]:
             capabilities = []
@@ -215,7 +219,7 @@ class BrowserInventory:
             if len(cursor) != 192 or not compare_digest(
                 self._cursor(query, scope, cursor[:64], cursor[64:128]).encode(), cursor.encode()
             ):
-                raise ValueError("invalid cursor")
+                raise InvalidCursor("invalid cursor")
         try:
             candidates, rejected = self._candidates(query, root)
             if scope != "executables":
@@ -224,29 +228,27 @@ class BrowserInventory:
                     profiles = self._profiles(root)
                     for row in chrome:
                         row["profiles"] = profiles
-        except LaunchUnavailable:
-            if cursor is not None:
-                raise ValueError("stale cursor") from None
-            raise
         except ImportError:
             raise LaunchUnavailable("LAUNCH_INVENTORY_UNAVAILABLE") from None
         except HostError as error:
-            if cursor is not None:
-                raise ValueError("stale cursor") from None
             if error.code in {"profile_busy", "profile_path_unproved", "profile_replaced",
-                              "profile_clone_overlap", "profile_unavailable", "metadata_limit"}:
+                              "profile_clone_overlap", "profile_unavailable"}:
+                if cursor is not None:
+                    raise InvalidCursor("stale cursor") from None
+                raise LaunchUnavailable(error.code) from None
+            if error.code == "metadata_limit":
                 raise LaunchUnavailable(error.code) from None
             raise
         inventory = digest(json_bytes(candidates))
         if cursor is not None:
             if cursor[:64] != inventory:
-                raise ValueError("stale cursor")
+                raise InvalidCursor("stale cursor")
             for index, row in enumerate(candidates):
                 if cursor[64:128] == row["candidate_id"]:
                     candidates = candidates[index + 1:]
                     break
             else:
-                raise ValueError("invalid cursor")
+                raise InvalidCursor("invalid cursor")
         next_cursor = (self._cursor(query, scope, inventory, candidates[limit - 1]["candidate_id"])
                        if len(candidates) > limit else None)
         return {"candidates": candidates[:limit], "next_cursor": next_cursor, "rejected": rejected}

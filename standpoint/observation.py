@@ -339,7 +339,7 @@ def _target_order(row, calculator):
 
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
-                       program_save=False, calculator=False, raster=False, compact=False, retained_targets=None,
+                       program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     limitations = list(limitations)
@@ -358,7 +358,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             actions = []
             if input_available and edit["focused"] and edit["selection"] is None:
                 actions.append("type")
-            if input_available and edit["focused"] and program_save:
+            if input_available and edit["focused"] and program_save is not None and program_save(edit["text"]):
                 actions.append("key")
             # The public target's display string carries the visible value for
             # this textbox, including a positively observed empty string.

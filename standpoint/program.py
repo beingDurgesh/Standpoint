@@ -622,6 +622,22 @@ def _save_bytes(text):
     return (buffer,) if buffer.endswith(b"\n") else (buffer, buffer + b"\n")
 
 
+def _save_delta(document, text, *, sample_identity=False):
+    identity = None
+    try:
+        if sample_identity:
+            identity, before = document.sample()
+        else:
+            before = document.read()
+        before.decode("utf-8")
+        expected = _save_bytes(text)
+    except (OSError, ValueError) as error:
+        raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "save_parent_unproved") from error
+    if b"\r" in before or before.startswith(b"\xef\xbb\xbf") or before in expected:
+        raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
+    return identity, before, expected
+
+
 def _wait_for_save(probe, session, epoch):
     deadline = time.monotonic() + 1
     while True:
@@ -818,19 +834,8 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     if save:
         if document is None or not document.matches(observed.window):
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
-        try:
-            if save_as is not None and document.file_identity is not None:
-                save_identity, before = document.sample()
-            else:
-                before = document.read()
-            before.decode("utf-8")
-            expected_save = _save_bytes(edit["text"])
-        except (OSError, ValueError) as error:
-            raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "save_parent_unproved") from error
-        if b"\r" in before or before.startswith(b"\xef\xbb\xbf"):
-            raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
-        if before in expected_save:
-            raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
+        save_identity, before, expected_save = _save_delta(
+            document, edit["text"], sample_identity=save_as is not None and document.file_identity is not None)
     native_action = action if interaction or raster or command else dict(action, element_id=edit["element_id"])
     body = {"run": run, "proposal_id": identity, "host": meta["host"], "session": meta["session"],
             "frame": frame_id, "target": frame_id,

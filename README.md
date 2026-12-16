@@ -8,7 +8,7 @@ The Python control layer manages session custody and exposes observation, propos
 
 ## Support
 
-Version 0.0.17 restores owned Browser clicks on hosted Linux `x86_64` and adds fixture-tested Browser and Program session support inside unprivileged user namespaces. Prebuilt Linux `x86_64` assets ship once the `release-x86_64` workflow passes. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0017--2026-12-16)
+Version 0.0.18 has hosted Linux `x86_64` smoke and fixture coverage for the fresh owned Chrome software-rendering fallback on hosts without a usable GPU. Release fixtures cover more specific MCP lease refusals, launch-failure diagnostics, closed-session state reclamation and compact observation OCR. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. Prebuilt Linux `x86_64` assets for 0.0.18 ship once the `release-x86_64` workflow passes. [Release notes](CHANGELOG.md#0018--2026-12-16)
 
 | Surface | Evidence |
 |---|---|

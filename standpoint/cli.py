@@ -585,7 +585,7 @@ def _wait_process_exit(process, pidfd, timeout):
         except InterruptedError:
             continue
         if any(event & mask for _, event in events):
-            process.wait()
+            process.wait(timeout=max(0, end - time.monotonic()))
             return
         if events:
             raise OSError("viewer pidfd readiness unproved")
@@ -1461,7 +1461,7 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
             elapsed_ns = time.monotonic_ns() - wait_started
             outcome = "expired"
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=3)
         else:
             elapsed_ns = time.monotonic_ns() - wait_started
         if evidence is not None:
@@ -2758,9 +2758,9 @@ class _PreparedVmAllocation(_DynamicAllocation):
 class _PreparedVmActor(SerialVmActor):
     def _observe(self, request, retained=None):
         if self._serial() is not None:
-            return super()._observe(request)
+            return super()._observe(request, retained)
         try:
-            result = super()._observe(request)
+            result = super()._observe(request, retained)
         except OPERATION_ERRORS as error:
             reason = getattr(error, "code", "guest_frame_unproved")
             code = "VM_IDENTITY_UNPROVED" if reason == "vm_identity_unproved" else "VIEWER_NOT_READY"
@@ -2792,8 +2792,10 @@ class _PreparedVmActor(SerialVmActor):
 
     def _settlement(self, proposal, settled, exit_wake=None):
         if self._serial() is not None:
-            return self._settle_serial(proposal, settled)
+            return super()._settlement(proposal, settled, exit_wake)
         original = proposal.metadata
+        epoch = settled.control_epoch
+        require(epoch == original["control_epoch"], "foreign native VM epoch")
         decision = proposal.supplied.decision
         frame = original["frame_id"]
         expected = {"run": self.allocation.run_id_native, "proposal_id": proposal.identity,
@@ -2815,14 +2817,14 @@ class _PreparedVmActor(SerialVmActor):
                    and sha256(effect["sha256"]) and effect["sha256"] != before["sha256"])
         result = self._verification(proposal, delivery, region_changed=changed)
         try:
-            if not changed or not self._current_authority(original["control_epoch"]):
+            if not changed or not self._current_authority(epoch):
                 return result
             frame_after = self.session.capture()
             after, _, _ = describe_native_frame(frame_after)
-            if (self._follows(after, original, original, original["control_epoch"])
+            if (self._follows(after, original, original, epoch)
                     and after["guest"]["layout"] == original["guest"]["layout"]
                     and _guest_region_sha(frame_after, after["width"], box) == effect["sha256"]
-                    and self._current_authority(original["control_epoch"])):
+                    and self._current_authority(epoch)):
                 result.update(status="settled", effect={"status": "verified", "kind": "guest-region-readback",
                               "before_frame": frame, "after_frame": after["frame_id"], "sha256": effect["sha256"]})
                 result["evidence_levels"].append("state_changed")

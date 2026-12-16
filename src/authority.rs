@@ -1,5 +1,7 @@
 #[path = "custody.rs"]
 pub mod custody;
+#[path = "run_executor.rs"]
+pub mod run_executor;
 #[path = "run_grounding.rs"]
 mod run_grounding;
 use crate::{
@@ -216,7 +218,7 @@ pub fn with_request_budget<T>(budget: RequestBudget, work: impl FnOnce() -> T) -
     work()
 }
 
-fn authority_live() -> Result<()> {
+pub(crate) fn authority_live() -> Result<()> {
     if let Some(deadline) = DEADLINE.get() {
         let now = Instant::now();
         require(now < deadline.work_end, "deadline")?;
@@ -416,8 +418,15 @@ fn deadline_lock<T>(lock: &AuthorityLock<T>) -> Result<AuthorityGuard<'_, T>> {
     Ok(guard)
 }
 
+fn try_lock_fault<T>(error: TryLockError<T>) -> Fault {
+    match error {
+        TryLockError::WouldBlock => Fault::refuse("session_busy"),
+        TryLockError::Poisoned(error) => Fault::runtime(error),
+    }
+}
+
 // Display custody is also locked by environment's launch and teardown code.
-fn deadline_display_lock(
+pub(crate) fn deadline_display_lock(
     lock: &StdMutex<environment::DisplayCustody>,
 ) -> Result<MutexGuard<'_, environment::DisplayCustody>> {
     let Some(deadline) = DEADLINE.get() else {
@@ -865,7 +874,12 @@ struct WatchedWindows {
     child_focus: Option<(u32, u8)>,
     /// Also observe events consumed by refresh and publication during settlement.
     raster: Option<RasterFence>,
+    // Private to one grounded step. Loss of evidence drops only the observer.
+    raster_trial: Option<Box<RasterTrial>>,
+    #[cfg(test)]
+    raster_extra: Option<RasterObservation>,
     search: Option<run_grounding::SearchDamage>,
+    run_region: Option<run_executor::RegionCheck>,
 }
 
 struct ProgramWindows {
@@ -922,6 +936,14 @@ impl ProgramWindows {
 }
 
 impl WatchedWindows {
+    fn lose_raster_coverage(&mut self) {
+        self.raster_trial = None;
+        #[cfg(test)]
+        {
+            self.raster_extra = None;
+        }
+    }
+
     fn affects_active(&self, id: u32, main: u32) -> bool {
         self.program
             .as_ref()
@@ -1011,6 +1033,13 @@ impl WatchedWindows {
         program.live.retain(|id, _| present.contains(id));
         self.observed.retain(|id, _| present.contains(id));
         for id in added {
+            // A transient watch may predate enrollment. Keep the enrollment mask
+            // when switching focus away from this window later.
+            if let Some((transient, prior)) = &mut self.transient
+                && *transient == id
+            {
+                *prior |= window_events();
+            }
             self.observed.remove(&id);
             self.enroll(x, id)?;
         }
@@ -1172,6 +1201,7 @@ fn joined(before: &Frame, after: &Frame, ack: &Value) -> bool {
         && drawable(before) == drawable(after)
 }
 struct Binding {
+    raster_history: RasterHistory,
     program: Option<Program>,
     program_edit: Option<ProgramEdit>,
     program_readback: Option<ProgramReadbackSnapshot>,
@@ -1963,21 +1993,27 @@ fn drain_pending(
             continue;
         }
         if let Some(fence) = &mut windows.raster {
-            fence.note(&event);
+            let hit = fence.note(&event);
+            if let Some(trial) = &windows.raster_trial
+                && (!fence.known_extent(&event, trial.mask.size())
+                    || hit && trial.first.is_some() && !trial.mask.excludes_damage(fence, &event))
+            {
+                windows.lose_raster_coverage();
+            }
         }
         if let Some(search) = &mut windows.search {
             search.note(&event);
         }
         *control += u64::from(windows.program_event(&event, x11::root(x), main));
         let window = match event {
-            Event::DestroyNotify(e) if e.event == e.window => {
+            Event::DestroyNotify(e) if e.event == e.window || e.event == x11::root(x) => {
+                if windows.transient.is_some_and(|(id, _)| id == e.window) {
+                    windows.transient = None;
+                }
                 if windows.observed.remove(&e.window).is_some() {
                     windows.main_lost |= windows.program.is_none() && e.window == main;
                     *control +=
                         u64::from(e.window != main && windows.affects_active(e.window, main));
-                    if windows.transient.is_some_and(|(id, _)| id == e.window) {
-                        windows.transient = None;
-                    }
                 }
                 continue;
             }
@@ -2196,6 +2232,7 @@ impl Binding {
 
     fn new(x: X, w: Witness, owned: Option<Owned>) -> Self {
         Self {
+            raster_history: RasterHistory::default(),
             program: None,
             program_edit: None,
             program_readback: None,
@@ -2246,6 +2283,11 @@ impl Binding {
         self.revoke();
     }
     fn revoke(&mut self) {
+        self.raster_history = RasterHistory::default();
+        // A final poll may expire after the Lab has completed F/G/J.
+        // Invalidate only the active collection here. A gap during
+        // observation also discards the completed comparison.
+        self.dead.raster_trial = None;
         self.grant = None;
         self.clipboard = None;
         self.program_readback = None;
@@ -2687,6 +2729,17 @@ impl Binding {
     }
 
     fn browser_input(&mut self, id: &str, input: BrowserInput) -> Result<Output> {
+        self.browser_input_checked(id, input, None)
+    }
+
+    fn browser_input_checked(
+        &mut self,
+        id: &str,
+        input: BrowserInput,
+        mut press: Option<run_executor::BrowserPress<'_, '_>>,
+    ) -> Result<Output> {
+        let entry = Instant::now();
+        self.raster_history = RasterHistory::default();
         self.browser_publication(id)?;
         self.owned.as_mut().unwrap().sample_source_access();
         let b = self.owned_browser.as_ref().unwrap();
@@ -2741,8 +2794,12 @@ impl Binding {
                 .take()
                 .filter(|at| at.frame == id)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            b.port.trace_click(click);
+            if click {
+                let child = DEADLINE.get().and_then(|deadline| deadline.child_end);
+                b.port.start_click_trace(entry, child, press.is_none());
+            }
             owned_cdp_deadline(&mut b.port)?;
+            b.port.trace_click_cutoff();
             let surface = (&b.profile, self.x.as_ref(), &self.w);
             let (mut effect, successor) = if let Some(accept) = modal_key {
                 let effect = b.port.owned_dialog_input(
@@ -2770,6 +2827,7 @@ impl Binding {
             } else {
                 b.port
                     .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
+                b.port.trace_click_phase("document_ms");
                 phase = "pre_project";
                 require(at.document.tab_selected, "unsupported_capability")?;
                 let field = at.field(input.target())?;
@@ -2793,6 +2851,7 @@ impl Binding {
                     .port
                     .owned_fields(&at.document, &self.w, id, self.sequence)?;
                 require(current.iter().any(|f| f == field), "stale_browser_target")?;
+                b.port.trace_click_phase("projection_ms");
                 if click {
                     x11::grabbed(&self.x, || {
                         require(
@@ -2802,10 +2861,19 @@ impl Binding {
                             "stale_browser_target",
                         )
                     })?;
+                    b.port.trace_click_phase("surface_ms");
                     phase = "pre_hover";
                     // OwnedBrowser is admitted only by open_owned_browser with Placement::New.
+                    b.port.trace_click_phase("hover_ms");
                     b.port.hover_control(&at.document, &self.w, field, || {
-                        hover_browser_field(&self.x, &self.w, field)
+                        if let Some(press) = &mut press {
+                            press.check()?;
+                        }
+                        let motion = hover_browser_field(&self.x, &self.w, field)?;
+                        if let Some(press) = &mut press {
+                            press.moved();
+                        }
+                        Ok(motion)
                     })?;
                     phase = "pre_reproject";
                     owned_cdp_deadline(&mut b.port)?;
@@ -2815,6 +2883,9 @@ impl Binding {
                     require(after.iter().any(|f| f == field), "stale_browser_target")?;
                 }
                 phase = "pre_input";
+                if let Some(press) = &mut press {
+                    press.before_send(&self.x, &self.w)?;
+                }
                 match b
                     .port
                     .owned_input(surface, &at.document, field, &input, next, &mut attempted)
@@ -2843,7 +2914,11 @@ impl Binding {
             ))
         });
         if click {
-            self.owned_browser.as_mut().unwrap().port.trace_click(false);
+            self.owned_browser
+                .as_mut()
+                .unwrap()
+                .port
+                .finish_click_trace();
         }
         self.finish_browser_input(result, attempted, click, phase)
     }
@@ -3070,6 +3145,7 @@ impl Binding {
         passive: bool,
         read_program_ax: bool,
     ) -> Result<Output> {
+        let started = Instant::now();
         authority_live()?;
         if self.owned_browser.is_some()
             && let Some(owned) = &mut self.owned
@@ -3363,6 +3439,9 @@ impl Binding {
                 ax,
             });
         }
+        let source = visual_rgb
+            .as_ref()
+            .and_then(|_| RasterSource::read(self, &f));
         if !passive && let Some(editor) = &mut self.editor {
             editor.publication = Some(f);
             editor.targets = None;
@@ -3371,6 +3450,8 @@ impl Binding {
                 "frame_id":f.frame_id,"active":w.xid,"main":main,"title":title,"parent":parent,
                 "root_origin":[w.x,w.y],"size":[w.width,w.height],"dialog":w.xid != main
             })));
+            self.raster_history
+                .published(visual.publication.take(), &f, source, started);
             visual.publication = Some((f, rgb, window));
             if let Some(fixture) = &mut self.fixture {
                 fixture.document = document;
@@ -3389,6 +3470,20 @@ impl Binding {
         program_target: Option<ProgramTarget<'_>>,
         input: Option<RasterDispatch<'_, '_>>,
     ) -> Result<Output> {
+        self.dispatch_checked(frame, g, focus, program_target, input, None)
+    }
+
+    fn dispatch_checked(
+        &mut self,
+        frame: &str,
+        g: &Gesture,
+        focus: Option<FocusProgram>,
+        program_target: Option<ProgramTarget<'_>>,
+        input: Option<RasterDispatch<'_, '_>>,
+        mut press: Option<run_executor::ProgramPress<'_, '_>>,
+    ) -> Result<Output> {
+        // Even a refused hover can have moved the pointer without a new epoch.
+        self.raster_history = RasterHistory::default();
         let (raster, mut wake, run_hover, guard) = match input {
             Some(input) => {
                 require(
@@ -3570,125 +3665,130 @@ impl Binding {
         }
         if program_target.is_some() || raster.is_some() && self.program_edit.is_some() {
             let end = child_deadline(1.5, PROGRAM_READ_BUDGET);
-            let _scope = DEADLINE.get().map(|parent| parent.limit_child(end).enter());
-            let main = self.main();
-            let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
-            let title = x11::title(&self.x, self.w.xid)?;
-            let reader = self.program_edit.as_mut().expect("issued Program target");
-            let click = match (raster, program_target) {
-                (None, Some(ProgramTarget::Click(target))) => Some(target),
-                _ => None,
-            };
-            let current = reader.probe(
-                &self.w,
-                Some(&title),
-                main,
-                multiple,
-                ProgramRead::Recheck(click),
-            );
-            let issued = reader
-                .publication
-                .as_ref()
-                .filter(|view| view.frame == frame && view.drawable == self.w)
-                .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
-            let current = if raster.is_some()
-                && program_target.is_none()
-                && !matches!(g, Gesture::Copy | Gesture::Paste(_))
-                && issued.unregistered_non_editor(main)
-            {
-                match current {
-                    Err(error) if error.code == APP_UNREGISTERED => None,
-                    Err(error) => return Err(error),
-                    Ok(_) => return Err(Fault::refuse("ax_receiver_changed")),
-                }
-            } else {
-                let current = current?;
-                let issued = issued.ax.sample()?;
-                require(current.receiver == issued.receiver, "ax_receiver_changed")?;
-                if let Some(ProgramTarget::Editable(edit)) = program_target {
-                    require(
-                        current.snapshot.editable.as_ref() == Ok(edit),
-                        "ax_editable_changed",
-                    )?;
-                }
-                if !current.receiver.tree_complete() {
-                    require(
-                        current.snapshot.editable == issued.snapshot.editable,
-                        "ax_receiver_changed",
-                    )?;
-                }
-                Some(current)
-            };
-            if let (Some(proof), Some(current)) = (raster, &current) {
-                let spreadsheet = current.receiver.spreadsheet();
-                let current = &current.snapshot;
-                require(
-                    ProgramEdit::raster_target(current, g)? == program_target,
-                    "ax_target_changed",
-                )?;
-                if spreadsheet
-                    && matches!(g, Gesture::Chord(keys) if matches!(keys.as_slice(), [0xff09 | 0xff0d]))
+            with_child_deadline(end, || {
+                let main = self.main();
+                let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
+                let title = x11::title(&self.x, self.w.xid)?;
+                let reader = self.program_edit.as_mut().expect("issued Program target");
+                let click = match (raster, program_target) {
+                    (None, Some(ProgramTarget::Click(target))) => Some(target),
+                    _ => None,
+                };
+                let current = reader.probe(
+                    &self.w,
+                    Some(&title),
+                    main,
+                    multiple,
+                    ProgramRead::Recheck(click),
+                );
+                let issued = reader
+                    .publication
+                    .as_ref()
+                    .filter(|view| view.frame == frame && view.drawable == self.w)
+                    .ok_or_else(|| Fault::refuse("ax_target_not_issued"))?;
+                let current = if raster.is_some()
+                    && program_target.is_none()
+                    && !matches!(g, Gesture::Copy | Gesture::Paste(_))
+                    && issued.unregistered_non_editor(main)
                 {
-                    // Calc commits the editor and transfers focus on Tab or Return.
-                    // The pinned editable was rechecked above. Settle the transition on pixels.
-                    proof
-                        .ax_fallback
-                        .set(Some("ax_spreadsheet_focus_transition"));
-                } else if let Some(target) = program_target {
-                    let view = RasterTargetView::from(target, current)?;
-                    let editable_path = match target {
-                        ProgramTarget::Editable(edit) => Some(edit.object()),
-                        ProgramTarget::Click(_) => None,
-                    };
-                    let receiver = reader
-                        .raster_access
-                        .as_ref()
-                        .ok_or_else(|| Fault::refuse("ax_target_changed"))?
-                        .receiver(&self.w, &title, &view, editable_path, g)?;
-                    if let Gesture::Chord(keys) = g
-                        && let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice()
-                    {
-                        let ProgramTarget::Editable(edit) = target else {
-                            return Err(Fault::refuse("ax_edit_history_unproved"));
-                        };
-                        let history = reader
-                            .history
-                            .as_ref()
-                            .filter(|h| h.receiver.same_object(&receiver))
-                            .ok_or_else(|| Fault::refuse("ax_edit_history_unproved"))?;
-                        let current = if *key == 0x7a {
-                            &history.after
-                        } else {
-                            &history.before
-                        };
+                    match current {
+                        Err(error) if error.code == APP_UNREGISTERED => None,
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(Fault::refuse("ax_receiver_changed")),
+                    }
+                } else {
+                    let current = current?;
+                    let issued = issued.ax.sample()?;
+                    require(current.receiver == issued.receiver, "ax_receiver_changed")?;
+                    if let Some(ProgramTarget::Editable(edit)) = program_target {
                         require(
-                            edit.view("")["text"].as_str() == Some(current),
-                            "ax_edit_history_unproved",
+                            current.snapshot.editable.as_ref() == Ok(edit),
+                            "ax_editable_changed",
                         )?;
                     }
-                    if !matches!(g, Gesture::Chord(keys)
-                        if !RasterEditable::has_key_readback(target, keys))
-                    {
-                        proof.receiver.replace(Some(receiver));
+                    if !current.receiver.tree_complete() {
+                        require(
+                            current.snapshot.editable == issued.snapshot.editable,
+                            "ax_receiver_changed",
+                        )?;
                     }
-                } else if current
-                    .editable
-                    .as_ref()
-                    .is_err_and(|reason| reason.starts_with("ax_ambiguous"))
-                {
-                    return Err(Fault::refuse("ax_ambiguous_target"));
-                } else if let Err(reason) = current.editable.as_ref() {
-                    match reason.as_str() {
-                        "ax_deadline" => proof.ax_fallback.set(Some("ax_deadline")),
-                        "ax_tree_incomplete" => proof.ax_fallback.set(Some("ax_tree_incomplete")),
-                        _ if spreadsheet => proof
+                    Some(current)
+                };
+                if let (Some(proof), Some(current)) = (raster, &current) {
+                    let spreadsheet = current.receiver.spreadsheet();
+                    let current = &current.snapshot;
+                    require(
+                        ProgramEdit::raster_target(current, g)? == program_target,
+                        "ax_target_changed",
+                    )?;
+                    if spreadsheet
+                        && matches!(g, Gesture::Chord(keys) if matches!(keys.as_slice(), [0xff09 | 0xff0d]))
+                    {
+                        // Calc commits the editor and transfers focus on Tab or Return.
+                        // The pinned editable was rechecked above. Settle the transition on pixels.
+                        proof
                             .ax_fallback
-                            .set(Some("ax_spreadsheet_editor_unavailable")),
-                        _ => {}
+                            .set(Some("ax_spreadsheet_focus_transition"));
+                    } else if let Some(target) = program_target {
+                        let view = RasterTargetView::from(target, current)?;
+                        let editable_path = match target {
+                            ProgramTarget::Editable(edit) => Some(edit.object()),
+                            ProgramTarget::Click(_) => None,
+                        };
+                        let receiver = reader
+                            .raster_access
+                            .as_ref()
+                            .ok_or_else(|| Fault::refuse("ax_target_changed"))?
+                            .receiver(&self.w, &title, &view, editable_path, g)?;
+                        if let Gesture::Chord(keys) = g
+                            && let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice()
+                        {
+                            let ProgramTarget::Editable(edit) = target else {
+                                return Err(Fault::refuse("ax_edit_history_unproved"));
+                            };
+                            let history = reader
+                                .history
+                                .as_ref()
+                                .filter(|h| h.receiver.same_object(&receiver))
+                                .ok_or_else(|| Fault::refuse("ax_edit_history_unproved"))?;
+                            let current = if *key == 0x7a {
+                                &history.after
+                            } else {
+                                &history.before
+                            };
+                            require(
+                                edit.view("")["text"].as_str() == Some(current),
+                                "ax_edit_history_unproved",
+                            )?;
+                        }
+                        if !matches!(g, Gesture::Chord(keys)
+                            if !RasterEditable::has_key_readback(target, keys))
+                        {
+                            proof.receiver.replace(Some(receiver));
+                        }
+                    } else if current
+                        .editable
+                        .as_ref()
+                        .is_err_and(|reason| reason.starts_with("ax_ambiguous"))
+                    {
+                        return Err(Fault::refuse("ax_ambiguous_target"));
+                    } else if let Err(reason) = current.editable.as_ref() {
+                        match reason.as_str() {
+                            "ax_deadline" => proof.ax_fallback.set(Some("ax_deadline")),
+                            "ax_tree_incomplete" => proof.ax_fallback.set(Some("ax_tree_incomplete")),
+                            _ if spreadsheet => proof
+                                .ax_fallback
+                                .set(Some("ax_spreadsheet_editor_unavailable")),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            authority_live()?;
+                authority_live()
+            })
+            .map_err(|error| match error.code.as_str() {
+                CHILD_DEADLINE => Fault::refuse(crate::atspi::AX_DEADLINE),
+                _ => error,
+            })?;
         }
         if self.program.is_some()
             && matches!(g, Gesture::Chord(_))
@@ -3727,10 +3827,7 @@ impl Binding {
         let mut pointer_events = None;
         let (main, target) = (self.main(), self.w.xid);
         let program_click = self.program.as_ref().and_then(|_| raster?.program_click(g));
-        let unbound_raster_click = matches!(g, Gesture::Click(..))
-            && raster.is_some_and(|proof| {
-                proof.receiver.borrow().is_none() && proof.browser_readback.borrow().is_none()
-            });
+        let unbound_raster_click = raster.is_some_and(|proof| proof.unbound_click(g));
         let stage_click = focus.is_none() && (program_click.is_some() || unbound_raster_click);
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
@@ -3963,6 +4060,11 @@ impl Binding {
             } else {
                 staged.as_ref().map(|_| 1)
             };
+            if run_hover.is_some()
+                && let Some(condition) = &dead.run_region
+            {
+                condition.check(&self.x, &self.w)?;
+            }
             if stage_click && staged.is_none() {
                 let proof = raster.expect("staged raster proof");
                 let (left, top, width, height) = proof.region;
@@ -4007,6 +4109,10 @@ impl Binding {
                 .take()
                 .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
+            if let Some(press) = &mut press {
+                require(self.credits.contains(frame), "stale_frame")?;
+                press.check(&self.x, &self.w)?;
+            }
             authority_live()?;
             if let Some(run) = run_hover {
                 run.window.check()?;
@@ -4050,7 +4156,13 @@ impl Binding {
         let mut dispatch = |mut staged: Option<_>| {
             if let Some(stage) = &mut staged {
                 let stage: &mut StagedRasterClick<'_> = stage;
-                let waited = stage.wait(run_hover);
+                let proof = raster.expect("staged raster proof");
+                let waited = stage.wait(
+                    run_hover,
+                    Some((proof, &mut || {
+                        x11::captured_region(&self.x, &self.w, proof.region)
+                    })),
+                );
                 // Replay events consumed by the hover witness even when the wait failed.
                 drain_pending(
                     &self.x,
@@ -4118,6 +4230,12 @@ impl Binding {
             }
             Ok(delivery)
         });
+        if run_hover.is_some()
+            && let Some(wake) = wake
+        {
+            wake.run_motion =
+                moved.get() || attempted && matches!(g, Gesture::Click(..) | Gesture::Pointer(_));
+        }
         if moved.get() && outcome.is_err() {
             // A failed hover may have consumed authority events or changed the
             // visible receiver. Require a new publication before another action.
@@ -4715,6 +4833,7 @@ impl Binding {
     }
 }
 struct Live {
+    run_owner: crate::run_reactor::Owner,
     display: u16,
     pid: u32,
     start_time: u64,
@@ -4771,6 +4890,7 @@ impl Service {
         self.live.insert(
             id,
             Live {
+                run_owner: crate::run_reactor::Owner::default(),
                 display,
                 pid: b.w.pid,
                 start_time: b.w.start_time,
@@ -4799,6 +4919,13 @@ impl Service {
             true,
         )
     }
+    fn require_display_available(&self, n: u16) -> Result<()> {
+        require(
+            !self.pending.values().any(|p| p.env.owns_display(n)),
+            "cleanup_pending",
+        )
+    }
+
     fn profile_open(&mut self, q: crate::profile::Open) -> Result<Output> {
         require(!q.proof_page, "invalid_arguments")?;
         let mut p =
@@ -4811,10 +4938,7 @@ impl Service {
         }
         let mut view = ProfileView::default();
         let n = x11::display_number(&q.display)?;
-        require(
-            !self.pending.values().any(|p| p.env.owns_display(n)),
-            "cleanup_pending",
-        )?;
+        self.require_display_available(n)?;
         let private = self
             .live
             .values()
@@ -4841,10 +4965,7 @@ impl Service {
                 for entry in self.live.values().filter(|e| {
                     e.owned && (e.display, e.xid, e.pid, e.start_time) == (n, xid, pid, start)
                 }) {
-                    let mut b = entry
-                        .binding
-                        .try_lock()
-                        .map_err(|_| Fault::refuse("session_busy"))?;
+                    let mut b = entry.binding.try_lock().map_err(try_lock_fault)?;
                     if let Some(candidate) = &b.profile {
                         candidate.recheck()?;
                         require(candidate.same_profile(&p), "window_profile_unproved")?;
@@ -4991,10 +5112,7 @@ impl Service {
         let n = x11::display_number(display)?;
         let screen = environment::screen(screen)?;
         require(n > 0, "invalid_display")?;
-        require(
-            !self.pending.values().any(|p| p.env.owns_display(n)),
-            "cleanup_pending",
-        )?;
+        self.require_display_available(n)?;
         require(
             !self.live.values().any(|e| e.display == n),
             "display_occupied",
@@ -5131,6 +5249,7 @@ impl Service {
     }
 
     fn open_program(&mut self, q: ProgramOpen) -> Result<Output> {
+        let _scope = AuthorityDeadline::admit(Kind::Ordinary).enter();
         require(crate::action::valid_id(&q.run), "invalid_run")?;
         require(
             q.executable_identity.is_none()
@@ -5138,10 +5257,7 @@ impl Service {
             "invalid_arguments",
         )?;
         let n = x11::display_number(q.display())?;
-        require(
-            !self.pending.values().any(|p| p.env.owns_display(n)),
-            "cleanup_pending",
-        )?;
+        self.require_display_available(n)?;
         let seat = match &q.placement {
             Placement::New { screen, .. } => {
                 require(
@@ -5164,7 +5280,7 @@ impl Service {
                     .ok_or_else(|| Fault::refuse("not_program"))?
                     .binding
                     .try_lock()
-                    .map_err(|_| Fault::refuse("session_busy"))?;
+                    .map_err(try_lock_fault)?;
                 let p = b
                     .program
                     .as_ref()
@@ -5184,7 +5300,7 @@ impl Service {
                     q.executable_identity.as_ref(),
                 )
                 .and_then(|opened| {
-                    let (x, main, _, group, info) = &opened;
+                    let (x, main, display, group, info) = &opened;
                     let mut dead = WatchedWindows::default();
                     let mut process_root = None;
                     watch(x, main.xid).map_err(|error| {
@@ -5207,11 +5323,15 @@ impl Service {
                         dead.program = Some(ProgramWindows::start(x, main)?);
                         dead.enroll(x, main.xid)?;
                     }
+                    let focus = {
+                        let d = deadline_display_lock(display)?;
+                        (d.revision, d.focus)
+                    };
                     authority_live()?;
-                    Ok((opened, dead, process_root))
+                    Ok((opened, dead, process_root, focus))
                 })
         });
-        let ((x, main, display, group, mut info), dead, process_root) = match opened {
+        let ((x, main, display, group, mut info), dead, process_root, focus) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 return match owned.rollback() {
@@ -5251,10 +5371,6 @@ impl Service {
         let mut b = Binding::new(x, main.clone(), Some(owned));
         b.dead = dead;
         b.program_edit = program_edit;
-        let focus = {
-            let d = display.lock().map_err(Fault::runtime)?;
-            (d.revision, d.focus)
-        };
         b.program = Some(Program {
             display,
             group,
@@ -5304,11 +5420,7 @@ impl Service {
         )?;
         if receiver {
             for e in process {
-                e.binding
-                    .try_lock()
-                    .map_err(|_| Fault::refuse("session_busy"))?
-                    .holder
-                    .ai()?;
+                e.binding.try_lock().map_err(try_lock_fault)?.holder.ai()?;
             }
         }
         Ok(())
@@ -5498,10 +5610,11 @@ impl Service {
                 require(crate::action::valid_id(&run), "invalid_run")?;
                 let origin = fixture_origin(&url)?;
                 require(!title.is_empty(), "invalid_arguments")?;
+                let n = x11::display_number(&display)?;
+                self.require_display_available(n)?;
                 self.admit_owned()?;
                 require(self.live.len() < 8, "session_limit")?;
                 let id = token()?;
-                let n = x11::display_number(&display)?;
                 let mut owned = Owned::new(&self.work, n)?;
                 let mut port = None;
                 let outcome = match owned.open_fixture(&url, &mut port) {
@@ -5570,11 +5683,12 @@ impl Service {
             Issue { session, frame } => self.binding(&session)?.issue(&frame),
             Propose { .. } | Rejoin { .. } => Err(Fault::refuse("proposal_requires_journal")),
             Open { display, seed } => {
+                let n = x11::display_number(&display)?;
+                self.require_display_available(n)?;
                 self.admit_owned()?;
                 require(self.live.len() < 8, "session_limit")?;
                 require(seed.len() <= 4096, "invalid_seed")?;
                 let id = token()?;
-                let n = x11::display_number(&display)?;
                 let mut owned = Owned::new(&self.work, n)?;
                 match owned.open(&seed).and_then(|(x, w, v)| {
                     watch(&x, w.xid)?;
@@ -5762,10 +5876,7 @@ impl Service {
             });
             let _scope = deadline.enter();
             let mut b = if kind == Observation::View {
-                binding.try_lock().map_err(|error| match error {
-                    TryLockError::WouldBlock => Fault::refuse("session_busy"),
-                    error => Fault::runtime(error),
-                })?
+                binding.try_lock().map_err(try_lock_fault)?
             } else {
                 deadline_lock(&binding)?
             };
@@ -5874,7 +5985,8 @@ impl Service {
                 }
                 return result;
             }
-            require(!b.uncertain && !b.retired, "delivery_uncertain")?;
+            require(!b.retired, "retired_session")?;
+            require(!b.uncertain, "delivery_uncertain")?;
             if kind == Observation::Profile {
                 b.refresh()?;
                 let before = (b.geometry, b.control);
@@ -5955,7 +6067,7 @@ impl Service {
             .ok_or_else(|| Fault::refuse("retired_session"))?
             .binding
             .try_lock()
-            .map_err(|_| Fault::refuse("session_busy"))
+            .map_err(try_lock_fault)
     }
     pub(crate) fn job(&self, p: &Proposal) -> Job {
         Job {
@@ -5974,62 +6086,41 @@ impl Service {
         b.act(f, &g)
     }
     pub fn uncertain(&mut self, session: &str) {
-        if let Some(binding) = self.live.get(session) {
-            let mut b = binding
-                .binding
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(binding) = self.live.get(session)
+            && let Ok(mut b) = binding.binding.lock()
+        {
             b.uncertain = true;
             b.revoke();
         }
-    }
-    fn check_close(&self, id: &str, owned: bool, epoch: u64) -> Result<()> {
-        if let Some(entry) = self.live.get(id) {
-            require(entry.owned == owned, "wrong_custody")?;
-            let b = self.binding(id)?;
-            return require(
-                (b.holder_name() == "ai" || (!owned && b.holder_name() == "fenced"))
-                    && b.control == epoch,
-                "stale_lease",
-            );
-        }
-        if let Some(pending) = self.pending.get(id) {
-            require(owned, "wrong_custody")?;
-            return require(pending.close_epoch == Some(epoch), "stale_lease");
-        }
-        let retired = self
-            .retired
-            .iter()
-            .find(|item| item.session == id)
-            .ok_or_else(|| Fault::refuse("retired_session"))?;
-        require(retired.owned == owned, "wrong_custody")?;
-        let epoch_at_close = retired
-            .close_epoch
-            .or_else(|| {
-                retired
-                    .receipt
-                    .as_ref()
-                    .ok()?
-                    .get("control_epoch")?
-                    .as_u64()
-            })
-            .ok_or_else(|| Fault::refuse("retired_session"))?;
-        require(epoch_at_close == epoch, "stale_lease")
     }
     pub(crate) fn close(&mut self, s: &str, owned: bool, epoch: Option<u64>) -> Result<Output> {
         // Custody recovery and a checked close outlive an ordinary work cutoff.
         // In that case avoid graceful profile notification on the expiring X11 lane.
         let expired = authority_live().is_err();
         let _scope = DeadlineGuard(DEADLINE.replace(None));
-        if let Some(epoch) = epoch {
-            self.check_close(s, owned, epoch)?;
-        }
         if let Some(retired) = self.retired.iter().find(|item| item.session == s) {
             require(retired.owned == owned, "wrong_custody")?;
+            if let Some(epoch) = epoch {
+                let epoch_at_close = retired
+                    .close_epoch
+                    .or_else(|| {
+                        retired
+                            .receipt
+                            .as_ref()
+                            .ok()?
+                            .get("control_epoch")?
+                            .as_u64()
+                    })
+                    .ok_or_else(|| Fault::refuse("retired_session"))?;
+                require(epoch_at_close == epoch, "stale_lease")?;
+            }
             return retired.receipt.clone().map(json_output);
         }
-        if self.pending.contains_key(s) {
+        if let Some(pending) = self.pending.get(s) {
             require(owned, "wrong_custody")?;
+            if epoch.is_some() {
+                require(pending.close_epoch == epoch, "stale_lease")?;
+            }
             let mut pending = self.pending.remove(s).unwrap();
             let receipt = if pending.remove_staging {
                 pending.env.rollback()
@@ -6049,8 +6140,25 @@ impl Service {
             }
             return self.remember_close(s, true, pending.close_epoch, receipt);
         }
-        let mut b = self.binding(s)?;
+        let entry = self
+            .live
+            .get(s)
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        require(entry.owned == owned, "wrong_custody")?;
+        // Teardown can recover custody from a poisoned binding without reopening it to input.
+        let (mut b, poisoned) = match entry.binding.try_lock() {
+            Ok(b) => (b, false),
+            Err(TryLockError::Poisoned(error)) => (error.into_inner(), true),
+            Err(TryLockError::WouldBlock) => return Err(Fault::refuse("session_busy")),
+        };
         require(b.owned.is_some() == owned, "wrong_custody")?;
+        if let Some(epoch) = epoch {
+            let holder = b.holder_name();
+            require(
+                (holder == "ai" || (!owned && holder == "fenced")) && b.control == epoch,
+                "stale_lease",
+            )?;
+        }
         // Keep CDP through live sampling and window notification. EOF then gives
         // Chrome a chance to exit before waiting for profile idle and draining the group.
         let owned_browser = b.owned_browser.take();
@@ -6063,7 +6171,7 @@ impl Service {
             drop(view_owner);
         };
         let result = if let Some(mut env) = b.owned.take() {
-            let result = if expired && env.is_profile() {
+            let result = if poisoned || (expired && env.is_profile()) {
                 release_cdp();
                 env.rollback()
             } else {
@@ -7367,9 +7475,10 @@ mod raster_ax {
                 ) => Some((x.into(), y.into())),
                 _ => None,
             };
+            super::authority_live()?;
             let until = super::child_deadline(1.5, super::PROGRAM_READ_BUDGET);
             let left = until.saturating_duration_since(std::time::Instant::now());
-            require(!left.is_zero(), "deadline")?;
+            require(!left.is_zero(), atspi::AX_DEADLINE)?;
             atspi::bounded_for(&self.runtime, left, async {
                 let (bus, id, registry) = self.connection().await?;
                 let apps: Vec<ObjectRefOwned> =
@@ -7461,7 +7570,10 @@ mod raster_ax {
                     view,
                 })
             })
-            .map_err(|_| Fault::refuse(CHANGED))
+            .map_err(|error| match error.code.as_str() {
+                "deadline" | atspi::AX_DEADLINE | super::CHILD_DEADLINE | "runtime" => error,
+                _ => Fault::refuse(CHANGED),
+            })
         }
 
         async fn window(
@@ -7520,6 +7632,7 @@ const RASTER_STABILITY: Duration = Duration::from_millis(450);
 const RASTER_CLICK_RADIUS: usize = 48;
 
 type HoverTerminal<'a> = dyn Fn(Stamp, &StepWindow<'_>) -> Result<bool> + 'a;
+type HoverCapture<'a> = dyn FnMut() -> Result<Vec<u8>> + 'a;
 
 #[derive(Clone, Copy)]
 struct RunHover<'a> {
@@ -7546,6 +7659,35 @@ struct RasterFence {
 }
 
 impl RasterFence {
+    // A child's damage coordinates, a different report level or a short
+    // event cannot establish coverage of the subscribing drawable.
+    fn known_extent(&self, event: &Event, size: (u16, u16)) -> bool {
+        let Event::Unknown(raw) = event else {
+            return true;
+        };
+        let Some(&opcode) = raw.first() else {
+            return false;
+        };
+        if Some(opcode) != self.damage {
+            return true;
+        }
+        let word = |at: usize| u16::from_ne_bytes([raw[at], raw[at + 1]]);
+        let bounded = |at, limit| {
+            let start = word(at);
+            let span = word(at + 4);
+            i16::try_from(start).is_ok()
+                && span > 0
+                && start.checked_add(span).is_some_and(|end| end <= limit)
+        };
+        raw.len() == 32
+            && raw[1] & 0x7f == 0
+            && raw[4..8] == self.drawable.to_ne_bytes()
+            && raw[8..12] != [0; 4]
+            && (word(28), word(30)) == size
+            && bounded(16, size.0)
+            && bounded(18, size.1)
+    }
+
     // The hover wait consumes off-point damage. After F (or on a replacement
     // subscription without a motion sequence), observe all of R on the same
     // reader with bounded backoff, retaining the ordered prefix.
@@ -7583,8 +7725,8 @@ impl RasterFence {
         Ok(false)
     }
 
-    fn note(&mut self, event: &Event) {
-        self.dirty |= match event {
+    fn note(&mut self, event: &Event) -> bool {
+        let hit = match event {
             Event::UnmapNotify(e) => e.window == self.drawable || e.event == self.drawable,
             Event::MapNotify(e) => e.window == self.drawable || e.event == self.drawable,
             Event::ReparentNotify(e) => e.window == self.drawable || e.event == self.drawable,
@@ -7608,12 +7750,15 @@ impl RasterFence {
             }
             _ => false,
         };
+        self.dirty |= hit;
+        hit
     }
 }
 
 /// Reuse the checked motion's DAMAGE subscription after the button. A hit
 /// wakes a full capture; silence never licenses skipping an intervening tick.
 struct RasterWake<'x> {
+    run_motion: bool,
     x: &'x X,
     damage: Option<x11::HoverDamage<'x>>,
     moved: bool,
@@ -7661,16 +7806,30 @@ impl RasterWake<'_> {
             if let Some(watch) = &self.damage {
                 let fence = b.dead.raster;
                 let region = !self.moved || dwell.first.is_some();
+                let size = b.dead.raster_trial.as_ref().map(|t| t.mask.size());
+                let mut covered = true;
                 let signal = dwell.wait_damage(
                     wake,
                     |end, events| match fence {
-                        Some(fence) if region => {
-                            fence.wait_region(end, events, || Ok(self.x.poll_for_event()?))
+                        Some(fence) if region => fence.wait_region(end, events, || {
+                            let event = self.x.poll_for_event()?;
+                            if let (Some(size), Some(e)) = (size, &event) {
+                                covered &= fence.known_extent(e, size);
+                            }
+                            Ok(event)
+                        }),
+                        _ => {
+                            // HoverDamage consumes off-point paint without
+                            // exposing its extent to the region observer.
+                            covered = false;
+                            watch.wait(end, events)
                         }
-                        _ => watch.wait(end, events),
                     },
                     |pending| self.replay(b, pending),
                 )?;
+                if !covered || signal == RasterSignal::Lost {
+                    b.dead.lose_raster_coverage();
+                }
                 if signal == RasterSignal::Lost {
                     self.damage = None;
                 }
@@ -7745,32 +7904,81 @@ impl<'a> StagedRasterClick<'a> {
         })
     }
 
-    fn wait(&mut self, run: Option<RunHover<'a>>) -> Result<()> {
-        // Start the fallback dwell after UngrabServer and flush. A failed
-        // early recheck owes only the remainder of this same wait.
+    fn wait(
+        &mut self,
+        run: Option<RunHover<'a>>,
+        tail: Option<(&RasterProof, &mut HoverCapture<'_>)>,
+    ) -> Result<()> {
+        const TAIL_GAP: Duration = Duration::from_millis(25);
         let first = self.until.is_none();
+        let full_dwell = first && run.is_none() && !self.early;
+        if full_dwell {
+            require_child_room(RASTER_STABILITY)?;
+            require(
+                DEADLINE
+                    .get()
+                    .is_none_or(|d| Instant::now() + RASTER_STABILITY <= d.end()),
+                CHILD_DEADLINE,
+            )?;
+        }
+        // Start the dwell after UngrabServer and flush. The nominal boundary
+        // also applies when an early qualification needs a fallback.
         let until = *self
             .until
             .get_or_insert_with(|| Instant::now() + RASTER_STABILITY);
         if let Some(run) = run {
             run.window.check()?;
-            if self.probe.is_some() {
+            if first && self.probe.is_some() {
                 self.early = timed("settle_wait", || {
                     self.qualify_hover(run.terminal, run.motion, run.window)
                 })?;
             }
-        } else if first && !self.early {
-            // A Damage wake or an unchanged image gives no bound on future hover paint.
-            authority_sleep(RASTER_STABILITY)?;
         }
-        while !self.early && Instant::now() < until {
-            let mut remaining = until.saturating_duration_since(Instant::now());
+        let sleep_until = |cutoff: Instant| -> Result<()> {
             if let Some(run) = run {
                 run.window.check()?;
-                require(until <= run.window.deadline(), "deadline")?;
-                remaining = remaining.min(Duration::from_millis(10));
+                require(cutoff <= run.window.deadline(), "deadline")?;
             }
-            authority_sleep(remaining)?;
+            require_child_room(cutoff.saturating_duration_since(Instant::now()))?;
+            require(
+                DEADLINE.get().is_none_or(|d| cutoff <= d.end()),
+                CHILD_DEADLINE,
+            )?;
+            while Instant::now() < cutoff {
+                let mut remaining = cutoff.saturating_duration_since(Instant::now());
+                if let Some(run) = run {
+                    run.window.check()?;
+                    remaining = remaining.min(Duration::from_millis(10));
+                }
+                authority_sleep(remaining)?;
+            }
+            Ok(())
+        };
+        if !self.early {
+            if let Some((proof, capture)) = tail.filter(|(proof, _)| {
+                matches!(*proof.hover_tail.borrow(), RasterHoverTail::NotRequired)
+            }) {
+                proof.hover_tail.replace(RasterHoverTail::Unavailable);
+                if full_dwell {
+                    // Charge the full dwell as waiting time, excluding GetImage.
+                    authority_sleep(RASTER_STABILITY - TAIL_GAP)?;
+                } else {
+                    sleep_until(until - TAIL_GAP)?;
+                }
+                let sample = capture();
+                if full_dwell {
+                    authority_sleep(TAIL_GAP)?;
+                } else {
+                    sleep_until(until.max(Instant::now() + TAIL_GAP))?;
+                }
+                if let Ok(rgb) = sample {
+                    proof.hover_tail.replace(RasterHoverTail::Sample(rgb));
+                }
+            } else if full_dwell {
+                authority_sleep(RASTER_STABILITY)?;
+            } else {
+                sleep_until(until)?;
+            }
         }
         #[cfg(test)]
         if let Some((event, outcome)) = tests::HOVER_WAIT_RESULT.take() {
@@ -7932,6 +8140,481 @@ impl<'a> RasterComparator<'a> {
     }
 }
 
+// A native publication is the only source of training data. A viewer frame,
+// a hover baseline and a settlement probe never enter this history.
+type RasterBox = (u16, u16, u16, u16);
+
+#[derive(Clone, PartialEq, Eq)]
+struct RasterSource {
+    session: String,
+    host: String,
+    drawable: Witness,
+    geometry: u64,
+    format: (u8, u8),
+    program: Option<(u64, u64)>,
+    document: Option<(String, u64)>,
+}
+
+impl RasterSource {
+    fn read(b: &Binding, f: &Frame) -> Option<Self> {
+        if b.owned.is_none()
+            || b.retired
+            || b.uncertain
+            || b.activation.is_some()
+            || b.provider.is_some()
+            || b.profile.is_some()
+            || b.holder.ai().is_err()
+            || f.guest.is_some()
+            || f.source != "x11.GetImage"
+            || (f.geometry_epoch, f.control_epoch, f.sequence)
+                != (b.geometry, b.control, b.sequence)
+            || (f.xid, f.pid, f.start_time, f.width, f.height)
+                != (b.w.xid, b.w.pid, b.w.start_time, b.w.width, b.w.height)
+        {
+            return None;
+        }
+        let document = if let Some(browser) = &b.owned_browser {
+            let at = browser.publication.as_ref()?;
+            if at.frame != f.frame_id
+                || at.world_revision != browser.port.owned_world_revision()
+                || at.dialog.is_some()
+                || !at.popups.is_empty()
+                || !at.document.handoff_eligible()
+            {
+                return None;
+            }
+            Some((at.document_id.clone(), at.world_revision))
+        } else {
+            b.program.as_ref()?;
+            None
+        };
+        Some(Self {
+            session: f.session.clone(),
+            host: f.host.clone(),
+            drawable: b.w.clone(),
+            geometry: f.geometry_epoch,
+            format: (f.depth, f.bpp),
+            program: b.program.as_ref().map(|p| p.focus),
+            document,
+        })
+    }
+
+    fn accepts(&self, f: &Frame, size: usize) -> bool {
+        let w = &self.drawable;
+        f.verify(&self.session, size).is_ok()
+            && f.guest.is_none()
+            && f.host == self.host
+            && f.geometry_epoch == self.geometry
+            && (f.depth, f.bpp) == self.format
+            && (f.xid, f.pid, f.start_time, f.width, f.height)
+                == (w.xid, w.pid, w.start_time, w.width, w.height)
+    }
+}
+
+#[derive(Clone)]
+struct RasterMark {
+    id: String,
+    sequence: u64,
+    started: Instant,
+    validated: Instant,
+}
+
+impl RasterMark {
+    fn precedes(&self, next: &Self) -> bool {
+        self.id != next.id
+            && self.sequence.checked_add(1) == Some(next.sequence)
+            && self.started <= self.validated
+            && self.validated <= next.started
+            && next.started <= next.validated
+    }
+}
+
+#[derive(Default)]
+struct RasterHistory {
+    // Move at most two displaced RGB planes. The third is still published.
+    // No clone of a full framebuffer, and no grant, lease or credit here.
+    previous: VecDeque<(Frame, Vec<u8>, RasterMark)>,
+    latest: Option<(RasterSource, RasterMark)>,
+}
+
+impl RasterHistory {
+    fn published(
+        &mut self,
+        old: Option<VisualPublication>,
+        f: &Frame,
+        source: Option<RasterSource>,
+        started: Instant,
+    ) {
+        let Some(source) = source else {
+            *self = Self::default();
+            return;
+        };
+        let mark = RasterMark {
+            id: f.frame_id.clone(),
+            sequence: f.sequence,
+            started,
+            validated: Instant::now(),
+        };
+        if let (Some((prior, pixels, _)), Some((origin, previous))) = (old, self.latest.take())
+            && origin == source
+            && prior.frame_id == previous.id
+            && prior.sequence == previous.sequence
+            && prior.control_epoch == f.control_epoch
+            && previous.precedes(&mark)
+        {
+            if self.previous.len() == 2 {
+                self.previous.pop_front();
+            }
+            self.previous.push_back((prior, pixels, previous));
+        } else {
+            self.previous.clear();
+        }
+        self.latest = Some((source, mark));
+    }
+
+    fn train(&self, current: &VisualPublication, region: RasterBox) -> Option<RasterMask> {
+        #[cfg(test)]
+        let started = Instant::now();
+        let (source, last) = self.latest.as_ref()?;
+        let (f, pixels, _) = current;
+        let (a, a_rgb, first) = self.previous.front()?;
+        let (b, b_rgb, middle) = self.previous.back()?;
+        if self.previous.len() != 2
+            || !first.precedes(middle)
+            || !middle.precedes(last)
+            || first.id == last.id
+            || last.started.checked_duration_since(first.validated)? < RASTER_STABILITY
+        {
+            return None;
+        }
+        for (frame, rgb, mark) in [(a, a_rgb, first), (b, b_rgb, middle), (f, pixels, last)] {
+            if frame.control_epoch != f.control_epoch
+                || !source.accepts(frame, rgb.len())
+                || frame.frame_id != mark.id
+                || frame.sequence != mark.sequence
+            {
+                return None;
+            }
+        }
+        // Walk only R. Even for a full-window effect, training needs no
+        // temporary RGB copies of the three publications.
+        let rows = RasterProof::rows(a, a_rgb, region)
+            .ok()?
+            .zip(RasterProof::rows(b, b_rgb, region).ok()?)
+            .zip(RasterProof::rows(f, pixels, region).ok()?);
+        let mut excluded = Vec::with_capacity(frame::extent(region.2, region.3).ok()? / 3);
+        for ((first, second), third) in rows {
+            excluded.extend(
+                first
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(second.as_chunks::<3>().0)
+                    .zip(third.as_chunks::<3>().0)
+                    .map(|((a, b), c)| a != b || b != c),
+            );
+        }
+        RasterComparator::masked(region.2, region.3, &excluded).ok()?;
+        #[cfg(test)]
+        {
+            let elapsed = ns(started);
+            tests::RASTER_LEARNED.set(Some((excluded.iter().filter(|&&v| v).count(), elapsed)));
+        }
+        Some(RasterMask {
+            source: source.clone(),
+            region,
+            excluded,
+            control: f.control_epoch,
+            trained: f.sequence,
+            published: f.frame_id.clone(),
+            until: last.validated,
+        })
+    }
+}
+
+// Frozen before the guard can move the pointer. Neither the pre-button
+// baseline nor any later pixel may expand the exclusions.
+struct RasterMask {
+    source: RasterSource,
+    region: RasterBox,
+    excluded: Vec<bool>,
+    control: u64,
+    trained: u64,
+    published: String,
+    until: Instant,
+}
+
+impl RasterMask {
+    fn size(&self) -> (u16, u16) {
+        let w = &self.source.drawable;
+        (w.width, w.height)
+    }
+
+    // A racing paint never qualifies a frame. Preserve the observer's prior
+    // comparisons only when every possibly obscured pixel was excluded before
+    // motion. Even a single unaccounted pixel breaks coverage. The native
+    // fence remains dirty and the live dwell still restarts.
+    fn excludes_damage(&self, fence: &RasterFence, event: &Event) -> bool {
+        let Event::Unknown(raw) = event else {
+            return false;
+        };
+        if self.region != fence.region
+            || self.source.drawable.xid != fence.drawable
+            || !fence.known_extent(event, self.size())
+            || raw.first().copied() != fence.damage
+        {
+            return false;
+        }
+        let (x, y, w, h) = self.region;
+        let left = i32::from(i16::from_ne_bytes([raw[16], raw[17]])) - i32::from(x);
+        let top = i32::from(i16::from_ne_bytes([raw[18], raw[19]])) - i32::from(y);
+        let right = left + i32::from(u16::from_ne_bytes([raw[20], raw[21]]));
+        let bottom = top + i32::from(u16::from_ne_bytes([raw[22], raw[23]]));
+        left >= 0
+            && top >= 0
+            && right <= i32::from(w)
+            && bottom <= i32::from(h)
+            && (top..bottom).all(|row| {
+                let offset = row as usize * usize::from(w);
+                self.excluded
+                    .get(offset + left as usize..offset + right as usize)
+                    .is_some_and(|row| !row.contains(&false))
+            })
+    }
+}
+
+struct RasterTrial {
+    mask: RasterMask,
+    input: String,
+    last: RasterMark,
+    last_digest: String,
+    first: Option<(RasterMark, Vec<u8>, bool)>,
+    stable: bool,
+}
+
+// By the time the journal syncs only these joined facts are needed.
+struct RasterObservation {
+    input: String,
+    successor: Option<String>,
+    digest: String,
+    changed: bool,
+    stable: bool,
+}
+
+impl RasterTrial {
+    fn arm(mask: RasterMask, b: &Binding, p: &Proposal) -> Option<Box<Self>> {
+        let (f, rgb, _) = b.visual.as_ref()?.publication.as_ref()?;
+        let (source, mark) = b.raster_history.latest.as_ref()?;
+        if mask.source != *source
+            || RasterSource::read(b, f).as_ref() != Some(source)
+            || !source.accepts(f, rgb.len())
+            || mask.control != f.control_epoch
+            || mask.region != p.raster_region().ok()?
+            || f.frame_id != p.frame
+            || mark.id != f.frame_id
+            || mark.sequence != f.sequence
+            || mask.trained.checked_add(1) != Some(mark.sequence)
+            || mask.published == f.frame_id
+            || mask.until > mark.started
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            mask,
+            input: f.frame_id.clone(),
+            last: mark.clone(),
+            last_digest: String::new(),
+            first: None,
+            stable: true,
+        }))
+    }
+
+    // An interrupted capture cannot start or confirm a dwell. It can still
+    // disprove an existing effect, even when only masked paint raced it.
+    fn interrupted(&mut self, f: &Frame, pixels: &[u8], started: Instant) -> Option<()> {
+        let discarded = RasterMark {
+            id: f.frame_id.clone(),
+            sequence: f.sequence,
+            started,
+            validated: Instant::now(),
+        };
+        if !self.last.precedes(&discarded)
+            || f.frame_id == self.input
+            || f.frame_id == self.mask.published
+            || self
+                .first
+                .as_ref()
+                .is_some_and(|(first, _, _)| first.id == f.frame_id)
+        {
+            return None;
+        }
+        if let Some((_, rgb, true)) = &self.first {
+            let (_, _, w, h) = self.mask.region;
+            let crop = RasterProof::crop(f, pixels, self.mask.region).ok()?;
+            let cmp = RasterComparator::masked(w, h, &self.mask.excluded).ok()?;
+            self.stable &= cmp.same_pixels(usize::from(w), rgb, &crop);
+        }
+        self.last = discarded;
+        Some(())
+    }
+
+    // Called only for a complete, released, post-ACK native probe. Reuse
+    // the live readback and its validation clock, never request another.
+    fn observe(
+        &mut self,
+        proof: &RasterProof,
+        gesture: &Gesture,
+        probe: RasterProbe<'_>,
+        validated: Option<Instant>,
+    ) -> Option<()> {
+        let mask = &self.mask;
+        let (_, _, w, h) = mask.region;
+        if !proof.dispatched.get()
+            || proof.region != mask.region
+            || probe.document != mask.source.document.as_ref().map(|(id, _)| id.as_str())
+            || frame::extent(w, h).ok()? != probe.rgb.len()
+            || probe.frame_id == self.input
+            || probe.frame_id == mask.published
+            || proof.before_rgb.len() != probe.rgb.len()
+            || proof
+                .pre_input_rgb
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.len() != probe.rgb.len())
+            || (proof.positioned_program_click.get().is_some() || proof.unbound_click(gesture))
+                && proof.pre_input_rgb.borrow().is_none()
+        {
+            return None;
+        }
+        let cmp = RasterComparator::masked(w, h, &mask.excluded).ok()?;
+        // Both baselines and the mask are immutable. If the observable
+        // pixels match F, its locality and shape verdict still applies.
+        let same = self.first.as_ref().and_then(|(_, rgb, qualified)| {
+            cmp.same_pixels(usize::from(w), rgb, probe.rgb)
+                .then_some(*qualified)
+        });
+        let changed = same.unwrap_or_else(|| cmp.changed(proof, probe.rgb, gesture, None));
+        // An unchanged raw crop has no semantic validation. It can supply
+        // a negative comparison, never the beginning of a positive dwell.
+        if validated.is_none()
+            && (changed
+                || proof.receiver.borrow().is_some()
+                || proof.browser_readback.borrow().is_some())
+        {
+            return None;
+        }
+        let mark = RasterMark {
+            id: probe.frame_id.into(),
+            sequence: probe.sequence,
+            started: probe.started,
+            validated: validated.unwrap_or_else(Instant::now),
+        };
+        if !self.last.precedes(&mark) {
+            return None;
+        }
+        if let Some((first, rgb, qualified)) = &self.first {
+            if mark.id == first.id {
+                return None;
+            }
+            // Only a quiet prefix can be replaced by a later F. Never forget
+            // a new phase or a reversion, even if the pixels return before G.
+            if !qualified && changed {
+                let baseline = proof.pre_input_rgb.borrow();
+                self.stable &= cmp.same_pixels(
+                    usize::from(w),
+                    rgb,
+                    baseline.as_deref().unwrap_or(&proof.before_rgb),
+                );
+            } else {
+                self.stable &= same.is_some();
+            }
+        }
+        if self
+            .first
+            .as_ref()
+            .is_none_or(|(_, _, qualified)| !qualified && changed)
+        {
+            self.first = Some((mark.clone(), probe.rgb.to_vec(), changed));
+        }
+        self.last = mark;
+        probe.sha256.clone_into(&mut self.last_digest);
+        Some(())
+    }
+
+    // Called only after Grounding has independently captured, confirmed
+    // and revalidated J, including the receiver, document and original pin.
+    fn successor(self, b: &Binding) -> Option<RasterObservation> {
+        let (j, pixels, _) = b.visual.as_ref()?.publication.as_ref()?;
+        let (source, mark) = b.raster_history.latest.as_ref()?;
+        if *source != self.mask.source || mark.id != j.frame_id || mark.sequence != j.sequence {
+            return None;
+        }
+        self.finish(j, pixels, mark.started, true)
+    }
+
+    fn finish(
+        &self,
+        j: &Frame,
+        pixels: &[u8],
+        started: Instant,
+        native: bool,
+    ) -> Option<RasterObservation> {
+        let (first, rgb, changed) = self.first.as_ref()?;
+        let g = &self.last;
+        let mask = &self.mask;
+        if g.started.checked_duration_since(first.validated)? < RASTER_STABILITY
+            || g.sequence <= first.sequence
+            || g.id == first.id
+            || started <= g.validated
+            || j.sequence != g.sequence.checked_add(1)?
+            || j.frame_id == g.id
+            || j.frame_id == first.id
+            || j.frame_id == self.input
+            || j.frame_id == mask.published
+            || j.control_epoch != mask.control.checked_add(1)?
+            || !mask.source.accepts(j, pixels.len())
+        {
+            return None;
+        }
+        let (_, _, w, h) = mask.region;
+        let crop = RasterProof::crop(j, pixels, mask.region).ok()?;
+        let cmp = RasterComparator::masked(w, h, &mask.excluded).ok()?;
+        #[cfg(test)]
+        if let Some(record) = tests::RASTER_JOIN.take() {
+            record(self, j, started);
+        }
+        Some(RasterObservation {
+            input: self.input.clone(),
+            successor: native.then(|| j.frame_id.clone()),
+            digest: self.last_digest.clone(),
+            changed: *changed,
+            stable: self.stable && cmp.same_pixels(usize::from(w), rgb, &crop),
+        })
+    }
+
+    #[cfg(test)]
+    fn sample_extra(&self, b: &mut Binding, proof: &RasterProof) {
+        // The extra observation is for the Lab's pure Program canvas only.
+        // A missing AX or browser readback cannot be supplied by a pixel.
+        if self.mask.source.document.is_some() || proof.receiver.borrow().is_some() {
+            return;
+        }
+        if let Some(extra) = &mut b.dead.raster_extra {
+            extra.stable &= self.stable;
+        } else if self
+            .first
+            .as_ref()
+            .is_some_and(|(f, _, _)| self.last.started >= f.validated + RASTER_STABILITY)
+            && let Some(capture) = tests::RASTER_FINAL.take()
+        {
+            let started = Instant::now();
+            if let Some((j, rgb)) = capture(b) {
+                b.dead.raster_extra = self.finish(&j, &rgb, started, false);
+            }
+        }
+    }
+}
+
 struct RasterCandidate {
     rgb: Vec<u8>,
     sha256: String,
@@ -7960,6 +8643,7 @@ impl RasterCandidate {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RasterProbe<'a> {
     started: Instant,
     sequence: u64,
@@ -8105,6 +8789,12 @@ impl RasterDwell {
     }
 }
 
+enum RasterHoverTail {
+    NotRequired,
+    Unavailable,
+    Sample(Vec<u8>),
+}
+
 struct RasterProof {
     region: (u16, u16, u16, u16),
     before_rgb: Vec<u8>,
@@ -8113,13 +8803,18 @@ struct RasterProof {
     gesture_endpoints: std::cell::Cell<Option<[(i32, i32); 2]>>,
     positioned_program_click: std::cell::Cell<Option<(u16, u16)>>,
     pre_input_rgb: std::cell::RefCell<Option<Vec<u8>>>,
+    hover_tail: std::cell::RefCell<RasterHoverTail>,
     receiver: std::cell::RefCell<Option<raster_ax::Receiver>>,
     ax_fallback: std::cell::Cell<Option<&'static str>>,
     browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
 }
 
 impl RasterProof {
-    fn crop(frame: &Frame, pixels: &[u8], region: (u16, u16, u16, u16)) -> Result<Vec<u8>> {
+    fn rows<'a>(
+        frame: &Frame,
+        pixels: &'a [u8],
+        region: RasterBox,
+    ) -> Result<impl Iterator<Item = &'a [u8]> + use<'a>> {
         let (x, y, w, h) = region;
         require(
             frame::extent(frame.width, frame.height)? == pixels.len()
@@ -8130,7 +8825,11 @@ impl RasterProof {
                 && y.checked_add(h).is_some_and(|b| b <= frame.height),
             "invalid_extent",
         )?;
-        Ok(crop(pixels, frame.width, region)
+        Ok(crop(pixels, frame.width, region))
+    }
+
+    fn crop(frame: &Frame, pixels: &[u8], region: RasterBox) -> Result<Vec<u8>> {
+        Ok(Self::rows(frame, pixels, region)?
             .flatten()
             .copied()
             .collect())
@@ -8148,6 +8847,7 @@ impl RasterProof {
             gesture_endpoints: std::cell::Cell::new(None),
             positioned_program_click: std::cell::Cell::new(None),
             pre_input_rgb: std::cell::RefCell::new(None),
+            hover_tail: std::cell::RefCell::new(RasterHoverTail::NotRequired),
             receiver: std::cell::RefCell::new(None),
             ax_fallback: std::cell::Cell::new(None),
             browser_readback: std::cell::RefCell::new(None),
@@ -8156,6 +8856,12 @@ impl RasterProof {
 
     fn caret_changed(&self, pixels: &[u8]) -> bool {
         CaretRegion::difference(&self.before_rgb, pixels, usize::from(self.region.2)).is_some()
+    }
+
+    fn unbound_click(&self, gesture: &Gesture) -> bool {
+        matches!(gesture, Gesture::Click(..))
+            && self.receiver.borrow().is_none()
+            && self.browser_readback.borrow().is_none()
     }
 
     fn program_click(&self, gesture: &Gesture) -> Option<(u16, u16)> {
@@ -8173,6 +8879,11 @@ impl RasterProof {
     }
 
     fn changed(&self, after: &[u8], gesture: &Gesture, caret: Option<CaretRegion>) -> bool {
+        match &*self.hover_tail.borrow() {
+            RasterHoverTail::NotRequired => {}
+            RasterHoverTail::Sample(rgb) if self.pre_input_rgb.borrow().as_ref() == Some(rgb) => {}
+            _ => return false,
+        }
         RasterComparator::default().changed(self, after, gesture, caret)
     }
 }
@@ -8844,6 +9555,7 @@ impl Visual {
         };
         let x = Arc::clone(&b.x);
         let mut wake = RasterWake {
+            run_motion: false,
             x: &x,
             damage: None,
             moved: false,
@@ -8862,6 +9574,9 @@ impl Visual {
                 }),
             )
         });
+        if hover.is_some() {
+            record["motion"] = json!(wake.run_motion);
+        }
         let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
         let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
             || (ns(dispatch), crate::action::mono_ns()),
@@ -8908,7 +9623,7 @@ impl Visual {
         let until = child_deadline(4.0, Duration::from_secs(legacy_cap));
         let until = hover.map_or(until, |run| until.min(run.window.deadline()));
         let mut polls = 0;
-        let allow_caret = b.program.is_some() && matches!(gesture, Gesture::Chord(_));
+        let program_caret = b.program.is_some() && matches!(gesture, Gesture::Chord(_));
         let ax_fallback = raster.as_ref().and_then(|proof| proof.ax_fallback.get());
         let visual_program_click = raster
             .as_ref()
@@ -8991,6 +9706,7 @@ impl Visual {
                         return Err(e);
                     }
                     Err(e) => {
+                        b.dead.lose_raster_coverage();
                         if e.code == "stale_target"
                             && !b.dead.main_lost
                             && b.program.is_some()
@@ -9074,6 +9790,19 @@ impl Visual {
                         "unjoined_effect",
                     )?;
                     if dwell.interrupted(&mut b.dead) {
+                        if let Some(mut trial) = b.dead.raster_trial.take() {
+                            if RasterSource::read(b, &f).as_ref() == Some(&trial.mask.source)
+                                && trial.interrupted(&f, &bytes, capture_started).is_some()
+                            {
+                                #[cfg(test)]
+                                if let Some(extra) = &mut b.dead.raster_extra {
+                                    extra.stable &= trial.stable;
+                                }
+                                b.dead.raster_trial = Some(trial);
+                            } else {
+                                b.dead.lose_raster_coverage();
+                            }
+                        }
                         continue;
                     }
                     let after_document = if let Some(browser) = &b.owned_browser {
@@ -9107,6 +9836,7 @@ impl Visual {
                                     Ok(live == at.popups)
                                 })?;
                                 if !same_popups {
+                                    b.dead.lose_raster_coverage();
                                     dwell.reset();
                                     if !wake.retry(b, &mut dwell, until)? {
                                         break;
@@ -9141,10 +9871,41 @@ impl Visual {
                         rgb: &rgb,
                         sha256: &sha256,
                     };
-                    let mature = dwell.observe(proof, &gesture, allow_caret, probe, || {
-                        raster_readback(b, &f, proof, &gesture, editable.as_ref())
-                            .then(Instant::now)
-                    })?;
+                    // A same-document click with CDP readback can focus a text
+                    // field. Its caret may blink while the rest of the effect dwells.
+                    let browser_caret = matches!(gesture, Gesture::Click(..))
+                        && after_document.is_some()
+                        && after_document == before_document
+                        && proof.browser_readback.borrow().is_some();
+                    let mut validated = None;
+                    let mature = dwell.observe(
+                        proof,
+                        &gesture,
+                        program_caret || browser_caret,
+                        probe,
+                        || {
+                            validated = raster_readback(b, &f, proof, &gesture, editable.as_ref())
+                                .then(Instant::now);
+                            validated
+                        },
+                    )?;
+                    if let Some(mut trial) = b.dead.raster_trial.take() {
+                        #[cfg(test)]
+                        let evaluation = Instant::now();
+                        if RasterSource::read(b, &f).as_ref() == Some(&trial.mask.source)
+                            && trial.observe(proof, &gesture, probe, validated).is_some()
+                        {
+                            #[cfg(test)]
+                            {
+                                tests::RASTER_EVAL_NS
+                                    .set(tests::RASTER_EVAL_NS.get() + ns(evaluation));
+                                trial.sample_extra(b, proof);
+                            }
+                            b.dead.raster_trial = Some(trial);
+                        } else {
+                            b.dead.lose_raster_coverage();
+                        }
+                    }
                     #[cfg(test)]
                     tests::RASTER_PROBE.with_borrow_mut(|observer| {
                         if let Some(observer) = observer {
@@ -9181,6 +9942,14 @@ impl Visual {
                             }
                             authority_live()?;
                             if Instant::now() >= until {
+                                break;
+                            }
+                            // Stable paint can follow a click without being caused by it.
+                            if hover.is_none()
+                                && a.kind == "click_at"
+                                && b.owned_browser.is_some()
+                                && readback.is_none()
+                            {
                                 break;
                             }
                             if let (Some(before), Some(after)) = (&before_document, after_document)
@@ -9415,7 +10184,13 @@ mod tests {
     type Interposition = RefCell<Option<Box<dyn FnOnce()>>>;
     type HoverDocumentCheck = RefCell<Option<Box<dyn FnMut(bool) -> Result<()>>>>;
     type ProbeObserver = RefCell<Option<Box<dyn FnMut(&str, Instant, Option<Instant>)>>>;
+    type FinalCapture = RefCell<Option<Box<dyn FnOnce(&Binding) -> Option<(Frame, Vec<u8>)>>>>;
+    type RasterJoin = RefCell<Option<Box<dyn FnOnce(&RasterTrial, &Frame, Instant)>>>;
     thread_local! {
+        pub(super) static RASTER_LEARNED: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+        pub(super) static RASTER_EVAL_NS: Cell<u64> = const { Cell::new(0) };
+        pub(super) static RASTER_JOIN: RasterJoin = const { RefCell::new(None) };
+        pub(super) static RASTER_FINAL: FinalCapture = const { RefCell::new(None) };
         pub(super) static RASTER_PROBE: ProbeObserver = const { RefCell::new(None) };
         pub(super) static RASTER_WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
         pub(super) static BEFORE_AUTHORITY_WAIT: Interposition = const { RefCell::new(None) };
@@ -9519,6 +10294,7 @@ mod tests {
             gesture_endpoints: Cell::new(None),
             positioned_program_click: Cell::new(None),
             pre_input_rgb: RefCell::new(None),
+            hover_tail: RefCell::new(RasterHoverTail::NotRequired),
             receiver: RefCell::new(None),
             ax_fallback: Cell::new(None),
             browser_readback: RefCell::new(None),

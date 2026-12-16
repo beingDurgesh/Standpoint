@@ -1,10 +1,15 @@
 use crate::{
     Fault, Result,
-    authority::{Operation, Output, Service},
+    authority::{
+        Operation, Output, Service,
+        run_executor::{Published, Report, RunJob},
+    },
     budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
     environment::{temporary_overflow_uid, trusted_temporary_owner_mode},
     frame::{self, Frame, MAX_BODY},
-    require, token,
+    require, run_protocol as run,
+    run_reactor::{Control as RunControl, Input as RunInput},
+    token,
     vm::endpoint as vm_endpoint,
 };
 use nix::sys::socket::{UnixCredentials, getsockopt, sockopt::PeerCredentials};
@@ -195,12 +200,15 @@ fn read_exact_with(
     remaining(end).map(drop)
 }
 fn header<T: DeserializeOwned>(s: &mut UnixStream, end: Instant) -> Result<T> {
+    decode_header(|buf| read_exact(s, buf, end))
+}
+fn decode_header<T: DeserializeOwned>(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<T> {
     let mut size = [0; 4];
-    read_exact(s, &mut size, end)?;
+    read(&mut size)?;
     let n = u32::from_be_bytes(size) as usize;
     require(n > 0 && n <= HEADER, "invalid_header_length")?;
     let mut data = vec![0; n];
-    read_exact(s, &mut data, end)?;
+    read(&mut data)?;
     Ok(serde_json::from_slice(&data)?)
 }
 fn send(s: &mut UnixStream, msg: &impl Serialize, body: &[u8], end: Instant) -> Result<()> {
@@ -209,11 +217,7 @@ fn send(s: &mut UnixStream, msg: &impl Serialize, body: &[u8], end: Instant) -> 
 }
 
 fn send_header(s: &mut UnixStream, h: &[u8], body: &[u8], end: Instant) -> Result<()> {
-    require(
-        h.len() <= HEADER && body.len() <= MAX_BODY,
-        "invalid_length",
-    )?;
-    for mut buf in [&(h.len() as u32).to_be_bytes()[..], h, body] {
+    write_packet(h, body, |mut buf| {
         while !buf.is_empty() {
             s.set_write_timeout(Some(remaining(end)?))?;
             let n = match s.write(buf) {
@@ -223,6 +227,17 @@ fn send_header(s: &mut UnixStream, h: &[u8], body: &[u8], end: Instant) -> Resul
             require(n != 0, "short_write")?;
             buf = &buf[n..];
         }
+        Ok(())
+    })
+}
+
+fn write_packet(h: &[u8], body: &[u8], mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    require(
+        h.len() <= HEADER && body.len() <= MAX_BODY,
+        "invalid_length",
+    )?;
+    for buf in [&(h.len() as u32).to_be_bytes()[..], h, body] {
+        write(buf)?;
     }
     Ok(())
 }
@@ -248,7 +263,11 @@ impl Request {
     fn validate(&self) -> Result<()> {
         require(
             self.version == 1
-                && self.body_len == 0
+                && if self.op == "run" {
+                    (1..=run::MAX_REQUEST_BYTES).contains(&self.body_len)
+                } else {
+                    self.body_len == 0
+                }
                 && (self.custody.is_none() || matches!(self.op.as_str(), "close" | "detach"))
                 && self.request_id.len() == 48
                 && self.request_id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -257,6 +276,7 @@ impl Request {
     }
     fn operation(&self) -> Result<Operation> {
         self.validate()?;
+        require(self.body_len == 0, "invalid_request")?;
         Ok(serde_json::from_str(&format!(
             "{{\"op\":{},\"args\":{}}}",
             serde_json::to_string(&self.op)?,
@@ -678,10 +698,1257 @@ fn wire_call(
     Ok(received)
 }
 
+// A run owns one full-duplex connection from negotiation through terminal
+// delivery. No global cancellation lookup, second listener slot or user ID can
+// address its writer. Legacy control and frame credits keep their v1 envelopes.
+fn run_principal(p: &UnixCredentials) -> Result<String> {
+    let pid = u32::try_from(p.pid()).map_err(|_| Fault::refuse("peer_pid_unavailable"))?;
+    require(pid > 1, "peer_pid_unavailable")?;
+    Ok(format!(
+        "{}:{}:{pid}:{}",
+        p.uid(),
+        p.gid(),
+        crate::x11::start(pid)?
+    ))
+}
+
+fn run_policy() -> run::Capabilities {
+    use run::Route::*;
+    run::Capabilities {
+        min_room_ms: [
+            (Atspi, 100),
+            (Visual, 100),
+            (Cdp, RunInput::Browser.room().as_millis() as u32),
+        ]
+        .into(),
+        evidence_policy: "v1".into(),
+    }
+}
+
+fn run_capabilities() -> Value {
+    let mut caps = json!(run_policy());
+    caps["request"] = json!(run::RequestSchema::V1);
+    caps["reply"] = json!(run::ReplySchema::V1);
+    caps["max_request_bytes"] = json!(run::MAX_REQUEST_BYTES);
+    caps["max_reply_bytes"] = json!(run::MAX_REPLY_BYTES);
+    caps["max_receipt_bytes"] = json!(run::MAX_RECEIPT_BYTES);
+    caps["max_steps"] = json!(run::MAX_STEPS);
+    caps
+}
+
+pub fn pinned_run_capabilities(path: &Path, pin: PeerPin, host: &str) -> Result<Value> {
+    let response = wire_call(
+        path,
+        Some(pin),
+        json!({"op":"run_capabilities","args":{"host":host}}),
+        None,
+        false,
+        None,
+    )?;
+    require(response.result == run_capabilities(), "incompatible_run")?;
+    Ok(response.result)
+}
+
+#[derive(Clone)]
+struct RunBinding {
+    principal: String,
+    host: String,
+    route: run::Route,
+    latest: Arc<Mutex<LatestRunFrame>>,
+}
+
+// Keep the sequence after the last credit closes. A delayed, older capture
+// must never become current by arriving after a newer one's release.
+#[derive(Default)]
+struct LatestRunFrame {
+    sequence: u64,
+    credit: std::sync::Weak<RunFrame>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunFrame {
+    frame_id: String,
+    route: run::Route,
+    width: u16,
+    height: u16,
+    sha256: String,
+    control_epoch: u64,
+    sequence: u64,
+    expires_ns: u64,
+    #[serde(skip)]
+    handed_off: Arc<AtomicBool>,
+}
+
+impl RunBinding {
+    fn matches(&self, p: &UnixCredentials) -> bool {
+        run_principal(p).is_ok_and(|who| who == self.principal)
+    }
+
+    fn current(&self) -> Option<Arc<RunFrame>> {
+        self.latest.lock().ok()?.credit.upgrade()
+    }
+
+    fn publish(
+        &self,
+        session: &str,
+        output: &Output,
+        budget: RequestBudget,
+    ) -> Option<Arc<RunFrame>> {
+        let f: Frame = serde_json::from_value(output.0.clone()).ok()?;
+        f.verify(session, output.1.len()).ok()?;
+        if f.host != self.host || f.guest.is_some() {
+            return None;
+        }
+        // Same ceiling as observation_lifetime. The frame credit and grant
+        // can both expire earlier and are rechecked under the binding lock.
+        let lifetime = budget.scaled(180.0).min(Duration::from_secs(300));
+        let frame = Arc::new(RunFrame {
+            frame_id: f.frame_id,
+            route: self.route,
+            width: f.width,
+            height: f.height,
+            sha256: f.sha256,
+            control_epoch: f.control_epoch,
+            sequence: f.sequence,
+            expires_ns: crate::action::mono_ns().checked_add(lifetime.as_nanos() as u64)?,
+            handed_off: Default::default(),
+        });
+        let mut latest = self.latest.lock().ok()?;
+        if latest.sequence < frame.sequence {
+            latest.sequence = frame.sequence;
+            latest.credit = Arc::downgrade(&frame);
+        }
+        Some(frame)
+    }
+}
+
+impl RunFrame {
+    // The native frame ID is the opaque run context. The capture issued the
+    // full-frame digest only. A plan cannot issue its own predicate hashes.
+    fn with_observation<T>(&self, f: impl FnOnce(run::Observation<'_>) -> Result<T>) -> Result<T> {
+        let (width, height) = (u32::from(self.width), u32::from(self.height));
+        let area = run::Rect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        };
+        f(run::Observation {
+            context: &self.frame_id,
+            capabilities: &run_policy(),
+            width,
+            height,
+            route: self.route,
+            regions: &[(area, &self.sha256)],
+        })
+    }
+
+    fn claim(&self, body: &[u8], binding: &str) -> Result<run::Claim> {
+        require(
+            self.route != run::Route::Serial
+                && self.width > 0
+                && self.height > 0
+                && self.control_epoch > 0
+                && self.sequence > 0
+                && crate::native::digest_form(&self.frame_id, 48)
+                && crate::native::digest_form(&self.sha256, 64),
+            "invalid_frame",
+        )?;
+        require(self.expires_ns > crate::action::mono_ns(), "stale_frame")?;
+        self.with_observation(
+            |observed| match run::admit(body, binding, None, Some(&observed))? {
+                run::Admission::Execute { claim, .. } => Ok(claim),
+                _ => Err(Fault::refuse("unknown_run")),
+            },
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunOffer {
+    host: String,
+    session: String,
+    sha256: String,
+    ingress_ns: u64,
+}
+
+impl RunOffer {
+    fn binding(&self, principal: &str) -> Result<String> {
+        Ok(frame::digest(&serde_json::to_vec(&[
+            principal,
+            &self.host,
+            &self.session,
+        ])?))
+    }
+
+    fn decode(&self, body: &[u8]) -> Result<run::Request> {
+        require(frame::digest(body) == self.sha256, "invalid_run_digest")?;
+        run::Request::decode(body)
+    }
+}
+
+fn run_id(request: &run::Request) -> &str {
+    match request {
+        run::Request::Execute(plan) => &plan.run_id,
+        run::Request::Rejoin { run_id, .. } => run_id,
+    }
+}
+
+fn run_budget(budget: RequestBudget, request: &run::Request) -> RequestBudget {
+    match request {
+        run::Request::Execute(plan) => budget.limit(Duration::from_millis(plan.timeout_ms.into())),
+        run::Request::Rejoin { .. } => budget,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum RunAdmission {
+    Execute {
+        frame: RunFrame,
+    },
+    // The journal validated every saved step identity before this read-only
+    // snapshot. Pin its complete bytes, including timing, at negotiation.
+    Rejoin {
+        plan_digest: String,
+        reply_sha256: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunReady {
+    ticket: String,
+    binding: String,
+    ingress_ns: u64,
+    sha256: String,
+    run_id: String,
+    admission: RunAdmission,
+}
+
+// Keep identities, not the caller's text or token, while the result is in
+// flight. A canonical retry can verify more than an ID-only journal read.
+enum RunProof {
+    Live(run::Claim),
+    Repeat {
+        policy: String,
+        steps: Vec<StepIdentity>,
+    },
+}
+
+struct StepIdentity {
+    action: String,
+    expectation: String,
+    read: bool,
+    wait: bool,
+}
+
+fn verify_snapshot(saved: &run::Reply, proof: Option<&RunProof>) -> Result<()> {
+    use run::{RunStatus::*, StepStatus::*};
+    let rows = &saved.receipts;
+    let prefix = rows
+        .iter()
+        .take_while(|r| matches!(r.status, Settled | Passed))
+        .count();
+    require(
+        !saved.evidence_policy.is_empty()
+            && rows.len() <= run::MAX_STEPS
+            && usize::from(saved.verified_prefix) == prefix,
+        "invalid_prefix",
+    )?;
+    let tail = &rows[prefix..];
+    require(
+        match saved.status {
+            Completed => prefix > 0 && tail.is_empty() && saved.stop_index.is_none(),
+            Pending => tail.is_empty() && saved.stop_index.is_none() && prefix < run::MAX_STEPS,
+            Stopped | Cancelled => {
+                saved.stop_index == Some(saved.verified_prefix)
+                    && tail.split_first().is_some_and(|(stop, rest)| {
+                        stop.status != NotAttempted
+                            && (saved.status == Cancelled) == (stop.status == CancelledBeforeInput)
+                            && rest
+                                .iter()
+                                .all(|r| r.status == NotAttempted && r.custody == stop.custody)
+                    })
+            }
+        },
+        "invalid_stop_index",
+    )?;
+    for (index, row) in rows.iter().enumerate() {
+        row.encode()?;
+        require(
+            usize::from(row.index) == index
+                && row.plan_digest == saved.plan_digest
+                && row.evidence_policy == saved.evidence_policy,
+            "receipt_mismatch",
+        )?;
+    }
+    if let Some(RunProof::Repeat { policy, steps }) = proof {
+        require(
+            policy == &saved.evidence_policy
+                && (if saved.status == Pending {
+                    rows.len() < steps.len()
+                } else {
+                    rows.len() == steps.len()
+                })
+                && rows.iter().zip(steps).all(|(r, step)| {
+                    r.action_digest == step.action
+                        && r.expectation_digest == step.expectation
+                        && match r.status {
+                            Settled => !step.read && (!step.wait || r.wait_outcome.is_some()),
+                            Passed => step.read,
+                            _ => {
+                                !step.read
+                                    || (r.dispatch_count == Some(0) && !r.motion && r.ack.is_none())
+                            }
+                        }
+                }),
+            "receipt_mismatch",
+        )?;
+    }
+    Ok(())
+}
+
+impl RunReady {
+    fn authenticate(&self, offer: &RunOffer, principal: &str) -> Result<()> {
+        require(
+            crate::native::digest_form(&self.ticket, 48)
+                && self.sha256 == offer.sha256
+                && self.ingress_ns == offer.ingress_ns
+                && self.binding == offer.binding(principal)?,
+            "stale_negotiation",
+        )
+    }
+
+    fn claim(&self, body: &[u8], request: &run::Request) -> Result<Option<RunProof>> {
+        require(self.run_id == run_id(request), "wrong_run")?;
+        match &self.admission {
+            RunAdmission::Execute { frame } => frame
+                .claim(body, &self.binding)
+                .map(RunProof::Live)
+                .map(Some),
+            RunAdmission::Rejoin {
+                plan_digest,
+                reply_sha256,
+            } => {
+                require(
+                    crate::native::digest_form(plan_digest, 64)
+                        && crate::native::digest_form(reply_sha256, 64),
+                    "invalid_reply",
+                )?;
+                if let run::Request::Execute(plan) = request {
+                    require(
+                        frame::digest(&request.encode()?) == *plan_digest,
+                        "run_body_changed",
+                    )?;
+                    let steps = plan
+                        .steps
+                        .iter()
+                        .map(|s| {
+                            Ok(StepIdentity {
+                                action: s.action_digest()?,
+                                expectation: s.expectation_digest()?,
+                                read: s.is_read(),
+                                wait: s.wait_until.is_some(),
+                            })
+                        })
+                        .collect::<Result<_>>()?;
+                    return Ok(Some(RunProof::Repeat {
+                        policy: plan.evidence_policy.clone(),
+                        steps,
+                    }));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn verify_reply(&self, body: &[u8], claim: Option<&RunProof>) -> Result<run::Reply> {
+        require(
+            !body.is_empty() && body.len() <= run::MAX_REPLY_BYTES,
+            "invalid_length",
+        )?;
+        let reply = match (&self.admission, claim) {
+            (RunAdmission::Execute { .. }, Some(RunProof::Live(claim))) => {
+                require(claim.binding == self.binding, "wrong_binding")?;
+                run::Reply::decode(body, claim)?
+            }
+            (
+                RunAdmission::Rejoin {
+                    plan_digest,
+                    reply_sha256,
+                },
+                None | Some(RunProof::Repeat { .. }),
+            ) => {
+                require(frame::digest(body) == *reply_sha256, "receipt_mismatch")?;
+                let saved: run::Reply = serde_json::from_slice(body)?;
+                require(
+                    saved.plan_digest == *plan_digest
+                        && saved.next_context.is_none()
+                        && serde_json::to_vec(&saved)? == body,
+                    "receipt_mismatch",
+                )?;
+                verify_snapshot(&saved, claim)?;
+                saved
+            }
+            _ => return Err(Fault::refuse("wrong_binding")),
+        };
+        require(reply.run_id == self.run_id, "wrong_run")?;
+        Ok(reply)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RunCommand {
+    Start,
+    Cancel,
+    Disconnect,
+}
+
+// Decode the original JSON for duplicate keys, then reject serde's
+// alternate positional-struct and singleton-map enum representations.
+fn run_message<T: DeserializeOwned + Serialize>(raw: &RawValue) -> Result<T> {
+    let value: T =
+        serde_json::from_str(raw.get()).map_err(|_| Fault::refuse("invalid_run_message"))?;
+    require(
+        serde_json::to_value(&value)? == serde_json::from_str::<Value>(raw.get())?,
+        "invalid_run_message",
+    )?;
+    Ok(value)
+}
+
+// Both directions share one authenticated connection. The writer never
+// takes a reader lock or needs a second slot in the resident's accept loop.
+trait RunChannel: Sized + Send {
+    fn duplicate(&self) -> Result<Self>;
+    fn credentials(&self) -> Result<UnixCredentials>;
+    fn read_bytes(&mut self, buf: &mut [u8], end: Instant) -> Result<()>;
+    fn write_frame(&mut self, head: &[u8], body: &[u8], end: Instant) -> Result<()>;
+    fn finish(&self, how: Shutdown);
+
+    fn envelope<T: DeserializeOwned>(&mut self, end: Instant) -> Result<T> {
+        decode_header(|buf| self.read_bytes(buf, end))
+    }
+
+    fn message(&mut self, message: &impl Serialize, body: &[u8], end: Instant) -> Result<()> {
+        self.write_frame(&serde_json::to_vec(message)?, body, end)
+    }
+
+    fn respond(&mut self, id: &str, value: Result<Value>, end: Instant) -> Result<()> {
+        let (header, bytes) = encode_reply(id, value.map(|v| (v, vec![])), None)?;
+        self.write_frame(&header, &bytes, end)
+    }
+}
+
+impl RunChannel for UnixStream {
+    fn duplicate(&self) -> Result<Self> {
+        Ok(self.try_clone()?)
+    }
+    fn credentials(&self) -> Result<UnixCredentials> {
+        peer(self, getuid().as_raw())
+    }
+    fn read_bytes(&mut self, buf: &mut [u8], end: Instant) -> Result<()> {
+        read_exact(self, buf, end)
+    }
+    fn write_frame(&mut self, head: &[u8], body: &[u8], end: Instant) -> Result<()> {
+        send_header(self, head, body, end)
+    }
+    fn finish(&self, how: Shutdown) {
+        let _ = self.shutdown(how);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunSignal {
+    ticket: String,
+    command: RunCommand,
+}
+
+impl RunSignal {
+    fn read(socket: &mut impl RunChannel, principal: &str, end: Instant) -> Result<Self> {
+        let signal = run_message(&socket.envelope::<Box<RawValue>>(end)?)?;
+        require(
+            run_principal(&socket.credentials()?)? == principal,
+            "wrong_binding",
+        )?;
+        Ok(signal)
+    }
+
+    fn start(self, ticket: &str) -> Result<()> {
+        require(self.ticket == ticket, "stale_negotiation")?;
+        match self.command {
+            RunCommand::Start => Ok(()),
+            RunCommand::Cancel => Err(Fault::refuse("cancelled")),
+            RunCommand::Disconnect => Err(Fault::refuse("disconnected")),
+        }
+    }
+}
+
+// A reader can see cancellation before Owner::queue installs its Control.
+// Latch exactly once and never take the reactor lock under this mutex.
+#[derive(Default)]
+struct RunWake(Mutex<WakeState>);
+
+#[derive(Default)]
+struct WakeState {
+    control: Option<RunControl>,
+    reason: Option<RunCommand>,
+}
+
+// Wake the scoped reader even during unwinding. Local shutdown after the
+// terminal must not look like a peer disconnect to a retained ticket.
+struct RunReaderGuard<'a, S: RunChannel> {
+    socket: &'a mut S,
+    wake: &'a RunWake,
+}
+
+impl<S: RunChannel> Drop for RunReaderGuard<'_, S> {
+    fn drop(&mut self) {
+        self.wake.state().control.take();
+        self.socket.finish(Shutdown::Read);
+    }
+}
+
+impl RunWake {
+    fn state(&self) -> MutexGuard<'_, WakeState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn deliver(control: &RunControl, command: RunCommand) {
+        match command {
+            RunCommand::Cancel => control.cancel(),
+            RunCommand::Disconnect => control.disconnect(),
+            RunCommand::Start => unreachable!(),
+        }
+    }
+
+    fn bind(&self, control: RunControl) {
+        let mut state = self.state();
+        if let Some(command) = state.reason {
+            drop(state);
+            Self::deliver(&control, command);
+        } else {
+            state.control = Some(control);
+        }
+    }
+
+    fn interrupt(&self, command: RunCommand) {
+        let mut state = self.state();
+        if state.reason.is_none() {
+            state.reason = Some(command);
+            if let Some(control) = state.control.take() {
+                drop(state);
+                Self::deliver(&control, command);
+            }
+        }
+    }
+
+    fn accept(&self, ticket: &str, signal: RunSignal) -> bool {
+        if signal.ticket != ticket || signal.command == RunCommand::Start {
+            return false;
+        }
+        self.interrupt(signal.command);
+        true
+    }
+
+    fn listen(&self, ticket: &str, mut next: impl FnMut() -> Result<RunSignal>) {
+        while let Ok(signal) = next() {
+            if self.accept(ticket, signal) {
+                return;
+            }
+        }
+        self.interrupt(RunCommand::Disconnect);
+    }
+
+    fn during<S: RunChannel>(
+        socket: &mut S,
+        principal: &str,
+        ticket: &str,
+        end: Instant,
+        work: impl FnOnce(&mut S, &Self) -> Result<()>,
+    ) -> Result<()> {
+        let mut reader = socket.duplicate()?;
+        let wake = Self::default();
+        thread::scope(|scope| {
+            thread::Builder::new().spawn_scoped(scope, || {
+                wake.listen(ticket, || RunSignal::read(&mut reader, principal, end))
+            })?;
+            let guard = RunReaderGuard {
+                socket,
+                wake: &wake,
+            };
+            work(guard.socket, &wake)
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunTiming {
+    begin_ns: u64,
+    end_ns: u64,
+    stages: Vec<(String, u64, u64)>,
+}
+
+impl RunTiming {
+    fn capture() -> Result<Self> {
+        let value =
+            crate::authority::native_timing().ok_or_else(|| Fault::refuse("invalid_run_timing"))?;
+        let mut timing: Self = serde_json::from_value(value)?;
+        // The AX wake marker is internal to the accessibility stage. Keep the
+        // exclusive duration and earliest start in the MCP stage vocabulary.
+        if let Some(i) = timing
+            .stages
+            .iter()
+            .position(|row| row.0 == "ax_control_event")
+        {
+            timing.stages[i].0 = "atspi".into();
+            if let Some(j) = timing
+                .stages
+                .iter()
+                .enumerate()
+                .find_map(|(j, row)| (j != i && row.0 == "atspi").then_some(j))
+            {
+                let (_, _, duration) = timing.stages.remove(i.max(j));
+                timing.stages[i.min(j)].2 += duration;
+            }
+        }
+        Ok(timing)
+    }
+
+    fn validate(&self, ingress: u64) -> Result<()> {
+        let mut total = 0u64;
+        let mut previous = None;
+        for (i, (name, first, duration)) in self.stages.iter().enumerate() {
+            require(
+                matches!(
+                    name.as_str(),
+                    "dispatch"
+                        | "atspi"
+                        | "cdp"
+                        | "dispatch_input"
+                        | "launch"
+                        | "observe_capture"
+                        | "settle_probe"
+                        | "poll_wait"
+                        | "queue_wait"
+                        | "settle_wait"
+                ) && *duration > 0
+                    && *first < self.end_ns
+                    && *duration <= self.end_ns - first
+                    && first
+                        .checked_sub(self.begin_ns)
+                        .is_some_and(|offset| offset <= total)
+                    && previous.map_or(*first == self.begin_ns, |start| start < *first)
+                    && self.stages[..i].iter().all(|(other, _, _)| other != name),
+                "invalid_run_timing",
+            )?;
+            previous = Some(*first);
+            total = total
+                .checked_add(*duration)
+                .ok_or_else(|| Fault::refuse("invalid_run_timing"))?;
+        }
+        require(
+            self.begin_ns >= ingress
+                && self.begin_ns < self.end_ns
+                && self.end_ns <= crate::action::mono_ns()
+                && self.end_ns - self.begin_ns == total,
+            "invalid_run_timing",
+        )
+    }
+}
+
+// Separate attempt measurements from the closed run reply. In particular
+// replay must not inherit the original attempt's spans or shadow verdicts.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunSeal {
+    sha256: String,
+    seal: String,
+    timing: RunTiming,
+    shadow: Vec<ShadowVerdict>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShadowVerdict {
+    index: u8,
+    profile: String,
+    would_settle: bool,
+}
+
+impl RunSeal {
+    fn digest(&self, id: &str, ready: &RunReady, size: usize) -> Result<String> {
+        Ok(frame::digest(&serde_json::to_vec(&(
+            id,
+            ready,
+            size,
+            &self.sha256,
+            &self.timing,
+            &self.shadow,
+        ))?))
+    }
+
+    fn encode(id: &str, ready: &RunReady, report: &Report) -> Result<(Vec<u8>, Vec<u8>)> {
+        let body = serde_json::to_vec(&report.reply)?;
+        require(body.len() <= run::MAX_REPLY_BYTES, "reply_too_large")?;
+        let mut result = Self {
+            sha256: frame::digest(&body),
+            seal: String::new(),
+            timing: RunTiming::capture()?,
+            shadow: serde_json::from_value(json!(report.shadow))?,
+        };
+        result.seal = result.digest(id, ready, body.len())?;
+        let header = serde_json::to_vec(&Reply {
+            version: 1,
+            request_id: id.into(),
+            body_len: body.len(),
+            result: Some(result),
+            error: None,
+            native_timing: None,
+        })?;
+        require(header.len() <= HEADER, "invalid_length")?;
+        Ok((header, body))
+    }
+
+    fn open(
+        self,
+        id: &str,
+        ready: &RunReady,
+        body: &[u8],
+        claim: Option<&RunProof>,
+    ) -> Result<RunResult> {
+        require(frame::digest(body) == self.sha256, "invalid_run_digest")?;
+        require(
+            self.seal == self.digest(id, ready, body.len())?,
+            "invalid_run_seal",
+        )?;
+        let reply = ready.verify_reply(body, claim)?;
+        self.timing.validate(ready.ingress_ns)?;
+        require(
+            reply.timing.queue_ms <= reply.timing.elapsed_ms
+                && u64::from(reply.timing.elapsed_ms)
+                    <= (self.timing.end_ns - ready.ingress_ns) / 1_000_000,
+            "invalid_run_timing",
+        )?;
+        for (i, row) in self.shadow.iter().enumerate() {
+            require(
+                matches!(claim, Some(RunProof::Live(_)))
+                    && usize::from(row.index) < reply.receipts.len()
+                    && matches!(row.profile.as_str(), "H1" | "C1" | "V1" | "G1")
+                    && self.shadow[..i]
+                        .iter()
+                        .all(|old| old.index != row.index || old.profile != row.profile),
+                "invalid_shadow",
+            )?;
+        }
+        let measurements = json!({
+            "request_id": id, "ingress_ns": ready.ingress_ns, "run_id": ready.run_id,
+            "binding":ready.binding, "seal":self.seal,
+            "plan_digest": reply.plan_digest, "request_sha256": ready.sha256,
+            "reply_sha256": self.sha256, "reply_bytes": body.len(),
+            "_native_timing": self.timing, "shadow": self.shadow,
+        });
+        Ok(RunResult {
+            reply,
+            measurements,
+        })
+    }
+}
+
+/// Only the closed reply carries a decision. Measurements are private telemetry.
+pub struct RunResult {
+    pub reply: run::Reply,
+    pub measurements: Value,
+}
+
+struct PreparedRun {
+    ready: RunReady,
+    body: Vec<u8>,
+    job: RunJob,
+    saved: Option<Report>,
+    binding: Option<RunBinding>,
+    budget: RequestBudget,
+    _flight: Arc<str>,
+}
+
+impl PreparedRun {
+    fn prepare(
+        shared: &State,
+        stop: &AtomicBool,
+        principal: &str,
+        offer: &RunOffer,
+        body: Vec<u8>,
+        budget: RequestBudget,
+    ) -> Result<Self> {
+        let request = offer.decode(&body)?;
+        let budget = run_budget(budget, &request);
+        let end = budget.operation_deadline();
+        let mut guard = queued_state(shared, end)?;
+        if let Some(pending) = guard.1.opening.get(&offer.session).cloned() {
+            require(pending.selector.is_none(), "endpoint_scope_required")?;
+            guard = await_open(shared, guard, &pending, stop, end)?;
+        }
+        require(!stop.load(Ordering::Acquire), "host_stopping")?;
+        require(guard.0.incarnation == offer.host, "foreign_host")?;
+        require(!guard.1.managed(&offer.session), "endpoint_scope_required")?;
+        let binding = guard.1.runs.get(&offer.session).cloned();
+        require(
+            binding
+                .as_ref()
+                .is_none_or(|b| b.principal == principal && b.host == offer.host),
+            "wrong_binding",
+        )?;
+        let job = guard.0.run_job(principal, &offer.session, budget);
+        let flight = guard.1.enter(&offer.session);
+        drop(guard);
+
+        // A retired session and a spent grant still have a scoped read path.
+        // None cannot mint an admission. Never turn a lookup fault into a retry.
+        let (admission, saved) = match job.execute(&body, None, |_| unreachable!()) {
+            Ok(report) => {
+                let admission = RunAdmission::Rejoin {
+                    plan_digest: report.reply.plan_digest.clone(),
+                    reply_sha256: frame::digest(&serde_json::to_vec(&report.reply)?),
+                };
+                (admission, Some(report))
+            }
+            Err(e) if e.code == "invalid_context" => {
+                let frame = binding
+                    .as_ref()
+                    .and_then(RunBinding::current)
+                    .ok_or_else(|| Fault::refuse("invalid_context"))?;
+                (
+                    RunAdmission::Execute {
+                        frame: (*frame).clone(),
+                    },
+                    None,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        let ready = RunReady {
+            ticket: token()?,
+            binding: offer.binding(principal)?,
+            ingress_ns: offer.ingress_ns,
+            sha256: offer.sha256.clone(),
+            run_id: run_id(&request).into(),
+            admission,
+        };
+        ready.claim(&body, &request)?;
+        remaining(end)?;
+        Ok(Self {
+            ready,
+            body,
+            job,
+            saved,
+            binding,
+            budget,
+            _flight: flight,
+        })
+    }
+
+    fn execute(&mut self, wake: &RunWake) -> Result<Report> {
+        if let Some(snapshot) = self.saved.take() {
+            return Ok(snapshot);
+        }
+        let RunAdmission::Execute { frame } = &self.ready.admission else {
+            return Err(Fault::refuse("stale_negotiation"));
+        };
+        // Negotiation cannot extend a capture's lifetime. If a simultaneous
+        // execute already consumed it, only the journal can answer this call.
+        if !self
+            .binding
+            .as_ref()
+            .and_then(RunBinding::current)
+            .is_some_and(|live| Arc::ptr_eq(&live.handed_off, &frame.handed_off))
+        {
+            return self
+                .job
+                .execute(&self.body, None, |_| unreachable!())
+                .map_err(|error| {
+                    if error.code == "invalid_context" {
+                        Fault::refuse("stale_frame")
+                    } else {
+                        error
+                    }
+                });
+        }
+        let now = Instant::now();
+        let left = frame.expires_ns.saturating_sub(crate::action::mono_ns());
+        require(left > 0, "stale_frame")?;
+        let end = self
+            .budget
+            .operation_deadline()
+            .min(now + Duration::from_nanos(left));
+        crate::x11::deadline(end);
+        frame.with_observation(|observed| {
+            self.job.execute(
+                &self.body,
+                Some(Published {
+                    frame_id: &frame.frame_id,
+                    observed,
+                    observation_end: end,
+                    provider_end: end,
+                    lease_end: end,
+                }),
+                |control| {
+                    // Grounding can consume the original credit while it
+                    // holds the binding. Its exact capture socket still
+                    // receives one release ACK when the client lets go.
+                    frame.handed_off.store(true, Ordering::Release);
+                    wake.bind(control);
+                },
+            )
+        })
+    }
+}
+
+fn read_run_offer(
+    request: &Request,
+    budget: RequestBudget,
+    read: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<(RunOffer, Vec<u8>)> {
+    request.validate()?;
+    require(request.op == "run", "invalid_request")?;
+    let offer: RunOffer = run_message(&request.args)?;
+    require(
+        crate::native::digest_form(&offer.host, 48)
+            && crate::native::digest_form(&offer.session, 48),
+        "wrong_binding",
+    )?;
+    // Legacy calls can fall back to local accept time. A run must demonstrate
+    // that the original monotonic origin survived WireBudget::admit.
+    let wire = json!(request.budget);
+    let admitted = json!(budget.wire());
+    require(
+        offer.ingress_ns > 0
+            && wire["started_ns"] == offer.ingress_ns
+            && admitted["started_ns"] == offer.ingress_ns
+            && wire["time_namespace"] == admitted["time_namespace"],
+        "invalid_run_clock",
+    )?;
+    let mut body = vec![0; request.body_len];
+    read(&mut body)?;
+    Ok((offer, body))
+}
+
+fn handle_run(
+    socket: &mut impl RunChannel,
+    shared: &State,
+    stop: &AtomicBool,
+    request: Request,
+    p: UnixCredentials,
+    budget: RequestBudget,
+) -> Result<()> {
+    let id = &request.request_id;
+    let prepared = crate::authority::timed("dispatch", || {
+        let (offer, body) = read_run_offer(&request, budget, |buf| {
+            socket.read_bytes(buf, budget.operation_deadline())
+        })?;
+        let principal = run_principal(&p)?;
+        let plan = PreparedRun::prepare(shared, stop, &principal, &offer, body, budget)?;
+        Ok((plan, principal))
+    });
+    let (plan, principal) = match prepared {
+        Ok(value) => value,
+        Err(error) => return socket.respond(id, Err(error), budget.ipc_deadline()),
+    };
+    plan.serve(socket, stop, id, &principal)
+}
+
+impl PreparedRun {
+    fn serve(
+        mut self,
+        socket: &mut impl RunChannel,
+        stop: &AtomicBool,
+        id: &str,
+        principal: &str,
+    ) -> Result<()> {
+        let end = self.budget.ipc_deadline();
+        socket.respond(id, Ok(json!(self.ready)), end)?;
+        let start = (|| {
+            let signal = RunSignal::read(socket, principal, self.budget.operation_deadline())?;
+            require(!stop.load(Ordering::Acquire), "host_stopping")?;
+            signal.start(&self.ready.ticket)
+        })();
+        if let Err(error) = start {
+            return socket.respond(id, Err(error), end);
+        }
+
+        // Keep the control reader alive across execution, cleanup and output.
+        // A lost transport reply never rewrites a durable input outcome.
+        let ticket = self.ready.ticket.clone();
+        RunWake::during(socket, principal, &ticket, end, |socket, wake| {
+            let result = crate::authority::timed("dispatch", || self.execute(wake));
+            match result {
+                Err(error) => socket.respond(id, Err(terminal_error(error)), end),
+                Ok(report) => match RunSeal::encode(id, &self.ready, &report) {
+                    Ok((head, bytes)) => socket.write_frame(&head, &bytes, end),
+                    Err(error) => socket.respond(id, Err(run_uncertain(error)), end),
+                },
+            }
+        })
+    }
+}
+
+fn run_uncertain(reason: Fault) -> Fault {
+    if reason.code == "run_reply_uncertain" {
+        return reason;
+    }
+    Fault {
+        rc: 1,
+        code: "run_reply_uncertain".into(),
+        detail: reason.code,
+    }
+}
+
+// A terminal read or encode can fail *inside* the executor, before a Report
+// reaches the IPC encoder. After start only definite refusals are actionable.
+fn terminal_error(error: Fault) -> Fault {
+    if error.rc == 2
+        && matches!(
+            error.code.as_str(),
+            "cancelled"
+                | "disconnected"
+                | "deadline"
+                | "host_stopping"
+                | "stale_negotiation"
+                | "invalid_context"
+                | "stale_frame"
+                | "stale_target"
+                | "stale_focus"
+                | "stale_geometry"
+                | "retired_session"
+                | "unsupported_target"
+                | "session_busy"
+                | "rotated_document"
+                | "stale_browser_target"
+                | "takeover"
+                | "closed"
+                | "queue_overflow"
+                | "run_body_changed"
+        )
+    {
+        error
+    } else {
+        run_uncertain(error)
+    }
+}
+
+enum CallPhase<S> {
+    Ready(S),
+    Running(S),
+    Refused(&'static str),
+    Finished,
+}
+
+/// Pinned, single-use attempt. Bind this object to the RPC before execute().
+/// A new negotiation (including ID-only rejoin) always gets a different ticket.
+pub struct RunCall(RunClient<UnixStream>);
+
+struct RunClient<S> {
+    id: String,
+    ready: RunReady,
+    claim: Option<RunProof>,
+    end: Instant,
+    phase: Mutex<CallPhase<S>>,
+}
+
+impl RunCall {
+    pub fn connect(
+        path: &Path,
+        pin: PeerPin,
+        host: &str,
+        session: &str,
+        body: &[u8],
+        ingress_ns: Option<u64>,
+    ) -> Result<Self> {
+        let now_ns = crate::action::mono_ns();
+        let now = Instant::now();
+        let start = ingress_ns.unwrap_or(now_ns);
+        require(start != 0, "invalid_run_clock")?;
+        let age = now_ns
+            .checked_sub(start)
+            .ok_or_else(|| Fault::refuse("invalid_run_clock"))?;
+        let began = now
+            .checked_sub(Duration::from_nanos(age))
+            .ok_or_else(|| Fault::refuse("deadline"))?;
+        let budget = RequestBudget::at(began, start, Calibration::process(), Kind::Ordinary);
+        RunClient::negotiate(
+            |b| {
+                // Queue time counts against the operation. Only the socket
+                // handshake gets its own interval starting here.
+                let interval = b.connect_deadline() - b.ingress();
+                let end = (Instant::now() + interval).min(b.operation_deadline());
+                remaining(end)?;
+                let stream = authenticate_with(path, Some(pin), |p| connect_until(p, end))?;
+                remaining(end)?;
+                Ok(stream)
+            },
+            host,
+            session,
+            body,
+            budget,
+        )
+        .map(Self)
+    }
+
+    pub fn cancel(&self) {
+        self.0.interrupt(RunCommand::Cancel, "cancelled")
+    }
+
+    pub fn disconnect(&self) {
+        self.0.interrupt(RunCommand::Disconnect, "disconnected")
+    }
+
+    pub fn execute(&self) -> Result<RunResult> {
+        self.0.execute()
+    }
+}
+
+impl<S: RunChannel> RunClient<S> {
+    fn negotiate(
+        connect: impl FnOnce(&RequestBudget) -> Result<S>,
+        host: &str,
+        session: &str,
+        body: &[u8],
+        budget: RequestBudget,
+    ) -> Result<Self> {
+        let request = run::Request::decode(body)?;
+        let budget = run_budget(budget, &request);
+        let mut socket = connect(&budget)?;
+        let end = budget.ipc_deadline();
+        let id = token()?;
+        let wire = json!(budget.wire());
+        let offer = RunOffer {
+            host: host.into(),
+            session: session.into(),
+            sha256: frame::digest(body),
+            ingress_ns: wire["started_ns"]
+                .as_u64()
+                .ok_or_else(|| Fault::refuse("invalid_run_clock"))?,
+        };
+        let request_header = json!({"op":"run", "version":1, "request_id":id, "body_len":body.len(),
+            "budget":wire, "args":offer});
+        socket.message(&request_header, body, end)?;
+        let response: Reply<RunReady> = run_message(&socket.envelope::<Box<RawValue>>(end)?)?;
+        require(
+            response.version == 1
+                && response.request_id == id
+                && response.body_len == 0
+                && response.native_timing.is_none()
+                && response.error.is_some() != response.result.is_some(),
+            "invalid_reply",
+        )?;
+        if let Some(error) = response.error {
+            return Err(error);
+        }
+        let ready = response.result.unwrap();
+        ready.authenticate(&offer, &run_principal(&UnixCredentials::new())?)?;
+        let claim = ready.claim(body, &request)?;
+        Ok(Self {
+            id,
+            ready,
+            claim,
+            end,
+            phase: Mutex::new(CallPhase::Ready(socket)),
+        })
+    }
+
+    fn signal(&self, socket: &mut S, command: RunCommand) -> Result<()> {
+        let packet = RunSignal {
+            ticket: self.ready.ticket.clone(),
+            command,
+        };
+        socket.message(&packet, &[], self.end)
+    }
+
+    fn interrupt(&self, command: RunCommand, reason: &'static str) {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut socket = match std::mem::replace(&mut *phase, CallPhase::Finished) {
+            CallPhase::Ready(socket) => {
+                *phase = CallPhase::Refused(reason);
+                socket
+            }
+            CallPhase::Running(socket) => socket,
+            old => {
+                *phase = old;
+                return;
+            }
+        };
+        drop(phase);
+        // The peer can close its reader while a terminal is still in flight.
+        // Only execute() owns that outcome. Never break the RPC ingress loop.
+        if self.signal(&mut socket, command).is_err() {
+            socket.finish(Shutdown::Write);
+        }
+    }
+
+    fn execute(&self) -> Result<RunResult> {
+        let mut phase = self.phase.lock().map_err(Fault::runtime)?;
+        match *phase {
+            CallPhase::Refused(code) => return Err(Fault::refuse(code)),
+            CallPhase::Ready(_) => (),
+            _ => return Err(Fault::refuse("run_already_started")),
+        }
+        let CallPhase::Ready(mut socket) = std::mem::replace(&mut *phase, CallPhase::Finished)
+        else {
+            unreachable!()
+        };
+        // Expiry before Start is certain. Once the write begins, only a
+        // resident terminal or a later rejoin can establish the outcome.
+        remaining(self.end)?;
+        let control = socket.duplicate()?;
+        self.signal(&mut socket, RunCommand::Start)
+            .map_err(run_uncertain)?;
+        *phase = CallPhase::Running(control);
+        drop(phase);
+        // Never hold the write side's mutex across reads or proof validation.
+        let result = self.receive(|buf| socket.read_bytes(buf, self.end));
+        *self.phase.lock().map_err(Fault::runtime)? = CallPhase::Finished;
+        result.map_err(run_uncertain)?
+    }
+
+    // Only a well-framed resident refusal is a known outcome. A damaged or
+    // missing terminal after start requires rejoin, never an automatic retry.
+    fn receive(&self, mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Result<RunResult>> {
+        let r: Reply<RunSeal> = run_message(&decode_header::<Box<RawValue>>(&mut read)?)?;
+        require(
+            r.version == 1
+                && r.request_id == self.id
+                && r.native_timing.is_none()
+                && r.error.is_some() != r.result.is_some(),
+            "invalid_reply",
+        )?;
+        if let Some(error) = r.error {
+            require(r.body_len == 0, "invalid_reply")?;
+            return Ok(Err(terminal_error(error)));
+        }
+        require(
+            (1..=run::MAX_REPLY_BYTES).contains(&r.body_len),
+            "invalid_length",
+        )?;
+        let mut body = vec![0; r.body_len];
+        read(&mut body)?;
+        Ok(Ok(r.result.unwrap().open(
+            &self.id,
+            &self.ready,
+            &body,
+            self.claim.as_ref(),
+        )?))
+    }
+}
+
 // Handlers that release the service mutex retain a ticket until they can no longer
 // change that binding's holder or epoch. Idle frame credits only release bytes.
 #[derive(Default)]
 struct Flights {
+    runs: std::collections::HashMap<String, RunBinding>,
     enrollment: Option<PathBuf>,
     opened_before: bool,
     live_measured_host: std::collections::HashSet<String>,
@@ -693,6 +1960,7 @@ struct Flights {
 }
 impl Flights {
     fn retirement(&mut self, session: &str) -> Option<events::Drain> {
+        self.runs.remove(session);
         self.live_measured_host.remove(session);
         if let Some(measured) = self.measured.remove(session) {
             let drain = measured.sink.request_close(true);
@@ -1245,6 +2513,7 @@ fn handle_at(
             | "open_program"
             | "browser_input"
             | "propose"
+            | "run"
             | "endpoint"
     )
     .then(crate::authority::TimingRequest::start);
@@ -1259,6 +2528,9 @@ fn handle_at(
     let mut budget = RequestBudget::at(began, began_ns, calibration, kind);
     if let Some(wire) = req.budget.as_ref() {
         budget = wire.admit(began, began_ns, budget);
+    }
+    if req.op == "run" {
+        return handle_run(&mut s, &shared, &stop, req, p, budget);
     }
     let operation_end = budget.operation_deadline();
     let guard = match queued_state(&shared, operation_end) {
@@ -1320,6 +2592,22 @@ fn handle_queued<'a>(
         return respond(&mut s, Err(error));
     }
     crate::x11::deadline(operation_end);
+    if req.op == "run_capabilities" {
+        let result = (|| {
+            req.validate()?;
+            #[derive(Serialize, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Query {
+                host: String,
+            }
+            let query: Query = run_message(&req.args)?;
+            require(query.host == guard.0.incarnation, "foreign_host")?;
+            run_principal(&p)?;
+            Ok((run_capabilities(), vec![]))
+        })();
+        drop(guard);
+        return respond(&mut s, result);
+    }
     let mut opening = None;
     let scoped = req.op == "endpoint";
     let op = if scoped {
@@ -1621,6 +2909,11 @@ fn handle_queued<'a>(
     }
     if let Some((session, kind)) = observation {
         let flight = flights.enter(&session);
+        let publication = flights
+            .runs
+            .get(&session)
+            .filter(|binding| kind == crate::authority::Observation::Frame && binding.matches(&p))
+            .cloned();
         let started = flights
             .measured
             .get_mut(&session)
@@ -1628,6 +2921,10 @@ fn handle_queued<'a>(
         let observe = state.observation(session.clone(), kind.clone());
         drop(guard);
         let result = observe.and_then(|observe| observe(Some(operation_end)));
+        // Only a live ordinary capture can back a new run. Keep its descriptor
+        // (never the raster) until the same credit channel is released.
+        let published = publication
+            .and_then(|binding| binding.publish(&session, result.as_ref().ok()?, budget));
         let ended = started.map(|start| (start, crate::action::mono_ns()));
         if let Some((start, at)) = ended
             && let Ok(mut guard) = shared.lock()
@@ -1671,7 +2968,17 @@ fn handle_queued<'a>(
                         .map_err(Fault::runtime)?
                         .0
                         .release_credit(&session, frame.clone())?;
-                    let result = release();
+                    let result = match release() {
+                        Err(error)
+                            if error.code == "already_released"
+                                && published.as_ref().is_some_and(|p| {
+                                    p.frame_id == frame && p.handed_off.load(Ordering::Acquire)
+                                }) =>
+                        {
+                            Ok((json!({"released":frame}), vec![]))
+                        }
+                        result => result,
+                    };
                     if started.is_some()
                         && result.is_ok()
                         && let Ok(mut guard) = shared.lock()
@@ -1700,6 +3007,12 @@ fn handle_queued<'a>(
         Operation::Attach { ax: Some(a), .. } => Some(a.run.clone()),
         _ => None,
     });
+    let route = match &op {
+        Operation::OpenOwnedBrowser(_) => Some(run::Route::Cdp),
+        Operation::OpenProgram(q) if q.executable_identity.is_some() => Some(run::Route::Atspi),
+        Operation::OpenProgram(_) => Some(run::Route::Visual),
+        _ => None,
+    };
     let mut drain = None;
     let mut result = match &op {
         Operation::Close { session } | Operation::Detach { session } => (|| {
@@ -1761,6 +3074,20 @@ fn handle_queued<'a>(
         && let Ok((info, _)) = &mut result
         && let Some(session) = info["session"].as_str().map(str::to_owned)
     {
+        if let Some(route) = route
+            && info["mode"] == "owned"
+            && let Ok(principal) = run_principal(&p)
+        {
+            flights.runs.insert(
+                session.clone(),
+                RunBinding {
+                    principal,
+                    host: state.incarnation.clone(),
+                    route,
+                    latest: Default::default(),
+                },
+            );
+        }
         let endpoint = opening.take().map(|(record, run, viewer)| {
             info["record"] = json!(record);
             info["run"] = json!(run);

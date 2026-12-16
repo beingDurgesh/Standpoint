@@ -43,11 +43,20 @@ let clicks = 0, inputs = 0;
 const events = [];
 const geometry = () => ({screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight,
                          devicePixelRatio, focused: document.hasFocus()});
-let atClick;
+const rendererStarted = performance.now();
+let rafMs = null;
+requestAnimationFrame(() => { rafMs = Math.round(performance.now() - rendererStarted); });
+const renderer = () => ({
+    visibilityState: document.visibilityState, hidden: document.hidden,
+    raf_fired: rafMs !== null, raf_ms: rafMs,
+    sample_ms: Math.round(performance.now() - rendererStarted),
+});
+let atClick, atClickRenderer;
 function report() {
     const state = {clicks, inputs, value: field.value};
     // Keep typed and stale replay readbacks byte-for-byte comparable.
-    if (!inputs) Object.assign(state, {geometry: atClick || geometry(), events});
+    if (!inputs) Object.assign(state, {geometry: atClick || geometry(), events,
+                                      renderer: atClickRenderer || renderer()});
     fetch("/state", { method: "POST", cache: "no-store",
         body: JSON.stringify(state) }).catch(() => {});
 }
@@ -61,7 +70,7 @@ for (const type of ["pointermove", "pointerdown", "mousedown", "click"]) {
         report();
     }, true);
 }
-field.addEventListener("click", () => { clicks++; report(); });
+field.addEventListener("click", () => { clicks++; atClickRenderer = renderer(); report(); });
 field.addEventListener("input", () => { inputs++; report(); });
 setInterval(report, 100);
 report();
@@ -848,6 +857,9 @@ def browser_click_diagnostic(reply):
     def token(value):
         return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", value) else None
 
+    def bounded_ms(value):
+        return type(value) in (int, float) and 0 <= value <= 60_000
+
     result = reply.get("result") or {}
     delivery = result.get("delivery") or {}
     effect = result.get("effect")
@@ -858,7 +870,7 @@ def browser_click_diagnostic(reply):
         reason = detail.get("reason") if detail.get("stage") == "browser_input" else None
         if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
             reason = None
-    return {
+    diagnostic = {
         "delivery": {
             "status": token(delivery.get("status")),
             "dispatch_count": count if type(count) is int and count in (0, 1) else None,
@@ -866,6 +878,24 @@ def browser_click_diagnostic(reply):
         },
         "effect": {"kind": token(effect.get("kind")), "status": token(effect.get("status"))} if effect else None,
     }
+    trace = {}
+    if reason and (rpc := re.search(r"_t([0-9]{1,4})_b([0-9]{1,4})$", reason)):
+        trace.update(rpc_elapsed_ms=int(rpc[1]), rpc_remaining_ms=int(rpc[2]))
+    timing = reply.get("timing")
+    if isinstance(timing, dict):
+        total = timing.get("total_ms")
+        if bounded_ms(total):
+            trace["total_ms"] = total
+        stages = timing.get("stages")
+        for stage in stages[:24] if isinstance(stages, list) else ():
+            if isinstance(stage, dict) and stage.get("name") == "dispatch":
+                ms = stage.get("ms")
+                if bounded_ms(ms):
+                    trace["dispatch_ms"] = ms
+                break
+    if trace:
+        diagnostic["trace"] = trace
+    return diagnostic
 
 
 def browser_page_diagnostic(sample, box, frame):
@@ -898,17 +928,149 @@ def browser_page_diagnostic(sample, box, frame):
         events.append(dict(type=row["type"], **coords, focused=focused(row),
                            tag=row.get("tag") if row.get("tag") in ("HTML", "BODY", "LABEL", "INPUT") else None,
                            id=row.get("id") if row.get("id") in ("", "field") else None))
-    return dict(page_clicks=integer(sample.get("clicks")), target_box=target,
-                frame_size={key: integer(frame.get(key)) for key in ("width", "height")},
-                screen_point=point, geometry=window, events=events)
+    diagnostic = dict(page_clicks=integer(sample.get("clicks")), target_box=target,
+                      frame_size={key: integer(frame.get(key)) for key in ("width", "height")},
+                      screen_point=point, geometry=window, events=events)
+    renderer = sample.get("renderer", {} if not sample else None)
+    if isinstance(renderer, dict):
+        visibility = renderer.get("visibilityState")
+        trace = {"visibilityState": visibility if visibility in ("visible", "hidden") else None}
+        for key in ("hidden", "raf_fired"):
+            value = renderer.get(key)
+            trace[key] = value if type(value) is bool else None
+        for key in ("raf_ms", "sample_ms"):
+            value = renderer.get(key)
+            trace[key] = value if type(value) in (int, float) and 0 <= value <= 60_000 else None
+        diagnostic["renderer"] = trace
+    return diagnostic
+
+
+def browser_host_trace(previous):
+    runs = set(RUNS.glob("s*")) - previous
+    if len(runs) != 1:
+        return None
+    run, = runs
+    try:
+        directory = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open("standpoint-host.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    return None
+                offset = max(0, info.st_size - 8192)
+                os.lseek(fd, offset, os.SEEK_SET)
+                lines = os.read(fd, 8192).split(b"\n")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+    except OSError:
+        return None
+    prefix = b"standpoint-click-trace "
+    for line in reversed(lines[int(offset != 0):-1]):
+        if line.startswith(prefix):
+            try:
+                trace = json.loads(line[len(prefix):]) if len(line) <= 2048 else None
+            except (ValueError, RecursionError):
+                return None
+            return browser_host_trace_fields(trace)
+    return None
+
+
+def browser_host_trace_fields(trace):
+    if not isinstance(trace, dict):
+        return None
+
+    def fields(name, validators):
+        group = trace.get(name)
+        if not isinstance(group, dict):
+            return {}
+        return {key: group[key] for key, valid in validators.items()
+                if key in group and valid(group[key])}
+
+    def one_of(*choices):
+        return lambda value: isinstance(value, str) and value in choices
+
+    def milliseconds(value):
+        return type(value) in (int, float) and 0 <= value <= 60_000
+
+    def boolean(value):
+        return type(value) is bool
+
+    phases = fields("phases", dict.fromkeys((
+        "child_cutoff_ms", "initial_cutoff_ms", "document_ms", "projection_ms", "surface_ms",
+        "hover_ms", "arm_ms", "native_start_ms", "native_end_ms", "quiet_start_ms",
+        "quiet_end_ms", "move_ms", "move_budget_ms", "move_elapsed_ms", "stability_ms",
+    ), milliseconds) | {"move_ack": boolean})
+    feature = one_of("enabled", "enabled_on", "enabled_force", "enabled_readback",
+                     "disabled_software", "disabled_off", "unavailable_software",
+                     "unavailable_off", "disabled", "unavailable", "other")
+    gpu = fields("gpu", {
+        "compositing": feature, "raster": feature, "software": boolean, "swiftshader": boolean,
+        "workarounds": lambda value: type(value) is int and 0 <= value <= 256,
+    })
+    switches = fields("switches", {
+        "gl": one_of("angle", "desktop", "egl", "swiftshader", "disabled", "absent", "other"),
+        "angle": one_of("default", "gl", "gles", "vulkan", "swiftshader", "swiftshader-webgl",
+                        "null", "absent", "other"),
+        "disable_gpu": boolean,
+        "unsafe_swiftshader": boolean,
+    })
+    route = trace.get("route")
+    result = {key: fields for key, fields in (("phases", phases), ("gpu", gpu),
+                                               ("switches", switches)) if fields}
+    if one_of("native", "direct_cdp", "quiet_fallback")(route):
+        result["route"] = route
+    return result or None
+
+
+def browser_click_failure(error, diagnostic, host_trace):
+    if host_trace:
+        diagnostic["host"] = host_trace
+    detail = json.dumps(diagnostic)
+    if len(error) + 1 + len(detail) > 1024:
+        detail = json.dumps(diagnostic, separators=(",", ":"))
+    while len(error) + 1 + len(detail) > 1024 and len(diagnostic["events"]) > 1:
+        diagnostic["events"].pop(0)
+        detail = json.dumps(diagnostic, separators=(",", ":"))
+    if host_trace:
+        for key in ("frame_size", "screen_point"):
+            if len(error) + 1 + len(detail) <= 1024:
+                break
+            diagnostic.pop(key, None)
+            detail = json.dumps(diagnostic, separators=(",", ":"))
+    if host_trace and len(error) + 1 + len(detail) > 1024:
+        phases = host_trace.get("phases", {})
+        for key in ("child_cutoff_ms", "projection_ms", "surface_ms", "arm_ms", "document_ms",
+                    "native_start_ms", "native_end_ms", "quiet_start_ms", "quiet_end_ms",
+                    "stability_ms"):
+            phases.pop(key, None)
+            detail = json.dumps(diagnostic, separators=(",", ":"))
+            if len(error) + 1 + len(detail) <= 1024:
+                break
+        for key in ("geometry", "target_box"):
+            if len(error) + 1 + len(detail) <= 1024:
+                break
+            diagnostic.pop(key, None)
+            detail = json.dumps(diagnostic, separators=(",", ":"))
+    return f"{error} {detail}"
 
 
 def browser_case(rpc, inputs, report):
     with case(report, "browser", "fresh browser click and type reach the independent loopback page") as row:
         with page() as (url, snapshot):
             row["stage"] = "open"
-            session = Session(rpc, dict(kind="browser", executable="google-chrome", url=url,
-                                        profile={"mode": "fresh"}), inputs, report_row=row)
+            previous = set(RUNS.glob("s*"))
+            try:
+                session = Session(rpc, dict(kind="browser", executable="google-chrome", url=url,
+                                            profile={"mode": "fresh"}), inputs, report_row=row)
+            except SmokeError as error:
+                stage = row.get("browser_open", {}).get("stage")
+                if stage:
+                    raise SmokeError(f"{error} (stage={stage})") from error
+                raise
             if inputs["inject_failure"]:
                 row["stage"] = "injected-after-open"
                 raise SmokeError("injected failure after browser open")
@@ -925,14 +1087,8 @@ def browser_case(rpc, inputs, report):
                 samples = snapshot()
                 sample = samples[-1] if samples else {}
                 diagnostic = browser_page_diagnostic(sample, target["box"], seen["frame"])
-                # Preserve the last event under the release logger's reason limit.
-                detail = json.dumps(diagnostic)
-                if len(str(error)) + 1 + len(detail) > 1024:
-                    detail = json.dumps(diagnostic, separators=(",", ":"))
-                while len(str(error)) + 1 + len(detail) > 1024 and len(diagnostic["events"]) > 1:
-                    diagnostic["events"].pop(0)
-                    detail = json.dumps(diagnostic, separators=(",", ":"))
-                raise SmokeError(f"{error} {detail}") from error
+                reason = browser_click_failure(str(error), diagnostic, browser_host_trace(previous))
+                raise SmokeError(reason) from error
             row["stage"] = "type"
             nonce = token_hex(12)
             focused = session.observe(lambda event: any(t["focused"] and "type" in t["actions"]

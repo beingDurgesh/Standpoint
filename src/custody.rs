@@ -102,9 +102,7 @@ impl Service {
             .get(session)
             .map(|entry| &entry.binding)
             .ok_or_else(|| Fault::refuse("retired_session"))?;
-        let mut b = handle
-            .try_lock()
-            .map_err(|_| Fault::refuse("session_busy"))?;
+        let mut b = handle.try_lock().map_err(try_lock_fault)?;
         require(
             b.owned.is_some() && b.profile.is_none(),
             "private_target_required",
@@ -114,10 +112,7 @@ impl Service {
             .values()
             .filter(|e| e.pid == b.w.pid && !Arc::ptr_eq(&e.binding, handle))
         {
-            let other = other
-                .binding
-                .try_lock()
-                .map_err(|_| Fault::refuse("session_busy"))?;
+            let other = other.binding.try_lock().map_err(try_lock_fault)?;
             require(
                 other.w.pid != b.w.pid || (other.browser.is_none() && other.ax.is_none()),
                 "shared_input_receiver",
@@ -128,7 +123,7 @@ impl Service {
         let id = token()?;
         // A program's HUMAN custody holds input for its whole display, blocking siblings.
         if let Some(p) = &b.program {
-            p.display.lock().map_err(Fault::runtime)?.take(&id)?;
+            p.display.try_lock().map_err(try_lock_fault)?.take(&id)?;
         }
         b.holder = Holder::Taking(id.clone());
         Ok(Lease {
@@ -411,7 +406,15 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         x11::deadline(Instant::now() + Duration::from_secs(2));
-        let mut b = self.binding.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = match self.binding.lock() {
+            Ok(b) => b,
+            Err(error) => {
+                // Release only this lease's reservation. The poisoned binding
+                // cannot prove a receiver for X11 input releases.
+                error.into_inner().release_input(&self.id);
+                return;
+            }
+        };
         if matches!(&b.holder,Holder::Taking(id) if id==&self.id) {
             b.holder = Holder::Ai;
             b.release_input(&self.id);

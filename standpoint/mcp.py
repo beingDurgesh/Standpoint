@@ -31,6 +31,7 @@ _NATIVE_WAIT = {"poll_wait", "queue_wait", "settle_wait"}
 _NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
 _DISPATCH_COMPONENTS = ("program_readback", "discarded_capture", "marks", "successor_projection")
 _MAX_PENDING = 16
+_MAX_OVERFLOW_REPLIES = _MAX_PENDING
 _TIMED_TOOLS = {"standpoint_propose", "standpoint_wait_verify", "standpoint_run"}
 _EOF_QUERIES = {"standpoint_capabilities", "standpoint_launch_list", "standpoint_session_list", "endpoint_status"}
 
@@ -265,10 +266,12 @@ class _Ingress:
                         if self.stop.is_set():
                             break
                     if len(self.pending) >= _MAX_PENDING:
-                        # Reserve one refusal even while the output owner is
-                        # blocked. Repeated overflow disconnects the lane.
-                        if len(self.pending) > _MAX_PENDING:
-                            raise ConnectionError("MCP pending queue overflow")
+                        # Leave room to parse control notifications during an
+                        # ordinary burst. Backpressure bounds sustained bursts.
+                        while len(self.pending) >= _MAX_PENDING + _MAX_OVERFLOW_REPLIES and not self._stopped():
+                            self.changed.wait(0.1)
+                        if self._stopped():
+                            break
                         refusal = refusal if refusal is not None else _transport_error(key[1], "queue_overflow")
                         message, call = None, None
                     if call is not None:
@@ -308,8 +311,7 @@ class _Ingress:
                 if not self.pending:
                     return
                 key, message, refusal, call = self.pending.popleft()
-                if self.batch:
-                    self.changed.notify()
+                self.changed.notify()
                 if call is not None:
                     call.dequeued_ns = monotonic_ns()
             yield key, message, refusal, call
@@ -358,6 +360,25 @@ def _new_call(started, message):
 def _write_reply(sink, encoded):
     sink.write(encoded + b"\n")
     sink.flush()
+
+
+def _argument_error_data(data, arguments, dispatcher):
+    if (data["reason"], data["expected"], data["path"]) not in {
+        ("invalid", "string", "/action/keysym"), ("invalid", "string", "/decision/action/keysym"),
+    } or not isinstance(dispatcher, Dispatcher):
+        return data
+    compact = data["path"] == "/action/keysym"
+    action = arguments["action"] if compact else arguments["decision"]["action"]
+    if not isinstance(action["keysym"], str):
+        return data
+    spec = dispatcher.registry._operations[PROPOSE]
+    fields = spec.minimal["properties"] if compact else spec.args["properties"]["decision"]["properties"]
+    schema = next(branch["properties"]["keysym"] for branch in fields["action"]["oneOf"]
+                  if branch["properties"]["kind"].get("const") == action["kind"])
+    if len(action["keysym"]) < schema.get("minLength", 0):
+        return data | {"reason": "min_length", "expected": "nonempty key name"}
+    return data | {"reason": "pattern", "expected": "key name or shortcut matching the proposal schema",
+                   "pattern": schema["pattern"]}
 
 
 class _McpSession:
@@ -533,6 +554,13 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
 
 
 def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call=None):
+    # Keep request evidence pinned through context publication and the last file read.
+    scope = getattr(type(dispatcher), "_mcp_reply_scope", None)
+    with scope(dispatcher, arguments) if scope is not None else nullcontext():
+        return _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, call=call)
+
+
+def _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call):
     # The cooperative dispatcher binds only an authenticated, request-scoped
     # owner and carries this clock through its last pre-input check.
     cooperative = getattr(dispatcher, "dispatch_mcp_call", None) if call is not None else None
@@ -551,6 +579,9 @@ def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, c
             reply = _dispatch_bound_call(dispatcher, name, arguments, identity, call)
         else:
             reply = dispatcher.dispatch_mcp(name, arguments, identity)
+    except InvalidRequest as error:
+        error.data = _argument_error_data(error.data, arguments, dispatcher)
+        raise
     finally:
         _dispatch_trace.reset(token)
     dispatched = monotonic_ns()
@@ -570,6 +601,9 @@ def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, c
             result = result | {"terminal": {key: value for key, value in terminal.items() if key != "_native_timing"}}
         reply = reply | {"result": result}
     reply = project_reply_remedy(reply)
+    if (reply.get("code") == "NO_LEASE" and isinstance(detail := reply.get("error_detail"), dict)
+            and isinstance(action := detail.get("next_action"), str) and action):
+        reply["next_action"] = action
     projected = monotonic_ns()
     text = json_bytes(json_bytes(reply).decode())
     prefix = b'{"jsonrpc":"2.0","id":' + json_bytes(message_id) + b',"result":{"isError":'
