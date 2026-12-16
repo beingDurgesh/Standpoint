@@ -107,6 +107,7 @@ SOURCE_ONLY = {
     "src/profile.rs",
     "src/provider.rs",
     "src/run_ax.rs",
+    "src/run_grounding.rs",
     "src/run_journal.rs",
     "src/run_protocol.rs",
     "src/run_reactor.rs",

@@ -2880,6 +2880,7 @@ struct PendingHover {
     field: BrowserField,
     screen: [i64; 2],
     promise: String,
+    route: x11::HoverMotion,
 }
 
 // A hint for rechecking one already published row. No selector, AX state,
@@ -4613,12 +4614,13 @@ impl ProfilePort {
                 "functionDeclaration":r#"function(x, y, timeout, run, sx, sy) {
                     if (!this.isConnected || this.ownerDocument !== document ||
                         !this.contains(document.elementFromPoint(x, y))) return null;
-                    return new Promise(resolve => {
+                    let landed = false, wrongPoint = false, quietTimer;
+                    const sample = new Promise(resolve => {
                         let frame, previous;
-                        let landed = false, wrongPoint = false;
                         const finish = value => {
                             removeEventListener("pointermove", moved, true);
                             cancelAnimationFrame(frame);
+                            clearTimeout(quietTimer);
                             clearTimeout(timer);
                             resolve(value);
                         };
@@ -4667,17 +4669,19 @@ impl ProfilePort {
                         }, timeout);
                         addEventListener("pointermove", moved, true);
                     });
+                    if (run) return sample;
+                    // Give native motion time to reach the renderer. If it is
+                    // silent, offer a second transport while keeping this
+                    // listener and its original deadline.
+                    const quiet = new Promise(resolve => {
+                        quietTimer = setTimeout(() => {
+                            if (!landed && !wrongPoint) resolve({quiet: true});
+                        }, 150);
+                    });
+                    return Object.assign(Promise.race([sample, quiet]), {sample});
                 }"#
             }))?;
-            let promise = armed["result"]["objectId"]
-                .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && armed.get("exceptionDetails").is_none()
-                        && armed["result"]["subtype"] == "promise"
-                })
-                .ok_or_else(|| click_fault("pre_hover_arm", Fault::refuse("stale_browser_target")))?
-                .to_owned();
+            let promise = Self::hover_promise(&armed)?.to_owned();
             require(
                 self.port.world_revision == revision
                     && self.port.session.as_ref() == Some(&session),
@@ -4699,11 +4703,9 @@ impl ProfilePort {
             require(self.port.valid, "attachment_lost")?;
             require(self.port.dialog.is_none(), "js_dialog_open")?;
             self.port.transport.live()?;
-            if send_motion()? == x11::HoverMotion::Cdp {
-                self.port.call(
-                    "Input.dispatchMouseEvent",
-                    json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
-                )?;
+            let route = send_motion()?;
+            if route == x11::HoverMotion::Cdp {
+                self.cdp_hover_motion(control.point)?;
             }
             self.pending_hover = Some(PendingHover {
                 motion,
@@ -4712,6 +4714,7 @@ impl ProfilePort {
                 field: control.clone(),
                 screen,
                 promise,
+                route,
             });
             Ok(motion)
         })();
@@ -4720,6 +4723,25 @@ impl ProfilePort {
         } else {
             result
         }
+    }
+
+    fn hover_promise(reply: &Value) -> Result<&str> {
+        reply["result"]["objectId"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty()
+                    && reply.get("exceptionDetails").is_none()
+                    && reply["result"]["subtype"] == "promise"
+            })
+            .ok_or_else(|| click_fault("pre_hover_arm", Fault::refuse("stale_browser_target")))
+    }
+
+    fn cdp_hover_motion(&mut self, [x, y]: [i64; 2]) -> Result<()> {
+        self.port.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
+        )?;
+        Ok(())
     }
 
     fn finish_hover(
@@ -4746,10 +4768,31 @@ impl ProfilePort {
                 "stale_probe",
             )?;
             require(original(&self.port), "rotated_document")?;
-            let reply = self.port.call(
+            let mut reply = self.port.call(
                 "Runtime.awaitPromise",
                 json!({"promiseObjectId":pending.promise,"returnByValue":true}),
             )?;
+            if window.is_none()
+                && reply.get("exceptionDetails").is_none()
+                && reply["result"]["value"]["quiet"] == true
+            {
+                require(original(&self.port), "rotated_document")?;
+                let full = self.port.call(
+                    "Runtime.callFunctionOn",
+                    json!({"objectId":pending.promise, "objectGroup":"standpoint-owned-control",
+                           "functionDeclaration":"function() { return this.sample; }"}),
+                )?;
+                let sample = Self::hover_promise(&full)?;
+                require(original(&self.port), "rotated_document")?;
+                if pending.route == x11::HoverMotion::X11 {
+                    require(self.port.dialog.is_none(), "js_dialog_open")?;
+                    self.cdp_hover_motion(target.point)?;
+                }
+                reply = self.port.call(
+                    "Runtime.awaitPromise",
+                    json!({"promiseObjectId":sample,"returnByValue":true}),
+                )?;
+            }
             let sample = &reply["result"]["value"];
             require(
                 reply.get("exceptionDetails").is_none() && sample.is_object(),

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.0.17 — 2026-12-16
+
+### MCP and CLI behavior
+
+- **X86E** [Hosted/fixture test] Owned Browser clicks recover when X11 sends no initial pointer motion. The recovery sends a button-free CDP move and still requires a trusted landing at the intended coordinates and stable geometry before pressing. The published `v0.0.16` hosted attempts returned `STALE_FRAME` with `stale_browser_target_pre_hover_motion_timeout`, `not_sent` and dispatch count 0 [MEASURED]. Round 2 custody checks failed hosted qualification on `diag/x86e-int` with the `2877931` tree (0/2 [MEASURED]). The restored Round 0 recovery passed hosted `standpoint.yml` on `diag/x86-bisect1` with the `793d113` tree (2/2 [MEASURED]). Before/after latency AUSENTE (Lab `9088006`). [Previous failure](https://github.com/oguirado/Standpoint/actions/runs/49781304632) · [Round 2 run](https://github.com/oguirado/Standpoint/actions/runs/49801987508) · [Round 2 rerun](https://github.com/oguirado/Standpoint/actions/runs/49801999796) · [Restored recovery run](https://github.com/oguirado/Standpoint/actions/runs/49810160460) · [Restored recovery rerun](https://github.com/oguirado/Standpoint/actions/runs/49810180732)
+- **USERNS1** [Fixture/test] `standpoint_session_open` accepts trusted overflow-owned ancestors and sticky temporary roots when the user namespace leaves the host root UID unmapped. Before this change, these roots returned `tmpdir_unusable` or `foreign directory ancestry`. The checks still refuse unsafe directory modes and a mapped overflow UID. Measured before/after AUSENTE (Product `6a449f1`, Lab `29dba82`).
+- **USERNS2** [Fixture/test] Browser and Program sessions can open and close with capabilities dropped inside an unprivileged user namespace. Rust IPC and Python directory walks apply the same trusted-ancestor checks, with private endpoint leaves still bound to the caller. A resident startup failure now includes a bounded, redacted `error_detail.host_log_tail` when captured, or `host_log_tail_reason` set to `not_captured`. Measured before/after and installed qualification AUSENTE (Product `9bba2f3`, Lab `9ce3f7b`).
+- **HG1** [Fixture/test] When an owning MCP process is killed, a pidfd watcher reaps its prepared serial VM so a later `standpoint_session_open` can reclaim custody. A competing open still returns `VM_RESERVED` while the owner lives. The watcher is reaped on rollback or close. Measured before/after and exact-release qualification AUSENTE (Product `ec93437`, Lab `926dc65`).
+- **HG2** [Fixture/test] Long gedit inserts can settle across scrollbar-induced editable resizing when native and probe readback agree. A delivered insert with consistent authority but missing effect proof returns recoverable `UNPROVED`. Conflicting evidence or lost authority still yields fenced `INPUT_UNCERTAIN`. Measured before/after and installed qualification AUSENTE (Product `3a69a62`, Lab `49dd748`).
+- **HG5** [Fixture/test] Prepared VM observation accepts the retained-frame argument and reads a fresh serial or viewer snapshot in one call. Previously, the signature mismatch raised `TypeError` and caused a retry. The Lab now checks every CLI actor override for signature compatibility. Measured before/after and installed VM qualification AUSENTE (Product `16810cb`, Lab `664dc6f`).
+
+**Known issue (Linux `x86_64` assets).** `v0.0.16` still has no prebuilt `x86_64` assets. X86E fixes its hosted Browser click failure. Asset publication for `v0.0.17` depends on `release-x86_64` and is AUSENTE at this cut. [0.0.16 release](https://github.com/oguirado/Standpoint/releases/tag/v0.0.16) · [Previous release workflow](https://github.com/oguirado/Standpoint/actions/runs/49781297995)
+
+**Known issue (inert visual Browser clicks during delayed hover).** P9R fixed false settlement during multi-frame hover fades. The earlier silent release could still credit new hover paint roughly 325–450 ms after motion [CITED]. This cut retains the full 450 ms `RASTER_STABILITY` dwell after `UngrabServer` [CITED]. The delayed-paint regressions shipped in `v0.0.16` under AUDP9R (Product `ad4330b`, Lab `eda1460`). An inert visual Browser click can still report `SETTLED` when hover paint continues past the dwell [CITED]. Certified timing and installed qualification AUSENTE. [#56](https://github.com/oguirado/Standpoint/issues/56)
+
+### Audit fixes
+
+- **GTE** [Fixture/test] Private Browser clone and secrets-proxy cleanup keep custody until removal is proved. AT-SPI startup reaps a failed registry child while keeping the bus usable. Serial shutdown preserves launcher identity through group cleanup, and a window wait preserves a specific failure at cutoff. The Round 0 base contrast reported 5 passed and 2 failed, and the accepted overlay reported 78/78 environment tests green [MEASURED]. Matched before/after timing and installed exact-pair qualification AUSENTE (Product `129e873`, Lab `7c2716f`).
+- **GTX** [Fixture/test] X11 propagates hover capture faults, validates drawable geometry after capture, writes Xauthority atomically with private permissions, bounds input records by their proof budget and requires a live transient chain for modal selection. The regression selection went from 7/7 failing on the parent to 7/7 passing on the candidate. The overlaid X11 suite passed 27/27 and the Product workspace passed 143/143 [MEASURED]. Installed exact-pair qualification AUSENTE (Product `8765635`, Lab `00fa52a`).
+- **X86E integration follow-up** [Source] `793d113` restored the hosted-proven cold-hover recovery in `src/cdp.rs`. `8327a0c` allows the now-unused X11 `recheck_owned_hover` helper so strict Clippy can pass pending Lab alignment. Hosted qualification of the follow-up tree and before/after timing AUSENTE.
+
+### Internal run groundwork
+
+- **R11** [Fixture/test] Internal `standpoint_run` adds fresh target grounding, bounded reuse of committed frames, byte-exact template search with ambiguity refusal, and AT-SPI and Browser relation checks. The integration passed 24/24 R11 and 7/7 AUDR08 cases [MEASURED]. Matched before/after performance and installed qualification AUSENTE. `standpoint_run` remains unavailable over MCP (Product `4f9b3e0`, Lab `03c4cd9`).
+
+### Lab and packaging
+
+- **HG4** [Lab fixture/test] The Lab secret scanner now exempts only validated endpoint creation keys in the canonical endpoint stores. It still flags credentials in other fields, corrupt stores and unrelated paths. The graphical smoke went from SEC1 exit status 1 to 33/33 passing with exit status 0 [MEASURED]. Before/after timing AUSENTE (Lab `95176aa`).
+- **Wheel inventory** [Source] Added `src/run_grounding.rs` to the source-only wheel inventory so the inventory matches the tracked tree after R11. Measured before/after AUSENTE (`7707b5c`).
+
 ## 0.0.16 — 2026-12-16
 
 ### MCP and CLI behavior

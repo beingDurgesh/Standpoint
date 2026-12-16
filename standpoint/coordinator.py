@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 from select import POLLIN, poll
+import stat
 from threading import Event, Lock, RLock, Timer
 import time
 from types import SimpleNamespace
@@ -68,7 +69,8 @@ _SCROLL_DELTA = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Scro
 _VISUAL_TEXT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualText"})
 _VISUAL_KEYSYM = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualKeysym"})
 _ID = _CONTRACTS.resolve({"$ref": "#/$defs/Id"})
-_WINDOW_KEYS = ("host", "session", "xid", "pid", "start_time", "geometry_epoch", "width", "height")
+_DRAWABLE_KEYS = ("host", "session", "xid", "pid", "start_time")
+_WINDOW_KEYS = (*_DRAWABLE_KEYS, "geometry_epoch", "width", "height")
 _FRAME_KEYS = (*_WINDOW_KEYS, "frame_id", "sequence", "sha256", "control_epoch")
 _WINDOW_SHORTCUTS = ("ctrl+n", "ctrl+shift+n")
 _CONTROL_WAKE_SPANS = {"ax_control_probe", "ax_control_event", "ax_control_fallback"}
@@ -800,7 +802,115 @@ _LAUNCH_STDERR_PLACEHOLDER = re.compile(
 )
 
 
-def _redact_launch_environment(tail):
+_LAUNCH_LOG_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
+_LAUNCH_LOG_WORD = re.compile(r"\s*(\S+)")
+_LAUNCH_LOG_HEADER = re.compile(
+    r"(?:authorization|proxy-authorization|api-key|x-api-key|x-auth-token|token|secret|pass|"
+    r"password|passwd|passphrase|cookie|set-cookie|credential|credentials|jwt):",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _strip_launch_log_escapes(line):
+    # Match environment.rs::StderrEscape. Each line starts in the text state.
+    if b"\x1b" not in line:
+        return line
+    clean = bytearray()
+    state = "text"
+    for byte in line:
+        match state, byte:
+            case "text", 0x1B:
+                state = "escape"
+            case "text", _:
+                clean.append(byte)
+            case "escape", 0x5B:  # [
+                state = "sequence"
+            case "escape", 0x5D | 0x50 | 0x58 | 0x5E | 0x5F:  # ] P X ^ _
+                state = "control"
+            case "escape", _ if 0x20 <= byte <= 0x2F:
+                state = "sequence"
+            case "sequence", _ if 0x20 <= byte <= 0x3F:
+                continue
+            case ("control" | "control_escape"), 0x07:
+                state = "text"
+            case "control_escape", 0x5C:  # Backslash ends an ESC-prefixed string terminator.
+                state = "text"
+            case ("control" | "control_escape"), 0x1B:
+                state = "control_escape"
+            case ("control" | "control_escape"), _:
+                state = "control"
+            case _, 0x1B:
+                state = "escape"
+            case _:
+                state = "text"
+    return clean
+
+
+def _launch_log_spans(line, roots):
+    # Resident startup output has not passed through the native launch stderr redactor.
+    # Apply its profile, credential and path rules before publishing the diagnostic.
+    home_roots = ["/home", *(root for root, label in roots.items() if label == "[home]")]
+    runtime_roots = ["/tmp", "/var/tmp", "/run", *(root for root, label in roots.items() if label == "[runtime path]")]
+
+    def path_root(value, root):
+        return value.startswith(root) and (
+            len(value) == len(root) or value[len(root)].isspace() or value[len(root)] in "/:,)]}'\"")
+
+    offset = 0
+    profile_value = secret_value = False
+    while match := _LAUNCH_LOG_WORD.match(line, offset):
+        end = offset = match.end()
+        word = match[1].lstrip("([{")
+        leading = end - len(word)
+        key, equals, value = word.partition("=")
+        if not equals or not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
+            key, value = "", word
+        start = end - len(value)
+        content = line[start:]
+        quoted = content.startswith(("'", '"'))
+        if quoted:
+            close = re.search(r"(?<!\\)" + content[0], content[1:])
+            stop = start + (close.end() + 1 if close else len(content))
+            raw = line[start + 1:stop - bool(close)]
+        else:
+            root_size = max((len(root) for root in roots if path_root(content, root)), default=0)
+            stop = start + root_size + len(re.match(r"\S*", content[root_size:])[0])
+            raw = line[start:stop]
+        value = raw.rstrip(".,:)]};")
+        path = None
+        if any(path_root(value, root) for root in home_roots):
+            path = "[home]"
+        elif any(path_root(value, root) for root in runtime_roots):
+            path = "[runtime path]"
+        if path is None and (re.search(r"\\|%2[fF]|%5[cC]", value) or (
+                "/" in value and not re.fullmatch(r"[^/]*:[0-9]{4}/[0-9]{6}\.[0-9]{6}:.*", value))):
+            path = "[path]"
+        token = (not value.startswith("--") and re.fullmatch(r"[a-zA-Z0-9_-]{24,}", value)
+                 and (re.search(r"[0-9]", value) or re.search(r"[a-z]", value) and re.search(r"[A-Z]", value)))
+        scheme = word.lower() in {"basic", "bearer"}
+        assignment = re.fullmatch(r"[A-Z_][A-Z_0-9]*", key) or (
+            key != "--password-store" and _LAUNCH_SECRET_KEY.search(key))
+        redact = assignment or secret_value and not scheme or token
+        secret_value = secret_value and scheme or word.lower() == "bearer" or (
+            path is None and _LAUNCH_LOG_HEADER.fullmatch(word))
+        profile = profile_value
+        profile_value = word in {"--user-data-dir", "--profile-directory"}
+        if profile_value:
+            yield leading, end, word
+        if key in {"--user-data-dir", "--profile-directory"}:
+            first, label = leading, f"{key}=[profile]"
+        elif profile:
+            first, label = start, "[profile]"
+        elif redact:
+            first, label = leading, "[redacted]"
+        else:
+            first, label = start, path
+        if label:
+            yield first, stop - (0 if quoted else len(raw) - len(value)), label
+            offset = stop
+
+
+def _redact_launch_environment(tail, *, raw_log=False):
     # The resident receives a restricted environment. Check the MCP process's values here.
     env = os.environ.copy()
     # Keep resident placeholders intact while finding paths and secrets in the original text.
@@ -808,7 +918,10 @@ def _redact_launch_environment(tail):
     roots = {env.get(key, "").rstrip("/"): label for key, label in (
         ("XDG_RUNTIME_DIR", "[runtime path]"), ("TMPDIR", "[runtime path]"), ("HOME", "[home]"),
     )}
-    for path in sorted(filter(None, roots), key=len, reverse=True):
+    roots.pop("", None)
+    if raw_log:
+        spans.extend(_launch_log_spans(tail, roots))
+    for path in sorted(roots, key=len, reverse=True):
         root = re.escape(path)
         quoted = rf"""(?P<quote>["']){root}(?:/(?:(?!(?P=quote))[^\n])*)?(?P=quote)"""
         bare = rf"""(?<![\w./-]){root}(?:/[^\s"'<>;,]*)?(?=$|[\s"'<>;,.\]:)])"""
@@ -850,6 +963,44 @@ def _launch_stderr_fields(native, reason):
             "launch_reason": _reason(native.get("launch_reason"), reason)}
 
 
+def _resident_log_fields(allocation):
+    missing = {"host_log_tail": None, "host_log_tail_reason": "not_captured"}
+    run_fd = getattr(allocation, "run_fd", None)
+    if run_fd is None:
+        return missing
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open("standpoint-host.log", flags, dir_fd=run_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                return missing
+            # Keep one extra byte to identify a clipped path or secret at the boundary.
+            offset = max(0, info.st_size - 8193)
+            raw = os.pread(fd, 8193, offset)
+        finally:
+            os.close(fd)
+    except OSError:
+        return missing
+    if offset or len(raw) > 8192:
+        raw = raw[1:] if raw.startswith(b"\n") else b"[truncated]\n" + raw.partition(b"\n")[2]
+    lines = []
+    remaining = 512
+    for line in reversed(raw.split(b"\n")):
+        line = _LAUNCH_LOG_CONTROL.sub("", _strip_launch_log_escapes(line).decode("utf-8", "replace")).strip()
+        if not line:
+            continue
+        tail = _redact_launch_environment(line, raw_log=True)
+        tail = tail.encode()[:remaining].decode("utf-8", "ignore")
+        if not tail:
+            break
+        lines.append(tail)
+        remaining -= len(tail.encode()) + 1
+        if remaining <= 0 or len(lines) == 3:
+            break
+    return {"host_log_tail": "\n".join(reversed(lines))} if lines else missing
+
+
 def _browser_open_failure(allocation, launch, error):
     cause = error.__cause__ if isinstance(error, LaunchUnavailable) and error.__cause__ else error
     stage = getattr(allocation, "open_stage", "allocation")
@@ -868,6 +1019,8 @@ def _browser_open_failure(allocation, launch, error):
             exit_status = native["exit_status"]
     public = {"executable": Path(launch["executable"]).name, "argv_class": launch["profile"]["mode"],
               "stage": stage, "reason": reason, "exit_status": exit_status}
+    if stage == "resident_start":
+        public.update(_resident_log_fields(allocation))
     stderr = _launch_stderr_fields(native, reason)
     diagnostic = native.get("detail")
     if stage == "browser_launch" and isinstance(diagnostic, str) and diagnostic:
@@ -1309,21 +1462,47 @@ class SessionActor:
         if native_effect.get("kind") != "visible-buffer-insert" or not all(
                 isinstance(edit, dict) for edit in (first, native, last)):
             return False
-        bounds = first.get("bounds")
-        if not box_in_bounds(bounds, original["width"], original["height"]):
-            return False
         for edit, meta in ((first, original), (native, native_effect["after"]), (last, after)):
             if not (edit.get("status") == "available" and edit.get("frame_id") == meta["frame_id"]
                     and edit.get("element_id") == "edit-" + meta["frame_id"]
                     and edit.get("enabled") is True and edit.get("visible") is True and edit.get("focused") is True
                     and "selection" in edit and edit["selection"] is None
-                    and edit.get("bounds") == bounds and type(edit.get("caret")) is int
+                    and box_in_bounds(edit.get("bounds"), meta["width"], meta["height"])
+                    and type(edit.get("caret")) is int
                     and isinstance(edit.get("text"), str) and len(edit["text"]) <= 4096
                     and 0 <= edit["caret"] <= len(edit["text"])):
                 return False
+        # Native proof binds the same editable across the insert. A scrollbar can
+        # resize it, so compare bounds between the two successor reads.
+        if last["bounds"] != native["bounds"]:
+            return False
         caret = first["caret"]
         return (exact_edit(first["text"], native["text"], (caret, caret), action["text"])
                 and last["text"] == native["text"] and last["caret"] == native["caret"] == caret + len(action["text"]))
+
+    def _program_insert_effect(self, proposal, settled, native_effect, epoch):
+        native_after = native_effect["after"]
+        native_frame = native_after["frame_id"]
+        native_edit = native_effect.get("editable")
+        if not (native_effect.get("kind") == "visible-buffer-insert" and isinstance(native_edit, dict)
+                and native_edit.get("status") == "available" and native_edit.get("frame_id") == native_frame
+                and native_edit.get("element_id") == "edit-" + native_frame):
+            return None, False
+
+        after, edit = self._probe_program(proposal)
+        # A successor from another drawable or control epoch invalidates recovery.
+        if not all(type(after.get(key)) is type(native_after[key]) and after[key] == native_after[key]
+                   for key in (*_DRAWABLE_KEYS, "control_epoch")):
+            return None, False
+
+        original, issued = proposal.metadata, settled.issued_editable
+        action = proposal.supplied.decision["action"]
+        if not (self._follows(after, original, native_after, epoch)
+                and self._proves_program_insert(action, original, native_effect, issued, after, edit)):
+            # Delivery is bound. The independent readback could not prove the edit.
+            return None, True
+        return _EffectProof("visible-buffer-insert", "type", issued["element_id"],
+                            original["frame_id"], after["frame_id"]), False
 
     def _program_click_effect(self, proposal, settled, previous, epoch):
         original = proposal.metadata
@@ -1385,12 +1564,7 @@ class SessionActor:
         action = proposal.supplied.decision["action"]
         kind, target, goal = None, None, "not_evaluated"
         after = settled.after
-        if self.kind == "program" and action["kind"] == "type":
-            after, edit = self._probe_program(proposal)
-            if self._follows(after, original, native, epoch) and self._proves_program_insert(
-                    action, original, native_effect, settled.issued_editable, after, edit):
-                kind, target = "visible-buffer-insert", settled.issued_editable["element_id"]
-        elif self.kind == "program" and settled.expected_save:
+        if self.kind == "program" and settled.expected_save:
             if (proposal.supplied.decision["expectation"]["kind"] == "changed_region"
                     and native_effect.get("region_changed") is not True):
                 return None, goal
@@ -1661,11 +1835,13 @@ class SessionActor:
             return self._verification(proposal, delivery)
         region_changed = (native_after is not None and native_effect.get("region_changed") is True
                           and native_after["sha256"] != original["sha256"])
-        proof, goal = None, "not_evaluated"
+        proof, goal, readback_unproved = None, "not_evaluated", False
         try:
             if settled.control_epoch == epoch + 1 and self._current_authority(epoch + 1):
                 if raster:
                     proof = self._raster_effect(proposal, native_effect, epoch + 1)
+                elif self.kind == "program" and action["kind"] == "type":
+                    proof, readback_unproved = self._program_insert_effect(proposal, settled, native_effect, epoch + 1)
                 else:
                     proof, goal = self._independent_effect(proposal, settled, native_effect, epoch + 1)
                 if proof is not None and not self._current_authority(epoch + 1):
@@ -1674,6 +1850,8 @@ class SessionActor:
             proof, goal = None, "not_evaluated"
         result = self._verification(proposal, delivery, proof=proof, goal=goal,
                                     region_changed=region_changed and not raster)
+        if readback_unproved:
+            result["status"] = "unproved"
         if proof is not None and raster and self.kind == "program":
             fallback = native_effect.get("ax_fallback")
             if fallback in ("ax_deadline", "ax_tree_incomplete", "ax_spreadsheet_editor_unavailable",
@@ -1722,6 +1900,10 @@ class SessionActor:
             elif self.kind == "program":
                 reason = _reason(native_program.get("reason"), code.lower())
                 detail = {"stage": "program_open", "reason": reason}
+                host = getattr(self.allocation, "resources", {}).get("host")
+                if host is not None and "incarnation" not in host:
+                    detail.update(stage="resident_start", exit_status=host.get("returncode"))
+                    detail.update(_resident_log_fields(self.allocation))
                 if native_program:
                     exit_status = native_program.get("exit_status")
                     detail["exit_status"] = exit_status if type(exit_status) is int else None
@@ -2194,10 +2376,13 @@ class SessionActor:
         return Outcome(code in {"CANCELLED", "INPUT_UNCERTAIN"}, code, result, evidence, detail)
 
     def _delivered_unproved(self, proposal, result):
+        if result["delivery"]["status"] != "delivered":
+            return False
         action = proposal.supplied.decision["action"]
-        return (result["delivery"]["status"] == "delivered"
-                and (self.browser is not None or proposal.native_decision is not None
-                     or self.kind == "program" and program_interaction(action)))
+        if self.kind == "program" and action["kind"] == "type":
+            return result["status"] == "unproved"
+        return (self.browser is not None or proposal.native_decision is not None
+                or self.kind == "program" and program_interaction(action))
 
     def _advance_unproved(self, proposal, result):
         epoch = proposal.metadata["control_epoch"]
@@ -2457,6 +2642,9 @@ class SessionActor:
                 self.input_fenced = True
                 if not self.authority_revoked:
                     self.state = "INPUT_UNCERTAIN"
+                if result["status"] == "unproved":
+                    result["status"] = "unknown"
+                    unproved = False
             if unproved:
                 proposal.outcome = self._unproved(proposal, result, evidence)
                 successor = request["args"].get("successor_include")
@@ -2562,9 +2750,10 @@ class SessionActor:
         code = {"refused": "REFUSED", "settled": "SETTLED"}.get(result["status"], "INPUT_UNCERTAIN")
         evidence = self._native_evidence(reply)
         if code != "SETTLED" and self._delivered_unproved(proposal, result):
-            self._advance_unproved(proposal, result)
-            proposal.outcome = self._unproved(proposal, result, evidence)
-            return
+            if self._advance_unproved(proposal, result) or result["status"] != "unproved":
+                proposal.outcome = self._unproved(proposal, result, evidence)
+                return
+            result["status"] = "unknown"
         if code == "SETTLED" and self.lease.control_epoch == proposal.metadata["control_epoch"]:
             self.input_fenced = False
             self.state = "AGENT"

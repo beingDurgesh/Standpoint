@@ -991,12 +991,7 @@ impl Serial {
             window.check()?;
             before(end)?;
             let child = self.child.as_mut().ok_or_else(|| Fault::refuse(EXITED))?;
-            if let Some(exit) = child.collect()? {
-                require(
-                    exit.close_method == "natural" && exit.exit_code == 0,
-                    "serial_exit",
-                )?;
-                require(child.absent()?, "serial_group_live")?;
+            if child.collect_poweroff()? {
                 self.tty.close()?;
                 self.pins()?;
                 self.advance()?;

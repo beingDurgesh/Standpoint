@@ -8,7 +8,7 @@ The Python control layer manages session custody and exposes observation, propos
 
 ## Support
 
-Version 0.0.16 improves owned Browser click and redirect handling and reports cleanup phases for verified Browser closes. Hosted Linux `x86_64` qualification is pending. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0016--2026-12-16)
+Version 0.0.17 restores owned Browser clicks on hosted Linux `x86_64` and adds fixture-tested Browser and Program session support inside unprivileged user namespaces. Prebuilt Linux `x86_64` assets ship once the `release-x86_64` workflow passes. Compact observations with CDP or AT-SPI targets offer visual-mark OCR on request. Pure-vision compact observations label retained marks by default. [Release notes](CHANGELOG.md#0017--2026-12-16)
 
 | Surface | Evidence |
 |---|---|

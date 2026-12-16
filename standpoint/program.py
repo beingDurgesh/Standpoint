@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 
 _dispatch_trace = ContextVar("program_dispatch_trace", default=None)
+_PROGRAM_READBACK_LIMIT = 64 * 1024 * 1024  # Match the resident's bounded snapshot.
 
 
 @contextmanager
@@ -400,15 +401,6 @@ class _ProgramSession:
         return json.dumps(status)
 
 
-_ACCESSIBLE = "org.a11y.atspi.Accessible"
-_COMPONENT = "org.a11y.atspi.Component"
-_TEXT = "org.a11y.atspi.Text"
-_ROOT = "/org/a11y/atspi/accessible/root"
-_BUS = "org.freedesktop.DBus"
-_BUS_PATH = "/org/freedesktop/DBus"
-# AtspiStateType bit indices in GetState's pair of uint32 words.
-_ACTIVE, _DEFUNCT, _EDITABLE, _FOCUSED, _SENSITIVE, _SHOWING, _VISIBLE = (1, 6, 7, 12, 24, 25, 30)
-_CONTROL_STATE = (1 << 4) | (1 << 10) | (1 << 23)  # CHECKED, EXPANDED, SELECTED
 _KEYS = {"tab", "return", "escape"}
 _CALCULATOR_BUTTONS = frozenset("0 1 2 3 4 5 6 7 8 9 + − × ÷ = . ( )".split())
 
@@ -483,128 +475,69 @@ class ProgramReadback:
         try:
             with _dispatch_span("program_readback"):
                 return self._read(window, deadline=deadline)
-        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
             return None
 
     def _read(self, window, *, deadline):
         bus = self.binding["bus"]
+        access = self.binding["accessibility"]
+        if access["status"] != "witnessed" or window.title is None:
+            return None
         self._pinned_path("bus_socket")
         _process_stat(bus["pid"], bus["start_time"])
+        _process_stat(access["pid"], access["start_time"])
         _, pid, birth = window.drawable
         _process_stat(pid, birth)
         if deadline is None:
             deadline = time.monotonic() + 3
-
-        def call(destination, path, interface, method, *args):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError("Program readback expired")
-            output = subprocess.run(
-                ["/usr/bin/busctl", "--address=" + bus["address"], "--json=short", "--auto-start=no",
-                 "call", destination, path, interface, method, *args],
-                env={"LC_ALL": "C"}, capture_output=True, check=True, timeout=min(remaining, 0.5),
-            ).stdout
-            if len(output) > 65536:
-                raise ValueError("Program readback exceeded its extent")
-            return json.loads(output)["data"][0]
-
-        registry = call(_BUS, _BUS_PATH, _BUS, "GetNameOwner", "s", "org.a11y.atspi.Registry")
-        access = self.binding["accessibility"]
-        if (access["status"] != "witnessed"
-                or call(_BUS, _BUS_PATH, _BUS, "GetConnectionUnixProcessID", "s", registry) != access["pid"]):
+        if time.monotonic() >= deadline:
             return None
-        _process_stat(access["pid"], access["start_time"])
-        apps = call(registry, _ROOT, _ACCESSIBLE, "GetChildren")
-        accepted = [(name, path) for name, path in apps if name.startswith(":")
-                    and call(_BUS, _BUS_PATH, _BUS, "GetConnectionUnixProcessID", "s", name) == pid]
-        if len(accepted) != 1:
-            return None
-        app, root = accepted[0]
 
-        def children(path):
-            rows = call(app, path, _ACCESSIBLE, "GetChildren")
-            if any(name != app for name, _ in rows):
-                raise ValueError("foreign Program control")
-            return [child for _, child in rows]
-
-        def state(path):
-            return call(app, path, _ACCESSIBLE, "GetState")[0]
-
-        def has(bits, *flags):
-            return all(bits & (1 << flag) for flag in flags)
-
-        def name(path):
-            return call(app, path, "org.freedesktop.DBus.Properties", "Get",
-                        "ss", _ACCESSIBLE, "Name")["data"]
-
-        candidates = []
-        surface = [0, 0, *window.size]
-        for path in children(root):
-            bits = state(path)
-            if not has(bits, _SHOWING, _VISIBLE) or name(path) != window.title:
-                continue
-            screen = call(app, path, _COMPONENT, "GetExtents", "u", "0")
-            if screen == [*window.root_origin, *window.size] or (
-                    screen == surface and has(bits, _ACTIVE)
-                    and call(app, path, _COMPONENT, "GetExtents", "u", "1") == surface):
-                candidates.append(path)
-        if len(candidates) != 1:
-            return None
-        path, = candidates
-        stack, seen, focus, values, controls = children(path), set(), [], [], []
-        chooser = window.dialog and window.title == "Save As" and self.editor
-        entries, folders, documents_boxes = [], [], []
-        while stack:
-            node = stack.pop()
-            if node in seen or len(seen) + len(stack) >= 384:
+        kind = "controls"
+        if self.question:
+            kind = "question"
+        elif self.editor and window.dialog and window.title == "Save As":
+            kind = "save_as"
+        request = dict(drawable=window.drawable, main=window.main, title=window.title,
+                       root_origin=window.root_origin, size=window.size, parent=window.parent,
+                       kind=kind, deadline_ns=int(deadline * 1e9))
+        row = json.loads(self.session.program_window("readback:" + json.dumps(request, ensure_ascii=False)))
+        if "readback_page" in row:
+            page = row["readback_page"]
+            token, total = page["token"], page["total"]
+            if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{48}", token)
+                    or type(total) is not int or not 0 < total <= _PROGRAM_READBACK_LIMIT):
                 return None
-            seen.add(node)
-            bits = state(node)
-            if has(bits, _DEFUNCT) or not has(bits, _SHOWING, _VISIBLE):
-                continue
-            if has(bits, _FOCUSED, _SENSITIVE):
-                focus.append((app, node))
-            if chooser:
-                role = call(app, node, _ACCESSIBLE, "GetRoleName")
-                if role == "text" and has(bits, _EDITABLE, _SENSITIVE):
-                    value = call(app, node, _TEXT, "GetText", "ii", "0", "4097")
-                    if isinstance(value, str) and len(value) <= 4096:
-                        entries.append(((node, value), tuple(call(app, node, _COMPONENT, "GetExtents", "u", "1"))))
-                elif role == "filler" and name(node) == "PathBar Layer":
-                    panels = [child for child in children(node)
-                              if call(app, child, _ACCESSIBLE, "GetRoleName") == "panel"]
-                    buttons = [child for panel in panels for child in children(panel)
-                               if call(app, child, _ACCESSIBLE, "GetRoleName") == "toggle button"]
-                    checked = [index for index, child in enumerate(buttons) if has(state(child), 4)]
-                    if len(checked) == 1:
-                        crumbs = [name(child) for child in buttons[checked[0]:]]
-                        if (crumbs[-1] == "File System Root"
-                                and all(crumb not in {"", ".", ".."} and "/" not in crumb for crumb in crumbs[:-1])):
-                            folders.append(Path("/", *reversed(crumbs[:-1])))
-                elif role == "table cell" and name(node) == "documents":
-                    documents_boxes.append(tuple(call(app, node, _COMPONENT, "GetExtents", "u", "1")))
-            if self.calculator and has(bits, _EDITABLE):
-                interfaces = call(app, node, _ACCESSIBLE, "GetInterfaces")
-                if _TEXT in interfaces:
-                    value = call(app, node, _TEXT, "GetText", "ii", "0", "4097")
-                    if not isinstance(value, str) or len(value) > 4096:
-                        return None
-                    values.append((node, value))
-            if not chooser and not self.calculator and not self.question and has(bits, _SENSITIVE):
-                role = call(app, node, _ACCESSIBLE, "GetRoleName")
-                if role in {"menu item", "check menu item", "radio menu item", "list item",
-                            "tree item", "table row", "toggle button"}:
-                    bounds = call(app, node, _COMPONENT, "GetExtents", "u", "1")
-                    controls.append((node, name(node), tuple(bounds), bits & _CONTROL_STATE))
-            stack.extend(children(node))
-        question = self.question and call(app, path, _ACCESSIBLE, "GetRoleName") == "dialog"
+            payload = bytearray()
+            while True:
+                if (time.monotonic() >= deadline
+                        or (page["token"], page["total"], page["offset"]) != (token, total, len(payload))
+                        or not isinstance(page["data"], str)):
+                    return None
+                chunk = page["data"].encode()
+                if not chunk or len(payload) + len(chunk) > total:
+                    return None
+                payload.extend(chunk)
+                if len(payload) == total:
+                    break
+                request = dict(token=token, offset=len(payload))
+                page = json.loads(self.session.program_window("readback:" + json.dumps(request)))["readback_page"]
+            row = json.loads(payload)
+
         self._pinned_path("bus_socket")
         _process_stat(pid, birth)
-        entry, entry_box = entries[0] if len(entries) == 1 else (None, None)
-        return ProgramControls(app, path, focus[0] if len(focus) == 1 else None,
-                               tuple(values), tuple(controls), question, entry, entry_box,
-                               folders[0] if len(folders) == 1 else None,
-                               documents_boxes[0] if len(documents_boxes) == 1 else None)
+        if time.monotonic() >= deadline:
+            return None
+        app = row["application"]
+        return ProgramControls(
+            app, row["window"], (app, row["focus"]) if row["focus"] else None,
+            tuple(tuple(value) for value in row["values"]),
+            tuple((node, name, tuple(bounds), states) for node, name, bounds, states in row["controls"]),
+            row["question"], tuple(row["entry"]) if row["entry"] is not None else None,
+            tuple(row["entry_box"]) if row["entry_box"] is not None else None,
+            Path(row["folder"]) if row["folder"] is not None else None,
+            tuple(row["documents_box"]) if row["documents_box"] is not None else None,
+        )
 
     def exit_status(self, window):
         """Join a retained child exit status to disappearance on its owned display."""

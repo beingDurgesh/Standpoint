@@ -2,6 +2,7 @@ use crate::{
     Fault, Result,
     authority::{Operation, Output, Service},
     budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
+    environment::{temporary_overflow_uid, trusted_temporary_owner_mode},
     frame::{self, Frame, MAX_BODY},
     require, token,
     vm::endpoint as vm_endpoint,
@@ -140,13 +141,11 @@ fn private_endpoint_directory(dir: &Path) -> Result<()> {
             && m.mode() & 0o7777 == 0o700,
         "invalid_endpoint",
     )?;
+    let overflow_uid = temporary_overflow_uid();
     for ancestor in dir.ancestors().skip(1) {
         let m = fs::symlink_metadata(ancestor)?;
-        let writable = m.mode() & 0o022 != 0;
         require(
-            m.is_dir()
-                && (m.uid() == 0 || m.uid() == getuid().as_raw())
-                && (!writable || (m.uid() == 0 && m.mode() & 0o1000 != 0)),
+            m.is_dir() && trusted_temporary_owner_mode(m.uid(), m.mode(), overflow_uid, false),
             "invalid_endpoint",
         )?;
     }

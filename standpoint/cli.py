@@ -277,10 +277,45 @@ def _control_paths(args):
     return home, runs
 
 
+def _unmapped_overflow_uid(uid_map, overflow_uid):
+    if not 0 <= overflow_uid < 2**32:
+        return None
+    for row in uid_map.removesuffix("\n").split("\n"):
+        fields = re.findall(r"[^ \t\r\f]+", row)
+        if len(fields) != 3 or not all(len(field) <= 10 and field.isascii() and field.isdecimal()
+                                       for field in fields):
+            return None
+        inside, outside, count = map(int, fields)
+        if not (0 < inside < 2**32 and 0 <= outside < 2**32 and 0 < count < 2**32):
+            return None
+        # A mapped overflow UID can identify a real owner in the namespace.
+        if inside <= overflow_uid < inside + count:
+            return None
+    return overflow_uid
+
+
+def _trusted_owner_mode(uid, mode, overflow_uid, *, final_path=False):
+    # Keep in sync with environment.rs::trusted_temporary_owner_mode.
+    caller = os.getuid()
+    sticky = bool(mode & stat.S_ISVTX)
+    if uid == overflow_uid and uid != caller:
+        if final_path:
+            return sticky
+        return not mode & 0o022 or (bool(mode & 0o002) and sticky)
+    return uid in (0, caller) and (not mode & 0o022 or (uid == 0 and sticky))
+
+
 @contextmanager
 def _directory_fd(path, *, temporary=False):
     if not temporary:
         private_directory(path)
+    overflow_uid = None
+    try:
+        uid_map = Path("/proc/self/uid_map").read_text(encoding="ascii")
+        overflow = int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="ascii"))
+        overflow_uid = _unmapped_overflow_uid(uid_map, overflow)
+    except (OSError, ValueError):
+        pass
     fd = os.open("/", DIRECTORY_FLAGS)
     try:
         # Walk every component without following links. L3 uses absolute paths,
@@ -288,11 +323,10 @@ def _directory_fd(path, *, temporary=False):
         ancestor = Path("/")
         for component in path.parts[1:]:
             parent = os.fstat(fd)
-            if parent.st_mode & 0o022 and (
-                    not parent.st_mode & stat.S_ISVTX or (temporary and parent.st_uid != 0)):
+            if not _trusted_owner_mode(parent.st_uid, parent.st_mode, overflow_uid):
                 mode = f"{stat.S_IMODE(parent.st_mode):04o}"
                 raise LaunchPrerequisiteError(
-                    f"unsafe directory ancestor {ancestor} has mode={mode}",
+                    f"unsafe directory ancestor {ancestor} has uid={parent.st_uid} and mode={mode}",
                     "private_prefix_required", "Choose a run directory with trusted ancestors.", mode=mode)
             ancestor /= component
             try:
@@ -301,16 +335,14 @@ def _directory_fd(path, *, temporary=False):
                 raise _private_directory_unavailable(ancestor, exc) from exc
             os.close(fd)
             fd = child
-            require(os.fstat(fd).st_uid in (0, os.getuid()), f"foreign directory ancestry: {path}")
+        info = os.fstat(fd)
         if temporary:
-            info = os.fstat(fd)
-            mode = info.st_mode
-            require(not mode & stat.S_ISGID
-                    and (not mode & 0o022 or (info.st_uid == 0 and mode & stat.S_ISVTX))
+            require(not info.st_mode & stat.S_ISGID
+                    and _trusted_owner_mode(info.st_uid, info.st_mode, overflow_uid, final_path=True)
                     and os.access(".", os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True),
                     f"unsafe or unwritable temporary directory: {path}")
         else:
-            _require_private_mode(path, os.fstat(fd))
+            _require_private_mode(path, info)
         yield fd
     finally:
         os.close(fd)
@@ -2403,6 +2435,28 @@ def _guest_region_sha(frame, width, region):
                                for row in range(y, y + h)))
 
 
+# This helper holds only process descriptors. A process pidfd becomes readable
+# after its whole thread group exits, including when the MCP owner is killed.
+_SERIAL_OWNER_WATCH = """
+from contextlib import suppress
+import os
+import select
+import signal
+import sys
+
+owner, guest = map(int, sys.argv[1:])
+watch = select.poll()
+watch.register(owner, select.POLLIN)
+watch.register(guest, select.POLLIN)
+signal.pidfd_send_signal(guest, 0)
+with suppress(BrokenPipeError):
+    os.write(1, b'1')
+if dict(watch.poll()).get(owner, 0) & select.POLLIN:
+    with suppress(ProcessLookupError):
+        signal.pidfd_send_signal(guest, signal.SIGKILL)
+"""
+
+
 class _PreparedVmAllocation(_DynamicAllocation):
     """Own a registration and its serial channel or private viewer endpoint."""
 
@@ -2412,12 +2466,36 @@ class _PreparedVmAllocation(_DynamicAllocation):
         self.handle = self.client = self.selector = self.seat = self.bus = None
         self.bus_path = None
         self.serial = None
+        self.serial_owner_watch = None
         self.id = self.vm_binding = None
         self.vm_cleanup = {}
         self.rollback_unproved = False
 
     def _endpoint(self, op, **args):
         return _native_reply(self.client.endpoint(self.incarnation, dict(op=op, **args)), "invalid VM endpoint reply")
+
+    def _watch_serial_owner(self):
+        guest = self.serial.pidfd
+        owner = os.pidfd_open(os.getpid())
+        try:
+            self.serial_owner_watch = subprocess.Popen(
+                [sys.executable, "-IBS", "-c", _SERIAL_OWNER_WATCH, str(owner), str(guest)],
+                env=ENV, pass_fds=(owner, guest), start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        finally:
+            os.close(owner)
+        try:
+            with self.serial_owner_watch.stdout as ready:
+                if not select.select([ready], [], [], 3)[0] or ready.read(1) != b"1":
+                    raise OSError("serial owner watch did not start")
+        except OSError:
+            try:
+                _stop_process(self.serial_owner_watch)
+            except subprocess.TimeoutExpired as error:
+                raise OSError("serial owner watch removal unproved") from error
+            self.serial_owner_watch = None
+            raise
 
     def open(self):
         self.temp_root = _temporary_root()
@@ -2431,6 +2509,11 @@ class _PreparedVmAllocation(_DynamicAllocation):
             raise _PreparedVmOpenError(error.code, "vm_registration", error.code) from error
         if handle.serial is not None:
             self.serial = handle.serial
+            try:
+                self._watch_serial_owner()
+            except OSError as error:
+                raise _PreparedVmOpenError("VM_LAUNCH_UNAVAILABLE", "vm_registration",
+                                           "serial_owner_watch_unavailable") from error
             self._claim()
             self.id = self.incarnation = self.serial.generation
             # The existing context field identifies the endpoint for lease
@@ -2627,6 +2710,12 @@ class _PreparedVmAllocation(_DynamicAllocation):
             if host_error is not None:
                 raise host_error
             require(self.handle is None and not self.rollback_unproved, "guest removal unproved")
+            if self.serial_owner_watch is not None:
+                try:
+                    self.serial_owner_watch.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    _stop_process(self.serial_owner_watch)
+                self.serial_owner_watch = None
             self._check_removed()
             host = self.resources.get("host", {})
             if "pid" in host:
@@ -2667,7 +2756,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
 
 
 class _PreparedVmActor(SerialVmActor):
-    def _observe(self, request):
+    def _observe(self, request, retained=None):
         if self._serial() is not None:
             return super()._observe(request)
         try:

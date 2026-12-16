@@ -1,4 +1,4 @@
-//! Independent AT-SPI reader for the run path.
+//! Independent AT-SPI reader for Program proofs.
 //!
 //! The reader owns its connection, identity pins and runtime. It shares no reply with the
 //! native capture bracket and starts no helper process. Every read is a complete walk charged
@@ -32,7 +32,7 @@ use std::{
     pin::{Pin, pin},
     sync::atomic::{AtomicU32, Ordering},
     task::Poll,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::{Builder, Runtime},
@@ -47,6 +47,34 @@ use zbus::{
 
 /// Window-relative `(x, y, width, height)`.
 pub type Bounds = (i32, i32, i32, i32);
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReadbackKind {
+    Controls,
+    Question,
+    SaveAs,
+}
+
+#[derive(Default, Serialize)]
+struct Chooser {
+    entry: Option<(String, String)>,
+    entry_box: Option<Bounds>,
+    folder: Option<PathBuf>,
+    documents_box: Option<Bounds>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Readback {
+    application: String,
+    window: String,
+    focus: Option<String>,
+    values: Vec<(String, String)>,
+    controls: Vec<(String, String, Bounds, u64)>,
+    question: bool,
+    #[serde(flatten)]
+    chooser: Chooser,
+}
 
 const NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
 const SENDER_MISMATCH: &str = "ax_sender_mismatch";
@@ -376,6 +404,7 @@ type Tree = HashMap<String, (String, Row)>;
 struct Session<'a> {
     bus: &'a Connection,
     calls: &'a AtomicU32,
+    program_readback: bool,
 }
 
 async fn pipelined<T, F: Future<Output = Result<T>>>(
@@ -444,6 +473,7 @@ async fn connect(
         let session = Session {
             bus: &held.bus,
             calls,
+            program_readback: false,
         };
         match session.bus_id().await {
             Ok(id) => {
@@ -457,7 +487,13 @@ async fn connect(
     }
     *link = None;
     let bus = service.connect().await?;
-    let id = Session { bus: &bus, calls }.bus_id().await?;
+    let id = Session {
+        bus: &bus,
+        calls,
+        program_readback: false,
+    }
+    .bus_id()
+    .await?;
     require(
         ax_socket_identity(&service.socket).map_err(program_bus_connect_error)? == socket,
         BUS_MISMATCH,
@@ -484,10 +520,16 @@ impl Session<'_> {
         body: &B,
     ) -> Result<zbus::Result<Message>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let result = self
+        let call = self
             .bus
-            .call_method(Some(owner), path, Some(interface), method, body)
-            .await;
+            .call_method(Some(owner), path, Some(interface), method, body);
+        let result = if self.program_readback {
+            timeout(Duration::from_millis(500), call)
+                .await
+                .map_err(|_| Fault::refuse(AX_DEADLINE))?
+        } else {
+            call.await
+        };
         if let Ok(reply) | Err(zbus::Error::MethodError(_, _, reply)) = &result {
             require(
                 reply.header().sender().map(|name| name.as_str()) == Some(owner),
@@ -505,12 +547,16 @@ impl Session<'_> {
         method: &str,
         body: &B,
     ) -> Result<T> {
-        self.request(owner, path, interface, method, body)
+        let reply = self
+            .request(owner, path, interface, method, body)
             .await?
-            .map_err(Fault::runtime)?
-            .body()
-            .deserialize()
-            .map_err(Fault::runtime)
+            .map_err(Fault::runtime)?;
+        let body = reply.body();
+        require(
+            !self.program_readback || body.len() <= 65536,
+            TREE_INCOMPLETE,
+        )?;
+        body.deserialize().map_err(Fault::runtime)
     }
 
     async fn candidate_pid(self, app: &str) -> Result<Option<u32>> {
@@ -621,8 +667,13 @@ impl Session<'_> {
 
     async fn children(self, app: &str, path: &str) -> Result<Vec<String>> {
         let rows: Vec<ObjectRefOwned> = self.call(app, path, ACC, "GetChildren", &()).await?;
+        let limit = if self.program_readback {
+            NODE_LIMIT
+        } else {
+            CHILD_LIMIT
+        };
         require(
-            rows.len() <= CHILD_LIMIT
+            rows.len() <= limit
                 && rows
                     .iter()
                     .all(|row| row.name_as_str() == Some(app) && !row.is_null()),
@@ -694,7 +745,7 @@ impl Session<'_> {
         Ok((registry, name.to_owned()))
     }
 
-    async fn window(self, app: &str, scope: &Scope) -> Result<String> {
+    async fn window(self, app: &str, scope: &Scope, program_readback: bool) -> Result<String> {
         #[derive(PartialEq)]
         enum Join {
             None,
@@ -714,12 +765,16 @@ impl Session<'_> {
             {
                 return Ok(Join::None);
             }
-            let role: u32 = self.call(app, path, ACC, "GetRole", &()).await?;
-            if !matches!(
-                Role::try_from(role),
-                Ok(Role::Frame | Role::Window | Role::Dialog)
-            ) {
-                return Ok(Join::None);
+            // Program readback joins the native drawable by title and geometry.
+            // GTK can expose a toplevel as a file chooser instead of a dialog.
+            if !program_readback {
+                let role: u32 = self.call(app, path, ACC, "GetRole", &()).await?;
+                if !matches!(
+                    Role::try_from(role),
+                    Ok(Role::Frame | Role::Window | Role::Dialog)
+                ) {
+                    return Ok(Join::None);
+                }
             }
             let screen = self.extents(app, path, CoordType::Screen).await?;
             Ok(if screen == drawable {
@@ -732,14 +787,15 @@ impl Session<'_> {
         }))
         .await?;
         // GTK4 can report the window-local origin for screen coordinates.
-        let gtk4 = candidates.contains(&Join::Local) && self.gtk4_app(app).await?;
+        let local =
+            program_readback || (candidates.contains(&Join::Local) && self.gtk4_app(app).await?);
         let mut matched = None;
         for (path, candidate) in rows.into_iter().zip(candidates) {
             let joined = match candidate {
                 Join::None => false,
                 Join::Screen => true,
                 Join::Local => {
-                    gtk4 && self.extents(app, &path, CoordType::Window).await? == surface
+                    local && self.extents(app, &path, CoordType::Window).await? == surface
                 }
             };
             if joined {
@@ -757,12 +813,23 @@ impl Session<'_> {
         Ok(value)
     }
 
-    async fn node(self, app: &str, path: &str, calculator: bool) -> Result<Row> {
+    async fn node(
+        self,
+        app: &str,
+        path: &str,
+        calculator: bool,
+        readback: Option<ReadbackKind>,
+    ) -> Result<Row> {
         let states = self.states(app, path).await?;
         if has(states, &[State::Defunct]) || !has(states, &[State::Showing, State::Visible]) {
             return Ok(Row::default());
         }
-        let role: u32 = self.call(app, path, ACC, "GetRole", &()).await?;
+        let role: u32 =
+            if readback == Some(ReadbackKind::Question) || (readback.is_some() && calculator) {
+                0
+            } else {
+                self.call(app, path, ACC, "GetRole", &()).await?
+            };
         let mut text = None;
         if calculator && has(states, &[State::Editable]) {
             let interfaces: Vec<String> = self.call(app, path, ACC, "GetInterfaces", &()).await?;
@@ -770,7 +837,12 @@ impl Session<'_> {
                 text = Some(self.text(app, path).await?);
             }
         }
-        let listed = if listed(role) && has(states, &[State::Sensitive]) {
+        let listed = if has(states, &[State::Sensitive])
+            && match readback {
+                None => listed(role),
+                Some(ReadbackKind::Controls) => stateful(role),
+                _ => false,
+            } {
             let name = self.name(app, path).await?;
             Some((name, self.extents(app, path, CoordType::Window).await?))
         } else {
@@ -856,15 +928,15 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn read(
+    async fn walk(
         self,
         service: &ProgramAccess,
         pinned: &str,
         scope: &Scope,
-        target: Option<&Target>,
-    ) -> Result<(Walk, usize)> {
+        readback: Option<ReadbackKind>,
+    ) -> Result<(Walk, Tree)> {
         let (registry, app) = self.identify(service, pinned, &scope.witness).await?;
-        let window = self.window(&app, scope).await?;
+        let window = self.window(&app, scope, readback.is_some()).await?;
         let calculator = scope.calculator();
         let top = self.children(&app, &window).await?;
         let mut tree = Tree::new();
@@ -877,7 +949,7 @@ impl Session<'_> {
         let mut depth = 1;
         while !level.is_empty() {
             require(
-                depth <= PROGRAM_TREE_DEPTH
+                (readback.is_some() || depth <= PROGRAM_TREE_DEPTH)
                     && found <= NODE_LIMIT
                     && level.iter().all(|(path, _)| seen.insert(path.clone())),
                 TREE_INCOMPLETE,
@@ -886,7 +958,7 @@ impl Session<'_> {
             let rows = pipelined(
                 level
                     .iter()
-                    .map(|(path, _)| self.node(&app, path, calculator)),
+                    .map(|(path, _)| self.node(&app, path, calculator, readback)),
             )
             .await?;
             for ((path, parent), row) in level.into_iter().zip(rows) {
@@ -938,18 +1010,123 @@ impl Session<'_> {
             values,
             controls,
         };
-        if let Some(target) = target {
-            self.close(&walk, &tree, target).await?;
-        }
+        Ok((walk, tree))
+    }
+
+    async fn check_walk(
+        self,
+        service: &ProgramAccess,
+        pinned: &str,
+        scope: &Scope,
+        walk: &Walk,
+        program_readback: bool,
+    ) -> Result<()> {
         // Close on the identity after the last window probe.
         require(
-            self.window(&walk.application, scope).await? == walk.window,
+            self.window(&walk.application, scope, program_readback)
+                .await?
+                == walk.window,
             WINDOW_MISMATCH,
         )?;
         let (registry, app) = self.identify(service, pinned, &scope.witness).await?;
         require(registry == walk.registry, REGISTRY_MISMATCH)?;
         require(app == walk.application, APP_CHANGED)?;
-        Ok((walk, tree.len()))
+        Ok(())
+    }
+
+    async fn children_with_role(self, app: &str, path: &str, role: Role) -> Result<Vec<String>> {
+        let children = self.children(app, path).await?;
+        let roles = pipelined(children.iter().map(|child| async move {
+            self.call::<u32, _>(app, child, ACC, "GetRole", &()).await
+        }))
+        .await?;
+        Ok(children
+            .into_iter()
+            .zip(roles)
+            .filter_map(|(child, actual)| (actual == role as u32).then_some(child))
+            .collect())
+    }
+
+    async fn chooser_folder(self, app: &str, path: &str) -> Result<Option<PathBuf>> {
+        let mut buttons = Vec::new();
+        for panel in self.children_with_role(app, path, Role::Panel).await? {
+            buttons.extend(
+                self.children_with_role(app, &panel, Role::ToggleButton)
+                    .await?,
+            );
+        }
+        let states = pipelined(buttons.iter().map(|button| self.states(app, button))).await?;
+        let checked: Vec<_> = states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, state)| has(*state, &[State::Checked]).then_some(index))
+            .collect();
+        let [checked] = checked.as_slice() else {
+            return Ok(None);
+        };
+        let crumbs = pipelined(
+            buttons[*checked..]
+                .iter()
+                .map(|button| self.name(app, button)),
+        )
+        .await?;
+        Ok(match crumbs.split_last() {
+            Some((root, parts))
+                if root == "File System Root"
+                    && parts.iter().all(|part| {
+                        !matches!(part.as_str(), "" | "." | "..") && !part.contains('/')
+                    }) =>
+            {
+                Some(
+                    std::iter::once("/")
+                        .chain(parts.iter().rev().map(String::as_str))
+                        .collect(),
+                )
+            }
+            _ => None,
+        })
+    }
+
+    async fn chooser(self, walk: &Walk, tree: &Tree) -> Result<Chooser> {
+        let app = &walk.application;
+        let (mut entries, mut folders, mut documents) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, (_, row)) in tree.iter().filter(|(_, (_, row))| row.shown) {
+            match Role::try_from(row.role) {
+                Ok(Role::Text) if has(row.states, &[State::Editable, State::Sensitive]) => {
+                    let range = (0i32, TEXT_LIMIT as i32 + 1);
+                    let value: String = self.call(app, path, TEXT, "GetText", &range).await?;
+                    if value.chars().count() <= TEXT_LIMIT {
+                        let bounds = self.extents(app, path, CoordType::Window).await?;
+                        entries.push(((path.clone(), value), bounds));
+                    }
+                }
+                Ok(Role::Filler) if self.name(app, path).await? == "PathBar Layer" => {
+                    folders.extend(self.chooser_folder(app, path).await?);
+                }
+                Ok(Role::TableCell) if self.name(app, path).await? == "documents" => {
+                    documents.push(self.extents(app, path, CoordType::Window).await?);
+                }
+                _ => {}
+            }
+        }
+        let (entry, entry_box) = match entries.pop() {
+            Some((entry, bounds)) if entries.is_empty() => (Some(entry), Some(bounds)),
+            _ => (None, None),
+        };
+        Ok(Chooser {
+            entry,
+            entry_box,
+            folder: if folders.len() == 1 {
+                folders.pop()
+            } else {
+                None
+            },
+            documents_box: if documents.len() == 1 {
+                documents.pop()
+            } else {
+                None
+            },
+        })
     }
 }
 
@@ -1018,7 +1195,12 @@ impl Reader {
             let (socket, pinned) = endpoint
                 .as_ref()
                 .ok_or_else(|| Fault::refuse(BUS_MISMATCH))?;
-            let output = work(Session { bus: &bus, calls }, service, link, pinned).await?;
+            let session = Session {
+                bus: &bus,
+                calls,
+                program_readback: false,
+            };
+            let output = work(session, service, link, pinned).await?;
             check_program_bus(service)?;
             require(
                 ax_socket_identity(&service.socket).map_err(program_bus_connect_error)? == *socket,
@@ -1041,12 +1223,62 @@ impl Reader {
     pub fn read(&mut self, scope: &Scope, target: Option<&Target>, end: Instant) -> Result<Walk> {
         let started = Instant::now();
         let (walk, nodes) = self.session(end, async |session, service, _, pinned| {
-            session.read(service, pinned, scope, target).await
+            let (walk, tree) = session.walk(service, pinned, scope, None).await?;
+            if let Some(target) = target {
+                session.close(&walk, &tree, target).await?;
+            }
+            session
+                .check_walk(service, pinned, scope, &walk, false)
+                .await?;
+            Ok((walk, tree.len()))
         })?;
         self.trace.walks += 1;
         self.trace.nodes = nodes as u32;
         self.trace.walk_ns = started.elapsed().as_nanos() as u64;
         Ok(walk)
+    }
+
+    pub(crate) fn readback(
+        &mut self,
+        scope: &Scope,
+        kind: ReadbackKind,
+        end: Instant,
+    ) -> Result<Readback> {
+        self.session(end, async |session, service, _, pinned| {
+            let session = Session {
+                program_readback: true,
+                ..session
+            };
+            let (walk, tree) = session.walk(service, pinned, scope, Some(kind)).await?;
+            let mut focused = walk
+                .focus
+                .iter()
+                .filter(|path| has(tree[*path].1.states, &[State::Sensitive]));
+            let focus = focused.next().filter(|_| focused.next().is_none()).cloned();
+            let chooser = if kind == ReadbackKind::SaveAs {
+                session.chooser(&walk, &tree).await?
+            } else {
+                Chooser::default()
+            };
+            let question = kind == ReadbackKind::Question
+                && session
+                    .call::<u32, _>(&walk.application, &walk.window, ACC, "GetRole", &())
+                    .await?
+                    == Role::Dialog as u32;
+            session
+                .check_walk(service, pinned, scope, &walk, true)
+                .await?;
+            let controls = walk.legacy();
+            Ok(Readback {
+                application: walk.application,
+                window: walk.window,
+                focus,
+                values: walk.values,
+                controls,
+                question,
+                chooser,
+            })
+        })
     }
 
     /// Bind an issued walk and target to one step. `Source` proves admission

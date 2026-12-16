@@ -284,13 +284,62 @@ pub(crate) fn descends_from(mut pid: u32, root: (u32, u64)) -> bool {
 
 const AUTH: &[u8] = b"MIT-MAGIC-COOKIE-1";
 pub fn write_auth(path: &Path, n: u16, cookie: &[u8]) -> Result<()> {
+    use rustix::fs as fd;
+    use std::io::Write;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| Fault::refuse("invalid_authority"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = fd::openat2(
+        fd::CWD,
+        parent,
+        fd::OFlags::PATH | fd::OFlags::DIRECTORY | fd::OFlags::CLOEXEC,
+        fd::Mode::empty(),
+        fd::ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP => Fault::refuse("invalid_authority"),
+        _ => e.into(),
+    })?;
+    match fd::statat(&dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(old) => require(
+            fd::FileType::from_raw_mode(old.st_mode) == fd::FileType::RegularFile
+                && old.st_uid == getuid().as_raw()
+                && old.st_nlink == 1,
+            "invalid_authority",
+        )?,
+        Err(rustix::io::Errno::NOENT) => (),
+        Err(e) => return Err(e.into()),
+    }
+
     let mut b = vec![255, 255];
     for f in [&[][..], n.to_string().as_bytes(), AUTH, cookie] {
         b.extend((f.len() as u16).to_be_bytes());
         b.extend(f);
     }
-    fs::write(path, b)?;
-    Ok(())
+    let temporary = format!(".xauthority-{}", crate::token()?);
+    let private = fd::Mode::RUSR | fd::Mode::WUSR;
+    let mut file = fs::File::from(fd::openat(
+        &dir,
+        &temporary,
+        fd::OFlags::WRONLY | fd::OFlags::CREATE | fd::OFlags::EXCL | fd::OFlags::CLOEXEC,
+        private,
+    )?);
+    // Replace the directory entry atomically and never write through an existing inode.
+    let result = (|| {
+        fd::fchmod(&file, private)?;
+        file.write_all(&b)?;
+        fd::renameat(&dir, &temporary, &dir, name)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fd::unlinkat(&dir, &temporary, fd::AtFlags::empty());
+    }
+    result
 }
 pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -634,10 +683,27 @@ pub(crate) fn owned_focus(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Resu
 }
 /// Find the owned transient ancestry of a top-level candidate.
 fn modal_path(x: &X, main: u32, id: u32, owned: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
-    chain(main, id, id, |id| {
+    let path = chain(main, id, id, |id| {
         let owned = client_pid(x, id)?.is_some_and(&owned);
         Ok((owned, if owned { transient(x, id)? } else { None }))
-    })
+    })?;
+    for &window in &path {
+        let a = x
+            .get_window_attributes(window)?
+            .reply()
+            .map_err(|e| target_error(window, e))?;
+        require(
+            viewable_modal(&a) && top(x, window)? == window,
+            "focus_mismatch",
+        )?;
+    }
+    Ok(path)
+}
+
+fn viewable_modal(a: &GetWindowAttributesReply) -> bool {
+    a.map_state == MapState::VIEWABLE
+        && a.class == WindowClass::INPUT_OUTPUT
+        && !a.override_redirect
 }
 pub(crate) fn modal_above(
     x: &X,
@@ -653,23 +719,7 @@ pub(crate) fn modal_above(
         }
         Err(e) => return Err(e),
     };
-    if path.is_empty() || (target != main && !path[1..].contains(&target)) {
-        return Ok(false);
-    }
-    for window in path {
-        let a = x
-            .get_window_attributes(window)?
-            .reply()
-            .map_err(|e| target_error(window, e))?;
-        if a.override_redirect
-            || a.class != WindowClass::INPUT_OUTPUT
-            || a.map_state != MapState::VIEWABLE
-            || top(x, window)? != window
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(!path.is_empty() && (target == main || path[1..].contains(&target)))
 }
 /// The deepest live modal chained to `main` through owned WM_TRANSIENT_FOR links: a viewable
 /// InputOutput root child that is not override-redirect, topmost among equals; else `main`.
@@ -689,10 +739,7 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
         let Some(a) = sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
             continue;
         };
-        if a.map_state != MapState::VIEWABLE
-            || a.class != WindowClass::INPUT_OUTPUT
-            || a.override_redirect
-        {
+        if !viewable_modal(&a) {
             continue;
         }
         if direct && id != main && !client_pid(x, id)?.is_some_and(&owned) {
@@ -882,10 +929,12 @@ pub(crate) struct HoverBaseline {
 impl HoverBaseline {
     pub(crate) fn capture(x: &X, w: &Witness) -> Result<Self> {
         // GetImage can return a valid subrectangle of a larger window.
-        let geometry = x.get_geometry(w.xid)?;
         let extent = (w.width, w.height);
         let raw = capture_image(x, w, w.xid, (0, 0), extent, (w.depth, w.visual))?;
-        let geometry = geometry.reply()?;
+        let geometry = x
+            .get_geometry(w.xid)?
+            .reply()
+            .map_err(|e| target_error(w.xid, e))?;
         require(
             (geometry.width, geometry.height) == extent && geometry.depth == w.depth,
             "stale_geometry",
@@ -947,8 +996,8 @@ impl HoverBaseline {
         })
     }
 
-    pub(crate) fn matches(&self, x: &X, w: &Witness) -> bool {
-        Self::capture(x, w).is_ok_and(|fresh| self.same_rgb(&fresh))
+    pub(crate) fn matches(&self, x: &X, w: &Witness) -> Result<bool> {
+        Ok(self.same_rgb(&Self::capture(x, w)?))
     }
 
     fn same_rgb(&self, fresh: &Self) -> bool {
@@ -1443,7 +1492,7 @@ impl<'a> HoverQualification<'a> {
     pub fn baseline_matches(&self, window: &StepWindow<'_>) -> Result<bool> {
         window.check()?;
         let _deadline = XDeadline::cap(window.deadline());
-        let matches = self.baseline.matches(self.damage.x, self.witness);
+        let matches = self.baseline.matches(self.damage.x, self.witness)?;
         window.check()?;
         Ok(matches)
     }
@@ -1628,6 +1677,27 @@ pub(crate) enum HoverMotion {
     Cdp,
 }
 
+thread_local! {
+    static HOVER_RECHECK: std::cell::Cell<Option<[i64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reuse the authority's original X11 binding without moving the pointer again.
+// Kept for the X86E-r2 Lab alignment unit after 793d113 restored the hosted-proven cdp.rs; no caller today.
+#[allow(dead_code)]
+pub(crate) fn recheck_owned_hover(
+    screen: [i64; 2],
+    motion: impl FnOnce() -> Result<HoverMotion>,
+) -> Result<()> {
+    struct Restore(Option<[i64; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOVER_RECHECK.set(self.0);
+        }
+    }
+    let _restore = Restore(HOVER_RECHECK.replace(Some(screen)));
+    require(motion()? == HoverMotion::X11, "stale_geometry")
+}
+
 /// Move on the owned display with no button injection and prove the root landing.
 pub(crate) fn owned_hover_motion(
     x: &X,
@@ -1655,7 +1725,16 @@ pub(crate) fn owned_hover_motion(
             "stale_focus",
         )?;
         pointer_idle(x, w.xid)?;
-        let use_cdp = (pointer.root_x, pointer.root_y) == point
+        let at_point = (pointer.root_x, pointer.root_y) == point;
+        if let Some(screen) = HOVER_RECHECK.get() {
+            require(
+                at_point && [i64::from(point.0), i64::from(point.1)] == screen,
+                "stale_geometry",
+            )?;
+            authority_live()?;
+            return Ok(HoverMotion::X11);
+        }
+        let use_cdp = at_point
             || x.extension_information(xtest::X11_EXTENSION_NAME)?
                 .is_none();
         authority_live()?;
@@ -1991,6 +2070,9 @@ const RECORD_START: u8 = 4;
 const RECORD_END: u8 = 5;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_RECORD_REPLIES: usize = 256;
+const MAX_RAW_NOTIFICATIONS: usize = 8;
+// The observer also needs one poll to prove that no unmatched raw event remains.
+const MAX_RECORDED_INPUT_EVENTS: usize = MAX_RECORD_REPLIES - MAX_RAW_NOTIFICATIONS - 1;
 const XVFB_HEADER_ONLY_RELEASE: u32 = 12_101_011;
 
 struct XDeadline(Option<Instant>);
@@ -2613,6 +2695,15 @@ impl InputRecord {
         strokes: &[Stroke],
         owned: impl Fn(u32) -> bool,
     ) -> Result<RecordedInput> {
+        let event_count = if hit.is_some() {
+            2
+        } else {
+            strokes.iter().map(Stroke::event_count).sum()
+        };
+        require(
+            (1..=MAX_RECORDED_INPUT_EVENTS).contains(&event_count),
+            "invalid_input_record",
+        )?;
         let root = root(x);
         let pointer = x.query_pointer(root)?.reply()?;
         require(
@@ -2661,7 +2752,6 @@ impl InputRecord {
                 })
                 .collect()
         };
-        require(!expected.is_empty(), "invalid_input_record")?;
         let begin = record_marker(x)?;
         Ok(RecordedInput {
             record: self,
@@ -2932,12 +3022,20 @@ impl RecordedInput {
     }
 
     fn prove_raw(&self, delivered: &[u32]) -> Result<()> {
+        require(
+            delivered.len() == self.expected.len()
+                && (1..=MAX_RECORDED_INPUT_EVENTS).contains(&delivered.len()),
+            "invalid_raw_input",
+        )?;
         let mut events = self.expected.iter().zip(delivered);
+        let mut notifications = 0;
         for _ in 0..MAX_RECORD_REPLIES {
             let Some(packet) = self.record.observer.poll_for_raw_event()? else {
                 return require(events.next().is_none(), "missing_raw_input");
             };
             if packet.len() == 32 && packet[0] == MAPPING_NOTIFY_EVENT {
+                notifications += 1;
+                require(notifications <= MAX_RAW_NOTIFICATIONS, "invalid_raw_input")?;
                 continue;
             }
             let (&(kind, code), &time) = events

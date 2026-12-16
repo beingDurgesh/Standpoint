@@ -1213,51 +1213,95 @@ impl SerialChild {
         require(self.status()?.is_none(), "VM_LAUNCH_EXITED")
     }
 
-    pub(crate) fn collect(&mut self) -> Result<Option<SerialExit>> {
-        use std::os::unix::process::ExitStatusExt;
-        if self.exit.is_some() {
-            return Ok(self.exit);
+    fn group_member(&self, pid: Pid) -> Result<bool> {
+        // Linux can report PGID zero for a process whose group is outside
+        // this namespace. Keep the raw value until it can be compared.
+        // SAFETY: getpgid takes a process ID and no pointers.
+        let group = unsafe { nix::libc::getpgid(pid.as_raw_pid()) };
+        if group >= 0 {
+            return Ok(group == self.pgid().as_raw_pid());
         }
-        self.check_leader()?;
-        let Some(observed) = self.status()? else {
-            return Ok(None);
-        };
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) {
+            return Ok(false);
+        }
+        Err(Fault::cleanup(error))
+    }
+
+    fn group_members(&self) -> Result<Vec<Pid>> {
+        let leader = self.pgid();
+        let mut members = Vec::new();
+        // setsid isolates the guest's group, including processes the guest
+        // has reparented. The waitable leader pins the PGID during the scan.
+        for entry in fs::read_dir("/proc").map_err(Fault::cleanup)? {
+            let entry = entry.map_err(Fault::cleanup)?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+                .and_then(Pid::from_raw)
+                .filter(|&pid| pid != leader)
+            else {
+                continue;
+            };
+            if self.group_member(pid)? {
+                members.push(pid);
+            }
+        }
+        Ok(members)
+    }
+
+    fn collect(&mut self, observed: rustix::process::WaitIdStatus) -> Result<SerialExit> {
+        use std::os::unix::process::ExitStatusExt;
+        let code =
+            wait_exit_code(observed).ok_or_else(|| Fault::cleanup("missing serial exit status"))?;
         let seen = Instant::now();
         let status = self
             .child
             .try_wait()?
             .ok_or_else(|| Fault::cleanup("lost serial exit"))?;
-        let elapsed = seen.elapsed();
-        let code = observed
-            .exit_status()
-            .or_else(|| observed.terminating_signal().map(|n| -n))
-            .ok_or_else(|| Fault::cleanup("missing serial exit status"))?;
+        let exit = SerialExit {
+            exit_code: code,
+            close_method: self.method,
+            exit_to_reap_ns: seen.elapsed().as_nanos(),
+            grace_ns: self.grace.as_nanos(),
+        };
+        // Record that the leader was reaped before making any fallible checks.
+        self.exit = Some(exit);
+        self.pidfd.take();
         require(
             status.code().or_else(|| status.signal().map(|n| -n)) == Some(code),
             "VM_IDENTITY_UNPROVED",
         )?;
-        self.pidfd.take();
-        self.exit = Some(SerialExit {
-            exit_code: code,
-            close_method: self.method,
-            exit_to_reap_ns: elapsed.as_nanos(),
-            grace_ns: self.grace.as_nanos(),
-        });
-        Ok(self.exit)
+        Ok(exit)
     }
 
-    pub(crate) fn absent(&mut self) -> Result<bool> {
-        if !self.released
-            && self.exit.is_some()
-            && test_kill_process_group(self.pgid()) == Err(Errno::SRCH)
-        {
-            LAUNCHED
-                .lock()
-                .map_err(Fault::cleanup)?
-                .remove(&self.pgid().as_raw_pid());
+    fn release_group(&mut self) -> Result<()> {
+        if !self.released {
+            let mut launched = LAUNCHED.lock().map_err(Fault::cleanup)?;
+            require(
+                test_kill_process_group(self.pgid()) == Err(Errno::SRCH),
+                "serial_group_live",
+            )?;
+            launched.remove(&self.pgid().as_raw_pid());
             self.released = true;
         }
-        Ok(self.released)
+        Ok(())
+    }
+
+    pub(crate) fn collect_poweroff(&mut self) -> Result<bool> {
+        self.check_leader()?;
+        let Some(status) = self.status()? else {
+            return Ok(false);
+        };
+        require(
+            self.method == "natural" && status.exit_status() == Some(0),
+            "serial_exit",
+        )?;
+        require(self.group_members()?.is_empty(), "serial_group_live")?;
+        self.collect(status)?;
+        self.release_group()?;
+        Ok(true)
     }
 
     fn signal(&mut self, signal: Signal, method: &'static str) -> Result<()> {
@@ -1272,46 +1316,65 @@ impl SerialChild {
     }
 
     pub(crate) fn close(&mut self, end: Instant) -> Result<SerialExit> {
-        if self.exit.is_none() {
-            if self.birth.is_none() {
-                self.birth = Some(x11::start(self.pid())?);
-            }
-            let mut gone = self.status()?.is_some();
-            if !gone && self.method == "natural" {
-                require(Instant::now() < end, "deadline")?;
-                self.signal(Signal::TERM, "term")?;
-                let start = Instant::now();
-                let grace = Duration::from_secs(2).min(end.saturating_duration_since(start) / 2);
-                gone = self.wait_exit(start + grace)?;
-                self.grace = start.elapsed();
-            }
-            if self.method != "natural" {
-                // Keep the leader waitable until the group sweep completes,
-                // including a retry after TERM grace ran out of budget.
-                require(Instant::now() < end, "deadline")?;
-                let method = if gone { self.method } else { "kill" };
-                self.signal(Signal::KILL, method)?;
-                require(gone || self.wait_exit(end)?, "deadline")?;
-            }
+        if let Some(exit) = self.exit {
+            self.release_group()?;
+            return Ok(exit);
         }
-        let exit = self
-            .collect()?
-            .ok_or_else(|| Fault::cleanup("serial child still live"))?;
-        // A subreaper may now own exited descendants. Drain only the
-        // recorded group and never turn this cleanup into poweroff proof.
-        while !self.absent()? {
+        if self.birth.is_none() {
+            self.birth = Some(x11::start(self.pid())?);
+        }
+        self.check_leader()?;
+        let mut gone = self.status()?.is_some();
+        if !gone && self.method == "natural" {
             require(Instant::now() < end, "deadline")?;
-            match waitpgid(self.pgid(), WaitOptions::NOHANG) {
-                Ok(Some(_)) | Err(Errno::INTR) => continue,
-                Ok(None) | Err(Errno::CHILD) if exit.close_method != "natural" => {
-                    wait_for_exit_wake(&[], end, Duration::from_millis(5));
+            self.signal(Signal::TERM, "term")?;
+            let start = Instant::now();
+            let grace = Duration::from_secs(2).min(end.saturating_duration_since(start) / 2);
+            gone = self.wait_exit(start + grace)?;
+            self.grace = start.elapsed();
+        }
+        if !gone {
+            require(Instant::now() < end, "deadline")?;
+            self.signal(Signal::KILL, "kill")?;
+            require(self.wait_exit(end)?, "deadline")?;
+        }
+        let status = self
+            .status()?
+            .ok_or_else(|| Fault::cleanup("serial child still live"))?;
+        let mut members = self.group_members()?;
+        if !members.is_empty() {
+            require(Instant::now() < end, "deadline")?;
+            // The leader's exit is fixed. Sweep survivors while it still pins
+            // this group, then reap adopted descendants by their own pidfds.
+            self.signal(Signal::KILL, self.method)?;
+            loop {
+                require(Instant::now() < end, "deadline")?;
+                for pid in members {
+                    let handle = match pidfd_open(pid, PidfdFlags::empty()) {
+                        Ok(handle) => handle,
+                        Err(Errno::SRCH) => continue,
+                        Err(error) => return Err(Fault::cleanup(error)),
+                    };
+                    if !self.group_member(pid)? {
+                        continue;
+                    }
+                    match waitid(
+                        WaitId::PidFd(handle.as_fd()),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
+                    ) {
+                        Ok(_) | Err(Errno::INTR | Errno::CHILD) => (),
+                        Err(error) => return Err(Fault::cleanup(error)),
+                    }
                 }
-                Ok(None) | Err(Errno::CHILD) => {
-                    return Err(Fault::cleanup("serial group disappearance unproved"));
+                members = self.group_members()?;
+                if members.is_empty() {
+                    break;
                 }
-                Err(e) => return Err(Fault::cleanup(e)),
+                wait_for_exit_wake(&[], end, Duration::from_millis(5));
             }
         }
+        let exit = self.collect(status)?;
+        self.release_group()?;
         Ok(exit)
     }
 }
@@ -2370,8 +2433,60 @@ fn temporary_root() -> Result<PathBuf> {
     validate_temporary_root(&configured)
 }
 
-fn trusted_temporary_owner_mode(uid: u32, mode: u32) -> bool {
-    (uid == 0 || uid == getuid().as_raw()) && (mode & 0o022 == 0 || uid == 0 && mode & 0o1000 != 0)
+pub(crate) fn temporary_overflow_uid() -> Option<u32> {
+    let uid_map = fs::read_to_string("/proc/self/uid_map").ok()?;
+    let overflow_uid = fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    unmapped_overflow_uid(&uid_map, overflow_uid)
+}
+
+fn unmapped_overflow_uid(uid_map: &str, overflow_uid: u32) -> Option<u32> {
+    if uid_map.is_empty() {
+        return None;
+    }
+    for mapping in uid_map.lines() {
+        let mut fields = mapping.split_ascii_whitespace().map(|field| {
+            if field.len() > 10 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            field.parse::<u32>().ok()
+        });
+        let inside = fields.next()??;
+        let _outside = fields.next()??;
+        let count = fields.next()??;
+        // A mapped overflow UID can identify a real owner in the namespace.
+        if inside == 0
+            || count == 0
+            || fields.next().is_some()
+            || (overflow_uid >= inside && overflow_uid - inside < count)
+        {
+            return None;
+        }
+    }
+    Some(overflow_uid)
+}
+
+pub(crate) fn trusted_temporary_owner_mode(
+    uid: u32,
+    mode: u32,
+    overflow_uid: Option<u32>,
+    final_path: bool,
+) -> bool {
+    let caller = getuid().as_raw();
+    let sticky = mode & 0o1000 != 0;
+    if overflow_uid == Some(uid) && uid != caller {
+        // An unmapped final directory must be sticky. An unmapped ancestor can
+        // also be read-only to group and other, as on a typical /home.
+        return if final_path {
+            sticky
+        } else {
+            mode & 0o022 == 0 || mode & 0o002 != 0 && sticky
+        };
+    }
+    (uid == 0 || uid == caller) && (mode & 0o022 == 0 || uid == 0 && sticky)
 }
 
 fn private_runtime_owner_mode(uid: u32, mode: u32) -> bool {
@@ -2390,7 +2505,9 @@ impl PrivateParent {
         mode & 0o2000 == 0
             && match self {
                 Self::Staging => true,
-                Self::Temporary => trusted_temporary_owner_mode(uid, mode),
+                Self::Temporary => {
+                    trusted_temporary_owner_mode(uid, mode, temporary_overflow_uid(), true)
+                }
                 Self::Runtime => private_runtime_owner_mode(uid, mode),
             }
     }
@@ -2404,11 +2521,12 @@ fn validate_temporary_root(configured: &Path) -> Result<PathBuf> {
         )
     };
     let root = configured.canonicalize().map_err(|_| unusable())?;
+    let overflow_uid = temporary_overflow_uid();
     for path in root.ancestors() {
         let info = fs::symlink_metadata(path).map_err(|_| unusable())?;
         let mode = info.mode();
         if !info.is_dir()
-            || !trusted_temporary_owner_mode(info.uid(), mode)
+            || !trusted_temporary_owner_mode(info.uid(), mode, overflow_uid, path == root)
             || (path == root && mode & 0o2000 != 0)
         {
             return Err(unusable());
@@ -3250,12 +3368,17 @@ fn program_env(cmd: &mut Command, bus: &str, accessibility: bool) {
 /// Host children outside every launched group and the host's own (its OCR and viewer
 /// children), as (pid, birth, zombie). Unreadable evidence leaves the census unproved.
 fn adoptees() -> Result<Vec<(i32, u64, bool)>> {
-    let launched = LAUNCHED.lock().map_err(Fault::cleanup)?.clone();
+    let launched = LAUNCHED.lock().map_err(Fault::cleanup)?;
     let own = getpgrp().as_raw_pid();
     let mut found = vec![];
-    for pid in host_children()? {
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
+    for pid in host_children().map_err(Fault::cleanup)? {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+        #[cfg(test)]
+        let stat = gte_census_stat(pid, stat);
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Fault::cleanup(error)),
         };
         let f: Vec<_> = stat
             .rsplit_once(')')
@@ -3359,12 +3482,19 @@ struct SecretsCalls {
     owner: Option<String>,
 }
 
+struct SecretsProxy {
+    pid: u32,
+    start: Option<u64>,
+    socket: PathBuf,
+    socket_pending: bool,
+}
+
 #[derive(Default)]
 struct Secrets {
     /// The session bus the caller named for the route, until the proxy is up.
     upstream: Option<String>,
     /// The proxy that holds the route, or held it until the route failed its check.
-    proxy: Option<(u32, u64)>,
+    proxy: Option<SecretsProxy>,
     image: Option<FileIdentity>,
     calls: Arc<Mutex<SecretsCalls>>,
     reason: Option<&'static str>,
@@ -3373,7 +3503,7 @@ struct Secrets {
     /// Whether the keyring service had an owner when the bus behind the route was last asked.
     owner: Option<bool>,
     /// Whether the proxy then showed the scope's own names alone.
-    proved: bool,
+    proved: Option<bool>,
     /// Whether the route stands for this browser.
     granted: bool,
 }
@@ -3730,8 +3860,10 @@ fn tally(mut pipe: impl Read, calls: Arc<Mutex<SecretsCalls>>) {
     let (mut line, mut buffer, mut signal) = (Vec::new(), [0u8; 4096], false);
     loop {
         let read = match pipe.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
         for &byte in &buffer[..read] {
             if byte == b'\n' {
@@ -4048,6 +4180,7 @@ impl Owned {
         errors: Stdio,
         launch_stderr: Option<LaunchStderr>,
     ) -> Result<(u32, u64)> {
+        let mut launched = LAUNCHED.lock().map_err(Fault::runtime)?;
         let child = cmd
             .stderr(errors)
             .process_group(0)
@@ -4062,10 +4195,12 @@ impl Owned {
             reaped: false,
             launch_stderr,
         });
-        LAUNCHED
-            .lock()
-            .map_err(Fault::runtime)?
-            .insert(pgid.as_raw_pid());
+        launched.insert(pgid.as_raw_pid());
+        drop(launched);
+        #[cfg(test)]
+        if GTE_GROUP_BIRTH_ERROR.replace(false) {
+            return Err(Fault::runtime("injected group birth read failure"));
+        }
         let since = x11::start(pid)?;
         self.children.last_mut().unwrap().since = Some(since);
         Ok((pid, since))
@@ -4254,6 +4389,11 @@ impl Owned {
             || !self.resources.is_empty()
             || self.bound_display
             || self.profile_lease.is_some()
+            || self
+                .secrets
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.socket_pending)
             || self.socket_dir.is_some()
             || self.external_tmp_cleanup_error.is_some()
             || (remove_staging && (!self.staging_removed || self.profile_tmp.is_some()))
@@ -4427,6 +4567,7 @@ impl Owned {
                             info["accessibility"] = dependency;
                             self.program_access = Some(access);
                         }
+                        Err(error) if error.rc == 3 => return Err(error),
                         Err(error) => {
                             info["accessibility"] =
                                 json!({"status":"unavailable","reason":error.code});
@@ -4475,16 +4616,29 @@ impl Owned {
             terminal_client = Some(client.spawn()?);
         }
         let until = deadline.min(Instant::now() + startup_span(10.0));
-        let main = loop {
-            require(Instant::now() < until, "window_unproved")?;
-            if binary.is_some() {
-                require(!self.children.last().unwrap().exited()?, "launcher_exited")?;
-            }
+        #[cfg(test)]
+        let until = GTE_PROGRAM_WINDOW
+            .take()
+            .map_or(until, |span| until.min(Instant::now() + span));
+        let application = self.children.last().unwrap();
+        let mut launcher_exited = || -> Result<bool> {
             if let Some(client) = &mut terminal_client
                 && let Some(status) = client.try_wait()?
             {
-                require(status.success(), "launcher_exited")?;
                 terminal_client = None;
+                if !status.success() {
+                    return Ok(true);
+                }
+            }
+            application.exited()
+        };
+        if Instant::now() >= until {
+            require(!launcher_exited()?, "launcher_exited")?;
+            return Err(Fault::refuse("window_unproved"));
+        }
+        let main = loop {
+            if binary.is_some() {
+                require(!launcher_exited()?, "launcher_exited")?;
             }
             let mut found = vec![];
             clients(&x, |id| {
@@ -4538,18 +4692,12 @@ impl Owned {
             };
             match select_main(found, focus) {
                 Ok(Some(w)) if Instant::now() < until => break w,
-                Err(e) if Instant::now() >= until => return Err(e),
-                Ok(_) if Instant::now() >= until => {
-                    let exited = self.children.last().unwrap().exited()?;
-                    return Err(Fault::refuse(if exited {
-                        "launcher_exited"
-                    } else {
-                        "window_unproved"
-                    }));
+                last if !crate::authority::retry_poll(until) => {
+                    last?;
+                    require(!launcher_exited()?, "launcher_exited")?;
+                    return Err(Fault::refuse("window_unproved"));
                 }
-                _ => {
-                    crate::authority::retry_poll(until);
-                }
+                _ => (),
             }
         };
         // The preset fills the task screen from the origin before it is ready.
@@ -4651,17 +4799,32 @@ impl Owned {
         // The bus group's close drains and reaps its registry alongside the
         // bus daemon. The registry must never share the app's X11 custody.
         require(Instant::now() < deadline, UNAVAILABLE)?;
-        let pid = cmd.spawn().map_err(|_| Fault::refuse(UNAVAILABLE))?.id();
-        let start = x11::start(pid).map_err(unavailable)?;
-        let access = crate::atspi::ProgramAccess {
-            socket: self.bus_socket(),
-            bus,
-            registry: (pid, start),
-            image: binary.image,
-        };
-        access.wait_ready()?;
-        let dependency = access.image.witnessed(pid, start, UNAVAILABLE)?;
-        Ok((access, dependency))
+        let mut child = cmd.spawn().map_err(|_| Fault::refuse(UNAVAILABLE))?;
+        let pid = child.id();
+        let startup = (|| {
+            let start = x11::start(pid).map_err(unavailable)?;
+            let access = crate::atspi::ProgramAccess {
+                socket: self.bus_socket(),
+                bus,
+                registry: (pid, start),
+                image: binary.image,
+            };
+            access.wait_ready()?;
+            let dependency = access.image.witnessed(pid, start, UNAVAILABLE)?;
+            Ok((access, dependency))
+        })();
+        if startup.is_err() {
+            // The child is waitable throughout startup. The bus group still
+            // owns it if immediate cleanup cannot establish disappearance.
+            child.kill().map_err(Fault::cleanup)?;
+            let end = Instant::now() + Duration::from_secs(2);
+            while child.try_wait().map_err(Fault::cleanup)?.is_none() {
+                require(Instant::now() < end, "ax_registry_cleanup_timeout")
+                    .map_err(Fault::cleanup)?;
+                wait_for_exit_wake(&[], end, Duration::from_millis(5));
+            }
+        }
+        startup
     }
 
     /// Start the instance's private session bus in the foreground; return its verified address.
@@ -5130,11 +5293,14 @@ impl Owned {
     /// Ask the bus behind the route which names exist, keeping what it said of the owner.
     fn names_behind(&mut self, until: Instant) -> Result<(Option<String>, bool)> {
         let answer = names_behind(&self.bus_socket(), until);
-        if let Ok((owner, true)) = &answer {
-            self.secrets.owner = Some(owner.is_some());
-            if let Ok(mut calls) = self.secrets.calls.lock() {
-                calls.owner = owner.clone();
-            }
+        let scoped = match &answer {
+            Ok((owner, true)) => Some(owner.as_ref()),
+            _ => None,
+        };
+        self.secrets.owner = scoped.map(|owner| owner.is_some());
+        self.secrets.proved = answer.as_ref().ok().map(|(_, proved)| *proved);
+        if let Ok(mut calls) = self.secrets.calls.lock() {
+            calls.owner = scoped.flatten().cloned();
         }
         answer
     }
@@ -5167,6 +5333,9 @@ impl Owned {
             Err(error) if error.code == STAGING_CLEANUP_UNPROVED => return Err(error),
             Err(_) => return Ok(Route::Failed("socket_path_unavailable")),
         };
+        if present(&socket)? {
+            return Ok(Route::Failed("socket_path_unavailable"));
+        }
         let mut cmd = binary.command();
         cmd.arg(upstream).arg(&socket).args([
             "--filter",
@@ -5179,10 +5348,25 @@ impl Owned {
         if Instant::now() >= until {
             return Ok(Route::Failed("bus_unreachable"));
         }
-        let Ok((pid, start)) = self.spawn(&mut cmd, Stdio::piped(), None) else {
+        let index = self.children.len();
+        let spawned = self.spawn(&mut cmd, Stdio::piped(), None);
+        let Some(group) = self.children.get_mut(index) else {
             return Ok(Route::Failed("proxy_unavailable"));
         };
-        let group = self.children.last_mut().unwrap();
+        self.secrets.proxy = Some(SecretsProxy {
+            pid: group.child.id(),
+            start: group.since,
+            socket,
+            socket_pending: true,
+        });
+        let (pid, start) = match spawned {
+            Ok(identity) => identity,
+            Err(_) => {
+                self.reap_group(index)?;
+                self.remove_pending_proxy_socket()?;
+                return Ok(Route::Failed("proxy_unavailable"));
+            }
+        };
         let pipes = [
             group
                 .child
@@ -5209,7 +5393,6 @@ impl Owned {
             match self.names_behind(until) {
                 // A service the bus starts on demand may have an owner by now.
                 Ok((_, true)) if Instant::now() < until => {
-                    self.secrets.proved = true;
                     answer = Ok(());
                     break;
                 }
@@ -5223,7 +5406,6 @@ impl Owned {
                 }
             }
         }
-        self.secrets.proxy = Some((pid, start));
         self.secrets.image = Some(binary.image.clone());
         let reason = answer
             .err()
@@ -5237,20 +5419,55 @@ impl Owned {
             .or_else(|| (Instant::now() >= until).then_some("bus_unreachable"));
         match reason {
             None => {
-                self.remember(socket)?;
+                self.remember(self.bus_socket())?;
+                self.secrets.proxy.as_mut().unwrap().socket_pending = false;
                 self.secrets.granted = true;
                 Ok(Route::Granted)
             }
             Some(reason) => {
-                self.reap_group(self.children.len() - 1)?;
-                // The proxy leaves its socket behind when it is stopped.
-                match fs::remove_file(&socket) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
+                self.reap_group(index)?;
+                self.remove_pending_proxy_socket()?;
+                self.secrets.owner = None;
+                self.secrets.proved = None;
+                if let Ok(mut calls) = self.secrets.calls.lock() {
+                    calls.owner = None;
                 }
                 Ok(Route::Failed(reason))
             }
         }
+    }
+
+    fn remove_pending_proxy_socket(&mut self) -> Result<()> {
+        let Some(proxy) = self
+            .secrets
+            .proxy
+            .as_mut()
+            .filter(|proxy| proxy.socket_pending)
+        else {
+            return Ok(());
+        };
+        let (path, directory) = self
+            .socket_dir
+            .as_ref()
+            .map_or((self.dir.as_path(), &self.directory), |(path, dir)| {
+                (path.as_path(), dir)
+            });
+        check_private_directory(path, directory).map_err(Fault::cleanup)?;
+        match fd::statat(directory, SECRETS_SOCKET, fd::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(entry) => {
+                require(
+                    fd::FileType::from_raw_mode(entry.st_mode) == fd::FileType::Socket,
+                    "proxy_socket_replaced",
+                )
+                .map_err(Fault::cleanup)?;
+                fd::unlinkat(directory, SECRETS_SOCKET, fd::AtFlags::empty())
+                    .map_err(Fault::cleanup)?;
+            }
+            Err(Errno::NOENT) => (),
+            Err(error) => return Err(Fault::cleanup(error)),
+        }
+        proxy.socket_pending = false;
+        Ok(())
     }
 
     /// Only release the group and record its receipt after proving disappearance.
@@ -5297,17 +5514,17 @@ impl Owned {
         let mut receipt = json!({
             "secrets_grant": if granted { "scoped_proxy" } else { "none" },
             "session_bus": if granted { "scoped_proxy" } else { "disabled_by_policy" },
-            "scope": if granted { SECRETS } else { "none" },
+            "scope": if granted && secrets.proved == Some(true) { SECRETS } else { "none" },
             "route": granted.then_some("xdg-dbus-proxy"),
             "proxy_identity": granted.then(|| json!({
-                "pid": secrets.proxy.map(|proxy| proxy.0),
-                "start_time": secrets.proxy.map(|proxy| proxy.1),
+                "pid": secrets.proxy.as_ref().map(|proxy| proxy.pid),
+                "start_time": secrets.proxy.as_ref().and_then(|proxy| proxy.start),
                 "image": secrets.image,
             })),
             "reason": secrets.reason,
             "password_store_requested": secrets.store,
             "service_owner": secrets.owner,
-            "scope_proved": granted.then_some(secrets.proved),
+            "scope_proved": secrets.proved.filter(|_| granted),
             "browser_calls": granted.then(|| json!({"keyring": calls.0, "refused": calls.1})),
             "keyring_reachability": keyring_reachability,
             "diagnosis": diagnosis,
@@ -5321,17 +5538,17 @@ impl Owned {
 
     /// The route's end: whether its proxy is gone and its socket left the staging tree.
     fn secrets_removal(&self) -> Value {
-        let Some(&(pid, start)) = self.secrets.proxy.as_ref() else {
+        let Some(proxy) = &self.secrets.proxy else {
             return json!({"proxy":null,"proxy_lifecycle":"not_created","socket_absent":null,
                           "removal_proved":true});
         };
         let reaped = self
             .reaped
             .iter()
-            .any(|row| row["pid"] == pid && row["start_time"] == start);
-        let absent = !present(&self.bus_socket()).unwrap_or(true);
+            .any(|row| row["pid"] == proxy.pid && row["start_time"] == json!(proxy.start));
+        let absent = present(&proxy.socket).ok().map(|exists| !exists);
         json!({
-            "proxy": {"pid": pid, "start_time": start},
+            "proxy": {"pid": proxy.pid, "start_time": proxy.start},
             "proxy_lifecycle": if !reaped {
                 "unproved"
             } else if self.secrets.granted {
@@ -5340,7 +5557,7 @@ impl Owned {
                 "retired_at_open"
             },
             "socket_absent": absent,
-            "removal_proved": reaped && absent,
+            "removal_proved": reaped && absent == Some(true),
         })
     }
 
@@ -5551,6 +5768,38 @@ impl Owned {
         Ok(receipt)
     }
 
+    fn prove_clone_idle(&self) -> Result<()> {
+        let profile = self.profile.as_ref();
+        if let Some(profile) = profile {
+            let root = self
+                .fixture_root
+                .as_ref()
+                .map_or(&self.dir, |(path, _)| path);
+            require(&profile.root == root, "staging_replaced")?;
+        }
+        // Only a symlink can speak for Chrome's native lock. Other entries
+        // are drained with the pinned staging tree.
+        match fd::statat(
+            self.singleton_root(),
+            "SingletonLock",
+            fd::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(entry) if fd::FileType::from_raw_mode(entry.st_mode) == fd::FileType::Symlink => (),
+            Ok(_) | Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(Fault::cleanup(error)),
+        }
+        let profile = profile.ok_or_else(|| Fault::cleanup("clone profile unproved"))?;
+        if let Some(owner) = profile.native_owner()? {
+            let pid = Pid::from_raw(i32::try_from(owner.pid).map_err(Fault::cleanup)?)
+                .ok_or_else(|| Fault::cleanup("clone owner unproved"))?;
+            require(
+                rustix::process::test_kill_process(pid) == Err(Errno::SRCH),
+                "profile_busy",
+            )?;
+        }
+        Ok(())
+    }
+
     fn close_owned(&mut self) -> Result<Value> {
         let mut first = None;
         if let Some((pid, birth)) = self.owner.take()
@@ -5581,6 +5830,7 @@ impl Owned {
         if !self.children.is_empty() {
             return Err(first.unwrap());
         }
+        let proxy_socket_gone = cleanup_proved(self.remove_pending_proxy_socket(), &mut first);
         let helpers_gone = !self.profile_cloned
             || self.staging_removed
             || cleanup_proved(reap_profile_crashpad(&self.dir), &mut first);
@@ -5629,51 +5879,47 @@ impl Owned {
                 }
             }
         }
-        if self.profile_child.is_none() {
-            self.profile_lease.take();
-        } else if !self.owned_browser
-            && staging_proved
-            && let Some(p) = &self.profile
-        {
-            // A retained or foreign marker independently blocks a new lease.
-            let native = p.native_idle().or_else(|e| {
-                if e.code == "profile_busy"
-                    && let Some(markers) = &self.profile_markers
-                {
-                    self.check_root()?;
-                    markers.release(self.singleton_root())?;
-                    p.native_idle()
-                } else {
-                    Err(e)
-                }
-            });
-            if native.is_ok()
-                || !self.profile_cloned && native.as_ref().is_err_and(|e| e.code == "profile_busy")
-            {
+        if !self.profile_cloned {
+            if self.profile_child.is_none() {
                 self.profile_lease.take();
-            }
-            if cleanup_proved(native, &mut first) {
-                self.profile_child = None;
+            } else if !self.owned_browser
+                && let Some(p) = &self.profile
+            {
+                // A retained or foreign marker independently blocks a new lease.
+                let native = p.native_idle();
+                if native.is_ok() || native.as_ref().is_err_and(|e| e.code == "profile_busy") {
+                    self.profile_lease.take();
+                }
+                if cleanup_proved(native, &mut first) {
+                    self.profile_child = None;
+                }
             }
         }
         if self.profile_cloned && helpers_gone {
             if staging_proved
+                && proxy_socket_gone
                 && !self.staging_removed
-                && (self.profile_child.is_none() || self.owned_browser)
                 && self
                     .resources
                     .iter()
                     .all(|(path, _)| !path.starts_with(&self.dir))
-                && cleanup_proved(
+                && cleanup_proved(self.prove_clone_idle(), &mut first)
+            {
+                // Retire witnessed legacy clone markers in their usual order. The pinned
+                // tree drain covers markers that appeared after the startup witness.
+                if !self.owned_browser
+                    && let Some(markers) = &self.profile_markers
+                {
+                    let _ = markers.release(self.singleton_root());
+                }
+                if cleanup_proved(
                     remove_private_directory(&self.dir, &self.directory),
                     &mut first,
-                )
-            {
-                // An owned browser can die before startup observes all its singleton
-                // symlinks. The drained groups and pinned staging tree prove cleanup.
-                self.staging_removed = true;
-                self.profile_child = None;
-                self.profile_lease.take();
+                ) {
+                    self.staging_removed = true;
+                    self.profile_child = None;
+                    self.profile_lease.take();
+                }
             }
             if cleanup_proved(remove_optional_directory(&self.profile_tmp), &mut first) {
                 self.profile_tmp = None;
@@ -7080,5 +7326,22 @@ os.waitpid(child, 0)
         assert_eq!(pending.unwrap_err().code, "cleanup_unproved");
         assert_eq!(escaped, [id]);
         assert!(retained, "staging was released while the escapee was alive");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GTE_GROUP_BIRTH_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GTE_CENSUS_READ_ERROR: std::cell::Cell<Option<(u32, Errno)>> = const { std::cell::Cell::new(None) };
+    static GTE_PROGRAM_WINDOW: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn gte_census_stat(pid: Pid, stat: io::Result<String>) -> io::Result<String> {
+    match GTE_CENSUS_READ_ERROR.get() {
+        Some((target, error)) if pid.as_raw_pid() as u32 == target => {
+            Err(io::Error::from_raw_os_error(error.raw_os_error()))
+        }
+        _ => stat,
     }
 }

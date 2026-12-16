@@ -1,0 +1,2075 @@
+//! Run-local grounding. Only the binding's writer can issue or spend a private
+//! publication. Reference bytes come from the original native observation.
+use super::*;
+use crate::{
+    atspi::run_ax as ax,
+    run_protocol::{
+        Action as RunAction, Anchor, Expect, Locator, Predicate, Receipt, Rect, Relation, Step,
+        StepStatus,
+    },
+    run_reactor::{Probe, Source, Watermark},
+};
+use atspi_common::{RelationType, Role};
+use std::io::IoSlice;
+
+type Pixel = (u16, u16);
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    inner.w > 0
+        && inner.h > 0
+        && inner
+            .x
+            .checked_sub(outer.x)
+            .is_some_and(|x| x.checked_add(inner.w).is_some_and(|r| r <= outer.w))
+        && inner
+            .y
+            .checked_sub(outer.y)
+            .is_some_and(|y| y.checked_add(inner.h).is_some_and(|b| b <= outer.h))
+}
+
+fn extent(w: u16, h: u16) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        w: w.into(),
+        h: h.into(),
+    }
+}
+
+/// A checked, tightly packed RGB rectangle, in observation coordinates. A
+/// narrow read may only answer a question wholly inside its actual extent.
+#[derive(Clone, Copy)]
+pub(super) struct Plane<'a> {
+    area: Rect,
+    rgb: &'a [u8],
+}
+
+impl<'a> Plane<'a> {
+    pub(super) fn new(area: Rect, rgb: &'a [u8]) -> Result<Self> {
+        require(
+            contains(extent(u16::MAX, u16::MAX), area)
+                && frame::extent(area.w as u16, area.h as u16)? == rgb.len(),
+            "invalid_extent",
+        )?;
+        Ok(Self { area, rgb })
+    }
+
+    fn row(self, x: u32, y: u32, w: u32) -> &'a [u8] {
+        let start = ((y - self.area.y) * self.area.w + (x - self.area.x)) as usize * 3;
+        &self.rgb[start..start + w as usize * 3]
+    }
+
+    fn copy(self, area: Rect) -> Result<Vec<u8>> {
+        require(contains(self.area, area), "outside_frame")?;
+        let mut bytes = Vec::with_capacity(area.w as usize * area.h as usize * 3);
+        for y in area.y..area.y + area.h {
+            bytes.extend_from_slice(self.row(area.x, y, area.w));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Horspool on one discriminating RGB row. The jump table is just a filter:
+/// collisions shorten a jump, and only complete byte equality can produce a hit.
+pub(super) struct Template {
+    frame: Rect,
+    source: Rect,
+    search: Rect,
+    offset: (u32, u32),
+    bytes: Vec<u8>,
+    probe: u32,
+    prefix: usize,
+    background: [u8; 3],
+    skip: [u16; 257],
+    wait: Duration,
+}
+
+fn bucket(pixel: &[u8], background: [u8; 3]) -> usize {
+    // Keep an unrelated colour from shortening every jump on a flat
+    // background. All other collisions still take the shorter safe jump.
+    if pixel == background {
+        256
+    } else {
+        (pixel[0] ^ pixel[1].rotate_left(3) ^ pixel[2].rotate_left(5)) as usize
+    }
+}
+
+impl Template {
+    pub(super) fn new(frame: Plane<'_>, locator: &Locator) -> Result<Self> {
+        let Locator::Match {
+            r#ref,
+            search,
+            offset,
+            await_ms,
+        } = locator
+        else {
+            return Err(Fault::refuse("invalid_match"));
+        };
+        let source = r#ref.r#box;
+        require(
+            contains(frame.area, source)
+                && contains(frame.area, *search)
+                && source.w <= search.w
+                && source.h <= search.h
+                && offset.x < source.w
+                && offset.y < source.h
+                && *await_ms > 0,
+            "invalid_match",
+        )?;
+        let bytes = frame.copy(source)?;
+        let stride = source.w as usize * 3;
+        // A rounded corner can end in several background pixels. Using
+        // that row verbatim makes the search advance one pixel at a time
+        // over every blank line. Sample only to choose a useful row and
+        // prefix. The skip distances below use its actual RGB bytes.
+        let mut samples = Vec::with_capacity(32 * 32);
+        for y in (search.y..search.y + search.h).step_by(search.h.div_ceil(32) as usize) {
+            let row = frame.row(search.x, y, search.w);
+            samples.extend(
+                row.as_chunks::<3>()
+                    .0
+                    .iter()
+                    .step_by(search.w.div_ceil(32) as usize)
+                    .copied(),
+            );
+        }
+        samples.sort_unstable();
+        let background = samples
+            .chunk_by(|a, b| a == b)
+            .max_by_key(|run| run.len())
+            .ok_or_else(|| Fault::refuse("invalid_match"))?[0];
+        let (probe, len, _) = bytes
+            .chunks_exact(stride)
+            .enumerate()
+            .map(|(i, row)| {
+                let pixels = row.as_chunks::<3>().0;
+                let len = pixels
+                    .iter()
+                    .rposition(|p| *p != background)
+                    .map_or(pixels.len(), |last| last + 1);
+                let run = pixels[..len]
+                    .iter()
+                    .rev()
+                    .take_while(|p| **p != background)
+                    .count();
+                let transitions = pixels.windows(2).filter(|pair| pair[0] != pair[1]).count();
+                (i, len, (run, transitions))
+            })
+            .max_by_key(|&(_, _, score)| score)
+            .ok_or_else(|| Fault::refuse("invalid_match"))?;
+        let prefix = len * 3;
+        let mut skip = [len as u16; 257];
+        let anchor = &bytes[probe * stride..probe * stride + prefix];
+        for (i, pixel) in anchor[..prefix - 3].as_chunks::<3>().0.iter().enumerate() {
+            skip[bucket(pixel, background)] = (len - 1 - i) as u16;
+        }
+        Ok(Self {
+            frame: frame.area,
+            source,
+            search: *search,
+            offset: (offset.x, offset.y),
+            bytes,
+            probe: probe as u32,
+            prefix,
+            background,
+            skip,
+            wait: Duration::from_millis((*await_ms).into()),
+        })
+    }
+
+    fn exact_at(&self, image: Plane<'_>, area: Rect) -> Result<bool> {
+        require(
+            contains(image.area, area) && (area.w, area.h) == (self.source.w, self.source.h),
+            "incomplete_search",
+        )?;
+        Ok(self
+            .bytes
+            .chunks_exact(area.w as usize * 3)
+            .enumerate()
+            .all(|(dy, expected)| image.row(area.x, area.y + dy as u32, area.w) == expected))
+    }
+
+    /// The dirty rectangle only selects the first scan line. In particular
+    /// the wraparound pass still tests placements outside and straddling it.
+    pub(super) fn find(
+        &self,
+        image: Plane<'_>,
+        dirty: Option<Rect>,
+        end: Instant,
+    ) -> Result<Option<Rect>> {
+        let search = self.search;
+        require(contains(image.area, search), "incomplete_search")?;
+        let Rect { w, h, .. } = self.source;
+        let x_end = search.x + search.w - w;
+        let y_end = search.y + search.h - h;
+        let first = dirty
+            .filter(|d| contains(self.frame, *d))
+            .map_or(search.y, |d| d.y.clamp(search.y, y_end));
+        let stride = w as usize * 3;
+        let start = self.probe as usize * stride;
+        let probe = &self.bytes[start..start + self.prefix];
+        let tail = &probe[self.prefix - 3..];
+        let mut hit = None;
+        for y in (first..=y_end).chain(search.y..first) {
+            require(Instant::now() < end, "match_timeout")?;
+            let row = image.row(search.x, y + self.probe, search.w);
+            let mut x = search.x;
+            while x <= x_end {
+                let left = (x - search.x) as usize * 3;
+                let right = left + self.prefix;
+                let last = &row[right - 3..right];
+                if last == tail && &row[left..right] == probe {
+                    let at = Rect { x, y, w, h };
+                    let matched = self.exact_at(image, at)?;
+                    require(Instant::now() < end, "match_timeout")?;
+                    if matched {
+                        require(hit.is_none(), "ambiguous_target")?;
+                        hit = Some(at);
+                    }
+                }
+                x += u32::from(self.skip[bucket(last, self.background)]);
+            }
+        }
+        require(Instant::now() < end, "match_timeout")?;
+        Ok(hit)
+    }
+
+    /// Translate the issued expectation once, preserving its displacement
+    /// from ref.box. This is independent of the click offset inside the box.
+    pub(super) fn resolve(&self, hit: Rect, effect: Rect) -> Result<(Pixel, Rect)> {
+        require(
+            contains(self.search, hit)
+                && (hit.w, hit.h) == (self.source.w, self.source.h)
+                && contains(self.frame, effect),
+            "outside_frame",
+        )?;
+        let translate = |v, from, to| {
+            u32::try_from(i64::from(v) - i64::from(from) + i64::from(to))
+                .map_err(|_| Fault::refuse("outside_frame"))
+        };
+        let region = Rect {
+            x: translate(effect.x, self.source.x, hit.x)?,
+            y: translate(effect.y, self.source.y, hit.y)?,
+            ..effect
+        };
+        require(contains(self.frame, region), "outside_frame")?;
+        Ok((
+            (
+                (hit.x + self.offset.0) as u16,
+                (hit.y + self.offset.1) as u16,
+            ),
+            region,
+        ))
+    }
+}
+
+// A whole-drawable RawRectangles subscription. Use the existing X reader,
+// including drains done inside capture, so structural events stay ordered.
+// Missing, stale, synthetic or dropped hints cannot remove any placement.
+pub(super) struct SearchDamage {
+    x: Arc<X>,
+    opcode: u8,
+    event: u8,
+    drawable: u32,
+    id: u32,
+    dirty: Option<Rect>,
+}
+
+impl SearchDamage {
+    fn request<const N: usize>(opcode: u8, minor: u8, word: u32) -> [u8; N] {
+        let mut bytes = [0; N];
+        bytes[..2].copy_from_slice(&[opcode, minor]);
+        bytes[2..4].copy_from_slice(&((N / 4) as u16).to_ne_bytes());
+        bytes[4..8].copy_from_slice(&word.to_ne_bytes());
+        bytes
+    }
+
+    fn arm(x: &Arc<X>, drawable: u32) -> Result<Option<Self>> {
+        let Some(info) = x.extension_information("DAMAGE")? else {
+            return Ok(None);
+        };
+        let opcode = info.major_opcode;
+        let version = Self::request::<12>(opcode, 0, 1);
+        let reply = x
+            .send_request_with_reply::<u8>(&[IoSlice::new(&version)], vec![])?
+            .raw_reply()?;
+        if reply.len() != 32 || reply[8..12] != 1u32.to_ne_bytes() {
+            return Ok(None);
+        }
+        let id = x.generate_id().map_err(Fault::runtime)?;
+        let mut create = Self::request::<16>(opcode, 1, id);
+        create[8..12].copy_from_slice(&drawable.to_ne_bytes());
+        x.send_request_without_reply(&[IoSlice::new(&create)], vec![])?
+            .check()?;
+        Ok(Some(Self {
+            x: Arc::clone(x),
+            opcode,
+            event: info.first_event,
+            drawable,
+            id,
+            dirty: None,
+        }))
+    }
+
+    pub(super) fn note(&mut self, event: &Event) {
+        if let Event::Unknown(bytes) = event
+            && bytes.len() == 32
+            && bytes[0] == self.event
+            && bytes[1] & 0x7f == 0
+            && bytes[4..8] == self.drawable.to_ne_bytes()
+            && bytes[8..12] == self.id.to_ne_bytes()
+        {
+            let at = |i| u32::from(u16::from_ne_bytes([bytes[i], bytes[i + 1]]));
+            self.dirty = Some(Rect {
+                x: at(16),
+                y: at(18),
+                w: at(20),
+                h: at(22),
+            });
+        }
+    }
+}
+
+impl Drop for SearchDamage {
+    fn drop(&mut self) {
+        let destroy = Self::request::<8>(self.opcode, 2, self.id);
+        if let Ok(cookie) = self
+            .x
+            .send_request_without_reply(&[IoSlice::new(&destroy)], vec![])
+        {
+            cookie.ignore_error();
+        }
+    }
+}
+
+fn tuple(r: Rect) -> (u16, u16, u16, u16) {
+    (r.x as u16, r.y as u16, r.w as u16, r.h as u16)
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).max(b.x + b.w) - x,
+        h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+fn padded(r: Rect, frame: Rect, pad: u32) -> Rect {
+    let (x, y) = (r.x.saturating_sub(pad), r.y.saturating_sub(pad));
+    Rect {
+        x,
+        y,
+        w: (r.x + r.w + pad).min(frame.w) - x,
+        h: (r.y + r.h + pad).min(frame.h) - y,
+    }
+}
+
+/// Called with the server already grabbed. Browser publications are screen
+/// composites. A drawable read (or another grab) would change that contract.
+fn read_pixels(x: &X, w: &Witness, browser: bool, area: Rect) -> Result<Vec<u8>> {
+    require(contains(extent(w.width, w.height), area), "outside_frame")?;
+    if !browser {
+        return x11::captured_region(x, w, tuple(area));
+    }
+    let setup = x.setup();
+    let screen = &setup.roots[0];
+    let origin = |base: i16, delta: u32| {
+        i16::try_from(i64::from(base) + i64::from(delta))
+            .map_err(|_| Fault::refuse("outside_frame"))
+    };
+    let (_, _, width, height) = tuple(area);
+    let reply = x
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            screen.root,
+            origin(w.x, area.x)?,
+            origin(w.y, area.y)?,
+            width,
+            height,
+            u32::MAX,
+        )?
+        .reply()?;
+    require(
+        reply.depth == screen.root_depth && reply.visual == screen.root_visual,
+        "visual_mismatch",
+    )?;
+    let format = setup
+        .pixmap_formats
+        .iter()
+        .find(|f| f.depth == reply.depth)
+        .ok_or_else(|| Fault::refuse("unsupported_layout"))?;
+    let visual = screen
+        .allowed_depths
+        .iter()
+        .filter(|d| d.depth == reply.depth)
+        .flat_map(|d| &d.visuals)
+        .find(|v| v.visual_id == reply.visual)
+        .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
+    frame::normalize(
+        width,
+        height,
+        *format,
+        *visual,
+        setup.image_byte_order,
+        &reply.data,
+    )
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct Trace {
+    pub full: u32,
+    pub narrow: u32,
+    pub field_reads: u32,
+    pub walks: u32,
+    pub reused: u32,
+    pub damage_hints: u32,
+    pub successor_ns: u64,
+}
+
+struct Receiver {
+    hit: x11::Hit,
+    geometry: Vec<[i32; 5]>,
+    focus: u32,
+}
+
+impl Receiver {
+    fn read(b: &Binding, point: Pixel) -> Result<Self> {
+        let owners = b
+            .program
+            .as_ref()
+            .map(|p| p.owners(&b.x, &b.w))
+            .transpose()?;
+        x11::grabbed(&b.x, || {
+            if b.owned_browser.is_some() {
+                require(
+                    x11::browser_surface(&b.x, &b.w)?.is_empty(),
+                    "stale_browser_target",
+                )?;
+            } else {
+                x11::unobscured(&b.x, &b.w)?;
+            }
+            let hit = x11::program_hit(&b.x, &b.w, point.0, point.1, |pid| {
+                owners
+                    .as_ref()
+                    .map_or(pid == b.w.pid, |set| set.contains_key(&pid))
+            })?;
+            Ok(Self {
+                geometry: hit.geometry(&b.x)?,
+                hit,
+                focus: x11::focus(&b.x, b.w.xid)?,
+            })
+        })
+    }
+
+    fn check(
+        &self,
+        x: &X,
+        w: &Witness,
+        point: Pixel,
+        focus: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<()> {
+        require(focus == self.focus, "stale_focus")?;
+        let hit = x11::program_hit(x, w, point.0, point.1, owned)?;
+        require(hit == self.hit, "stale_hover_receiver")?;
+        require(hit.geometry(x)? == self.geometry, "stale_geometry")
+    }
+}
+
+struct Pin {
+    frame: String,
+    sequence: u64,
+    epoch: u64,
+    action: String,
+    expectation: String,
+    end: Instant,
+}
+
+impl Pin {
+    fn new(frame: &Frame, step: &Step, window: &StepWindow<'_>) -> Result<Self> {
+        Ok(Self {
+            frame: frame.frame_id.clone(),
+            sequence: frame.sequence,
+            epoch: frame.control_epoch,
+            action: step.action_digest()?,
+            expectation: step.expectation_digest()?,
+            end: window.deadline(),
+        })
+    }
+
+    fn check(&self, frame: &Frame, window: &StepWindow<'_>) -> Result<()> {
+        window.check()?;
+        require(
+            self.frame == frame.frame_id
+                && self.sequence == frame.sequence
+                && self.epoch == frame.control_epoch
+                && window.deadline() == self.end,
+            "stale_frame",
+        )
+    }
+}
+
+pub(super) enum GuardPhase {
+    BeforeMotion,
+    AfterHover,
+    Text,
+}
+
+/// A non-cloneable placement, bound to one publication and deadline. It is
+/// checked in both grabs, including when a hover witness falls back to dwell.
+pub(super) struct VisualGuard<'s> {
+    pin: Pin,
+    pub point: Pixel,
+    pub region: Rect,
+    action: &'s RunAction,
+    receiver: Receiver,
+    cell: Rect,
+    expected: Vec<u8>,
+    matched: Option<(Template, Rect)>,
+    pub(super) caret: Cell<Option<CaretRegion>>,
+    full: Cell<u32>,
+    narrow: Cell<u32>,
+}
+
+impl VisualGuard<'_> {
+    // Only the native dwell can authorize this exception, after observing
+    // a bounded blink and independent content change on a Program chord.
+    // J cannot discover a new mask or enlarge the one proved by F and G.
+    fn confirms(&self, effect: &Value, crop: &[u8]) -> bool {
+        let actual = frame::digest(crop);
+        effect["before_region_sha256"] != actual
+            && (effect["recapture_region_sha256"] == actual
+                || self.caret.get().is_some_and(|caret| {
+                    matches!(self.action, RunAction::Key { .. })
+                        && caret.witness(crop, self.region.w as usize) == effect["caret"]
+                }))
+    }
+
+    fn admits(&self, p: &Proposal) -> Result<()> {
+        let action = &p.decision.action;
+        let matches = match self.action {
+            RunAction::ClickAt {} => {
+                action.kind == "click_at" && action.point() == Some(self.point)
+            }
+            RunAction::RightClick {} => {
+                action.kind == "right_click" && action.point() == Some(self.point)
+            }
+            RunAction::Scroll { dx, dy } => {
+                action.kind == "scroll"
+                    && matches!(
+                        action.pointer_action()?,
+                        PointerAction::Scroll(at, x, y) if at == self.point && (x,y) == (*dx,*dy)
+                    )
+            }
+            RunAction::Type { text } => {
+                action.kind == "type_visible" && action.text.as_ref() == Some(text)
+            }
+            RunAction::Key { keysym } => {
+                action.kind == "key_visible" && action.keysym.as_ref() == Some(keysym)
+            }
+            _ => false,
+        };
+        require(
+            matches
+                && p.focus_program.is_none()
+                && p.frame == self.pin.frame
+                && p.target == p.frame
+                && p.raster_region()? == tuple(self.region),
+            "stale_target",
+        )
+    }
+
+    pub(super) fn recheck(
+        &self,
+        x: &X,
+        w: &Witness,
+        browser: bool,
+        focus: u32,
+        owned: impl Fn(u32) -> bool,
+        phase: GuardPhase,
+    ) -> Result<()> {
+        self.receiver.check(x, w, self.point, focus, owned)?;
+        // After motion the receiver may have painted its highlight. Dispatch
+        // samples the full pre-button region under this same grab for the
+        // remaining hover wait and the second effect baseline.
+        let area = match (&self.matched, &phase) {
+            (None, GuardPhase::AfterHover) => return Ok(()),
+            (Some((t, _)), GuardPhase::AfterHover) => t.search,
+            (None, _) => self.cell,
+            (Some((t, _)), _) => union(self.cell, t.search),
+        };
+        let counter = if area == extent(w.width, w.height) {
+            &self.full
+        } else {
+            &self.narrow
+        };
+        counter.set(counter.get() + 1);
+        let bytes = timed("observe_capture", || read_pixels(x, w, browser, area))?;
+        let live = Plane::new(area, &bytes)?;
+        if let Some((template, hit)) = &self.matched {
+            require(
+                template.find(live, None, self.pin.end)? == Some(*hit),
+                "stale_target",
+            )?;
+        }
+        match phase {
+            GuardPhase::AfterHover => Ok(()),
+            GuardPhase::BeforeMotion => {
+                require(live.copy(self.cell)? == self.expected, "stale_region")
+            }
+            GuardPhase::Text => self.check_text_guard(live),
+        }
+    }
+
+    // Only the proof region is subject to dispatch's bound-field or caret
+    // check. Keep the rest byte-exact, including a point outside the region.
+    fn check_text_guard(&self, live: Plane<'_>) -> Result<()> {
+        let (cell, region) = (self.cell, self.region);
+        require(
+            contains(live.area, cell) && contains(cell, region),
+            "outside_frame",
+        )?;
+        let expected = Plane::new(cell, &self.expected)?;
+        let left = (region.x - cell.x) as usize * 3;
+        let right = left + region.w as usize * 3;
+        for y in cell.y..cell.y + cell.h {
+            let before = expected.row(cell.x, y, cell.w);
+            let now = live.row(cell.x, y, cell.w);
+            let same = if (region.y..region.y + region.h).contains(&y) {
+                before[..left] == now[..left] && before[right..] == now[right..]
+            } else {
+                before == now
+            };
+            require(same, "stale_region")?;
+        }
+        Ok(())
+    }
+}
+
+struct Scope {
+    drawable: Witness,
+    focus: u32,
+    program: Option<(u64, u64)>,
+    document: Option<(OwnedDocument, u64)>,
+}
+
+impl Scope {
+    fn read(b: &Binding, id: &str) -> Result<Self> {
+        let document = b
+            .owned_browser
+            .as_ref()
+            .map(|browser| {
+                let at = browser
+                    .publication
+                    .as_ref()
+                    .filter(|at| at.frame == id)
+                    .ok_or_else(|| Fault::refuse("stale_frame"))?;
+                require(
+                    at.world_revision == browser.port.owned_world_revision(),
+                    "rotated_document",
+                )?;
+                require(
+                    at.dialog.is_none() && at.document.handoff_eligible() && at.popups.is_empty(),
+                    "stale_browser_target",
+                )?;
+                Ok::<_, Fault>((at.document.clone(), at.world_revision))
+            })
+            .transpose()?;
+        Ok(Self {
+            drawable: b.w.clone(),
+            focus: x11::focus(&b.x, b.w.xid)?,
+            program: b.program.as_ref().map(|p| p.focus),
+            document,
+        })
+    }
+
+    fn check(&self, b: &Binding, id: &str) -> Result<()> {
+        let live = Self::read(b, id)?;
+        require(live.drawable == self.drawable, "stale_geometry")?;
+        require(
+            live.focus == self.focus && live.program == self.program,
+            "stale_focus",
+        )?;
+        require(live.document == self.document, "rotated_document")
+    }
+}
+
+fn publication<'a>(b: &'a Binding, id: &str) -> Result<&'a VisualPublication> {
+    b.holder.ai()?;
+    require(!b.uncertain, "delivery_uncertain")?;
+    require(
+        b.owned.is_some()
+            && !b.retired
+            && b.activation.is_none()
+            && b.profile.is_none()
+            && b.provider.is_none()
+            && (b.program.is_some() || b.owned_browser.is_some()),
+        "stale_target",
+    )?;
+    let value = b
+        .visual
+        .as_ref()
+        .and_then(|v| v.publication.as_ref())
+        .ok_or_else(|| Fault::refuse("stale_frame"))?;
+    let f = &value.0;
+    require(
+        b.credits.contains(id)
+            && b.credits.len() <= 2
+            && b.grant
+                .as_ref()
+                .is_some_and(|(issued, at)| issued == id && *at == (b.geometry, b.control))
+            && f.frame_id == id
+            && f.sequence == b.sequence
+            && (f.geometry_epoch, f.control_epoch) == (b.geometry, b.control)
+            && (f.pid, f.start_time, f.xid, f.width, f.height)
+                == (b.w.pid, b.w.start_time, b.w.xid, b.w.width, b.w.height)
+            && f.guest.is_none(),
+        "stale_frame",
+    )?;
+    f.verify(&f.session, value.1.len())?;
+    Ok(value)
+}
+
+struct Pending {
+    pin: Pin,
+    proposal: Option<String>,
+    stimulus: Option<(Rect, Rect)>,
+    semantic: Option<Transition>,
+}
+
+/// One writer, one current credit. A successfully rejoined J is held pending
+/// the journal's terminal barrier. Only committed() can authorize another step.
+/// Dropping the writer also retires a capture on cancellation or unwind.
+pub(super) struct Grounding<'b> {
+    pub(super) binding: &'b mut Binding,
+    original: Option<VisualPublication>,
+    scope: Scope,
+    held: Option<String>,
+    last: (String, u64),
+    control: u64,
+    ready: bool,
+    pending: Option<Pending>,
+    targets: Targets,
+    plan: Option<(String, String)>,
+    stimuli: Vec<(Rect, Rect)>,
+    index: u8,
+    trace: Trace,
+}
+
+impl Drop for Grounding<'_> {
+    fn drop(&mut self) {
+        self.binding.dead.search.take();
+        self.retire();
+    }
+}
+
+impl Grounding<'_> {
+    // Keep an unused observation entirely in place. The first valid
+    // locator moves it out just before replacing its grant and credit.
+    fn reference(&self) -> Result<&VisualPublication> {
+        match &self.original {
+            Some(p) => Ok(p),
+            None => publication(self.binding, &self.last.0),
+        }
+    }
+
+    fn retire(&mut self) {
+        if let Some(id) = self.held.take() {
+            let b = &mut self.binding;
+            if b.grant.as_ref().is_some_and(|(frame, _)| frame == &id) {
+                b.grant.take();
+            }
+            // A successful private press already returned its credit.
+            if b.credits.contains(&id) {
+                b.credits.remove(&id);
+            }
+            if let Some(v) = b.visual.as_mut()
+                && v.publication.as_ref().is_some_and(|p| p.0.frame_id == id)
+            {
+                v.publication.take();
+            }
+        }
+    }
+
+    fn live(&self) -> Result<&VisualPublication> {
+        let id = self
+            .held
+            .as_deref()
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        let current = publication(self.binding, id)?;
+        let f = &current.0;
+        let original = &self.reference()?.0;
+        require(
+            f.session == original.session
+                && f.host == original.host
+                && f.geometry_epoch == original.geometry_epoch
+                && f.control_epoch == self.control
+                && (f.depth, f.bpp, f.stride) == (original.depth, original.bpp, original.stride)
+                && f.frame_id == self.last.0
+                && f.sequence == self.last.1,
+            "stale_frame",
+        )?;
+        Ok(current)
+    }
+
+    fn validate(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        window.check()?;
+        self.binding.refresh()?;
+        let (f, _, _) = self.live()?;
+        self.scope.check(self.binding, &f.frame_id)?;
+        window.check()
+    }
+
+    fn capture(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        self.retire();
+        window.check()?;
+        let b = &mut self.binding;
+        b.holder.ai()?;
+        require(!b.uncertain, "delivery_uncertain")?;
+        self.trace.full += 1;
+        let original = self
+            .original
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        let result = b.capture(&original.0.session, &original.0.host);
+        if result.is_err() {
+            // A failed sample may have minted a grant before publication.
+            b.grant.take();
+        }
+        let (meta, _) = result?;
+        let id = meta["frame_id"]
+            .as_str()
+            .ok_or_else(|| Fault::refuse("invalid_frame"))?;
+        self.held = Some(id.to_owned());
+        let next = publication(b, id)?;
+        require(
+            id != self.last.0 && next.0.sequence > self.last.1,
+            "stale_frame",
+        )?;
+        self.last = (id.to_owned(), next.0.sequence);
+        self.validate(window)
+    }
+
+    fn start(&mut self, window: &StepWindow<'_>, fresh: bool) -> Result<()> {
+        require(std::mem::take(&mut self.ready), "run_stopped")?;
+        if self.original.is_none() {
+            window.check()?;
+            let b = &mut self.binding;
+            b.refresh()?;
+            let id = &self.last.0;
+            let frame = &publication(b, id)?.0;
+            require(
+                frame.sequence == self.last.1 && frame.control_epoch == self.control,
+                "stale_frame",
+            )?;
+            self.scope.check(b, id)?;
+            window.check()?;
+            release(&mut b.credits, id)?;
+            b.grant.take();
+            self.original = b.visual.as_mut().and_then(|v| v.publication.take());
+        }
+        if self.held.is_some() {
+            self.validate(window)?;
+            if !fresh {
+                self.trace.reused += 1;
+                return Ok(());
+            }
+        }
+        self.capture(window)
+    }
+}
+
+// Entry points for the private step executor, before its public transport is wired.
+#[allow(dead_code, reason = "private run executor seam")]
+impl<'b> Grounding<'b> {
+    pub(super) fn begin(
+        binding: &'b mut Binding,
+        id: &str,
+        window: &StepWindow<'_>,
+    ) -> Result<Self> {
+        window.check()?;
+        binding.holder.ai()?;
+        binding.refresh()?;
+        let (f, pixels, _) = publication(binding, id)?;
+        require(frame::digest(pixels) == f.sha256, "invalid_frame")?;
+        let scope = Scope::read(binding, id)?;
+        let targets = Targets::issued(binding, id)?;
+        window.check()?;
+        let (sequence, control) = (f.sequence, f.control_epoch);
+        Ok(Self {
+            binding,
+            last: (id.to_owned(), sequence),
+            control,
+            original: None,
+            scope,
+            held: None,
+            ready: true,
+            pending: None,
+            targets,
+            plan: None,
+            stimuli: Vec::new(),
+            index: 0,
+            trace: Trace::default(),
+        })
+    }
+
+    pub(super) fn frame(&self) -> Result<&Frame> {
+        Ok(&self.live()?.0)
+    }
+
+    pub(super) fn trace(&self) -> Trace {
+        self.trace
+    }
+
+    pub(super) fn visual<'s>(
+        &mut self,
+        step: &'s Step,
+        window: &StepWindow<'_>,
+    ) -> Result<VisualGuard<'s>> {
+        let start = Instant::now();
+        let result = with_child_deadline(window.deadline(), || {
+            window.check()?;
+            self.resolve_visual(step, window, start)
+        });
+        self.binding.dead.search.take();
+        self.trace.successor_ns = ns(start);
+        if result.is_err() {
+            self.ready = false;
+            self.retire();
+        }
+        result
+    }
+
+    fn resolve_visual<'s>(
+        &mut self,
+        step: &'s Step,
+        window: &StepWindow<'_>,
+        start: Instant,
+    ) -> Result<VisualGuard<'s>> {
+        require(self.ready, "run_stopped")?;
+        let (Some(locator), Some(Expect::Region { r#box: effect })) = (&step.target, &step.expect)
+        else {
+            return Err(Fault::refuse("invalid_input_step"));
+        };
+        if self.held.is_some() {
+            self.live()?;
+        }
+        let original = self.reference()?;
+        let area = extent(original.0.width, original.0.height);
+        let source = Plane::new(area, &original.1)?;
+        require(contains(area, *effect), "outside_frame")?;
+        let (point, region, matched, receiver) = match locator {
+            Locator::Point { x, y } => {
+                require(*x < area.w && *y < area.h, "outside_frame")?;
+                let point = (*x as u16, *y as u16);
+                // Refuse an already covered point before replacing the
+                // original publication. Pin the path across capture too:
+                // an input-only child need not change any guard pixels.
+                let receiver = Receiver::read(self.binding, point)?;
+                self.start(window, false)?;
+                (point, *effect, None, receiver)
+            }
+            Locator::Match { await_ms, .. } => {
+                require(*await_ms <= step.timeout_ms, "invalid_match")?;
+                let template = Template::new(source, locator)?;
+                let cutoff = window.deadline().min(start + template.wait);
+                let found =
+                    with_child_deadline(cutoff, || self.await_match(&template, window, cutoff))?;
+                let (point, region) = template.resolve(found, *effect)?;
+                let receiver = Receiver::read(self.binding, point)?;
+                (point, region, Some((template, found)), receiver)
+            }
+            _ => return Err(Fault::refuse("unsupported_target")),
+        };
+        let cell = padded(
+            union(
+                region,
+                Rect {
+                    x: point.0.into(),
+                    y: point.1.into(),
+                    w: 1,
+                    h: 1,
+                },
+            ),
+            area,
+            1,
+        );
+        let current = self.live()?;
+        let expected = Plane::new(area, &current.1)?.copy(cell)?;
+        if matched.is_none() {
+            require(
+                Plane::new(area, &self.reference()?.1)?.copy(cell)? == expected,
+                "stale_region",
+            )?;
+        }
+        let pin = Pin::new(&current.0, step, window)?;
+        if self.binding.owned_browser.is_some() {
+            self.binding.browser_observe(&pin.frame)?;
+            self.trace.field_reads += 1;
+        }
+        let guard = VisualGuard {
+            pin,
+            point,
+            region,
+            action: &step.action,
+            receiver,
+            cell,
+            expected,
+            matched,
+            caret: Cell::new(None),
+            full: Cell::new(0),
+            narrow: Cell::new(0),
+        };
+        self.validate(window)?;
+        Ok(guard)
+    }
+
+    fn await_match(
+        &mut self,
+        template: &Template,
+        window: &StepWindow<'_>,
+        cutoff: Instant,
+    ) -> Result<Rect> {
+        // Two different reference rectangles can describe the same stimulus.
+        // Its identity is the exact crop, independent of the requested offset.
+        let original = Plane::new(template.frame, &self.reference()?.1)?;
+        let mut previous = None;
+        for &(source, hit) in self.stimuli.iter().rev() {
+            if (source.w, source.h) == (template.source.w, template.source.h)
+                && template.exact_at(original, source)?
+            {
+                previous = Some(hit);
+                break;
+            }
+        }
+        // A committed J can witness disappearance before the next await.
+        // It cannot itself select a match: always scan a new capture below.
+        if let Some(hit) = previous
+            && !template.exact_at(Plane::new(template.frame, &self.live()?.1)?, hit)?
+        {
+            previous = None;
+        }
+        self.binding.dead.search = SearchDamage::arm(&self.binding.x, self.binding.w.xid)?;
+        let mut pause = Duration::from_millis(1);
+        self.start(window, true)?;
+        loop {
+            let dirty = self
+                .binding
+                .dead
+                .search
+                .as_mut()
+                .and_then(|d| d.dirty.take());
+            self.trace.damage_hints += u32::from(dirty.is_some());
+            let pixels = Plane::new(template.frame, &self.live()?.1)?;
+            let found = template.find(pixels, dirty, cutoff)?;
+            // A new search can exclude the old position while including
+            // a stationary copy. Check the original hit on the full frame.
+            if let Some(old) = previous
+                && !template.exact_at(pixels, old)?
+            {
+                previous = None;
+            }
+            window.check()?;
+            require(Instant::now() < cutoff, "match_timeout")?;
+            if let Some(hit) = found
+                && previous.is_none()
+            {
+                return Ok(hit);
+            }
+            self.retire();
+            let remaining = cutoff.saturating_duration_since(Instant::now());
+            require(!remaining.is_zero(), "match_timeout")?;
+            timed("settle_wait", || std::thread::sleep(pause.min(remaining)));
+            window.check()?;
+            require(Instant::now() < cutoff, "match_timeout")?;
+            pause = (pause * 2).min(Duration::from_millis(8));
+            self.capture(window)?;
+        }
+    }
+
+    /// Use inside Run::step, after intent. Keep the existing staged motion,
+    /// native ACK, two baselines, dwell and provider checks. The independent
+    /// final capture is taken with Visual restored, not from F or G metadata.
+    pub(super) fn execute_visual(
+        &mut self,
+        guard: VisualGuard<'_>,
+        p: &Proposal,
+        record: &mut Value,
+        hover: RunHover<'_>,
+    ) -> Result<()> {
+        let result = with_child_deadline(hover.window.deadline(), || {
+            self.validate(hover.window)?;
+            require(
+                record["dispatch_count"] == 0
+                    && record["effect"].is_null()
+                    && record["ack"].is_null(),
+                "stale_record",
+            )?;
+            guard.pin.check(self.frame()?, hover.window)?;
+            guard.admits(p)?;
+            require(
+                self.binding.visual.as_ref().is_some_and(|v| v.run == p.run),
+                "stale_target",
+            )?;
+            let mut visual = self
+                .binding
+                .visual
+                .take()
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            let result =
+                visual.execute_grounded(self.binding, p, record, None, Some(hover), Some(&guard));
+            self.binding.visual = Some(visual);
+            self.trace.full += guard.full.get();
+            self.trace.narrow += guard.narrow.get();
+            result?;
+            let effect = &record["effect"];
+            require(
+                record["dispatch_count"] == 1
+                    && effect["region_changed"] == true
+                    && record["status"] != "unproved",
+                "region_change_unproved",
+            )?;
+            let mature: Frame = serde_json::from_value(effect["after"].clone())?;
+            let anchor = effect["after_region_frame_id"]
+                .as_str()
+                .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+            let before = &self
+                .binding
+                .visual
+                .as_ref()
+                .and_then(|v| v.publication.as_ref())
+                .ok_or_else(|| Fault::refuse("stale_frame"))?
+                .0;
+            require(
+                joined(before, &mature, &record["ack"])
+                    && anchor != before.frame_id
+                    && anchor != mature.frame_id,
+                "unjoined_effect",
+            )?;
+            self.control = mature.control_epoch;
+            self.last = (mature.frame_id.clone(), mature.sequence);
+            #[cfg(test)]
+            tests::interpose(&tests::BEFORE_RUN_FINAL);
+            self.capture(hover.window)?;
+            let (j, rgb, _) = self.live()?;
+            let crop = RasterProof::crop(j, rgb, tuple(guard.region))?;
+            require(
+                j.frame_id != anchor
+                    && j.frame_id != guard.pin.frame
+                    && guard.confirms(effect, &crop)
+                    && effect["region"] == serde_json::to_value(guard.region)?,
+                "unjoined_effect",
+            )?;
+            self.validate(hover.window)?;
+            self.pending = Some(Pending {
+                pin: guard.pin,
+                proposal: Some(p.proposal_id.clone()),
+                semantic: None,
+                stimulus: guard.matched.map(|(t, at)| (t.source, at)),
+            });
+            Ok(())
+        });
+        if result.is_err() {
+            self.retire();
+        }
+        result
+    }
+
+    /// Pass the result of the terminal barrier directly. A failure cannot
+    /// re-issue either the input frame or the pending final publication.
+    pub(super) fn committed(
+        &mut self,
+        result: Result<&Receipt>,
+        window: &StepWindow<'_>,
+    ) -> Result<()> {
+        let pending = self.pending.take();
+        let checked = (|| {
+            let r = result?;
+            let pending = pending.ok_or_else(|| Fault::refuse("run_stopped"))?;
+            let pin = pending.pin;
+            window.check()?;
+            r.encode()?;
+            let f = self.frame()?;
+            let expected = if pending.proposal.is_some() {
+                StepStatus::Settled
+            } else {
+                StepStatus::Passed
+            };
+            require(
+                r.status == expected
+                    && r.index == self.index
+                    && self.plan.as_ref().is_none_or(|(digest, policy)| {
+                        *digest == r.plan_digest && *policy == r.evidence_policy
+                    })
+                    && r.proposal_id == pending.proposal
+                    && r.action_digest == pin.action
+                    && r.expectation_digest == pin.expectation
+                    && r.epoch == [pin.epoch, f.control_epoch]
+                    && r.sequence == [pin.sequence, f.sequence]
+                    && window.deadline() == pin.end,
+                "receipt_mismatch",
+            )?;
+            self.validate(window)?;
+            self.plan
+                .get_or_insert_with(|| (r.plan_digest.clone(), r.evidence_policy.clone()));
+            if let Some(stimulus) = pending.stimulus {
+                self.stimuli.push(stimulus);
+            }
+            self.targets.commit(self.index, pending.semantic);
+            self.index = self
+                .index
+                .checked_add(1)
+                .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
+            self.ready = true;
+            Ok(())
+        })();
+        if checked.is_err() {
+            self.ready = false;
+            self.retire();
+        }
+        checked
+    }
+}
+
+// AT-SPI relations are scoped to one complete, authenticated walk. A parent
+// edge is a child-list edge (reproved by Reader::read with the chosen target).
+// Label/controller links are explicit GetRelationSet edges in either direction.
+#[derive(Clone, Debug)]
+pub(super) struct AxEdge {
+    pub object: String,
+    pub kind: RelationType,
+    pub application: String,
+    pub other: String,
+}
+
+pub(super) fn ax_target(c: &ax::Control) -> ax::Target {
+    ax::Target {
+        object: c.object.clone(),
+        role: c.role,
+        name: c.name.clone(),
+        bounds: c.bounds,
+    }
+}
+
+fn same_window(a: &ax::Walk, b: &ax::Walk) -> bool {
+    a.registry == b.registry && a.application == b.application && a.window == b.window
+}
+
+fn unique<T>(mut rows: impl Iterator<Item = T>, missing: &str) -> Result<T> {
+    let first = rows.next().ok_or_else(|| Fault::refuse(missing))?;
+    require(rows.next().is_none(), "ambiguous_target")?;
+    Ok(first)
+}
+
+pub(super) fn ax_relation(
+    walk: &ax::Walk,
+    anchor: &ax::Target,
+    relation: &Relation,
+    edges: &[AxEdge],
+    transition: Option<&(ax::Walk, ax::Walk)>,
+) -> Result<ax::Target> {
+    const ABSENT: &str = "relation_unproved";
+    let source = walk.control(anchor)?;
+    let candidate = match relation {
+        Relation::Child { role, name, .. } => unique(
+            walk.controls.iter().filter(|c| {
+                c.parent == source.object
+                    && c.name == *name
+                    && Role::try_from(c.role)
+                        .ok()
+                        .and_then(raster_ax::control_role)
+                        == Some(role.as_str())
+            }),
+            ABSENT,
+        )?,
+        Relation::ControlledBy { .. } | Relation::LabelledBy { .. } => {
+            let (incoming, outgoing) = if matches!(relation, Relation::ControlledBy { .. }) {
+                (RelationType::ControlledBy, RelationType::ControllerFor)
+            } else {
+                (RelationType::LabelledBy, RelationType::LabelFor)
+            };
+            let mut candidates = HashSet::new();
+            for e in edges {
+                require(e.application == walk.application, "ax_app_changed")?;
+                if e.kind == incoming && e.other == source.object {
+                    candidates.insert(e.object.as_str());
+                } else if e.kind == outgoing && e.object == source.object {
+                    candidates.insert(e.other.as_str());
+                }
+            }
+            let object = unique(candidates.into_iter(), ABSENT)?;
+            unique(walk.controls.iter().filter(|c| c.object == object), ABSENT)?
+        }
+        Relation::FocusSuccessor { .. } => {
+            let (before, after) = transition.ok_or_else(|| Fault::refuse(ABSENT))?;
+            let ([from], [to]) = (before.focus.as_slice(), walk.focus.as_slice()) else {
+                return Err(Fault::refuse(ABSENT));
+            };
+            require(
+                same_window(walk, before)
+                    && same_window(walk, after)
+                    && from == &source.object
+                    && before.focus != after.focus
+                    && after.focus == walk.focus
+                    && before
+                        .control(anchor)
+                        .is_ok_and(|c| c.parent == source.parent)
+                    && after
+                        .control(anchor)
+                        .is_ok_and(|c| c.parent == source.parent),
+                ABSENT,
+            )?;
+            let child = unique(walk.controls.iter().filter(|c| &c.object == to), ABSENT)?;
+            require(
+                after
+                    .control(&ax_target(child))
+                    .is_ok_and(|c| c.parent == child.parent),
+                ABSENT,
+            )?;
+            child
+        }
+    };
+    require(source.object != candidate.object, ABSENT)?;
+    let target = ax_target(candidate);
+    walk.control(&target)?;
+    Ok(target)
+}
+
+// Context names are distinct from the freshly issued transport IDs. Browser
+// names are the original publication's salted backend IDs. AX names resolve
+// to the actual object, role, name and box, never to a later list index.
+#[derive(Clone, PartialEq)]
+enum Key {
+    Field(String),
+    Control(ax::Target),
+    Editor(String),
+}
+
+#[derive(Clone, PartialEq)]
+enum Native {
+    Field(BrowserField),
+    Control(ClickTarget),
+    Editor(Editable),
+}
+
+#[derive(Clone, PartialEq)]
+struct Row {
+    key: Key,
+    id: String,
+    native: Native,
+}
+
+fn field_id(field: &BrowserField) -> Result<String> {
+    field.row["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Fault::refuse("stale_browser_target"))
+}
+
+impl Row {
+    fn field(f: &BrowserField, id: String) -> Result<Self> {
+        Ok(Self {
+            key: Key::Field(field_id(f)?),
+            id,
+            native: Native::Field(f.clone()),
+        })
+    }
+
+    fn bounds(&self) -> Result<Rect> {
+        let bounds = match &self.native {
+            Native::Field(field) => field.row["box"].clone(),
+            Native::Control(_) => {
+                let Key::Control(t) = &self.key else {
+                    return Err(Fault::refuse("stale_target"));
+                };
+                json!(t.bounds)
+            }
+            Native::Editor(e) => e.view("")["bounds"].clone(),
+        };
+        let [x, y, w, h] =
+            serde_json::from_value(bounds).map_err(|_| Fault::refuse("outside_frame"))?;
+        Ok(Rect { x, y, w, h })
+    }
+}
+
+fn program_rows(snapshot: &ProgramSnapshot, id: &str) -> Vec<Row> {
+    let mut rows: Vec<_> = snapshot
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Row {
+            key: Key::Control(c.into()),
+            id: format!("click-{id}-{i}"),
+            native: Native::Control(c.clone()),
+        })
+        .collect();
+    if let Ok(e) = &snapshot.editable {
+        rows.push(Row {
+            key: Key::Editor(e.object().into()),
+            id: Editable::element_id(id),
+            native: Native::Editor(e.clone()),
+        });
+    }
+    rows
+}
+
+fn by_key<'a>(rows: &'a [Row], key: &Key) -> Result<&'a Row> {
+    unique(
+        rows.iter().filter(|r| &r.key == key),
+        match key {
+            Key::Field(_) => "stale_browser_target",
+            _ => "ax_target_changed",
+        },
+    )
+}
+
+struct Transition {
+    key: Key,
+    after: Vec<Row>,
+    evidence: FocusTransition,
+}
+
+struct FocusTransition {
+    walks: Option<(ax::Walk, ax::Walk)>,
+    focus: Option<(Key, Key)>,
+}
+
+struct Targets {
+    issued: Vec<Row>,
+    steps: HashMap<u8, Key>,
+    committed_rows: Option<Vec<Row>>,
+    last: Option<FocusTransition>,
+    reader: Option<ax::Reader>,
+}
+
+impl Targets {
+    fn issued(b: &Binding, id: &str) -> Result<Self> {
+        let issued = if let Some(browser) = &b.owned_browser {
+            let at = browser
+                .publication
+                .as_ref()
+                .filter(|at| at.frame == id)
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            at.fields
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|field| Row::field(field, field_id(field)?))
+                .collect::<Result<_>>()?
+        } else if let Some(at) = b
+            .program_edit
+            .as_ref()
+            .and_then(|edit| edit.publication.as_ref())
+            && at.frame == id
+            && at.drawable == b.w
+            && let Ok(sample) = at.ax.sample()
+            && sample.receiver.tree_complete()
+        {
+            program_rows(&sample.snapshot, id)
+        } else {
+            // A raster-only publication confers no semantic names.
+            Vec::new()
+        };
+        Ok(Self {
+            issued,
+            steps: HashMap::new(),
+            committed_rows: None,
+            last: None,
+            reader: None,
+        })
+    }
+
+    fn lookup<'a>(&self, locator: &'a Locator) -> Result<(&Key, Option<&'a Relation>)> {
+        let issued = |id: &str| {
+            unique(self.issued.iter().filter(|r| r.id == id), "invalid_anchor").map(|r| &r.key)
+        };
+        match locator {
+            Locator::Id { id } => Ok((issued(id)?, None)),
+            Locator::Relation { relation } => {
+                let anchor = match relation {
+                    Relation::Child { anchor, .. }
+                    | Relation::ControlledBy { anchor }
+                    | Relation::LabelledBy { anchor }
+                    | Relation::FocusSuccessor { anchor } => anchor,
+                };
+                let key = match anchor {
+                    Anchor::Id(id) => issued(id)?,
+                    Anchor::Step(step) => self
+                        .steps
+                        .get(step)
+                        .ok_or_else(|| Fault::refuse("invalid_anchor"))?,
+                };
+                Ok((key, Some(relation)))
+            }
+            _ => Err(Fault::refuse("unsupported_target")),
+        }
+    }
+
+    fn expected(&self) -> &[Row] {
+        self.committed_rows.as_deref().unwrap_or(&self.issued)
+    }
+
+    fn commit(&mut self, step: u8, transition: Option<Transition>) {
+        // A visual step breaks the immediate focus transition, but the next
+        // semantic lookup must still compare against the last committed rows.
+        self.last = transition.map(|t| {
+            self.steps.insert(step, t.key);
+            self.committed_rows = Some(t.after);
+            t.evidence
+        });
+    }
+}
+
+fn field_focus(rows: &[Row]) -> Result<Option<Key>> {
+    let mut focused = rows
+        .iter()
+        .filter(|r| matches!(&r.native,Native::Field(f) if f.row["focused"]==true));
+    let first = focused.next().map(|r| r.key.clone());
+    require(focused.next().is_none(), "ambiguous_target")?;
+    Ok(first)
+}
+
+fn rekey(live: &BrowserField, stable: &BrowserField) -> bool {
+    let mut canonical = live.clone();
+    canonical.row["id"] = stable.row["id"].clone();
+    if canonical.row["container"]["id"].is_string() && stable.row["container"]["id"].is_string() {
+        canonical.row["container"]["id"] = stable.row["container"]["id"].clone();
+    }
+    // Includes private backend, activation policy, hit point and all row data.
+    canonical == *stable
+}
+
+impl Grounding<'_> {
+    fn browser_rows(&mut self, id: &str, after_input: bool) -> Result<Vec<Row>> {
+        let b = &mut self.binding;
+        b.browser_observe(id)?;
+        let browser = b
+            .owned_browser
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        let at = browser
+            .publication
+            .as_ref()
+            .filter(|at| at.frame == id)
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        let fields = at
+            .fields
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        self.trace.field_reads += 1;
+        let expected = self.targets.expected();
+        if !after_input
+            && fields.len() == expected.len()
+            && fields.iter().zip(expected).all(|(f, r)| {
+                f.row["container"].is_null()
+                    && matches!(&r.native,Native::Field(prev) if rekey(f,prev))
+            })
+        {
+            return fields
+                .iter()
+                .zip(expected)
+                .map(|(f, old)| {
+                    Ok(Row {
+                        id: field_id(f)?,
+                        ..old.clone()
+                    })
+                })
+                .collect();
+        }
+        // Recompute the original names after changes. Never dispatch with
+        // these names. Join the new publication to this whole projection.
+        let original = &self
+            .original
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("stale_frame"))?
+            .0
+            .frame_id;
+        self.trace.field_reads += 1;
+        let stable = browser
+            .port
+            .owned_fields(&at.document, &b.w, original, b.sequence)?;
+        browser
+            .port
+            .check_owned_document(&browser.profile, &b.x, &b.w, &at.document)?;
+        require(stable.len() == fields.len(), "stale_browser_target")?;
+        stable
+            .iter()
+            .zip(fields)
+            .map(|(old, f)| {
+                require(rekey(f, old), "stale_browser_target")?;
+                Row::field(old, field_id(f)?)
+            })
+            .collect()
+    }
+
+    fn current_rows(&mut self, after_input: bool) -> Result<Vec<Row>> {
+        let id = self.frame()?.frame_id.clone();
+        if self.binding.owned_browser.is_some() {
+            return timed("cdp", || self.browser_rows(&id, after_input));
+        }
+        let b = &self.binding;
+        let sample = b
+            .program_edit
+            .as_ref()
+            .and_then(|e| e.publication.as_ref())
+            .filter(|at| at.drawable == b.w && at.frame == id)
+            .ok_or_else(|| Fault::refuse("stale_frame"))?
+            .ax
+            .sample()?;
+        require(sample.receiver.tree_complete(), "ax_tree_incomplete")?;
+        Ok(program_rows(&sample.snapshot, &id))
+    }
+
+    fn read_ax(
+        &mut self,
+        target: Option<&ax::Target>,
+        window: &StepWindow<'_>,
+    ) -> Result<ax::Walk> {
+        let b = &self.binding;
+        let reader = &mut self.targets.reader;
+        if reader.is_none() {
+            let access = b
+                .program_edit
+                .as_ref()
+                .and_then(|p| p.raster_access.as_ref())
+                .ok_or_else(|| Fault::refuse("ax_target_missing"))?;
+            *reader = Some(access.run_reader()?);
+        }
+        let scope = ax::Scope {
+            witness: b.w.clone(),
+            title: x11::title(&b.x, b.w.xid)?,
+        };
+        window.check()?;
+        self.trace.walks += 1;
+        let walk = timed("atspi", || {
+            reader
+                .as_mut()
+                .unwrap()
+                .read(&scope, target, window.deadline())
+        })?;
+        if let Some((_, previous)) = self
+            .targets
+            .last
+            .as_ref()
+            .and_then(|last| last.walks.as_ref())
+        {
+            require(same_window(previous, &walk), "ax_app_changed")?;
+        }
+        window.check()?;
+        Ok(walk)
+    }
+}
+
+fn semantic_locator(step: &Step) -> Result<&Locator> {
+    if step.is_read() {
+        let mut state = step.wait_until.as_ref();
+        if let Some(Predicate::Event { state: proof, .. }) = state {
+            state = Some(proof);
+        }
+        if let Some(Predicate::Node { target, .. } | Predicate::Text { target, .. }) = state {
+            return Ok(target);
+        }
+    }
+    step.target
+        .as_ref()
+        .ok_or_else(|| Fault::refuse("unsupported_target"))
+}
+
+struct Selection {
+    row: Row,
+    rows: Vec<Row>,
+    walk: Option<ax::Walk>,
+}
+
+pub(super) struct SemanticGuard<'s> {
+    step: &'s Step,
+    pin: Pin,
+    selected: Selection,
+    receiver: Receiver,
+    cell: Rect,
+    pixels: Vec<u8>,
+}
+
+impl SemanticGuard<'_> {
+    pub(super) fn id(&self) -> &str {
+        &self.selected.row.id
+    }
+}
+
+impl Grounding<'_> {
+    fn choose(&mut self, step: &Step, window: &StepWindow<'_>) -> Result<Selection> {
+        let (key, relation) = self.targets.lookup(semantic_locator(step)?)?;
+        let key = key.clone();
+        let rows = self.current_rows(false)?;
+        let anchor = by_key(&rows, &key)?;
+        let previous = by_key(self.targets.expected(), &key)?;
+        require(
+            previous.native == anchor.native,
+            match key {
+                Key::Field(_) => "stale_browser_target",
+                _ => "ax_target_changed",
+            },
+        )?;
+        let (row, walk) = match &key {
+            Key::Control(t) => {
+                let walk = self.read_ax(Some(t), window)?;
+                let target = if let Some(rel) = relation {
+                    let edges = if matches!(
+                        rel,
+                        Relation::ControlledBy { .. } | Relation::LabelledBy { .. }
+                    ) {
+                        let access = self
+                            .binding
+                            .program_edit
+                            .as_ref()
+                            .and_then(|p| p.raster_access.as_ref())
+                            .ok_or_else(|| Fault::refuse("ax_target_missing"))?;
+                        timed("atspi", || {
+                            access.run_edges(&self.binding.w, &walk, window.deadline())
+                        })?
+                    } else {
+                        Vec::new()
+                    };
+                    let transition = self.targets.last.as_ref().and_then(|t| t.walks.as_ref());
+                    let child = ax_relation(&walk, t, rel, &edges, transition)?;
+                    require(
+                        self.read_ax(Some(&child), window)? == walk,
+                        "ax_target_changed",
+                    )?;
+                    by_key(&rows, &Key::Control(child))?
+                } else {
+                    anchor
+                };
+                (target, Some(walk))
+            }
+            Key::Field(_) => {
+                let r = match relation {
+                    None => anchor,
+                    Some(Relation::FocusSuccessor { .. }) => {
+                        let (from, to) = self
+                            .targets
+                            .last
+                            .as_ref()
+                            .and_then(|t| t.focus.as_ref())
+                            .ok_or_else(|| Fault::refuse("relation_unproved"))?;
+                        require(
+                            *from == key && field_focus(&rows)?.as_ref() == Some(to),
+                            "relation_unproved",
+                        )?;
+                        let r = by_key(&rows, to)?;
+                        require(
+                            by_key(self.targets.expected(), to)?.native == r.native,
+                            "stale_browser_target",
+                        )?;
+                        r
+                    }
+                    // A projected container is not a direct parent, label
+                    // or controller. The field transport proves no such edge.
+                    Some(_) => return Err(Fault::refuse("relation_unproved")),
+                };
+                (r, None)
+            }
+            Key::Editor(_) => {
+                require(relation.is_none(), "relation_unproved")?;
+                (anchor, None)
+            }
+        };
+        if let Native::Control(_) | Native::Editor(_) = &row.native {
+            let b = &mut self.binding;
+            let main = b.main();
+            let multiple = b.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
+            let title = x11::title(&b.x, b.w.xid)?;
+            let target = match &row.native {
+                Native::Control(c) => Some(c),
+                _ => None,
+            };
+            let edit = b
+                .program_edit
+                .as_mut()
+                .ok_or_else(|| Fault::refuse("ax_target_missing"))?;
+            let current = edit.probe(
+                &b.w,
+                Some(&title),
+                main,
+                multiple,
+                ProgramRead::Recheck(target),
+            )?;
+            let published = edit
+                .publication
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("stale_frame"))?
+                .ax
+                .sample()?;
+            require(
+                current.receiver == published.receiver,
+                "ax_receiver_changed",
+            )?;
+            require(
+                current.snapshot.targets == published.snapshot.targets
+                    && current.snapshot.editable == published.snapshot.editable,
+                "ax_target_changed",
+            )?;
+        }
+        Ok(Selection {
+            row: row.clone(),
+            rows,
+            walk,
+        })
+    }
+
+    fn check_cell(&mut self, guard: &SemanticGuard<'_>, window: &StepWindow<'_>) -> Result<()> {
+        self.validate(window)?;
+        guard.pin.check(self.frame()?, window)?;
+        let b = &self.binding;
+        let owners = b
+            .program
+            .as_ref()
+            .map(|p| p.owners(&b.x, &b.w))
+            .transpose()?;
+        let point = guard.selected.row.bounds()?;
+        let center = (
+            (point.x + point.w / 2) as u16,
+            (point.y + point.h / 2) as u16,
+        );
+        let browser = b.owned_browser.is_some();
+        if guard.cell == extent(b.w.width, b.w.height) {
+            self.trace.full += 1;
+        } else {
+            self.trace.narrow += 1;
+        }
+        x11::grabbed(&b.x, || {
+            if browser {
+                require(
+                    x11::browser_surface(&b.x, &b.w)?.is_empty(),
+                    "stale_browser_target",
+                )?;
+            } else {
+                x11::unobscured(&b.x, &b.w)?;
+            }
+            guard
+                .receiver
+                .check(&b.x, &b.w, center, x11::focus(&b.x, b.w.xid)?, |pid| {
+                    owners
+                        .as_ref()
+                        .map_or(pid == b.w.pid, |set| set.contains_key(&pid))
+                })?;
+            let pixels = timed("observe_capture", || {
+                read_pixels(&b.x, &b.w, browser, guard.cell)
+            })?;
+            require(pixels == guard.pixels, "stale_region")
+        })?;
+        window.check()
+    }
+
+    fn resolve_semantic<'s>(
+        &mut self,
+        step: &'s Step,
+        window: &StepWindow<'_>,
+    ) -> Result<SemanticGuard<'s>> {
+        require(self.ready, "run_stopped")?;
+        window.check()?;
+        self.targets.lookup(semantic_locator(step)?)?;
+        self.start(window, false)?;
+        let selected = self.choose(step, window)?;
+        let area = selected.row.bounds()?;
+        let (f, bytes, _) = self.live()?;
+        let frame = extent(f.width, f.height);
+        require(contains(frame, area), "outside_frame")?;
+        let point = ((area.x + area.w / 2) as u16, (area.y + area.h / 2) as u16);
+        let cell = padded(area, frame, 1);
+        let guard = SemanticGuard {
+            step,
+            pin: Pin::new(f, step, window)?,
+            selected,
+            receiver: Receiver::read(self.binding, point)?,
+            cell,
+            pixels: Plane::new(frame, bytes)?.copy(cell)?,
+        };
+        self.check_cell(&guard, window)?;
+        Ok(guard)
+    }
+
+    // R07 proved an edit before this independent publication. A cloned
+    // control can paint the same bytes, and the same control can undo the
+    // paint. Rejoin both the original-salted backend and its FeedbackRegion.
+    fn join_edit(&self, guard: &SemanticGuard<'_>, after: &[Row], proof: &Value) -> Result<()> {
+        let row = &guard.selected.row;
+        let Native::Field(field) = &row.native else {
+            return Ok(());
+        };
+        if !field.editable() {
+            return Ok(());
+        }
+        let (kind, pad) = match guard.step.action {
+            RunAction::Click {} => ("focused_control", 8),
+            RunAction::Type { .. } => ("field_value", 0),
+            _ => return Ok(()),
+        };
+        let Native::Field(current) = &by_key(after, &row.key)?.native else {
+            return Err(Fault::refuse("stale_browser_target"));
+        };
+        let mut expected = field.clone();
+        expected.row["focused"] = json!(true);
+        if matches!(guard.step.action, RunAction::Type { .. }) {
+            expected.row["value_len"] = current.row["value_len"].clone();
+        }
+        // The Enter policy of a single-line input is first acquired on
+        // focus. Its complete new projection is pinned for the next step.
+        // The stable key ties both rows to the same backend across focus.
+        let first_focus =
+            matches!(guard.step.action, RunAction::Click {}) && field.row["focused"] == false;
+        require(
+            current.row == expected.row && (first_focus || current == &expected),
+            "stale_browser_target",
+        )?;
+        let (f, pixels, _) = self.live()?;
+        let frame = extent(f.width, f.height);
+        let crop = Plane::new(frame, pixels)?.copy(padded(row.bounds()?, frame, pad))?;
+        require(
+            proof["kind"] == kind && proof["visible_sha256"] == frame::digest(&crop),
+            "visible_effect_unproved",
+        )
+    }
+
+    fn finish_semantic(
+        &mut self,
+        guard: SemanticGuard<'_>,
+        proposal: Option<&str>,
+        proof: &Value,
+        window: &StepWindow<'_>,
+    ) -> Result<()> {
+        let pin = &guard.pin;
+        if proposal.is_some() {
+            // The provider owns delivery and proof. Accept a successor only
+            // after exactly one spent grant and one known control advance.
+            let b = &self.binding;
+            require(
+                !b.uncertain
+                    && b.grant.is_none()
+                    && b.credits.contains(&pin.frame)
+                    && pin.epoch.checked_add(1) == Some(b.control)
+                    && pin.sequence == b.sequence,
+                "unjoined_effect",
+            )?;
+            self.control = b.control;
+            self.capture(window)?;
+        } else {
+            self.validate(window)?;
+            pin.check(self.frame()?, window)?;
+        }
+        let after = self.current_rows(proposal.is_some())?;
+        if proposal.is_some() {
+            self.join_edit(&guard, &after, proof)?;
+        } else {
+            require(after == guard.selected.rows, "stale_target")?;
+        }
+        let SemanticGuard { pin, selected, .. } = guard;
+        let key = selected.row.key;
+        let focus = field_focus(&selected.rows)?
+            .zip(field_focus(&after)?)
+            .filter(|(old, new)| old != new && proposal.is_some());
+        let walks = if let Some(before) = selected.walk {
+            let walk = self.read_ax(None, window)?;
+            require(same_window(&before, &walk), "ax_app_changed")?;
+            require(proposal.is_some() || before == walk, "ax_target_changed")?;
+            Some((before, walk))
+        } else {
+            None
+        };
+        self.validate(window)?;
+        self.pending = Some(Pending {
+            pin,
+            proposal: proposal.map(str::to_owned),
+            stimulus: None,
+            semantic: Some(Transition {
+                key,
+                after,
+                evidence: FocusTransition { walks, focus },
+            }),
+        });
+        Ok(())
+    }
+}
+
+struct Reprobe<'a, 'b, 's> {
+    run: &'a mut Grounding<'b>,
+    guard: &'a SemanticGuard<'s>,
+}
+
+// No event can certify a target. Each reactor probe rejoins the provider
+// and samples the actual receiver's pixels under a fresh server grab.
+impl Source for Reprobe<'_, '_, '_> {
+    type Output = ();
+    fn arm(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        window.check()
+    }
+    fn drain(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        self.run.validate(window)
+    }
+    fn fence(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        window.check()
+    }
+    fn probe(&mut self, _: &Watermark, window: &StepWindow<'_>) -> Result<Probe<()>> {
+        let live = self.run.choose(self.guard.step, window)?;
+        let issued = &self.guard.selected;
+        require(
+            live.row == issued.row && live.rows == issued.rows && live.walk == issued.walk,
+            "stale_target",
+        )?;
+        self.run.check_cell(self.guard, window)?;
+        Ok(Probe::Ready(()))
+    }
+}
+
+#[allow(dead_code, reason = "private run executor seam")]
+impl Grounding<'_> {
+    pub(super) fn semantic<'s>(
+        &mut self,
+        step: &'s Step,
+        window: &StepWindow<'_>,
+    ) -> Result<SemanticGuard<'s>> {
+        let start = Instant::now();
+        let result = with_child_deadline(window.deadline(), || self.resolve_semantic(step, window));
+        self.trace.successor_ns = ns(start);
+        if result.is_err() {
+            self.ready = false;
+            self.retire();
+        }
+        result
+    }
+
+    /// The caller supplies its existing provider executor, or a read-only
+    /// predicate verifier for a PASSED step. Only a fresh ID crosses this seam.
+    pub(super) fn execute_semantic(
+        &mut self,
+        guard: SemanticGuard<'_>,
+        proposal: Option<&str>,
+        window: &mut StepWindow<'_>,
+        execute: impl FnOnce(&mut Binding, &str, &mut StepWindow<'_>) -> Result<Value>,
+    ) -> Result<Value> {
+        let result = with_child_deadline(window.deadline(), || {
+            require(
+                guard.step.is_read() == proposal.is_none(),
+                "invalid_input_step",
+            )?;
+            guard.pin.check(self.frame()?, window)?;
+            window.observe(&mut Reprobe {
+                run: self,
+                guard: &guard,
+            })?;
+            let proof = execute(self.binding, guard.id(), window)?;
+            require(
+                !proof.is_null() && proof["kind"] != "unproved",
+                "unjoined_effect",
+            )?;
+            self.finish_semantic(guard, proposal, &proof, window)?;
+            Ok(proof)
+        });
+        if result.is_err() {
+            self.retire();
+        }
+        result
+    }
+}
