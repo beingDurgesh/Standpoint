@@ -363,6 +363,15 @@ def run_capability_fixture():
         "request": "standpoint.run.req/v1", "reply": "standpoint.run.reply/v1",
         "evidence_policy": "v1", "min_room_ms": {"atspi": 100, "cdp": 4000, "visual": 100},
         "max_request_bytes": 8192, "max_reply_bytes": 32768, "max_receipt_bytes": 1024, "max_steps": 16,
+        "cdp_steps": {
+            "unoffered": "unsupported_capability", "select": "unsupported_capability",
+            "activation_min_room_ms": 9000,
+            "click": {"state": {"editable": "settles", "activation": "unproved"},
+                      "document": {"editable": "unsupported_expectation", "activation": "settles_on_navigation"}},
+            "type": {"value": {"editable": "settles"}},
+            "key": {"state": {"enter": "unproved", "other": "settles"},
+                    "document": {"enter": "settles_on_navigation", "other": "unsupported_expectation"}},
+        },
     }
 
 

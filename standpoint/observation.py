@@ -20,6 +20,9 @@ DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
 BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
+# A joined native witness proved the captured Browser document unpainted. Its
+# pixels cannot yet support marks, labels or OCR, whatever its semantic targets.
+BROWSER_VISUAL_PENDING = "browser_visual_pending"
 COMPACT_TARGET_LIMIT = 24
 _COMPACT_CALCULATOR_LIMIT = 12
 _COMPACT_EDITABLE_PROGRAM_LIMIT = 12
@@ -138,31 +141,28 @@ def public_target(identity, role, name, bounds, *, enabled, focused, editable, s
     return row
 
 
-def _program_witness(frame, meta, *, raster_actions=None):
+def _read_program_witness(frame, meta):
+    """Read the raw raster grant and the AX witness eligible for semantic use."""
     read = getattr(frame, "program_editable", None)
     reason = "ax_bridge_unavailable"
     if not callable(read):
-        return None, reason, {"ax_readiness": "unavailable", "reason": reason}
+        return None, None, reason, {"ax_readiness": "unavailable", "reason": reason}
     try:
         witness = json.loads(read())
         require(witness["frame_id"] == meta["frame_id"], "foreign Program witness")
         ax = program_ax_state(witness)
         require(ax or "raster_input" not in witness, "missing Program raster readiness")
-        if raster_actions is not None and ax.get("reason") != "ax_witness_unavailable":
-            raster = witness.get("raster_input")
-            if isinstance(raster, dict):
-                if raster.get("pointer") is True:
-                    raster_actions.update(("click_at", *POINTER_ACTIONS))
-                if raster.get("key") is True:
-                    raster_actions.add("key_visible")
-                if raster.get("text") is True:
-                    raster_actions.add("type_visible")
         if ax.get("ax_readiness") in ("pending", "unavailable"):
-            return None, ax["reason"], ax
-        return witness, None, ax
+            return witness, None, ax["reason"], ax
+        return witness, witness, None, ax
     except (OSError, ValueError, KeyError, TypeError):
         reason = "ax_witness_unavailable"
-        return None, reason, {"ax_readiness": "unavailable", "reason": reason}
+        return None, None, reason, {"ax_readiness": "unavailable", "reason": reason}
+
+
+def _program_witness(frame, meta):
+    _, witness, reason, ax = _read_program_witness(frame, meta)
+    return witness, reason, ax
 
 
 def _frame_box(bounds, meta):
@@ -190,7 +190,8 @@ def _edit_witness(edit, reason, meta):
                      and all(type(n) is int for n in selection) and 0 <= selection[0] < selection[1] <= len(text)),
                 "invalid editable text")
         # Keep the existing editable snapshot independent of the click inventory.
-        return {key: value for key, value in edit.items() if key not in {"click_targets", "click_budget_omitted"}}, None
+        click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count"}
+        return {key: value for key, value in edit.items() if key not in click_fields}, None
     except (OSError, ValueError, KeyError, TypeError):
         return None, "ax_witness_unavailable"
 
@@ -201,9 +202,30 @@ def program_editable(frame, meta):
     return _edit_witness(witness, reason, meta)
 
 
+def _program_raster_actions(witness, ax, edit, *, editor):
+    readiness, reason = ax.get("ax_readiness"), ax.get("reason")
+    # Window-scoped AX can still be joined on an incomplete tree. The resident
+    # supplies a separate raster grant for unregistered non-editors and legacy captures.
+    scoped = readiness == "unavailable" and witness.get("ax_scope") in ("window", "spreadsheet")
+    fallback = not editor and (readiness, reason) in (
+        ("pending", "ax_app_unregistered"), ("unavailable", "ax_bridge_unavailable"),
+    )
+    if readiness != "ready" and not scoped and not fallback:
+        return set()
+    raster = witness.get("raster_input")
+    if not isinstance(raster, dict):
+        return set()
+    actions = {"click_at", *POINTER_ACTIONS} if raster.get("pointer") is True else set()
+    if raster.get("key") is True:
+        actions.add("key_visible")
+    if raster.get("text") is True and (not editor or edit is not None and edit["focused"]):
+        actions.add("type_visible")
+    return actions
+
+
 def _program_click_targets(witness, meta, input_available, click_filter):
     if witness is None:
-        return [], False
+        return [], False, None
     try:
         targets = []
         rows = witness.get("click_targets", [])
@@ -219,9 +241,11 @@ def _program_click_targets(witness, meta, input_available, click_filter):
             if target["actions"] and click_filter is not None and not click_filter(target):
                 target["actions"] = []
             targets.append(target)
-        return targets, omitted
+        count = witness.get("click_budget_omitted_count")
+        known_count = omitted and witness.get("ax_readiness") == "ready" and type(count) is int and count > 0
+        return targets, omitted, count if known_count else None
     except (ValueError, KeyError, TypeError):
-        return [], False
+        return [], False, None
 
 
 def _image(frame, evidence):
@@ -357,20 +381,27 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
-                       first_paint_pending=False):
+                       first_paint_pending=False, visual_pending=False, program_editor=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
+    # Only the positive native witness on an owned, unmodal CDP document counts.
+    # Painted-empty and unknown documents keep the ordinary visual path.
+    visual_pending = (kind == "browser" and source == "cdp" and not modal
+                      and (visual_pending is True or first_paint_pending is True))
     limitations = list(limitations)
     ax = {}
-    raster_actions = set(RASTER_ACTIONS) if raster and compact and (kind != "program" or source != "none") else set()
-    if kind == "program" and source == "none":
-        witness, reason, ax = _program_witness(frame, meta, raster_actions=raster_actions if raster and compact else None)
-        edit, reason = _edit_witness(witness, reason, meta)
-        if edit is None and reason == "ax_witness_unavailable":
+    click_omission_count = None
+    raster_actions = set(RASTER_ACTIONS) if raster and compact and kind != "program" else set()
+    if kind == "program" and (source == "none" or raster and compact):
+        witness, semantic_witness, reason, ax = _read_program_witness(frame, meta)
+        edit, reason = _edit_witness(semantic_witness, reason, meta)
+        if reason == "ax_witness_unavailable":
             ax = {"ax_readiness": "unavailable", "reason": reason}
-            witness = None
-            raster_actions.clear()
+            semantic_witness = None
+        elif witness is not None and raster and compact:
+            raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
-        clicks, click_budget_omitted = _program_click_targets(witness, meta, input_available, click_filter)
+        clicks, click_budget_omitted, click_omission_count = _program_click_targets(
+            semantic_witness, meta, input_available, click_filter)
         if click_budget_omitted:
             limitations.append("ax_click_budget_omitted")
         if edit is None:
@@ -391,11 +422,14 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             source = "atspi"
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
+    window_shortcuts = bool(raster_actions)
     scan_marks = "click_at" in raster_actions
     labels_on_request = source in {"cdp", "atspi"} and bool(targets) and not {"labels", "ocr"} & include
-    label_marks = scan_marks and not labels_on_request
+    # Labels and OCR read the frame. Neither spawns on a frame proved blank.
+    label_marks = scan_marks and not labels_on_request and not visual_pending
+    skip_ocr = visual_pending and "ocr" in include and ocr_text is None
     ocr_options = {} if ocr_languages is None else {"languages": ocr_languages}
-    if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None)):
+    if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None and not skip_ocr)):
         if budget := getattr(frame, "ocr_budget", None):
             ocr_options["budget"] = budget(ocr_expires_ns)
     if scan_marks:
@@ -418,7 +452,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         raster_actions.clear()
         visual = []
         mark_limits = None
-    ocr, reason = (_ocr(frame, meta, ocr_text, ocr_options) if "ocr" in include else ({"status": "omitted"}, None))
+    ocr, reason = (_ocr(frame, meta, ocr_text, ocr_options) if "ocr" in include and not skip_ocr
+                   else ({"status": "omitted"}, None))
     if "status" in image and (not compact or image["status"] != "omitted"):
         limitations.append("image_" + image["status"])
     if ocr["status"] != "available" and (not compact or "ocr" in include):
@@ -479,10 +514,12 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         limitations.append(BROWSER_FIRST_PAINT_PENDING)
     elif not inventory:
         limitations.append("targets_unavailable")
+    if visual_pending:
+        limitations.append(BROWSER_VISUAL_PENDING)
     actions = {action for target in inventory for action in target["actions"]}
     if windows and window_input and (compact or "targets" in include):
         actions.add("select_window")
-        if compact:
+        if compact and window_shortcuts:
             actions.add("key_visible")
     actions.update(raster_actions)
     if retained_raster_actions is not None:
@@ -528,6 +565,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     }
     if windows is not None:
         result["windows"] = windows
+    if click_omission_count is not None:
+        result["ax_click_targets_omitted"] = click_omission_count
     if compact:
         if image_reason:
             result["image_reason"] = image_reason

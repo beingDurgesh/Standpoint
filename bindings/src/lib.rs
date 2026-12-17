@@ -305,21 +305,23 @@ impl Frame {
     /// `ax_readiness` describes the receiver. The existing `status` field
     /// describes the editable alone. Pending witnesses include `next_action`
     /// and carry no actionable AX targets.
-    fn program_editable(&self, py: Python<'_>) -> PyResult<String> {
+    /// `click_budget_omitted` and `click_budget_omitted_count` report witnessed
+    /// exclusions at the native click array's byte limit.
+    /// `deadline_ns` is the parent's absolute `CLOCK_MONOTONIC` deadline.
+    #[pyo3(signature = (*, deadline_ns=None))]
+    fn program_editable(&self, py: Python<'_>, deadline_ns: Option<u64>) -> PyResult<String> {
         let socket = self
             .capture_socket
             .as_ref()
             .ok_or_else(|| error(Fault::refuse("invalid_frame")))?;
+        let op = Operation::ProgramEditable {
+            session: self.descriptor.session.clone(),
+            frame: self.descriptor.frame_id.clone(),
+        };
         let received = py
-            .detach(|| {
-                ipc::call_pinned(
-                    socket,
-                    Operation::ProgramEditable {
-                        session: self.descriptor.session.clone(),
-                        frame: self.descriptor.frame_id.clone(),
-                    },
-                    self.capture_pin,
-                )
+            .detach(|| match deadline_ns {
+                None => ipc::call_pinned(socket, op, self.capture_pin),
+                Some(end) => ipc::call_pinned_within(socket, op, self.capture_pin, end),
             })
             .map_err(error)?;
         Ok(received.result.to_string())
@@ -861,13 +863,19 @@ impl Session {
             },
         )
     }
-    fn capture(&self, py: Python<'_>) -> PyResult<Frame> {
-        let r = self.request(
-            py,
-            Operation::Capture {
-                session: self.id.clone(),
-            },
-        )?;
+    /// `deadline_ns` is the parent's absolute `CLOCK_MONOTONIC` deadline. The
+    /// capture refuses once it is spent and otherwise ends with it.
+    #[pyo3(signature = (*, deadline_ns=None))]
+    fn capture(&self, py: Python<'_>, deadline_ns: Option<u64>) -> PyResult<Frame> {
+        let op = Operation::Capture {
+            session: self.id.clone(),
+        };
+        let r = match deadline_ns {
+            None => self.request(py, op)?,
+            Some(end) => py
+                .detach(|| ipc::call_pinned_within(&self.socket, op, self.pin, end))
+                .map_err(error)?,
+        };
         let mut frame = Frame::from_received(r)?;
         frame.capture_socket = Some(self.socket.clone());
         frame.capture_pin = self.pin;

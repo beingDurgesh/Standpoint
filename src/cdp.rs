@@ -648,6 +648,9 @@ struct Port {
     download_triggered: bool,
     owned_world: Option<OwnedWorld>,
     world_revision: u64,
+    // The `(world_revision, context)` on which a positive paint barrier was
+    // witnessed. Clearing the barrier does not prove the pixels painted.
+    paint_barrier_world: Option<(u64, i64)>,
     // Replies can outlive a modal interruption or a detached batch. Only
     // the exact outstanding ID and its flattened session can be consumed.
     interrupted: HashMap<u64, Option<String>>,
@@ -1017,6 +1020,7 @@ impl Port {
             download_triggered: false,
             owned_world: None,
             world_revision: 0,
+            paint_barrier_world: None,
             interrupted: HashMap::new(),
             lifecycle: None,
             click_trace: false,
@@ -1148,6 +1152,7 @@ impl Port {
 
     fn clear_owned_world(&mut self) {
         self.owned_world = None;
+        self.paint_barrier_world = None;
         self.world_revision += 1;
     }
 
@@ -1167,6 +1172,7 @@ impl Port {
             return Ok(world.context);
         }
         let session = session.to_owned();
+        self.paint_barrier_world = None;
         self.owned_world = None;
         let revision = self.world_revision;
         let context = self.call(
@@ -2419,6 +2425,11 @@ impl BrowserField {
 
     pub(crate) fn editable(&self) -> bool {
         self.node.kind != BrowserControl::Activate
+    }
+
+    /// A link or form activation, the only one a run proves as a document change.
+    pub(crate) fn navigates(&self) -> bool {
+        matches!(self.node.activation["kind"].as_str(), Some("link" | "form"))
     }
 
     pub(crate) fn enters(&self) -> bool {
@@ -4527,30 +4538,57 @@ impl ProfilePort {
             return false;
         }
         let revision = self.port.world_revision;
+        let barrier = self.port.paint_barrier_world == Some((revision, doc.world));
         // A matching head stylesheet can block rendering while the document
         // is already interactive. Paint Timing alone is asynchronous and
-        // its absence cannot establish that barrier.
+        // its absence cannot establish that barrier. Active barriers are
+        // checked first, so a held stylesheet stays pending whatever the body
+        // holds. Once a witnessed barrier clears, its clearance precedes the
+        // first paint by a frame or more, so the document stays pending until
+        // Paint Timing reports it unless the body is positively empty.
         let sample = self.port.evaluate_in(
             doc.world,
-            r#"(() => {
+            &format!(
+                r#"((barrier) => {{
                 if (!PerformanceObserver.supportedEntryTypes.includes("paint"))
                     return null;
                 if (performance.getEntriesByType("paint").some(entry =>
                     entry.name === "first-paint" || entry.name === "first-contentful-paint"))
                     return "painted";
-                if (document.contentType !== "text/html" || document.readyState === "complete" ||
-                    !document.head || document.head.children.length > 128)
+                if (document.contentType !== "text/html")
                     return null;
-                for (const link of document.head.children) {
-                    if (link instanceof HTMLLinkElement && link.rel.trim().toLowerCase() === "stylesheet" &&
-                        !link.disabled && !link.title && !link.sheet &&
-                        (!link.media || window.matchMedia(link.media).matches) &&
-                        link.hasAttribute("href") && /^https?:/.test(link.href) &&
-                        !performance.getEntriesByName(link.href, "resource").length)
+                if (document.readyState !== "complete") {{
+                    // The parser has not yet created a body, so the document
+                    // has no content to paint.
+                    if (document.readyState === "loading" && !document.body &&
+                        document.documentElement instanceof HTMLHtmlElement)
                         return "pending";
-                }
+                    if (!document.head || document.head.children.length > 128)
+                        return null;
+                    for (const link of document.head.children) {{
+                        if (link instanceof HTMLLinkElement && link.rel.trim().toLowerCase() === "stylesheet" &&
+                            !link.disabled && !link.title && !link.sheet &&
+                            (!link.media || window.matchMedia(link.media).matches) &&
+                            link.hasAttribute("href") && /^https?:/.test(link.href) &&
+                            !performance.getEntriesByName(link.href, "resource").length)
+                            return "pending";
+                    }}
+                }}
+                // No barrier is active. A body without a witnessed barrier,
+                // even an empty one, is not pending.
+                if (barrier && document.documentElement instanceof HTMLHtmlElement) {{
+                    const body = document.body;
+                    if (!body) return "pending";
+                    const inert = ["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "LINK", "META"];
+                    for (const node of body.childNodes) {{
+                        if (node.nodeType === Node.TEXT_NODE ? node.data.trim().length > 0 :
+                            node.nodeType === Node.ELEMENT_NODE && !inert.includes(node.tagName))
+                            return "pending";
+                    }}
+                }}
                 return null;
-            })()"#,
+            }})({barrier})"#
+            ),
         );
         let Ok(sample) = sample else { return false };
         if self.port.world_revision != revision
@@ -4564,9 +4602,13 @@ impl ProfilePort {
                 if let Some(world) = &mut self.port.owned_world {
                     world.first_paint_seen = true;
                 }
+                self.port.paint_barrier_world = None;
                 false
             }
-            Some("pending") => true,
+            Some("pending") => {
+                self.port.paint_barrier_world = Some((revision, doc.world));
+                true
+            }
             _ => false,
         }
     }
@@ -5899,6 +5941,38 @@ impl ProfilePort {
             }, 2000);
             return true;
         }
+        if (operation === "watch_effect") {
+            const key = Symbol.for("standpoint.owned.effect");
+            globalThis[key]?.abort.abort();
+            const abort = new AbortController(), signal = abort.signal;
+            const watch = {abort, pressed:false, click:null, clicked:false, quiet:true, changed:false};
+            // Attribute only records delivered while the trusted click still
+            // dispatches. Microtasks of each listener run before its phase ends,
+            // even when a handler stops propagation; later tasks run after it.
+            const observer = new MutationObserver(() => {
+                if (watch.click?.eventPhase) watch.changed = true; else if (!watch.pressed) watch.quiet = false;
+            });
+            observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+            signal.addEventListener("abort", () => observer.disconnect());
+            const own = event => event.isTrusted && this.contains(event.target);
+            addEventListener("pointerdown", event => {
+                if (!own(event) || watch.pressed) return;
+                if (observer.takeRecords().length) watch.quiet = false;
+                watch.pressed = true;
+            }, {capture:true, signal});
+            addEventListener("click", event => {
+                if (!watch.pressed || watch.clicked || !own(event)) return;
+                observer.takeRecords();
+                watch.click = event;
+                watch.clicked = true;
+            }, {capture:true, signal});
+            globalThis[key] = watch;
+            setTimeout(() => {
+                abort.abort();
+                if (globalThis[key] === watch) delete globalThis[key];
+            }, 2000);
+            return true;
+        }
         if (operation === "read_submit") {
             const watch = globalThis[submitKey];
             if (!watch || watch.node !== this) return false;
@@ -6480,10 +6554,7 @@ impl ProfilePort {
                         self.release_controls(activation)? == field.node.activation,
                         "stale_browser_target",
                     )?;
-                    if !matches!(
-                        field.node.activation["kind"].as_str(),
-                        Some("link" | "form")
-                    ) {
+                    if !field.navigates() {
                         return Ok(None);
                     }
                     BrowserRasterEffect::Navigation
@@ -6518,10 +6589,7 @@ impl ProfilePort {
                             self.release_controls(activation)? == field.node.activation,
                             "stale_browser_target",
                         )?;
-                        if !matches!(
-                            field.node.activation["kind"].as_str(),
-                            Some("link" | "form")
-                        ) {
+                        if !field.navigates() {
                             return Ok(None);
                         }
                         BrowserRasterEffect::Navigation
@@ -7209,6 +7277,17 @@ impl ProfilePort {
             } else {
                 false
             };
+            // A script control proves its click by a DOM change made while its own
+            // trusted click dispatches. Run steps keep their navigation contract.
+            let watch_effect = before.is_none()
+                && !watch_submit
+                && delivery.window.is_none()
+                && field.node.activation["kind"] == "script"
+                && {
+                    let capture =
+                        self.control_details(doc, field.node.backend, "watch_effect", field.point);
+                    self.release_controls(capture)? == true
+                };
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
             return self.with_lifecycle(watch, |this| {
@@ -7223,6 +7302,8 @@ impl ProfilePort {
                         json!({"kind":"form_submitted","trusted":true,"default_prevented":true}),
                         None,
                     ))
+                } else if watch_effect {
+                    this.script_click_effect(surface, doc)
                 } else {
                     surface
                         .successor(this, doc)
@@ -7248,8 +7329,12 @@ impl ProfilePort {
             return self.with_lifecycle(watch, |this| {
                 this.port
                     .dispatch_key(key.as_ref().expect("checked key"), delivery.attempted)?;
-                let successor = surface.successor(this, doc)?;
-                Ok((json!({"kind":"document_changed"}), Some(successor)))
+                // As for a click, a missing successor keeps the known delivery.
+                match surface.successor(this, doc) {
+                    Ok(successor) => Ok((json!({"kind":"document_changed"}), Some(successor))),
+                    Err(error) if error.code != "js_dialog_open" => Ok((unproved(error), None)),
+                    Err(error) => Err(error),
+                }
             });
         }
         match input {
@@ -7364,6 +7449,67 @@ impl ProfilePort {
             && surface.check_document(self, doc).is_ok()
     }
 
+    // Issue #78: a hit outside the DOM is not observable here. Settle on a
+    // witnessed change, refuse a page that was already changing, and hand a
+    // replaced document to the navigation proof. Polling stays within the first
+    // three quarters of the transport budget and the closing read within the
+    // next eighth, so no read is in flight at the cutoff.
+    fn script_click_effect(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+    ) -> Result<(Value, Option<OwnedDocument>)> {
+        const READ: &str = r#"(finish => {
+            const key = Symbol.for("standpoint.owned.effect"), watch = globalThis[key];
+            if (!watch) return null;
+            if (finish || !watch.quiet || watch.changed) {
+                watch.abort.abort();
+                delete globalThis[key];
+            }
+            return [watch.clicked, watch.quiet, watch.changed];
+        })"#;
+        let cutoff = self.service_deadline(Duration::from_secs(2));
+        let budget = cutoff.saturating_duration_since(Instant::now());
+        let (end, tail) = (cutoff - budget / 4, cutoff - budget / 8);
+        let end = end
+            .min(browser_click_focus_deadline().min(Instant::now() + Duration::from_millis(300)));
+        let mut retry = Backoff::default();
+        let mut last = false;
+        loop {
+            require(
+                Instant::now() < if last { tail } else { end },
+                "browser_click_effect_unobserved",
+            )?;
+            let read = match self.port.evaluate_in(doc.world, &format!("{READ}({last})")) {
+                Err(error) if error.code == "rotated_document" => {
+                    let successor = surface.successor(self, doc)?;
+                    return Ok((json!({"kind":"document_changed"}), Some(successor)));
+                }
+                read => read?,
+            };
+            require(
+                read.get("exceptionDetails").is_none(),
+                "browser_click_effect_unobserved",
+            )?;
+            match read["result"]["value"].as_array().map(Vec::as_slice) {
+                Some([Value::Bool(true), Value::Bool(true), Value::Bool(true)]) => {
+                    return match surface.check_document(self, doc) {
+                        Err(error) if error.code == "rotated_document" => {
+                            let successor = surface.successor(self, doc)?;
+                            Ok((json!({"kind":"document_changed"}), Some(successor)))
+                        }
+                        checked => checked.map(|()| (json!({"kind":"dom_changed"}), None)),
+                    };
+                }
+                Some([_, Value::Bool(false), _]) => {
+                    return Err(Fault::refuse("browser_dom_changed_before_press"));
+                }
+                Some(_) if !last => last = !retry.wait(end),
+                _ => return Err(Fault::refuse("browser_click_effect_unobserved")),
+            }
+        }
+    }
+
     fn editable_click_effect(
         &mut self,
         surface: impl EditSurface,
@@ -7437,12 +7583,15 @@ impl ProfilePort {
         w: &x11::Witness,
         before: &OwnedDocument,
     ) -> Result<OwnedDocument> {
-        let end = self.service_deadline(Duration::from_secs(4));
+        // Sample only within the first three quarters of the transport budget.
+        // A read still in flight at the evidence cutoff then completes instead
+        // of invalidating the attachment, and its own failure is never masked.
+        let cutoff = self.service_deadline(Duration::from_secs(4));
+        let end = cutoff - cutoff.saturating_duration_since(Instant::now()) / 4;
         let mut previous = None;
         loop {
-            let sample = self.owned_document(p, x, w);
             require(Instant::now() < end, "unsettled_browser_input")?;
-            match sample {
+            match self.owned_document(p, x, w) {
                 Ok(after) => {
                     require(after.same_page(before), "foreign_target")?;
                     if after.root.loader != before.root.loader && after.root.url != "about:blank" {

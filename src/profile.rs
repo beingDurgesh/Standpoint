@@ -21,7 +21,7 @@ use std::{
     fs,
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    os::fd::{AsFd, BorrowedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -46,8 +46,7 @@ fn application(app: &str) -> Result<&'static [&'static str]> {
 }
 
 fn identity(path: &Path) -> Result<(u64, u64)> {
-    let m = fs::symlink_metadata(path)?;
-    Ok((m.dev(), m.ino()))
+    Ok(file_id(&fs::symlink_metadata(path)?))
 }
 pub(crate) fn optional_meta(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
@@ -64,13 +63,13 @@ fn local_dir(base: &Path, path: &Path) -> Result<()> {
 }
 
 fn initialized(dir: &File, advisory: bool) -> Result<bool> {
-    let m = match fd::statat(dir, "Preferences", AtFlags::SYMLINK_NOFOLLOW) {
+    let m = match lstat(dir, "Preferences") {
         Ok(m) => m,
         Err(Errno::NOENT) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
     require(
-        FileType::from_raw_mode(m.st_mode) == FileType::RegularFile
+        kind(&m) == FileType::RegularFile
             && (!advisory || (metadata_owner(m.st_uid, m.st_mode) && m.st_nlink == 1)),
         "profile_path_unproved",
     )?;
@@ -81,36 +80,42 @@ fn metadata_owner(uid: u32, mode: u32) -> bool {
     uid == rustix::process::getuid().as_raw() && mode & 0o022 == 0
 }
 
+fn path_fault(e: Errno, code: &str) -> Fault {
+    let mut fault = startup_io(e);
+    fault.code = code.into();
+    fault.rc = 2;
+    fault
+}
+
 fn directory_handle(path: &Path) -> Result<File> {
-    open_directory(path, OFlags::PATH).map_err(|e| {
-        let mut fault = startup_io(e);
-        fault.rc = 2;
-        fault.code = if e == Errno::NOENT {
-            "profile_replaced"
-        } else {
-            "profile_path_unproved"
-        }
-        .into();
-        fault
+    open_directory(path, OFlags::PATH).map_err(|e| match e {
+        Errno::NOENT => path_fault(e, "profile_replaced"),
+        _ => path_fault(e, "profile_path_unproved"),
     })
 }
 
 fn directory_identity(path: &Path) -> Result<(u64, u64)> {
-    let m = directory_handle(path)?.metadata().map_err(startup_io)?;
-    Ok((m.dev(), m.ino()))
+    Ok(file_id(
+        &directory_handle(path)?.metadata().map_err(startup_io)?,
+    ))
 }
 
 fn singleton_idle(root: &File) -> Result<()> {
     for name in SINGLETONS {
         require(
-            matches!(
-                fd::statat(root, name, AtFlags::SYMLINK_NOFOLLOW),
-                Err(Errno::NOENT)
-            ),
+            matches!(lstat(root, name), Err(Errno::NOENT)),
             "profile_busy",
         )?;
     }
     Ok(())
+}
+
+fn lstat(dir: impl AsFd, name: impl rustix::path::Arg) -> rustix::io::Result<fd::Stat> {
+    fd::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
+fn kind(m: &fd::Stat) -> FileType {
+    FileType::from_raw_mode(m.st_mode)
 }
 
 #[cfg(not(test))]
@@ -118,16 +123,11 @@ use fd::openat2;
 #[cfg(test)]
 use unit_tests::openat2;
 
-fn open_directory(path: &Path, flags: OFlags) -> rustix::io::Result<File> {
-    let open = |flags| {
-        openat2(
-            fd::CWD,
-            path,
-            flags | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-    };
+/// Open with `flags`, again without NOATIME where the caller may not set it.
+fn noatime(
+    flags: OFlags,
+    open: impl Fn(OFlags) -> rustix::io::Result<OwnedFd>,
+) -> rustix::io::Result<File> {
     match open(flags) {
         Err(Errno::PERM) if flags.contains(OFlags::NOATIME) => open(flags - OFlags::NOATIME),
         result => result,
@@ -135,22 +135,19 @@ fn open_directory(path: &Path, flags: OFlags) -> rustix::io::Result<File> {
     .map(File::from)
 }
 
-pub(crate) fn read_directory(path: &Path) -> Result<File> {
-    open_directory(path, SOURCE_FLAGS).map_err(|error| {
-        let mut fault = startup_io(error);
-        fault.code = "profile_path_unproved".into();
-        fault.rc = 2;
-        fault
+fn open_directory(path: &Path, flags: OFlags) -> rustix::io::Result<File> {
+    let flags = flags | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    noatime(flags, |f| {
+        openat2(fd::CWD, path, f, Mode::empty(), ResolveFlags::NO_SYMLINKS)
     })
 }
 
+pub(crate) fn read_directory(path: &Path) -> Result<File> {
+    open_directory(path, SOURCE_FLAGS).map_err(|e| path_fault(e, "profile_path_unproved"))
+}
+
 fn read_lease(path: &Path) -> Result<File> {
-    let root = open_directory(path, SOURCE_FLAGS).map_err(|error| {
-        let mut fault = crate::environment::startup_io(error);
-        fault.code = "profile_path_unproved".into();
-        fault.rc = 2;
-        fault
-    })?;
+    let root = read_directory(path)?;
     // Share reads while excluding a resident's in-place writer.
     fd::flock(&root, fd::FlockOperation::NonBlockingLockShared)
         .map_err(|_| Fault::refuse("profile_busy"))?;
@@ -181,12 +178,7 @@ fn open_source(parent: &File, name: &CStr, kind: OFlags) -> rustix::io::Result<F
 }
 
 fn open_source_with(parent: &File, name: &CStr, flags: OFlags) -> rustix::io::Result<File> {
-    let open = |flags| openat2(parent, name, flags, Mode::empty(), DESCEND);
-    match open(flags) {
-        Err(Errno::PERM) if flags.contains(OFlags::NOATIME) => open(flags - OFlags::NOATIME),
-        result => result,
-    }
-    .map(File::from)
+    noatime(flags, |f| openat2(parent, name, f, Mode::empty(), DESCEND))
 }
 
 pub(crate) struct SourceIdentity {
@@ -230,8 +222,8 @@ impl CopyAccess {
                     .contains(FdFlags::CLOEXEC),
             "profile_source_flags",
         )?;
-        let meta = handle.metadata().map_err(startup_io)?;
-        self.inodes.insert((meta.dev(), meta.ino()));
+        self.inodes
+            .insert(file_id(&handle.metadata().map_err(startup_io)?));
         Ok(())
     }
 
@@ -280,12 +272,18 @@ fn credential_entry(path: &str, name: &CStr) -> bool {
 }
 
 fn entry_fault(e: Errno) -> Fault {
-    let mut fault = crate::environment::startup_io(e);
-    if matches!(e, Errno::LOOP | Errno::XDEV | Errno::NOTDIR) {
-        fault.code = "profile_clone_entry".into();
-        fault.rc = 2;
+    match e {
+        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => path_fault(e, "profile_clone_entry"),
+        _ => startup_io(e),
     }
-    fault
+}
+
+/// Errors after which a reflink or sendfile falls back to the next transfer method.
+fn fallback(e: Errno) -> bool {
+    matches!(
+        e,
+        Errno::OPNOTSUPP | Errno::NOTTY | Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::PERM
+    )
 }
 
 fn source_entry(parent: &File, name: &CStr, kind: OFlags) -> Result<File> {
@@ -303,12 +301,11 @@ fn stamp(m: &fs::Metadata) -> (u64, i64, i64, i64, i64) {
 }
 
 const CLONE_SECONDS: f64 = 6.0;
-// Owned browser opens have a separate IPC window. Leave time for display startup,
-// CDP verification and rollback after the copy.
+// Owned opens leave room after the copy for display startup, CDP checks and rollback.
 const OWNED_CLONE_BASE: Duration = Duration::from_secs(12);
 const OWNED_CLONE_LIMIT: Duration = Duration::from_secs(100);
 const CLONE_BYTES_PER_SECOND: u64 = 64 * 1024 * 1024;
-// Reads of one store whose source kept changing under the copy.
+// Reads of one store that kept changing under the copy.
 const RESTING_READS: usize = 16;
 const RESTING_PAUSE: Duration = Duration::from_millis(5);
 const ENTRY_LIMIT: usize = 65536;
@@ -326,9 +323,7 @@ fn excluded(bytes: &[u8], depth: usize) -> bool {
             )
 }
 
-/// Whether `bytes` names a journal of one of the `stores` listed beside it. Only a regular
-/// file no clone leaves out is a store: a journal beside a directory or an excluded entry
-/// is an entry of its own.
+/// Whether `bytes` names a journal of one of `stores`, the unexcluded regular files beside it.
 fn journal(bytes: &[u8], stores: &[CString]) -> bool {
     bytes
         .strip_suffix(b"-wal")
@@ -344,9 +339,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// One copy of a profile tree. The source stays in use by its own browser: entries are
-/// read through held descriptors, a store that changed under the read is read again, an
-/// entry that left the source is skipped and recorded, and nothing here else refuses.
+/// One copy of a profile tree its browser may still be writing.
 struct CopyProfile {
     deadline: Instant,
     owned_window: Option<(Instant, Instant)>,
@@ -454,7 +447,6 @@ impl CopyProfile {
         require(Instant::now() < self.deadline, "profile_clone_timeout")
     }
 
-    /// Record the entry `name` of the directory at `path` as one that left the source.
     fn left(&mut self, path: &str, name: &CStr) -> Result<()> {
         if credential_entry(path, name) {
             self.access.credential_skipped += 1;
@@ -465,15 +457,13 @@ impl CopyProfile {
         Ok(())
     }
 
-    /// Write one source file into its created copy and report how it then stood, how it was
-    /// written and whether it changed under the read.
+    /// Copy one file; report its metadata after, reflink, and whether it changed under the read.
     fn transfer(
         &mut self,
         source: &mut File,
         dest: &mut File,
         opaque: bool,
     ) -> Result<Option<(fs::Metadata, bool, bool)>> {
-        use crate::environment::startup_io;
         self.check_time()?;
         dest.set_len(0).map_err(startup_io)?;
         dest.seek(SeekFrom::Start(0)).map_err(startup_io)?;
@@ -504,14 +494,7 @@ impl CopyProfile {
                 }
                 true
             }
-            Err(
-                Errno::OPNOTSUPP
-                | Errno::NOTTY
-                | Errno::XDEV
-                | Errno::INVAL
-                | Errno::NOSYS
-                | Errno::PERM,
-            ) if opaque => {
+            Err(e) if fallback(e) && opaque => {
                 let mut offset = 0;
                 while offset < before.len() {
                     self.check_time()?;
@@ -526,29 +509,13 @@ impl CopyProfile {
                             break;
                         }
                         Ok(_) | Err(Errno::INTR) => (),
-                        Err(
-                            Errno::OPNOTSUPP
-                            | Errno::NOTTY
-                            | Errno::XDEV
-                            | Errno::INVAL
-                            | Errno::NOSYS
-                            | Errno::PERM,
-                        ) => {
-                            return Ok(None);
-                        }
+                        Err(e) if fallback(e) => return Ok(None),
                         Err(e) => return Err(startup_io(e)),
                     }
                 }
                 false
             }
-            Err(
-                Errno::OPNOTSUPP
-                | Errno::NOTTY
-                | Errno::XDEV
-                | Errno::INVAL
-                | Errno::NOSYS
-                | Errno::PERM,
-            ) => {
+            Err(e) if fallback(e) => {
                 if self.buffer.is_empty() {
                     self.buffer.resize(256 * 1024, 0);
                 }
@@ -564,7 +531,7 @@ impl CopyProfile {
                                 after_first_chunk();
                             }
                         }
-                        // A file truncated under the read is read again, not refused.
+                        // Truncated under the read: read again, not refused.
                         Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                             truncated = true;
                             #[cfg(test)]
@@ -596,17 +563,14 @@ impl CopyProfile {
         } else {
             before
         };
-        // A store truncated under the read is not at rest, whatever it then stands as: it may
-        // have been written back to the same size within one tick of its stamps.
+        // A store truncated under the read is not at rest even if its stamps match afterwards.
         let changed = truncated || stamp(&before) != stamp(&after);
         Ok(Some((after, reflink, changed)))
     }
 
-    /// Copy a store and the journal siblings listed with it as one snapshot. `path` is the
-    /// store's directory below the root of the clone, for the names it records.
+    /// Copy a store and its listed journals as one snapshot; `path` is its directory in the clone.
     fn store(&mut self, from: &File, to: &File, names: &[CString], path: &str) -> Result<()> {
-        let parent = from.metadata().map_err(startup_io)?;
-        let parent = (parent.dev(), parent.ino());
+        let parent = file_id(&from.metadata().map_err(startup_io)?);
         let mut members = Vec::new();
         for name in names {
             self.check_time()?;
@@ -614,11 +578,7 @@ impl CopyProfile {
                 self.left(path, name)?;
                 continue;
             };
-            // Opened without blocking: a journal may be anything, and only a regular file is a store.
-            require(
-                source.metadata().map_err(startup_io)?.is_file(),
-                "profile_clone_entry",
-            )?;
+            let source = regular(source)?;
             let dest = File::from(
                 fd::openat2(
                     to,
@@ -658,8 +618,7 @@ impl CopyProfile {
                     member.changed = changed;
                 }
             }
-            // A member unlinked under its read left the source, or its browser replaced it
-            // under an atomic rename. The name is opened again before its copy is dropped.
+            // A member unlinked under its read left or was renamed over: reopen before dropping it.
             let mut present = 0;
             for i in 0..members.len() {
                 let gone = match &members[i].after {
@@ -667,12 +626,7 @@ impl CopyProfile {
                     Some((after, _)) if after.nlink() == 0 => {
                         match self.access.open(from, &members[i].name, OFlags::empty())? {
                             Some(source) => {
-                                require(
-                                    source.metadata().map_err(startup_io)?.is_file(),
-                                    "profile_clone_entry",
-                                )?;
-                                // The replacement is read again from its start on the next round.
-                                members[i].source = source;
+                                members[i].source = regular(source)?;
                                 members[i].changed = true;
                                 false
                             }
@@ -698,9 +652,7 @@ impl CopyProfile {
             if let Some(after_store_read) = &mut self.after_store_read {
                 after_store_read();
             }
-            // The snapshot rests when every member stood still from before its own read to
-            // the end of the round. A member changed under its read may be torn, so it is
-            // read again whatever it stands as afterwards.
+            // The snapshot rests when no member changed from before its read to the round's end.
             resting = true;
             for member in &members {
                 let (after, _) = member.after.as_ref().unwrap();
@@ -716,8 +668,7 @@ impl CopyProfile {
             }
         }
         for member in &members {
-            // The clone is accounted as it stands, which is less than the source when a read
-            // of it was cut short.
+            // The clone is accounted as it stands, short when a read was cut short.
             let (_, reflink) = member.after.as_ref().unwrap();
             if member.opaque {
                 self.access.credential_copied += 1;
@@ -728,7 +679,6 @@ impl CopyProfile {
             } else {
                 self.copied += 1;
             }
-            // One snapshot that never rested is unproved for each of its members.
             if !resting && !member.opaque {
                 self.unstable
                     .push(format!("{path}{}", member.name.to_string_lossy()));
@@ -737,11 +687,11 @@ impl CopyProfile {
         Ok(())
     }
 
-    /// Copy the tree at `from` into `to`; `path` is `from` below the root of the clone.
+    /// Copy the tree at `from` into `to`; `path` is `from` in the clone.
     fn directory(&mut self, from: &File, to: &File, depth: usize, path: &str) -> Result<()> {
         self.check_time()?;
         require(depth < 128, "profile_clone_depth")?;
-        // One listing orders the walk; an entry that appears afterwards belongs to a later copy.
+        // One listing orders the walk; later entries belong to a later copy.
         let mut names: Vec<CString> = Vec::new();
         let listing = self
             .access
@@ -758,17 +708,15 @@ impl CopyProfile {
         }
         names.sort();
         names.dedup();
-        // A journal is copied with its store: a regular file beside it that no clone leaves out.
+        // A journal is copied with its store.
         let mut stores = Vec::new();
         for name in &names {
             self.check_time()?;
             if excluded(name.as_bytes(), depth) {
                 continue;
             }
-            match fd::statat(from, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile => {
-                    stores.push(name.clone())
-                }
+            match lstat(from, name) {
+                Ok(m) if kind(&m) == FileType::RegularFile => stores.push(name.clone()),
                 Ok(_) | Err(Errno::NOENT) => (),
                 Err(error) => return Err(startup_io(error)),
             }
@@ -786,7 +734,7 @@ impl CopyProfile {
             if journal(bytes, &stores) {
                 continue;
             }
-            let m = match fd::statat(from, name, AtFlags::SYMLINK_NOFOLLOW) {
+            let m = match lstat(from, name) {
                 Ok(m) => m,
                 Err(Errno::NOENT) => {
                     self.left(path, name)?;
@@ -794,7 +742,7 @@ impl CopyProfile {
                 }
                 Err(e) => return Err(startup_io(e)),
             };
-            if FileType::from_raw_mode(m.st_mode) == FileType::Directory {
+            if kind(&m) == FileType::Directory {
                 let Some(source) = self.access.open(from, name, OFlags::DIRECTORY)? else {
                     self.left(path, name)?;
                     continue;
@@ -802,10 +750,7 @@ impl CopyProfile {
                 let nested = format!("{path}{}/", name.to_string_lossy());
                 self.directory(&source, &create_directory(to, name)?, depth + 1, &nested)?;
             } else {
-                require(
-                    FileType::from_raw_mode(m.st_mode) == FileType::RegularFile,
-                    "profile_clone_entry",
-                )?;
+                require(kind(&m) == FileType::RegularFile, "profile_clone_entry")?;
                 let mut group = vec![name.clone()];
                 for suffix in ["-journal", "-wal"] {
                     let sibling = CString::new([bytes, suffix.as_bytes()].concat())
@@ -821,6 +766,15 @@ impl CopyProfile {
     }
 }
 
+/// A store opened nonblocking may be anything; only a regular file is a store.
+fn regular(file: File) -> Result<File> {
+    require(
+        file.metadata().map_err(startup_io)?.is_file(),
+        "profile_clone_entry",
+    )?;
+    Ok(file)
+}
+
 /// Hold the nonblocking exclusive flock of an opened directory inode; `busy` names the refusal.
 pub(crate) fn exclusive(dir: File, busy: &str) -> Result<File> {
     fd::flock(&dir, fd::FlockOperation::NonBlockingLockExclusive)
@@ -830,42 +784,36 @@ pub(crate) fn exclusive(dir: File, busy: &str) -> Result<File> {
 
 pub(crate) fn create_directory(parent: &File, name: &CStr) -> Result<File> {
     fd::mkdirat(parent, name, Mode::RWXU).map_err(startup_io)?;
-    Ok(File::from(
-        fd::openat2(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            DESCEND,
-        )
-        .map_err(startup_io)?,
-    ))
+    Ok(File::from(open_child(parent, name).map_err(startup_io)?))
+}
+
+fn open_child(parent: impl AsFd, name: &CStr) -> rustix::io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    fd::openat2(parent, name, flags, Mode::empty(), DESCEND)
 }
 
 fn unlink_owned(dir: BorrowedFd<'_>, name: &CStr, inode: (u64, u64), flags: AtFlags) -> Result<()> {
-    let m = fd::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    require((m.st_dev, m.st_ino) == inode, "staging_replaced")?;
+    let m = lstat(dir, name)?;
+    require(stat_id(&m) == inode, "staging_replaced")?;
     Ok(fd::unlinkat(dir, name, flags)?)
 }
 
 pub(crate) fn drain_directory(dir: &File) -> Result<()> {
-    // The existing close and rollback paths drain the pinned clone directory. Keep its ownership
-    // marker until the credential files are gone, so an interrupted drain can be retried.
-    let staging =
+    // Keep the ownership marker until the credential files are gone, so a drain can be retried.
+    let run =
         clone_directory_path(dir).filter(|path| path.file_name().and_then(clone_run_id).is_some());
-    let tracked = staging.as_deref().is_some_and(|path| {
-        path.file_name()
-            .and_then(clone_run_id)
-            .is_some_and(|run| CloneOwner::read(dir, run).is_ok())
-    });
+    let tracked = run
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(clone_run_id)
+        .is_some_and(|run| CloneOwner::read(dir, run).is_ok());
     drain_entries(dir, tracked)?;
     if tracked {
         fd::unlinkat(dir, CLONE_OWNER, AtFlags::empty())?;
     }
-    // A failed launch owes only its own pinned tree. A sibling sweep can
-    // wait on unrelated browsers after the rollback deadline.
+    // A failed launch owes only its own tree: a sibling sweep could outlast the rollback deadline.
     if crate::authority::open_cleanup_end().is_none()
-        && let Some(work) = staging.as_deref().and_then(Path::parent)
+        && let Some(work) = run.as_deref().and_then(Path::parent)
     {
         sweep_orphan_clones(work);
     }
@@ -886,18 +834,11 @@ fn drain_entries(dir: &File, keep_owner: bool) -> Result<()> {
                 continue;
             }
             let parent = parent.fd()?;
-            let m = fd::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            let inode = (m.st_dev, m.st_ino);
-            if FileType::from_raw_mode(m.st_mode) == FileType::Directory {
-                let child = fd::openat2(
-                    parent,
-                    name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    DESCEND,
-                )?;
-                let actual = fd::fstat(&child)?;
-                require((actual.st_dev, actual.st_ino) == inode, "staging_replaced")?;
+            let m = lstat(parent, name)?;
+            let inode = stat_id(&m);
+            if kind(&m) == FileType::Directory {
+                let child = open_child(parent, name)?;
+                require(stat_id(&fd::fstat(&child)?) == inode, "staging_replaced")?;
                 walk.push((Dir::new(child)?, Some((name.to_owned(), inode))));
             } else {
                 unlink_owned(parent, name, inode, AtFlags::empty())?;
@@ -921,7 +862,6 @@ fn clone_run_id(name: &OsStr) -> Option<&str> {
 
 fn clone_directory_path(dir: &File) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
-
     fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
 }
 
@@ -931,6 +871,10 @@ fn private_mode(meta: &fs::Metadata, mode: u32) -> bool {
 
 fn file_id(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
+}
+
+fn stat_id(m: &fd::Stat) -> (u64, u64) {
+    (m.st_dev, m.st_ino)
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -979,8 +923,7 @@ fn process_scope() -> Result<(String, (u64, u64))> {
 
 impl CloneOwner {
     fn record(path: &Path, dir: &File, meta: &fs::Metadata) -> Result<()> {
-        // Production copies target a native Owned staging directory. Copy-only fixtures can
-        // use their own private destinations and leave no marker for the resident to sweep.
+        // Only a native Owned staging directory gets a marker; copy-only fixtures leave none.
         let Some(run_id) = path.file_name().and_then(clone_run_id) else {
             return Ok(());
         };
@@ -996,7 +939,7 @@ impl CloneOwner {
         )?;
         let (boot, pid_namespace) = process_scope()?;
         let pid = std::process::id();
-        let owner = Self {
+        Self {
             pid,
             start_time: x11::start(pid)?,
             run_id: run_id.to_owned(),
@@ -1005,8 +948,8 @@ impl CloneOwner {
             work: file_id(&work),
             directory: file_id(meta),
             browser: None,
-        };
-        owner.write(dir)
+        }
+        .write(dir)
     }
 
     fn write(&self, dir: &File) -> Result<()> {
@@ -1014,25 +957,19 @@ impl CloneOwner {
     }
 
     fn write_marker(&self, dir: &File, name: &CStr) -> Result<()> {
-        let marker = File::from(
-            fd::openat(
-                dir,
-                name,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(startup_io)?,
-        );
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let marker =
+            File::from(fd::openat(dir, name, flags, Mode::RUSR | Mode::WUSR).map_err(startup_io)?);
         serde_json::to_writer(&marker, self).map_err(startup_io)?;
         marker.sync_all().map_err(startup_io)?;
-        dir.sync_all().map_err(startup_io)?;
-        Ok(())
+        dir.sync_all().map_err(startup_io)
     }
 
     fn read(dir: &File, run: &str) -> Result<Self> {
-        let entry = fd::statat(dir, CLONE_OWNER, AtFlags::SYMLINK_NOFOLLOW)?;
+        let entry = lstat(dir, CLONE_OWNER)?;
         require(
-            FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile,
+            kind(&entry) == FileType::RegularFile,
             "clone_owner_unproved",
         )?;
         let marker = open_source(dir, CLONE_OWNER, OFlags::empty())?;
@@ -1041,7 +978,7 @@ impl CloneOwner {
         require(
             private_mode(&directory, 0o700)
                 && meta.is_file()
-                && file_id(&meta) == (entry.st_dev, entry.st_ino)
+                && file_id(&meta) == stat_id(&entry)
                 && private_mode(&meta, 0o600)
                 && meta.nlink() == 1
                 && meta.len() <= OWNER_LIMIT,
@@ -1056,10 +993,10 @@ impl CloneOwner {
     }
 
     fn witness_browser(root: &File, pid: u32) -> Result<()> {
-        let path = clone_directory_path(root).ok_or_else(|| Fault::refuse("staging_replaced"))?;
+        let replaced = || Fault::refuse("staging_replaced");
+        let path = clone_directory_path(root).ok_or_else(replaced)?;
         let stage = if path.file_name() == Some(OsStr::new("chrome")) {
-            path.parent()
-                .ok_or_else(|| Fault::refuse("staging_replaced"))?
+            path.parent().ok_or_else(replaced)?
         } else {
             path.as_path()
         };
@@ -1080,8 +1017,7 @@ impl CloneOwner {
         owner.browser = browser;
         owner.write_marker(&dir, CLONE_OWNER_UPDATE)?;
         fd::renameat(&dir, CLONE_OWNER_UPDATE, &dir, CLONE_OWNER)?;
-        dir.sync_all()?;
-        Ok(())
+        Ok(dir.sync_all()?)
     }
 
     fn gone(&self, boot: &str, pid_namespace: (u64, u64)) -> bool {
@@ -1098,10 +1034,8 @@ impl CloneOwner {
             Err(Errno::SRCH) => true,
             Err(_) => false,
             Ok(handle) => {
-                if matches!(x11::start(self.pid), Ok(birth) if birth != self.start_time) {
-                    return true;
-                }
-                process_exited(&handle, IMMEDIATE)
+                matches!(x11::start(self.pid), Ok(birth) if birth != self.start_time)
+                    || process_exited(&handle, IMMEDIATE)
             }
         }
     }
@@ -1122,8 +1056,7 @@ impl CloneOwner {
             file_id(&fs::metadata(format!("/proc/{}/exe", browser.pid))?) == browser.image,
             "clone_browser_image_unproved",
         )?;
-        // The resident witnessed this member of its browser launch group before publishing
-        // the session. A pinned process handle cannot signal a later user of the same PID.
+        // A pinned process handle cannot signal a later user of the same PID.
         match pidfd_send_signal(&handle, Signal::KILL) {
             Err(Errno::SRCH) => return Ok(()),
             result => result?,
@@ -1165,8 +1098,8 @@ fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
         if owner.work != file_id(&meta) || !owner.gone(&scope.0, scope.1) {
             continue;
         }
-        // Check the owner before locking, so an active clone can acquire its own lease. Only
-        // one sweeper may remove the dead owner's directory and publish its receipt.
+        // Check the owner before locking so an active clone can take its own lease; only one
+        // sweeper may remove a dead owner's directory and publish its receipt.
         if fd::flock(&dir, fd::FlockOperation::NonBlockingLockExclusive).is_err() {
             continue;
         }
@@ -1174,9 +1107,8 @@ fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
             continue;
         }
         let remove = || {
-            let current = fd::statat(work, name, AtFlags::SYMLINK_NOFOLLOW)?;
             require(
-                (current.st_dev, current.st_ino) == owner.directory,
+                stat_id(&lstat(work, name)?) == owner.directory,
                 "staging_replaced",
             )?;
             drain_entries(&dir, true)?;
@@ -1184,20 +1116,16 @@ fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
             if let Err(error) =
                 unlink_owned(work.as_fd(), name, owner.directory, AtFlags::REMOVEDIR)
             {
-                // Preserve ownership for retry if another member appeared during the drain.
+                // Keep ownership for a retry if a member appeared during the drain.
                 let _ = owner.write(&dir);
                 return Err(error);
             }
             require(
-                matches!(
-                    fd::statat(work, name, AtFlags::SYMLINK_NOFOLLOW),
-                    Err(Errno::NOENT)
-                ),
+                matches!(lstat(work, name), Err(Errno::NOENT)),
                 "staging_replaced",
             )
         };
-        // A recorded browser can outlive its resident and recreate the clone. Stop it by
-        // its witnessed process identity before removing the directory it was writing.
+        // A recorded browser can outlive its resident and recreate the clone: stop it first.
         let outcome = owner.stop_browser(&scope.0).and_then(|()| {
             let mut outcome = remove();
             for _ in 0..4 {
@@ -1240,51 +1168,40 @@ fn managed_run(name: &CStr) -> bool {
             .is_some_and(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit))
 }
 
-/// Sweep this private resident work directory and the other hosts in its dynamic runs directory.
+/// Sweep this private work directory and the other hosts in its runs directory.
 pub(crate) fn sweep_orphan_clones(work: &Path) {
     let (Ok(scope), Ok(dir)) = (process_scope(), read_directory(work)) else {
         return;
     };
     let _ = sweep_work(&dir, &scope);
-    // A task-free controller creates a new run/host for each allocation. The work directory
-    // name and the run id constrain discovery to that layout, even with custom --runs roots.
-    let Some(run) = work
+    sweep_runs(work, &scope);
+}
+
+/// A task-free controller creates a run/host per allocation; the host name and run id confine
+/// discovery to that layout, even with custom --runs roots.
+fn sweep_runs(work: &Path, scope: &(String, (u64, u64))) -> Option<()> {
+    let run = work
         .parent()
-        .filter(|_| work.file_name() == Some(OsStr::new("host")))
-    else {
-        return;
-    };
-    let Some(name) = run
-        .file_name()
-        .and_then(|n| CString::new(n.as_bytes()).ok())
-    else {
-        return;
-    };
-    if !managed_run(&name) {
-        return;
-    }
-    let Some(runs) = run.parent().and_then(|path| read_directory(path).ok()) else {
-        return;
-    };
-    if !runs.metadata().is_ok_and(|meta| private_mode(&meta, 0o700)) {
-        return;
-    }
-    let Ok(siblings) = entries(&runs) else {
-        return;
-    };
-    for sibling in siblings.flatten() {
-        if crate::authority::authority_live().is_err() {
-            return;
-        }
+        .filter(|_| work.file_name() == Some(OsStr::new("host")))?;
+    let name = CString::new(run.file_name()?.as_bytes())
+        .ok()
+        .filter(|n| managed_run(n))?;
+    let runs = read_directory(run.parent()?).ok()?;
+    runs.metadata()
+        .ok()
+        .filter(|meta| private_mode(meta, 0o700))?;
+    for sibling in entries(&runs).ok()?.flatten() {
+        crate::authority::authority_live().ok()?;
         let candidate = sibling.file_name();
         if candidate != name.as_c_str()
             && managed_run(candidate)
             && let Some(sibling_run) = private_child(&runs, candidate)
             && let Some(host) = private_child(&sibling_run, c"host")
         {
-            let _ = sweep_work(&host, &scope);
+            let _ = sweep_work(&host, scope);
         }
     }
+    Some(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1406,12 +1323,11 @@ fn package(launcher: &Path) -> Option<ChromePackage> {
 
 pub(crate) fn chrome_dependency() -> Value {
     let result = ChromePackage::resolve(Path::new(LAUNCHER)).map(|p| p.resolved());
-    let ownership_detail = result.as_ref().err().and_then(|error| {
-        error
-            .detail
-            .starts_with("wrong_owner_or_mode: ")
-            .then(|| error.detail.clone())
-    });
+    let ownership_detail = result
+        .as_ref()
+        .err()
+        .map(|error| error.detail.clone())
+        .filter(|detail| detail.starts_with("wrong_owner_or_mode: "));
     let mut row = dependency_result(result);
     if let Some(detail) = ownership_detail {
         row["detail"] = json!(detail);
@@ -1423,15 +1339,9 @@ pub(crate) fn chrome_dependency() -> Value {
 pub fn browser_identity(executable: &str) -> Result<FileIdentity> {
     let path = Path::new(executable);
     let launcher = Path::new(LAUNCHER);
-    let roots = [
-        Path::new(CHROME_ROOT),
-        Path::new("/usr/bin"),
-        Path::new("/bin"),
-        Path::new("/etc/alternatives"),
-    ];
+    let roots = [CHROME_ROOT, "/usr/bin", "/bin", "/etc/alternatives"].map(Path::new);
     if CHROME.contains(&executable) {
-        // Chrome may be visible through the package mount even when its alternatives
-        // are absent. An existing alias must still name that same package launcher.
+        // Alternatives may be absent, but an existing alias must name the package launcher.
         for dir in CHROME_ALIAS_DIRS {
             check_chrome_alias(&Path::new(dir).join(path), launcher, &roots)?;
         }
@@ -1458,8 +1368,7 @@ pub fn browser_identity(executable: &str) -> Result<FileIdentity> {
     ChromePackage::resolve(launcher)
         .map(|package| package.image)
         .map_err(|mut fault| {
-            // Inventory reads this field as a refusal identifier. The native
-            // dependency report carries the metadata for the packaged image.
+            // Inventory reads this detail as a refusal identifier.
             if fault.detail.starts_with("wrong_owner_or_mode: ") {
                 fault.detail = "wrong_owner_or_mode".into();
             }
@@ -1467,7 +1376,6 @@ pub fn browser_identity(executable: &str) -> Result<FileIdentity> {
         })
 }
 
-/// Whether `label` names a Chrome profile directory.
 fn profile_label(label: &str) -> bool {
     label == "Default"
         || label
@@ -1477,7 +1385,13 @@ fn profile_label(label: &str) -> bool {
 
 /// Identify `Default` at an explicit root without searching the user's browser directories.
 pub fn browser_seed_identity(root: &Path) -> Result<String> {
-    let candidate = Candidate::browser_seed(root)?;
+    require(root.is_absolute(), "profile_path_unproved")?;
+    let launcher = Path::new(LAUNCHER);
+    let package = ChromePackage::resolve(launcher)?;
+    let dir = root.join("Default");
+    local_dir(root, root)?;
+    local_dir(root, &dir)?;
+    let candidate = Candidate::new(launcher, root, &dir, Some(package))?;
     Ok(format!(
         "{}:{}",
         candidate.id,
@@ -1486,13 +1400,17 @@ pub fn browser_seed_identity(root: &Path) -> Result<String> {
     ))
 }
 
+fn unavailable(e: Errno) -> Fault {
+    match e {
+        Errno::NOENT => Fault::refuse("profile_unavailable"),
+        _ => Fault::refuse("profile_path_unproved"),
+    }
+}
+
 fn verify_image(pid: u32, package: Option<(u64, u64)>) -> Result<()> {
     let image = fs::metadata(format!("/proc/{pid}/exe"))
         .map_err(|_| Fault::refuse("window_profile_unproved"))?;
-    require(
-        package == Some((image.dev(), image.ino())),
-        "window_profile_unproved",
-    )
+    require(package == Some(file_id(&image)), "window_profile_unproved")
 }
 
 struct Catalogue {
@@ -1510,14 +1428,14 @@ impl NativeMarkers {
     fn read(root: &File) -> Result<Self> {
         let mut markers = [None; SINGLETONS.len()];
         for (marker, name) in markers.iter_mut().zip(SINGLETONS) {
-            match fd::statat(root, name, AtFlags::SYMLINK_NOFOLLOW) {
+            match lstat(root, name) {
                 Ok(m) => {
                     require(
-                        FileType::from_raw_mode(m.st_mode) == FileType::Symlink
+                        kind(&m) == FileType::Symlink
                             && m.st_uid == rustix::process::getuid().as_raw(),
                         "profile_busy",
                     )?;
-                    *marker = Some((m.st_dev, m.st_ino));
+                    *marker = Some(stat_id(&m));
                 }
                 Err(Errno::NOENT) => {}
                 Err(e) => return Err(e.into()),
@@ -1545,8 +1463,8 @@ impl NativeMarkers {
         )?;
         for (name, seen) in SINGLETONS.into_iter().zip(current.0).rev() {
             if let Some(inode) = seen {
-                let m = fd::statat(root, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                require((m.st_dev, m.st_ino) == inode, "profile_busy")?;
+                let m = lstat(root, name)?;
+                require(stat_id(&m) == inode, "profile_busy")?;
                 fd::unlinkat(root, name, AtFlags::empty())?;
             }
         }
@@ -1572,17 +1490,7 @@ pub(crate) struct Candidate {
     sealed: Option<WindowSeal>,
 }
 impl Candidate {
-    fn browser_seed(root: &Path) -> Result<Self> {
-        require(root.is_absolute(), "profile_path_unproved")?;
-        let launcher = Path::new(LAUNCHER);
-        let package = ChromePackage::resolve(launcher)?;
-        let dir = root.join("Default");
-        local_dir(root, root)?;
-        local_dir(root, &dir)?;
-        Self::new(launcher, root, &dir, Some(package))
-    }
-
-    /// The source of an owned private clone named by the seed handle `<id>:<root>`.
+    /// The source of an owned clone named by the seed handle `<id>:<root>`.
     pub(crate) fn owned_source(handle: &str, work: &Path) -> Result<Self> {
         let (id, root) = handle
             .split_once(':')
@@ -1594,10 +1502,8 @@ impl Candidate {
         Self::owned_profile(Some(id), Path::new(root), Some("Default"), work)
     }
 
-    /// Resolve the source of an owned private clone at an explicit root. The browser that
-    /// owns the profile may be running: nothing here reads a lock or requires it idle.
-    /// `label` names the profile directory; without it `id` selects the profile among the
-    /// root's own, as the identity of a candidate or of its inventory row.
+    /// Resolve an owned clone's source at an explicit root, whose browser may be running: no
+    /// lock is read. Without `label`, `id` (candidate or inventory row) selects the profile.
     pub(crate) fn owned_profile(
         id: Option<&str>,
         root: &Path,
@@ -1611,14 +1517,9 @@ impl Candidate {
         )?;
         let launcher = Path::new(LAUNCHER);
         let package = ChromePackage::resolve(launcher)?;
-        // Opened for reading: the root's profiles are listed and read through this handle.
-        let handle = match open_directory(root, OFlags::RDONLY | OFlags::NOATIME) {
-            Ok(handle) => handle,
-            Err(Errno::NOENT) => return Err(Fault::refuse("profile_unavailable")),
-            Err(_) => return Err(Fault::refuse("profile_path_unproved")),
-        };
-        // The root is the directory that was named, neither an alias of it nor one that
-        // another account could plant a profile in.
+        // The root's profiles are listed and read through this handle.
+        let handle = open_directory(root, OFlags::RDONLY | OFlags::NOATIME).map_err(unavailable)?;
+        // The root is the named directory, not an alias or one another account could write.
         let r = handle.metadata()?;
         require(
             local_dir(root, root).is_ok() && metadata_owner(r.uid(), r.mode()),
@@ -1634,28 +1535,21 @@ impl Candidate {
         require(profile_label(&label), "profile_path_unproved")?;
         let dir = root.join(&label);
         let name = CString::new(label.as_bytes()).map_err(Fault::runtime)?;
-        let child = match source_entry(&handle, &name, OFlags::DIRECTORY) {
-            Ok(child) => child,
-            Err(_) => return Err(Fault::refuse("profile_unavailable")),
-        };
+        let child = source_entry(&handle, &name, OFlags::DIRECTORY)
+            .map_err(|_| Fault::refuse("profile_unavailable"))?;
         let c = child.metadata()?;
         require(metadata_owner(c.uid(), c.mode()), "profile_path_unproved")?;
         require(initialized(&child, false)?, "profile_uninitialized")?;
-        // The candidate is the root and profile directory whose ownership and contents were
-        // just read, not whichever directory stands at their paths by the time it is built.
+        // The candidate must be the root and directory just read, not later ones at their paths.
         let candidate = Self::new(launcher, root, &dir, Some(package))?;
-        let pinned = Self::profile_id(
-            [launcher, root, &dir],
-            [(r.dev(), r.ino()), (c.dev(), c.ino())],
-        )?;
+        let pinned = Self::profile_id([launcher, root, &dir], [file_id(&r), file_id(&c)])?;
         require(candidate.id == pinned, "profile_replaced")?;
         if let Some(id) = id {
-            require(candidate.identified(id), "profile_replaced")?;
+            require(Self::named(&candidate.id, id), "profile_replaced")?;
         }
         Ok(candidate)
     }
 
-    /// The label of the root's profile whose candidate, or whose inventory row, has `id`.
     fn owned_label(root: &Path, handle: &File, launcher: &Path, id: &str) -> Result<String> {
         let r = handle.metadata()?;
         for (i, entry) in entries(handle)?.enumerate() {
@@ -1668,15 +1562,14 @@ impl Candidate {
             if !profile_label(label) {
                 continue;
             }
-            // Only a directory beside the others can be a profile: a file, a symlink or an
-            // entry that left under the listing is passed over, not refused.
+            // A file, symlink or vanished entry is passed over, not refused.
             let Ok(child) = source_entry(handle, entry.file_name(), OFlags::DIRECTORY) else {
                 continue;
             };
             let c = child.metadata()?;
             let candidate = Self::profile_id(
                 [launcher, root, &root.join(label)],
-                [(r.dev(), r.ino()), (c.dev(), c.ino())],
+                [file_id(&r), file_id(&c)],
             )?;
             if Self::named(&candidate, id) {
                 return Ok(label.to_owned());
@@ -1685,18 +1578,13 @@ impl Candidate {
         Err(Fault::refuse("profile_unavailable"))
     }
 
-    /// Whether `id` is the identity of the candidate `candidate` or of its inventory row.
+    /// Whether `id` identifies `candidate` or its inventory row.
     fn named(candidate: &str, id: &str) -> bool {
         candidate == id || Self::inventory_id(candidate) == id
     }
 
     fn inventory_id(candidate: &str) -> String {
         digest(format!("browser-profile-metadata:{candidate}").as_bytes())
-    }
-
-    /// Whether `id` is this candidate's identity or that of its inventory row.
-    fn identified(&self, id: &str) -> bool {
-        Self::named(&self.id, id)
     }
 
     fn profile_id(
@@ -1717,12 +1605,15 @@ impl Candidate {
         Ok(digest(&bytes))
     }
 
+    /// The identity of `binary` with the directories now at `root` and `dir`.
+    fn path_id(binary: &Path, root: &Path, dir: &Path) -> Result<String> {
+        let ids = [directory_identity(root)?, directory_identity(dir)?];
+        Self::profile_id([binary, root, dir], ids)
+    }
+
     fn new(binary: &Path, root: &Path, dir: &Path, package: Option<ChromePackage>) -> Result<Self> {
         Ok(Self {
-            id: Self::profile_id(
-                [binary, root, dir],
-                [directory_identity(root)?, directory_identity(dir)?],
-            )?,
+            id: Self::path_id(binary, root, dir)?,
             executable: binary.into(),
             root: root.into(),
             dir: dir.into(),
@@ -1741,13 +1632,7 @@ impl Candidate {
 
     pub fn recheck(&self) -> Result<()> {
         require(self.executable.exists(), "profile_replaced")?;
-        let id = Self::profile_id(
-            [&self.executable, &self.root, &self.dir],
-            [
-                directory_identity(&self.root)?,
-                directory_identity(&self.dir)?,
-            ],
-        )?;
+        let id = Self::path_id(&self.executable, &self.root, &self.dir)?;
         require(
             id == self.id && package(&self.executable) == self.package,
             "profile_replaced",
@@ -1769,7 +1654,6 @@ impl Candidate {
         )
     }
 
-    /// The private copy of this profile at `dest`, with its receipt.
     pub(crate) fn copy_to(
         &self,
         dest: &Path,
@@ -1786,9 +1670,8 @@ impl Candidate {
         target: &File,
         until: Instant,
     ) -> Result<(Self, Value, SourceIdentity)> {
-        // The size-based extension must never borrow the room required by
-        // owned_ready. Keep a local transfer timeout distinct from exhausting
-        // the caller's remaining construction budget.
+        // The size-based extension never borrows owned_ready's room, and a local transfer
+        // timeout stays distinct from exhausting the caller's budget.
         let cutoff = until
             .checked_sub(crate::cdp::OWNED_READY_ROOM)
             .ok_or_else(|| Fault::refuse("deadline"))?;
@@ -1827,7 +1710,7 @@ impl Candidate {
         let meta = target.metadata().map_err(startup_io)?;
         require(
             dest.canonicalize().map_err(startup_io)? == dest
-                && directory_identity(dest)? == (meta.dev(), meta.ino()),
+                && directory_identity(dest)? == file_id(&meta),
             "staging_replaced",
         )?;
         copy.check_time()?;
@@ -1865,12 +1748,12 @@ impl Candidate {
         live()?;
         self.recheck()?;
         live()?;
-        let root = &self.root;
-        // flock the already existing directory inode, shared by every resident,
-        // without creating, removing or taking over a browser-owned lock file.
+        // flock the existing directory inode shared by every resident, never a browser lock file.
         let lease = exclusive(self.root_handle()?, "profile_busy")?;
-        let m = lease.metadata()?;
-        require((m.dev(), m.ino()) == identity(root)?, "profile_replaced")?;
+        require(
+            file_id(&lease.metadata()?) == identity(&self.root)?,
+            "profile_replaced",
+        )?;
         live()?;
         self.idle()?;
         live()?;
@@ -1955,7 +1838,7 @@ impl Candidate {
                     let m =
                         fs::metadata(path).map_err(|_| Fault::refuse("window_profile_unproved"))?;
                     require(
-                        m.is_dir() && (m.dev(), m.ino()) == identity(&self.root)?,
+                        m.is_dir() && file_id(&m) == identity(&self.root)?,
                         "window_profile_unproved",
                     )?;
                 }
@@ -1972,8 +1855,7 @@ impl Candidate {
         Ok(has_root && (has_dir || dir == "Default"))
     }
 
-    // A startup directory cannot identify the current default context after a
-    // profile switch. Require a sole normal directory when first pinning it.
+    // A startup directory cannot identify the default context after a profile switch.
     pub(crate) fn sole_directory(&self) -> Result<bool> {
         for (i, entry) in fs::read_dir(&self.root)?.enumerate() {
             require(i < 4096, "metadata_limit")?;
@@ -2004,8 +1886,7 @@ impl Candidate {
             bytes.len() <= 65536 && bytes.pop() == Some(0),
             "window_profile_unproved",
         )?;
-        // Chrome may replace the whole argv with one process-title string.
-        // Never reconstruct arguments by splitting that string on whitespace.
+        // Chrome may replace argv with one process title: never split it on whitespace.
         let mut args = bytes
             .split(|b| *b == 0)
             .skip(1)
@@ -2027,7 +1908,7 @@ impl Candidate {
             .package
             .as_ref()
             .ok_or_else(|| Fault::refuse("launcher_unqualified"))?;
-        // The packaged shell launcher uses its own path to locate its sibling Chrome image.
+        // The packaged launcher locates its sibling Chrome image from its own path.
         self.command_for(&package.launcher.path)
     }
 
@@ -2062,7 +1943,6 @@ impl Candidate {
         let Some(m) = optional_meta(&lock)? else {
             return Ok(None);
         };
-        let check = || Fault::refuse("window_profile_unproved");
         require(
             m.is_symlink() && m.uid() == rustix::process::getuid().as_raw(),
             "window_profile_unproved",
@@ -2075,8 +1955,8 @@ impl Candidate {
             .filter(|(h, _)| *h == hostname.trim_end())
             .and_then(|(_, pid)| pid.parse::<u32>().ok())
             .filter(|pid| *pid > 1)
-            .ok_or_else(check)?;
-        let inode = (m.dev(), m.ino());
+            .ok_or_else(|| Fault::refuse("window_profile_unproved"))?;
+        let inode = file_id(&m);
         require(identity(&lock)? == inode, "window_profile_unproved")?;
         Ok(Some(NativeOwner { pid, inode }))
     }
@@ -2086,7 +1966,7 @@ impl Candidate {
         require(self.root != default, "chrome_debugging_policy")?;
         match fs::metadata(default) {
             Ok(m) => require(
-                (m.dev(), m.ino()) != identity(&self.root)?,
+                file_id(&m) != identity(&self.root)?,
                 "chrome_debugging_policy",
             ),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -2095,44 +1975,37 @@ impl Candidate {
     }
 
     pub(crate) fn endpoint(&self) -> Result<(u16, String, (u64, u64))> {
-        use rustix::fs::{Mode, openat};
         self.recheck()?;
         let root = self.root_handle()?;
-        let fd = openat(
-            &root,
-            "DevToolsActivePort",
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            Fault::refuse(if e == rustix::io::Errno::NOENT {
-                "missing_endpoint"
-            } else {
-                "invalid_endpoint"
-            })
-        })?;
-        let f = File::from(fd);
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let f = File::from(
+            fd::openat(&root, "DevToolsActivePort", flags, Mode::empty()).map_err(|e| match e {
+                Errno::NOENT => Fault::refuse("missing_endpoint"),
+                _ => Fault::refuse("invalid_endpoint"),
+            })?,
+        );
         let m = f.metadata()?;
-        let inode = (m.dev(), m.ino());
+        let inode = file_id(&m);
         require(
             m.is_file() && m.uid() == rustix::process::getuid().as_raw() && m.len() <= 256,
             "invalid_endpoint",
         )?;
         let data = bounded(f, 256)?;
         let mut lines = data.lines();
+        let invalid = || Fault::refuse("invalid_endpoint");
         let port = lines
             .next()
             .and_then(|v| v.parse().ok())
-            .ok_or_else(|| Fault::refuse("invalid_endpoint"))?;
+            .ok_or_else(invalid)?;
         let id = lines
             .next()
             .and_then(|v| v.strip_prefix("/devtools/browser/"))
-            .ok_or_else(|| Fault::refuse("invalid_endpoint"))?;
+            .ok_or_else(invalid)?;
         let rm = root.metadata()?;
         self.recheck()?;
         require(
             lines.next().is_none()
-                && identity(&self.root)? == (rm.dev(), rm.ino())
+                && identity(&self.root)? == file_id(&rm)
                 && identity(&self.root.join("DevToolsActivePort"))? == inode,
             "invalid_endpoint",
         )?;
@@ -2211,7 +2084,7 @@ impl Candidate {
     }
 }
 
-/// A profile leased for one copy of it and pinned by path until the copy ends.
+/// A profile leased and pinned by path for one copy.
 struct CopySource<'a> {
     candidate: &'a Candidate,
     root: File,
@@ -2222,12 +2095,10 @@ struct CopySource<'a> {
 }
 
 impl<'a> CopySource<'a> {
-    /// Share the root lease and pin the root and profile directory by path.
     fn open(candidate: &'a Candidate, began: Instant, mut copy: CopyProfile) -> Result<Self> {
         copy.check_time()?;
         candidate.recheck()?;
-        // The lease shares reads while excluding a resident's in-place writer. The browser
-        // that owns the profile holds no lease, so it may keep running on the source.
+        // The owning browser holds no lease, so it may keep running on the source.
         copy.access.admit(SOURCE_FLAGS | OFlags::DIRECTORY)?;
         copy.check_time()?;
         let root = read_lease(&candidate.root)?;
@@ -2247,7 +2118,7 @@ impl<'a> CopySource<'a> {
         require(
             Candidate::profile_id(
                 [&candidate.executable, &candidate.root, &candidate.dir],
-                [(r.dev(), r.ino()), (s.dev(), s.ino())],
+                [file_id(&r), file_id(&s)],
             )? == candidate.id,
             "profile_replaced",
         )?;
@@ -2263,12 +2134,9 @@ impl<'a> CopySource<'a> {
 
     fn local_state(&mut self, target: &File) -> Result<()> {
         self.copy.check_time()?;
-        match fd::statat(&self.root, c"Local State", AtFlags::SYMLINK_NOFOLLOW) {
+        match lstat(&self.root, c"Local State") {
             Ok(m) => {
-                require(
-                    FileType::from_raw_mode(m.st_mode) == FileType::RegularFile,
-                    "profile_clone_entry",
-                )?;
+                require(kind(&m) == FileType::RegularFile, "profile_clone_entry")?;
                 self.copy
                     .store(&self.root, target, &[c"Local State".to_owned()], "")?;
             }
@@ -2306,7 +2174,7 @@ impl<'a> CopySource<'a> {
             self.began,
         );
         if owned {
-            // `source_profile_id` identifies seed handles. This is the ID from launch_list.
+            // `source_profile_id` identifies seed handles; this is launch_list's ID.
             receipt["source_inventory_profile_id"] =
                 json!(Candidate::inventory_id(&self.candidate.id));
             receipt["source_access"] = self.copy.access.receipt();
@@ -2320,7 +2188,6 @@ impl<'a> CopySource<'a> {
 }
 
 fn normalize_owned_exit(directory: &File) -> Result<()> {
-    // This directory and its Preferences file belong to the clone staging tree.
     let mut file = match fd::openat2(
         directory,
         c"Preferences",
@@ -2334,8 +2201,7 @@ fn normalize_owned_exit(directory: &File) -> Result<()> {
     };
     let entry = file.metadata().map_err(startup_io)?;
     require(entry.is_file() && entry.nlink() == 1, "profile_clone_entry")?;
-    // Chrome owns recovery of malformed preferences. The launch switch also suppresses
-    // the restore bubble if there is no usable exit record here.
+    // Chrome recovers malformed preferences; the launch switch suppresses the restore bubble.
     let reader = std::io::BufReader::new(&mut file);
     let mut preferences: Value = match serde_json::from_reader(reader) {
         Ok(preferences) => preferences,
@@ -2444,7 +2310,7 @@ impl Catalogue {
             check_time()?;
             return Ok((binaries, vec![]));
         }
-        // package() admits one canonical launcher. Inspect it once per discovery.
+        // package() admits one canonical launcher: inspect it once per discovery.
         let image = binaries.iter().find_map(|b| package(b));
         if image.is_some() {
             binaries.retain(|b| b == Path::new(LAUNCHER));
@@ -2467,15 +2333,11 @@ impl Catalogue {
         let advisory = work.is_some();
         check_time()?;
         let expected = if advisory {
-            match open_directory(root, OFlags::PATH) {
-                Ok(handle) => {
-                    let m = handle.metadata()?;
-                    require(metadata_owner(m.uid(), m.mode()), "profile_path_unproved")?;
-                    Some((m.dev(), m.ino()))
-                }
-                Err(Errno::NOENT) => return Err(Fault::refuse("profile_unavailable")),
-                Err(_) => return Err(Fault::refuse("profile_path_unproved")),
-            }
+            let m = open_directory(root, OFlags::PATH)
+                .map_err(unavailable)?
+                .metadata()?;
+            require(metadata_owner(m.uid(), m.mode()), "profile_path_unproved")?;
+            Some(file_id(&m))
         } else {
             if optional_meta(root)?.is_none() {
                 return Ok((binaries, items));
@@ -2485,7 +2347,7 @@ impl Catalogue {
         };
         let handle = read_directory(root)?;
         let root_meta = handle.metadata()?;
-        let root_inode = (root_meta.dev(), root_meta.ino());
+        let root_inode = file_id(&root_meta);
         if let Some(expected) = expected {
             require(expected == root_inode, "profile_replaced")?;
             require(
@@ -2498,11 +2360,7 @@ impl Catalogue {
             require(i < 4096, "metadata_limit")?;
             let e = e?;
             let name = OsStr::from_bytes(e.file_name().to_bytes());
-            let n = name.to_str().unwrap_or("");
-            if n == "Default"
-                || n.strip_prefix("Profile ")
-                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            {
+            if profile_label(name.to_str().unwrap_or("")) {
                 let dir = root.join(name);
                 let child = if advisory {
                     source_entry(&handle, e.file_name(), OFlags::DIRECTORY)
@@ -2519,7 +2377,7 @@ impl Catalogue {
                     )?;
                     require(
                         child_meta.ino() == e.ino()
-                            && (child_meta.dev(), child_meta.ino()) == directory_identity(&dir)?,
+                            && file_id(&child_meta) == directory_identity(&dir)?,
                         "profile_replaced",
                     )?;
                 }
@@ -2531,7 +2389,7 @@ impl Catalogue {
                                 candidate.id
                                     == Candidate::profile_id(
                                         [binary, root, &dir],
-                                        [root_inode, (child_meta.dev(), child_meta.ino())],
+                                        [root_inode, file_id(&child_meta)],
                                     )?,
                                 "profile_replaced",
                             )?;
@@ -2541,7 +2399,7 @@ impl Catalogue {
                 }
                 if advisory {
                     require(
-                        (child_meta.dev(), child_meta.ino()) == directory_identity(&dir)?,
+                        file_id(&child_meta) == directory_identity(&dir)?,
                         "profile_replaced",
                     )?;
                 }
@@ -2568,10 +2426,9 @@ pub fn browser_profile_metadata(root: &Path, work: &Path) -> Result<Vec<(String,
     )?;
     Ok(items
         .into_iter()
-        .filter_map(|candidate| {
-            let label = candidate.dir.file_name()?.to_str()?.to_owned();
-            let id = Candidate::inventory_id(&candidate.id);
-            Some((id, label))
+        .filter_map(|c| {
+            let label = c.dir.file_name()?.to_str()?.to_owned();
+            Some((Candidate::inventory_id(&c.id), label))
         })
         .collect())
 }
@@ -2582,16 +2439,10 @@ pub(crate) fn discover(app: Option<&str>, root: Option<&Path>) -> Result<Value> 
     let dependencies = crate::environment::effective_dependencies();
     if name == "gedit" {
         let editor = &dependencies["editor"];
-        let available = editor["status"] == "resolved";
-        let binaries = if available {
-            vec![&editor["image"]["path"]]
+        let (status, binaries) = if editor["status"] == "resolved" {
+            ("editor", vec![&editor["image"]["path"]])
         } else {
-            vec![]
-        };
-        let status = if available {
-            "editor"
-        } else {
-            "binary_unavailable"
+            ("binary_unavailable", vec![])
         };
         return Ok(json!({
             "applications":[{"app":name,"status":status,"binaries":binaries,"profiles":[]}],
@@ -2657,11 +2508,8 @@ const RENDERER_SCAN_LIMIT: usize = 256;
 fn gpu_less(path: &Path) -> Option<bool> {
     let dir = match open_directory(path, OFlags::RDONLY) {
         Ok(dir) => dir,
-        Err(Errno::NOENT) => {
-            // A dangling symlink or another ambiguous entry is not confirmed absent.
-            return matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
-                .then_some(true);
-        }
+        // A dangling symlink or another ambiguous entry is not confirmed absent.
+        Err(Errno::NOENT) => return matches!(optional_meta(path), Ok(None)).then_some(true),
         Err(_) => return None,
     };
     for (index, entry) in entries(&dir).ok()?.enumerate() {
@@ -2670,24 +2518,19 @@ fn gpu_less(path: &Path) -> Option<bool> {
         }
         let entry = entry.ok()?;
         let name = entry.file_name();
-        let number = name
-            .to_bytes()
+        let bytes = name.to_bytes();
+        let number = bytes
             .strip_prefix(b"renderD")
-            .or_else(|| name.to_bytes().strip_prefix(b"card"));
+            .or_else(|| bytes.strip_prefix(b"card"));
         if !number.is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit)) {
             continue;
         }
-        let no_follow = AtFlags::SYMLINK_NOFOLLOW;
-        let stat = fd::statat(&dir, name, no_follow).ok()?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
+        if kind(&lstat(&dir, name).ok()?) != FileType::CharacterDevice {
             return None;
         }
-        if graphics_device_access(fd::accessat(
-            &dir,
-            name,
-            fd::Access::READ_OK | fd::Access::WRITE_OK,
-            AtFlags::EACCESS | no_follow,
-        ))? {
+        let access = fd::Access::READ_OK | fd::Access::WRITE_OK;
+        let flags = AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW;
+        if graphics_device_access(fd::accessat(&dir, name, access, flags))? {
             return Some(false);
         }
     }
@@ -2765,14 +2608,14 @@ fn swiftshader_manifest(contents: &str, library: &str) -> bool {
             .is_some_and(|path| path.strip_prefix("./").unwrap_or(path) == library)
 }
 
-/// The packaged Google Chrome on a fresh owned root, prepared for its startup window name.
+/// Packaged Chrome on a fresh owned root, prepared for its startup window name.
 pub(crate) fn fixture(root: &Path) -> Result<Candidate> {
     let launcher = Path::new(LAUNCHER);
     let package = ChromePackage::resolve(launcher)?;
     let mut p = Candidate::fresh(launcher, root, Some(package))?;
     p.prepare()?;
-    // A fresh profile can acquire credentials once its browser runs. Track the same private
-    // staging directory as a clone, with the owner record outside the browser's user-data root.
+    // A fresh profile can acquire credentials: track its staging directory like a clone's,
+    // with the owner record outside the user-data root.
     let stage = root
         .parent()
         .ok_or_else(|| Fault::refuse("staging_replaced"))?;

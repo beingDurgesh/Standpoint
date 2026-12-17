@@ -90,6 +90,38 @@ APP=$(realpath -e "$PREFIX/current/app")
 
 Use a fresh private prefix. Expect install and verify to report the same revision, generation and manifest digest. Use `"$APP/bin/standpoint"` as the absolute command in the [MCP client template](#connect-your-mcp-client).
 
+### Supported CPython
+
+The release wheels and the pinned interpreter row target one CPython. Read the tag from `abi.tag` in the release manifest. The published `x86_64` release currently ships only `cp312-cp312-linux_x86_64`. The `requires-python = ">=3.12"` value in `pyproject.toml` describes source builds and is not a promise of release wheels for later versions. Ubuntu 26.04 LTS ships CPython 3.14 as `python3` and has no `python3.12` package. On that host, choose one of these options:
+
+- Use an Ubuntu 24.04 host or container with its system CPython 3.12.
+- Build a private CPython 3.12 without `sudo` and pass its absolute path as `--python`, then build the release locally with that interpreter as described under [Locked offline wheel install](#locked-offline-wheel-install) so the manifest pins it.
+
+Published assets accept only the pinned interpreter or a matching patched Ubuntu system CPython. `install.sh native` and `install.sh bootstrap` admit the same interpreters: on `x86_64`, `/usr/bin/python3.12` may differ from the pinned digest when `/usr/bin/python3` selects it, it is root-owned without setuid, setgid or group/other write, its mode matches the pin, its bytes match the dpkg md5sum of the installed Ubuntu `python3.12-minimal:amd64` package and its ABI matches `abi.tag`. Install and verify then report `"interpreter": "distro_patch"` instead of `"pinned"`, keep the supplied manifest and its digest, and verify re-proves the package identity. `standpoint-install` refuses any other interpreter before installation with a named reason:
+
+- `python_abi_mismatch: wheel cp312, found cp314 (PATH)` names a different CPython version. Pass a CPython for the wheel tag.
+- `python_identity_mismatch` gives the path, the expected and found sha256 digests, sizes and modes, and the attribute that kept the interpreter from qualifying. Pass the pinned interpreter or, on Ubuntu 24.04 `x86_64`, the dpkg-verified `/usr/bin/python3.12`.
+- `wrong_python_abi` means an admitted interpreter reports a different ABI than the manifest. It reports the observed tag and SOABI.
+
+Every detail names the required tag. `install.sh bootstrap` keeps its own early checks and messages.
+
+### Ubuntu 26.04 and the bwrap AppArmor profile
+
+On Ubuntu 26.04 LTS, the default AppArmor profile `bwrap` from `bwrap-userns-restrict` denies `exec` of a `memfd`. The kernel logs `apparmor="DENIED" operation="exec" profile="bwrap" name="/"`. `install.sh native` first executes the sealed `memfd` copy. If an LSM denies that exec with `EACCES` or `EPERM` inside bwrap, the wrapper uses the private-file route once:
+
+1. It creates a fresh owner-only (`0700`) directory under `$TMPDIR`, or `/tmp` if `TMPDIR` is unset.
+2. It writes the verified bytes to `standpoint-install` with `O_EXCL` and `O_NOFOLLOW`.
+3. It reopens that file and checks the owner, single link, mode `0500`, size and SHA-256 against `--installer-sha256`.
+4. It executes the verified descriptor in a child process and forwards `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` to it. The copy stays in place while the installer runs, because the installer rechecks its own image through `/proc/self/exe`. After the installer exits, the wrapper removes the copy and directory and returns the installer's exit status, or re-raises the signal that ended it.
+
+On this route, the wrapper writes `standpoint installer: route=private_file` to standard error after the installer exits. The `memfd` route writes no route line. The installer's standard output is unchanged.
+
+Each of these refusals exits with status 2. The installer does not run, the prefix is not created and the private directory is removed.
+
+- `installer_private_dir_unsafe`: `TMPDIR` is relative, missing or inaccessible, is not a directory, is not owned by you or root, or is world-writable without the sticky bit, or the fresh private directory cannot be created as an owner-only directory.
+- `installer_private_copy_mismatch`: the private copy differs from the pinned bytes.
+- `installer_exec_denied_by_lsm`: both execs were denied. The next line starts with `remedy:`. Run the installer outside the confining sandbox, or set `TMPDIR` to an owner-only directory on a filesystem that permits `exec`. A `noexec` temporary directory produces the same denial.
+
 ## Locked offline wheel install
 
 Build from the clean checkout with the Cargo cache and an offline NumPy and Pillow wheelhouse matching the interpreter and architecture.

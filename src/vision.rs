@@ -48,18 +48,14 @@ pub struct OcrBudget {
 
 impl OcrBudget {
     pub fn current(expires_ns: Option<u64>) -> Self {
-        let expires = expires_ns.map(|end| {
-            let now = Instant::now();
-            now + Duration::from_nanos(end.saturating_sub(mono_ns()))
-        });
+        let expires = expires_ns
+            .map(|end| Instant::now() + Duration::from_nanos(end.saturating_sub(mono_ns())));
         let calibration = Calibration::process();
+        let cpus = calibration.cpu.effective_cpus;
         Self {
             expires,
             scale: calibration.scale(),
-            workers: calibration
-                .cpu
-                .effective_cpus
-                .map_or(1, |cpus| ((cpus / 2.0) as usize).clamp(1, 4)),
+            workers: cpus.map_or(1, |cpus| ((cpus / 2.0) as usize).clamp(1, 4)),
         }
     }
 
@@ -106,38 +102,25 @@ pub struct MarkLabel {
 
 impl MarkLabel {
     fn from_ocr(text: &str) -> Option<Self> {
-        let text: String = text
+        let words: Vec<_> = text
             .split_whitespace()
             .filter(|word| !word.chars().any(char::is_control))
             .take(LABEL_CHAR_LIMIT)
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(LABEL_CHAR_LIMIT)
             .collect();
-        (!text.is_empty()).then_some(Self {
-            text,
-            trusted: false,
-        })
+        let text: String = words.join(" ").chars().take(LABEL_CHAR_LIMIT).collect();
+        let trusted = false;
+        (!text.is_empty()).then_some(Self { text, trusted })
     }
 }
 
 impl VisualMark {
     fn set_label(&mut self, result: Result<Option<MarkLabel>>) {
-        match result {
-            Ok(label) => {
-                self.label_reason = label.is_none().then(|| "ocr_no_text".into());
-                self.label = label;
-            }
-            Err(fault) => {
-                self.label = None;
-                self.label_reason = Some(if fault.code == OCR_UNAVAILABLE {
-                    fault.detail
-                } else {
-                    fault.code
-                });
-            }
-        }
+        (self.label, self.label_reason) = match result {
+            Ok(None) => (None, Some("ocr_no_text".into())),
+            Ok(label) => (label, None),
+            Err(fault) if fault.code == OCR_UNAVAILABLE => (None, Some(fault.detail)),
+            Err(fault) => (None, Some(fault.code)),
+        };
     }
 }
 
@@ -156,6 +139,15 @@ impl VisualMarks {
         let (x, y, w, h) = mark.area;
         Ok((x + w / 2, y + h / 2))
     }
+
+    fn cleared(&self, ocr: Option<Value>) -> Self {
+        let mut result = self.clone();
+        result.ocr = ocr;
+        for mark in &mut result.marks {
+            (mark.label, mark.label_reason) = (None, None);
+        }
+        result
+    }
 }
 
 const LIGHTER: u8 = 1;
@@ -165,24 +157,18 @@ const EDGE_LEFT: u8 = 4;
 const LOW_CONTRAST: u8 = 8;
 
 fn contrast(pixel: [u8; 3], neighbor: [u8; 3]) -> u8 {
-    let channel = if pixel[0].abs_diff(neighbor[0]) >= 20 {
-        0
-    } else if pixel[1].abs_diff(neighbor[1]) >= 20 {
-        1
-    } else if pixel[2].abs_diff(neighbor[2]) >= 20 {
-        2
-    } else {
-        return if pixel.iter().zip(neighbor).any(|(&a, b)| a.abs_diff(b) >= 8) {
-            LOW_CONTRAST
-        } else {
-            0
-        };
-    };
-    if pixel[channel] > neighbor[channel] {
-        LIGHTER
-    } else {
-        DARKER
+    let diff = |c: usize| pixel[c].abs_diff(neighbor[c]);
+    match (0..3).find(|&c| diff(c) >= 20) {
+        Some(c) if pixel[c] > neighbor[c] => LIGHTER,
+        Some(_) => DARKER,
+        None if (0..3).any(|c| diff(c) >= 8) => LOW_CONTRAST,
+        None => 0,
     }
+}
+
+fn spend(budget: &mut usize, cost: usize) -> Option<()> {
+    *budget = budget.saturating_sub(cost);
+    (*budget != 0).then_some(())
 }
 
 struct Edges {
@@ -197,22 +183,15 @@ impl Edges {
         let step = (1..)
             .find(|&step| width.div_ceil(step) * height.div_ceil(step) <= MARK_SAMPLE_LIMIT)
             .unwrap();
+        let (w, h) = (width.div_ceil(step), height.div_ceil(step));
         let rgb = rgb.as_chunks::<3>().0;
-        let mut pixels = Vec::with_capacity(width.div_ceil(step) * height.div_ceil(step));
+        let mut pixels = Vec::with_capacity(w * h);
         for y in (0..height).step_by(step) {
-            let row = y * width;
             for x in (0..width).step_by(step) {
-                let i = row + x;
-                let above = if y > 0 {
-                    contrast(rgb[i], rgb[i - width * step])
-                } else {
-                    0
-                };
-                let left = if x > 0 {
-                    contrast(rgb[i], rgb[i - step])
-                } else {
-                    0
-                };
+                let i = y * width + x;
+                let near = |back| contrast(rgb[i], rgb[i - back]);
+                let above = if y > 0 { near(width * step) } else { 0 };
+                let left = if x > 0 { near(step) } else { 0 };
                 pixels.push(
                     above | (left & LOW_CONTRAST) | (u8::from(left & EDGE_ABOVE != 0) * EDGE_LEFT),
                 );
@@ -220,14 +199,18 @@ impl Edges {
         }
         Self {
             pixels,
-            width: width.div_ceil(step),
-            height: height.div_ceil(step),
+            width: w,
+            height: h,
             step,
         }
     }
 
     fn row(&self, y: usize) -> &[u8] {
         &self.pixels[y * self.width..(y + 1) * self.width]
+    }
+
+    fn span(&self) -> usize {
+        12_usize.div_ceil(self.step).max(3)
     }
 
     // Rounded corners may shorten a top edge a few samples before the sides.
@@ -245,48 +228,26 @@ impl Edges {
     }
 
     fn close_box(&self, top: usize, start: usize, end: usize, budget: &mut usize) -> Option<BoxPx> {
-        let min_height = 12_usize.div_ceil(self.step).max(3);
-        let depth = (160 / self.step).min(self.height - 1 - top);
-        if depth < min_height {
-            return None;
-        }
-        let radius = 10_usize.div_ceil(self.step);
-        let corner_depth = 12_usize.div_ceil(self.step).clamp(3, depth);
-        let probe_cost = 2 * (radius + 2) * corner_depth + depth;
-        *budget = budget.checked_sub(probe_cost).unwrap_or_default();
-        if *budget == 0 {
-            return None;
-        }
+        let (s, min_height) = (self.step, self.span());
+        let depth = Some((160 / s).min(self.height - 1 - top)).filter(|&d| d >= min_height)?;
+        let radius = 10_usize.div_ceil(s);
+        let corner_depth = 12_usize.div_ceil(s).clamp(3, depth);
+        spend(budget, 2 * (radius + 2) * corner_depth + depth)?;
         let left = self.side(top, start, corner_depth, radius, 1)?;
         let right = self.side(top, end, corner_depth, 1, radius)?;
-        let width = right.checked_sub(left)?;
-        if width < 12_usize.div_ceil(self.step).max(3) {
-            return None;
-        }
+        let width = right.checked_sub(left).filter(|&w| w >= min_height)?;
         let closing = (self.row(top)[start] & EDGE_ABOVE) ^ EDGE_ABOVE;
         let (mut left_hits, mut right_hits) = (0, 0);
         for dy in 1..=depth {
             let row = self.row(top + dy);
             if dy >= min_height
-                && left_hits * 2 >= dy - 1
-                && right_hits * 2 >= dy - 1
+                && left_hits.min(right_hits) * 2 >= dy - 1
                 && row[left + width / 2] & EDGE_ABOVE == closing
             {
-                *budget = budget.checked_sub(width).unwrap_or_default();
-                if *budget == 0 {
-                    return None;
-                }
-                let bottom_hits = row[left..right]
-                    .iter()
-                    .filter(|&&edge| edge & EDGE_ABOVE == closing)
-                    .count();
-                if bottom_hits * 5 >= width * 3 {
-                    return Some((
-                        left * self.step,
-                        top * self.step,
-                        width * self.step,
-                        dy * self.step,
-                    ));
+                spend(budget, width)?;
+                let bottom = row[left..right].iter();
+                if bottom.filter(|&&edge| edge & EDGE_ABOVE == closing).count() * 5 >= width * 3 {
+                    return Some((left * s, top * s, width * s, dy * s));
                 }
             }
             left_hits += usize::from(row[left] & EDGE_LEFT != 0);
@@ -296,9 +257,8 @@ impl Edges {
     }
 
     fn boxes(&self) -> (Vec<BoxPx>, bool) {
-        let mut boxes = Vec::new();
-        let mut budget = MARK_PROBE_LIMIT;
-        let min_width = 12_usize.div_ceil(self.step).max(3);
+        let (mut boxes, mut budget) = (Vec::new(), MARK_PROBE_LIMIT);
+        let widths = self.span()..=480 / self.step;
         for y in 1..self.height {
             let mut start = 0;
             for run in self
@@ -306,18 +266,15 @@ impl Edges {
                 .chunk_by(|a, b| a & EDGE_ABOVE == b & EDGE_ABOVE)
             {
                 let end = start + run.len();
-                if (min_width..=480 / self.step).contains(&run.len())
+                if widths.contains(&run.len())
                     && run[0] & EDGE_ABOVE != 0
                     && let Some(area) = self.close_box(y, start, end, &mut budget)
                     && !boxes.iter().any(|&old| same_box(old, area))
                 {
                     boxes.push(area);
-                    // Bound comparisons even on densely tiled screens.
-                    if boxes.len() == MARK_CANDIDATE_LIMIT {
-                        return (boxes, false);
-                    }
                 }
-                if budget == 0 {
+                // Bound comparisons even on densely tiled screens.
+                if boxes.len() == MARK_CANDIDATE_LIMIT || budget == 0 {
                     return (boxes, false);
                 }
                 start = end;
@@ -347,10 +304,7 @@ impl Edges {
             while let Some(&index) = component.get(cursor) {
                 cursor += 1;
                 let (x, y) = (index % width, index / width);
-                left = left.min(x);
-                top = top.min(y);
-                right = right.max(x);
-                bottom = bottom.max(y);
+                (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
                 for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
                     for column in x.saturating_sub(1)..=(x + 1).min(width - 1) {
                         let neighbor = row * width + column;
@@ -402,17 +356,10 @@ impl Edges {
                     continue;
                 }
                 // Include a little of the hit area around the glyph itself.
-                let padding = (pixel_w.max(pixel_h) / 4).clamp(6, 10);
-                let (x, y) = (
-                    area.0.saturating_sub(padding),
-                    area.1.saturating_sub(padding),
-                );
-                area = (
-                    x,
-                    y,
-                    ((right * step) + padding).min((width - 1) * step + 1) - x,
-                    ((bottom * step) + padding).min((height - 1) * step + 1) - y,
-                );
+                let pad = (pixel_w.max(pixel_h) / 4).clamp(6, 10);
+                let (x, y) = (area.0.saturating_sub(pad), area.1.saturating_sub(pad));
+                let end = |last: usize, size: usize| (last * step + pad).min((size - 1) * step + 1);
+                area = (x, y, end(right, width) - x, end(bottom, height) - y);
             }
             if !boxes.iter().any(|&old| same_box(old, area)) {
                 boxes.push(area);
@@ -435,6 +382,13 @@ fn same_box(a: BoxPx, b: BoxPx) -> bool {
 
 fn covers(outer: BoxPx, inner: BoxPx) -> bool {
     intersection(outer, inner) * 4 >= inner.2 * inner.3 * 3
+}
+
+fn fits((x, y, w, h): BoxPx, width: usize, height: usize) -> bool {
+    w > 0
+        && h > 0
+        && x.checked_add(w).is_some_and(|end| end <= width)
+        && y.checked_add(h).is_some_and(|end| end <= height)
 }
 
 fn inside_compact_box((x, y, w, h): BoxPx, boxes: &[BoxPx]) -> bool {
@@ -563,22 +517,24 @@ enum OcrMode<'a> {
     },
 }
 
-fn ocr_unavailable(fault: Fault, reason: &str) -> Fault {
-    if fault.code == reason {
+// A missing engine or model degrades to `ocr_unavailable` with the specific reason as detail.
+fn unavailable<T>(result: Result<T>, reason: &str) -> Result<T> {
+    result.map_err(|fault| {
+        if fault.code != reason {
+            return fault;
+        }
         Fault {
             code: OCR_UNAVAILABLE.into(),
             ..fault
         }
-    } else {
-        fault
-    }
+    })
 }
 
-fn invalid_ocr_languages() -> Fault {
-    Fault {
-        code: OCR_INVALID_LANG.into(),
-        detail: format!("expected one to {OCR_LANG_LIMIT} distinct Tesseract language IDs"),
-        rc: 2,
+// Ok(None) skips a source whose model is unavailable. Other faults stop the search.
+fn present<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(fault) if fault.code == OCR_UNAVAILABLE => Ok(None),
+        other => other.map(Some),
     }
 }
 
@@ -598,16 +554,13 @@ fn valid_ocr_language(id: &str) -> bool {
 
 impl Ocr {
     fn open_traineddata(directory: &Path, language: &str) -> Result<FileIdentity> {
-        let open = || {
-            let expected = directory.join(format!("{language}.traineddata"));
-            let (identity, file) = FileIdentity::open(&expected, directory, OCR_DATA_UNAVAILABLE)?;
-            require(
-                identity.path == expected && file.metadata()?.len() > 0,
-                OCR_DATA_UNAVAILABLE,
-            )?;
-            Ok(identity)
-        };
-        open().map_err(|fault| ocr_unavailable(fault, OCR_DATA_UNAVAILABLE))
+        let expected = directory.join(format!("{language}.traineddata"));
+        let opened = FileIdentity::open(&expected, directory, OCR_DATA_UNAVAILABLE);
+        let checked = opened.and_then(|(identity, file)| {
+            let ok = identity.path == expected && file.metadata()?.len() > 0;
+            require(ok, OCR_DATA_UNAVAILABLE).map(|_| identity)
+        });
+        unavailable(checked, OCR_DATA_UNAVAILABLE)
     }
 
     fn select<'a, T>(
@@ -617,57 +570,37 @@ impl Ocr {
     ) -> Result<(&'a Path, Vec<String>, Vec<T>)> {
         let mut english = None;
         for directory in directories {
-            if let Some(languages) = explicit {
-                let files = languages
-                    .iter()
-                    .map(|language| open_traineddata(directory, language));
-                match files.collect::<Result<Vec<_>>>() {
-                    Ok(files) => {
-                        return Ok((
-                            directory,
-                            languages.iter().map(|id| (*id).into()).collect(),
-                            files,
-                        ));
-                    }
-                    Err(fault) if fault.code == OCR_UNAVAILABLE => continue,
-                    Err(fault) => return Err(fault),
-                }
+            if let Some(ids) = explicit {
+                let opened = ids.iter().map(|id| open_traineddata(directory, id));
+                let Some(files) = present(opened.collect::<Result<Vec<_>>>())? else {
+                    continue;
+                };
+                return Ok((directory, ids.iter().map(|&id| id.into()).collect(), files));
             }
+            let absent = [
+                ErrorKind::NotFound,
+                ErrorKind::NotADirectory,
+                ErrorKind::PermissionDenied,
+            ];
             let entries = match fs::read_dir(directory) {
                 Ok(entries) => entries,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::NotFound
-                            | ErrorKind::NotADirectory
-                            | ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue;
-                }
+                Err(error) if absent.contains(&error.kind()) => continue,
                 Err(error) => return Err(error.into()),
             };
             let mut candidates = Vec::new();
             for entry in entries {
                 let name = entry?.file_name();
-                if let Some(id) = name
+                let id = name
                     .to_str()
-                    .and_then(|name| name.strip_suffix(".traineddata"))
-                    && valid_ocr_language(id)
-                {
-                    candidates.push(id.to_owned());
-                }
+                    .and_then(|name| name.strip_suffix(".traineddata"));
+                candidates.extend(id.filter(|id| valid_ocr_language(id)).map(str::to_owned));
             }
             // Pin English first to reserve its trailing slot in the selected list.
             candidates.sort_unstable_by(|a, b| (a != "eng", a).cmp(&(b != "eng", b)));
-            let mut fallback = None;
-            let mut languages = Vec::new();
-            let mut traineddata = Vec::new();
+            let (mut fallback, mut languages, mut traineddata) = (None, Vec::new(), Vec::new());
             for id in candidates {
-                let file = match open_traineddata(directory, &id) {
-                    Ok(file) => file,
-                    Err(fault) if fault.code == OCR_UNAVAILABLE => continue,
-                    Err(fault) => return Err(fault),
+                let Some(file) = present(open_traineddata(directory, &id))? else {
+                    continue;
                 };
                 if id == "eng" {
                     fallback = Some(file);
@@ -679,33 +612,39 @@ impl Ocr {
                     break;
                 }
             }
-            if !languages.is_empty() {
-                if let Some(file) = fallback {
-                    languages.push("eng".into());
-                    traineddata.push(file);
-                }
+            let other = !languages.is_empty();
+            if let Some(file) = fallback {
+                languages.push("eng".into());
+                traineddata.push(file);
+            }
+            if other {
                 return Ok((directory, languages, traineddata));
             }
-            if let Some(file) = fallback {
-                english.get_or_insert((directory, vec!["eng".into()], vec![file]));
+            if !languages.is_empty() {
+                english.get_or_insert((directory, languages, traineddata));
             }
         }
-        english.ok_or_else(|| {
-            ocr_unavailable(Fault::refuse(OCR_DATA_UNAVAILABLE), OCR_DATA_UNAVAILABLE)
-        })
+        unavailable(
+            english.ok_or_else(|| Fault::refuse(OCR_DATA_UNAVAILABLE)),
+            OCR_DATA_UNAVAILABLE,
+        )
     }
 
-    fn validate_languages(languages: &[&str]) -> Result<()> {
-        if languages.is_empty()
-            || languages.len() > OCR_LANG_LIMIT
-            || languages
-                .iter()
-                .enumerate()
-                .any(|(i, id)| !valid_ocr_language(id) || languages[..i].contains(id))
-        {
-            return Err(invalid_ocr_languages());
+    fn validate_languages(languages: Option<&[&str]>) -> Result<()> {
+        let valid = |ids: &[&str]| {
+            (1..=OCR_LANG_LIMIT).contains(&ids.len())
+                && ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, id)| valid_ocr_language(id) && !ids[..i].contains(id))
+        };
+        if languages.is_none_or(valid) {
+            return Ok(());
         }
-        Ok(())
+        Err(Fault {
+            detail: format!("expected one to {OCR_LANG_LIMIT} distinct Tesseract language IDs"),
+            ..Fault::refuse(OCR_INVALID_LANG)
+        })
     }
 
     fn resolve(explicit: Option<&[&str]>) -> Result<Self> {
@@ -721,12 +660,13 @@ impl Ocr {
         directories: impl IntoIterator<Item = &'a Path>,
         explicit: Option<&[&str]>,
     ) -> Result<Self> {
-        let binary = binary.map_err(|fault| ocr_unavailable(fault, OCR_BINARY_UNAVAILABLE))?;
+        let binary = unavailable(binary, OCR_BINARY_UNAVAILABLE)?;
         let (directory, languages, traineddata) =
             Self::select(directories, explicit, Self::open_traineddata)?;
+        let directory = directory.into();
         Ok(Self {
             binary,
-            directory: directory.into(),
+            directory,
             languages,
             traineddata,
         })
@@ -795,14 +735,14 @@ impl<'a> Raster<'a> {
         let f = self.frame;
         let edges = Edges::sample(self.rgb, usize::from(f.width), usize::from(f.height));
         let (mut candidates, box_scan_complete) = edges.boxes();
-        let region_scan_complete = edges.regions(&mut candidates);
-        let scan_complete = box_scan_complete && region_scan_complete;
+        // Run both scans.
+        let scan_complete = edges.regions(&mut candidates) && box_scan_complete;
         // A shared outline can span two controls with their own retained boxes.
         let boxes: Vec<_> = candidates
             .iter()
             .copied()
-            .filter(|&area| {
-                !inside_compact_box(area, &candidates) && !spans_adjacent_boxes(area, &candidates)
+            .filter(|&a| {
+                !inside_compact_box(a, &candidates) && !spans_adjacent_boxes(a, &candidates)
             })
             .collect();
         // When the scan stopped early, omitted counts only the boxes actually found.
@@ -870,30 +810,19 @@ impl<'a> Raster<'a> {
         languages: Option<&[&str]>,
         budget: OcrBudget,
     ) -> Result<VisualMarks> {
-        require(
-            marks.frame_id == self.frame.frame_id && marks.rgb_sha256 == self.frame.sha256,
-            "foreign_visual_marks",
-        )?;
-        if let Some(indices) = indices {
-            require(
-                indices
-                    .last()
-                    .is_none_or(|&index| index < marks.marks.len())
-                    && indices.windows(2).all(|pair| pair[0] < pair[1]),
-                "invalid_visual_mark_indices",
-            )?;
-        }
-        if let Some(languages) = languages {
-            Ocr::validate_languages(languages)?;
-        }
+        let f = self.frame;
+        let own = marks.frame_id == f.frame_id && marks.rgb_sha256 == f.sha256;
+        require(own, "foreign_visual_marks")?;
+        let sorted = indices.is_none_or(|indices| {
+            indices
+                .last()
+                .is_none_or(|&index| index < marks.marks.len())
+                && indices.windows(2).all(|pair| pair[0] < pair[1])
+        });
+        require(sorted, "invalid_visual_mark_indices")?;
+        Ocr::validate_languages(languages)?;
         if marks.marks.is_empty() || indices == Some(&[]) {
-            let mut result = marks.clone();
-            result.ocr = None;
-            for mark in &mut result.marks {
-                mark.label = None;
-                mark.label_reason = None;
-            }
-            return Ok(result);
+            return Ok(marks.cleared(None));
         }
         let deadline = budget.deadline(6.0 * budget.scale);
         let ocr = remaining(deadline).and_then(|_| Ocr::resolve(languages));
@@ -908,15 +837,10 @@ impl<'a> Raster<'a> {
         budget: OcrBudget,
         deadline: Instant,
     ) -> VisualMarks {
-        let mut result = marks.clone();
-        result.ocr = Some(Ocr::status(ocr.as_ref()));
-        let mut attempted = 0;
-        let mut pages = Vec::new();
-        let mut page_keys = Vec::new();
-        let mut pending = Vec::new();
+        let mut result = marks.cleared(Some(Ocr::status(ocr.as_ref())));
+        let ocr = ocr.as_ref().map_err(Clone::clone);
+        let (mut attempted, mut pages, mut page_keys, mut pending) = (0, vec![], vec![], vec![]);
         for (index, mark) in result.marks.iter_mut().enumerate() {
-            mark.label = None;
-            mark.label_reason = None;
             if indices.is_some_and(|indices| indices.binary_search(&index).is_err()) {
                 continue;
             }
@@ -929,19 +853,21 @@ impl<'a> Raster<'a> {
                 .and_then(|_| self.mark_label_crop(mark.area))
                 .and_then(|(crop_area, crop)| {
                     let page = crop.label_page()?;
-                    ocr.as_ref().map_err(Clone::clone)?;
+                    ocr.clone()?;
                     remaining(deadline)?;
                     Ok((crop_area, crop, page))
                 });
             match prepared {
-                Ok((_, _, page)) if page.glyph.is_some() => {
-                    mark.set_label(Ok(page.glyph.and_then(MarkLabel::from_ocr)));
-                }
+                Ok((
+                    _,
+                    _,
+                    LabelPage {
+                        glyph: Some(glyph), ..
+                    },
+                )) => mark.set_label(Ok(MarkLabel::from_ocr(glyph))),
                 Ok((crop_area, crop, page)) => {
                     let mut rgb = Sha256::new();
-                    for row in crop.rows() {
-                        rgb.update(row);
-                    }
+                    crop.rows().for_each(|row| rgb.update(row));
                     page_keys.push(LabelPageKey {
                         mark_area: mark.area,
                         crop_area,
@@ -959,10 +885,8 @@ impl<'a> Raster<'a> {
             }
         }
         if !pending.is_empty() {
-            let labels = ocr.as_ref().map_err(Clone::clone).and_then(|ocr| {
-                ocr.labels(self.frame, deadline, budget.workers, &pages, page_keys)
-            });
-            match labels {
+            let workers = budget.workers;
+            match ocr.and_then(|ocr| ocr.labels(self.frame, deadline, workers, &pages, page_keys)) {
                 Ok(labels) => {
                     for (mark, label) in pending.into_iter().zip(labels) {
                         mark.set_label(Ok(label));
@@ -984,56 +908,31 @@ impl<'a> Raster<'a> {
         let mut regions = Vec::new();
         if let Some(ref previous) = previous {
             let p = previous.frame;
-            require(
-                p.host == f.host
-                    && p.session == f.session
-                    && p.xid == f.xid
-                    && p.pid == f.pid
-                    && p.start_time == f.start_time
-                    && p.geometry_epoch == f.geometry_epoch
-                    && p.control_epoch == f.control_epoch
-                    && p.width == f.width
-                    && p.height == f.height
-                    && p.depth == f.depth
-                    && p.bpp == f.bpp
-                    && p.sequence < f.sequence
-                    && p.frame_id != f.frame_id,
-                "incomparable_frames",
-            )?;
+            let key = |f: &'a Frame| {
+                let epochs = (f.start_time, f.geometry_epoch, f.control_epoch);
+                (
+                    &f.host, &f.session, f.xid, f.pid, epochs, f.width, f.height, f.depth, f.bpp,
+                )
+            };
+            let later = p.sequence < f.sequence && p.frame_id != f.frame_id;
+            require(key(p) == key(f) && later, "incomparable_frames")?;
             // One tight axis-aligned rectangle around all differing RGB pixels.
             let (mut left, mut top) = (usize::from(f.width), usize::from(f.height));
             let (mut right, mut bottom) = (0, 0);
-            for (y, (a, b)) in self
+            let rows = self
                 .rgb
                 .chunks_exact(f.stride)
-                .zip(previous.rgb.chunks_exact(f.stride))
-                .enumerate()
-            {
-                if a == b {
-                    continue;
-                }
-                top = top.min(y);
-                bottom = y + 1;
-                for (x, (cur, old)) in a
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(b.as_chunks::<3>().0)
-                    .enumerate()
-                {
-                    if cur != old {
-                        left = left.min(x);
-                        right = right.max(x + 1);
-                    }
+                .zip(previous.rgb.chunks_exact(f.stride));
+            for (y, (a, b)) in rows.enumerate().filter(|(_, (a, b))| a != b) {
+                (top, bottom) = (top.min(y), y + 1);
+                let pixels = a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0);
+                for (x, _) in pixels.enumerate().filter(|(_, (cur, old))| cur != old) {
+                    (left, right) = (left.min(x), right.max(x + 1));
                 }
             }
             if bottom > top {
-                regions.push(Region {
-                    x: left,
-                    y: top,
-                    w: right - left,
-                    h: bottom - top,
-                });
+                let (x, y, w, h) = (left, top, right - left, bottom - top);
+                regions.push(Region { x, y, w, h });
             }
         }
         Ok(Description {
@@ -1061,22 +960,14 @@ impl<'a> Raster<'a> {
     }
 
     pub fn crop(&self, area: Option<BoxPx>) -> Result<Crop<'a>> {
-        let (width, height) = (
-            usize::from(self.frame.width),
-            usize::from(self.frame.height),
-        );
+        let f = self.frame;
+        let (width, height) = (usize::from(f.width), usize::from(f.height));
         let (x, y, w, h) = area.unwrap_or((0, 0, width, height));
-        require(
-            w > 0
-                && h > 0
-                && x.checked_add(w).is_some_and(|end| end <= width)
-                && y.checked_add(h).is_some_and(|end| end <= height),
-            "invalid_crop",
-        )?;
+        require(fits((x, y, w, h), width, height), "invalid_crop")?;
         // Width and height now fit u16; row and byte offsets fit the parent's verified extent.
         Ok(Crop {
-            rows: &self.rgb[y * self.frame.stride..(y + h) * self.frame.stride],
-            stride: self.frame.stride,
+            rows: &self.rgb[y * f.stride..(y + h) * f.stride],
+            stride: f.stride,
             offset: x * 3,
             width: w,
             height: h,
@@ -1107,9 +998,7 @@ impl Crop<'_> {
         let mut writer = encoder.write_header().map_err(Fault::runtime)?;
         let mut stream = writer.stream_writer().map_err(Fault::runtime)?;
         for row in self.rows() {
-            if let Some(deadline) = deadline {
-                remaining(deadline)?;
-            }
+            deadline.map(remaining).transpose()?;
             stream.write_all(row)?;
         }
         stream.finish().map_err(Fault::runtime)?;
@@ -1132,14 +1021,7 @@ impl Crop<'_> {
     }
 
     pub fn ocr_bounded(&self, languages: Option<&[&str]>, budget: OcrBudget) -> Result<String> {
-        if let Some(languages) = languages {
-            Ocr::validate_languages(languages)?;
-        }
-        let deadline = budget.deadline(5.0 * budget.scale);
-        remaining(deadline)?;
-        Ocr::resolve(languages)?.read(deadline, budget.workers, OcrMode::Text, |out| {
-            self.encode(out, Some(deadline))
-        })
+        Ok(self.read_ocr(languages, budget, OcrMode::Text)?.0)
     }
 
     /// Read sparse text and crop-local line boxes.
@@ -1148,26 +1030,32 @@ impl Crop<'_> {
         languages: Option<&[&str]>,
         budget: OcrBudget,
     ) -> Result<(String, Vec<(String, BoxPx)>)> {
-        if let Some(languages) = languages {
-            Ocr::validate_languages(languages)?;
-        }
-        let deadline = budget.deadline(5.0 * budget.scale);
-        remaining(deadline)?;
-        let tsv =
-            Ocr::resolve(languages)?.read(deadline, budget.workers, OcrMode::Blocks, |out| {
-                self.encode(out, Some(deadline))
-            })?;
+        let (tsv, deadline) = self.read_ocr(languages, budget, OcrMode::Blocks)?;
         let blocks = parse_ocr_blocks(&tsv, self.width, self.height)?;
         remaining(deadline)?;
         Ok(blocks)
     }
 
+    fn read_ocr(
+        &self,
+        ids: Option<&[&str]>,
+        budget: OcrBudget,
+        mode: OcrMode<'_>,
+    ) -> Result<(String, Instant)> {
+        Ocr::validate_languages(ids)?;
+        let deadline = budget.deadline(5.0 * budget.scale);
+        remaining(deadline)?;
+        let encode = |out: &mut File| self.encode(out, Some(deadline));
+        Ok((
+            Ocr::resolve(ids)?.read(deadline, budget.workers, mode, encode)?,
+            deadline,
+        ))
+    }
+
     fn label_page(&self) -> Result<LabelPage> {
-        require(
-            self.width.max(self.height) <= LABEL_CROP_LIMIT
-                && self.width * self.height <= LABEL_PIXEL_LIMIT,
-            "ocr_crop_limit",
-        )?;
+        let (width, height) = (self.width, self.height);
+        let small = width.max(height) <= LABEL_CROP_LIMIT && width * height <= LABEL_PIXEL_LIMIT;
+        require(small, "ocr_crop_limit")?;
         let pixels: Vec<_> = self
             .rows()
             .flat_map(|row| {
@@ -1177,12 +1065,10 @@ impl Crop<'_> {
             })
             .collect();
         let mut histogram = [0; 256];
-        for &value in &pixels {
-            histogram[usize::from(value)] += 1;
-        }
+        pixels
+            .iter()
+            .for_each(|&value| histogram[usize::from(value)] += 1);
         let threshold = otsu(&histogram).ok_or_else(|| Fault::refuse("ocr_no_text"))?;
-        let width = self.width;
-        let height = self.height;
         let (mut dark, mut total) = (0, 0);
         for (i, &value) in pixels.iter().enumerate() {
             if i < width || i >= (height - 1) * width || i % width == 0 || i % width == width - 1 {
@@ -1191,13 +1077,10 @@ impl Crop<'_> {
             }
         }
         let invert = dark * 2 > total;
-        let mut ink: Vec<_> = pixels
-            .iter()
-            .map(|&value| (value <= threshold) != invert)
-            .collect();
+        let mut ink: Vec<_> = pixels.iter().map(|&v| (v <= threshold) != invert).collect();
         let mut gray: Vec<_> = pixels
             .into_iter()
-            .map(|value| if invert { 255 - value } else { value })
+            .map(|v| if invert { 255 - v } else { v })
             .collect();
         let white = gray.iter().copied().max().unwrap_or(255);
         // Corners of a rounded control can show the surrounding window in the ink polarity.
@@ -1207,18 +1090,14 @@ impl Crop<'_> {
                 continue;
             }
             gray[i] = white;
-            if i % width > 0 {
-                edge.push(i - 1);
-            }
-            if i % width + 1 < width {
-                edge.push(i + 1);
-            }
-            if i >= width {
-                edge.push(i - width);
-            }
-            if i + width < ink.len() {
-                edge.push(i + width);
-            }
+            let x = i % width;
+            let next = [
+                i.checked_sub(1).filter(|_| x > 0),
+                (x + 1 < width).then_some(i + 1),
+                i.checked_sub(width),
+                Some(i + width).filter(|&below| below < ink.len()),
+            ];
+            edge.extend(next.into_iter().flatten());
         }
         LabelPage::from_ink(width, height, &ink, &gray)
     }
@@ -1268,10 +1147,8 @@ impl LabelPage {
                 let mut occupied = false;
                 for (x, _) in row.iter().enumerate().filter(|(_, value)| **value) {
                     occupied = true;
-                    left = left.min(x);
-                    right = right.max(x + 1);
-                    top = top.min(y);
-                    bottom = bottom.max(y + 1);
+                    (left, right) = (left.min(x), right.max(x + 1));
+                    (top, bottom) = (top.min(y), bottom.max(y + 1));
                 }
                 occupied
             })
@@ -1282,26 +1159,14 @@ impl LabelPage {
             right = text_end;
         }
         let w = right - left;
-        let glyph = geometric_glyph(
+        let rows = move || {
             ink.chunks_exact(width)
                 .skip(top)
                 .take(h)
-                .map(|row| &row[left..right]),
-            w,
-            h,
-        );
-        let whitelist = (h >= 7 && h >= 3 * w)
-            .then(|| {
-                parenthesis_ink(
-                    ink.chunks_exact(width)
-                        .skip(top)
-                        .take(h)
-                        .map(|row| &row[left..right]),
-                    h,
-                )
-            })
-            .filter(|&is_parenthesis| is_parenthesis)
-            .map(|_| "()");
+                .map(move |r| &r[left..right])
+        };
+        let glyph = geometric_glyph(rows(), w, h);
+        let whitelist = (h >= 7 && h >= 3 * w && parenthesis_ink(rows(), h)).then_some("()");
         let multiline = h >= 16
             && occupied[top + h / 4..bottom - h / 4]
                 .windows(2)
@@ -1313,10 +1178,8 @@ impl LabelPage {
         } else {
             "7"
         };
-        let line_bands = occupied[top..bottom]
-            .split(|row| !*row)
-            .filter(|band| !band.is_empty())
-            .count();
+        let bands = occupied[top..bottom].split(|row| !*row);
+        let ink_bands = bands.filter(|band| !band.is_empty()).count();
         let darkest = gray.iter().copied().min().unwrap_or(0);
         let lightest = gray.iter().copied().max().unwrap_or(255);
         let range = u32::from(lightest.saturating_sub(darkest)).max(1);
@@ -1331,25 +1194,24 @@ impl LabelPage {
             scale -= 1;
         }
         require(scale != 0, "ocr_crop_limit")?;
-        let (out_w, out_h) = (w * scale + 2 * MARGIN, h * scale + 2 * MARGIN);
+        let (out_w, out_h, row_w) = (w * scale + 2 * MARGIN, h * scale + 2 * MARGIN, w * scale);
         let mut pixels = vec![255; out_w * out_h];
-        let horizontal = cubic_samples(w, scale);
-        let vertical = cubic_samples(h, scale);
         // Keep antialiased strokes through enlargement. Otsu only determines the ink bounds.
-        let mut rows = vec![0.0; w * scale * h];
+        let (horizontal, vertical) = (cubic_samples(w, scale), cubic_samples(h, scale));
+        let mut wide = vec![0.0; row_w * h];
         for y in 0..h {
             let start = (top + y) * width + left;
             for (x, taps) in horizontal.iter().enumerate() {
+                let taps = taps.iter();
                 let value: f32 = taps
-                    .iter()
                     .map(|&(i, a)| f32::from(normalize(gray[start + i])) * a)
                     .sum();
-                rows[y * w * scale + x] = value.round().clamp(0.0, 255.0);
+                wide[y * row_w + x] = value.round().clamp(0.0, 255.0);
             }
         }
         for (y, taps) in vertical.iter().enumerate() {
-            for x in 0..w * scale {
-                let value: f32 = taps.iter().map(|&(i, a)| rows[i * w * scale + x] * a).sum();
+            for x in 0..row_w {
+                let value: f32 = taps.iter().map(|&(i, a)| wide[i * row_w + x] * a).sum();
                 pixels[(y + MARGIN) * out_w + x + MARGIN] = value.round().clamp(0.0, 255.0) as u8;
             }
         }
@@ -1361,7 +1223,7 @@ impl LabelPage {
             glyph,
             whitelist,
             ink_height: h,
-            ink_bands: line_bands,
+            ink_bands,
         })
     }
 }
@@ -1423,8 +1285,7 @@ fn strip_dropdown(
     if width < 5 || text_right - left < width || icon_left - text_right < 3 {
         return None;
     }
-    let mut previous = (0, width);
-    let mut height = 0;
+    let (mut previous, mut height) = ((0, width), 0);
     for row in rows.chunks_exact(stride).map(|row| &row[icon_left..right]) {
         let Some(lo) = row.iter().position(|&pixel| pixel) else {
             continue;
@@ -1433,14 +1294,10 @@ fn strip_dropdown(
         if lo < previous.0 || hi > previous.1 || row[lo..hi].contains(&false) {
             return None;
         }
-        previous = (lo, hi);
-        height += 1;
+        (previous, height) = ((lo, hi), height + 1);
     }
-    (height >= 3
-        && height <= width
-        && previous.0 > 0
-        && previous.1 < width
-        && previous.1 - previous.0 <= width / 2)
+    let (lo, hi) = previous;
+    (height >= 3 && height <= width && lo > 0 && hi < width && hi - lo <= width / 2)
         .then_some(text_right)
 }
 
@@ -1469,23 +1326,19 @@ fn geometric_glyph<'a>(
     }
     let bands: Vec<_> = spans
         .split(Option::is_none)
-        .filter(|band| !band.is_empty())
+        .filter(|b| !b.is_empty())
         .collect();
+    let full = |band: &[_]| band.iter().all(|span| *span == Some((0, width)));
     match bands.as_slice() {
         [top, bottom]
-            if width >= 4
-                && top.len().max(bottom.len()) <= 2
-                && top
-                    .iter()
-                    .chain(*bottom)
-                    .all(|span| *span == Some((0, width))) =>
+            if width >= 4 && top.len().max(bottom.len()) <= 2 && full(top) && full(bottom) =>
         {
             Some("=")
         }
         [top, bar, bottom]
             if width >= 5
                 && bar.len() <= 2
-                && bar.iter().all(|span| *span == Some((0, width)))
+                && full(bar)
                 && top.len().max(bottom.len()) <= 3
                 && top
                     .iter()
@@ -1545,9 +1398,7 @@ fn cubic_samples(length: usize, scale: usize) -> Vec<[(usize, f32); 4]> {
                 (index as usize, weight)
             });
             let sum: f32 = taps.iter().map(|&(_, weight)| weight).sum();
-            for (_, weight) in &mut taps {
-                *weight /= sum;
-            }
+            taps.iter_mut().for_each(|(_, weight)| *weight /= sum);
             taps
         })
         .collect()
@@ -1570,41 +1421,36 @@ fn read_label_pages(tsv: &str, extents: &[(usize, usize)]) -> Result<Vec<String>
             .filter(|&page| page > 0 && page <= extents.len())
             .ok_or_else(|| Fault::refuse(invalid))?;
         require(page == text.len() + usize::from(level == "1"), invalid)?;
-        if matches!(level, "1" | "5") {
-            let mut geometry = fields.by_ref().skip(4);
-            let [Some(x), Some(y), Some(w), Some(h)] = std::array::from_fn(|_| {
-                geometry
-                    .next()
-                    .and_then(|field| field.parse::<usize>().ok())
-            }) else {
-                return Err(Fault::refuse(invalid));
-            };
-            let (width, height) = extents[page - 1];
-            if level == "1" {
-                require((x, y, w, h) == (0, 0, width, height), invalid)?;
-                text.push(String::new());
-                continue;
+        if !matches!(level, "1" | "5") {
+            continue;
+        }
+        let mut geometry = fields.by_ref().skip(4);
+        let [Some(x), Some(y), Some(w), Some(h)] = std::array::from_fn(|_| {
+            geometry
+                .next()
+                .and_then(|field| field.parse::<usize>().ok())
+        }) else {
+            return Err(Fault::refuse(invalid));
+        };
+        let (width, height) = extents[page - 1];
+        if level == "1" {
+            require((x, y, w, h) == (0, 0, width, height), invalid)?;
+            text.push(String::new());
+            continue;
+        }
+        require(fits((x, y, w, h), width, height), invalid)?;
+        let confidence = fields.next().and_then(|field| field.parse::<f32>().ok());
+        require(
+            confidence.is_some_and(|c| (0.0..=100.0).contains(&c)),
+            invalid,
+        )?;
+        let word = fields.next().ok_or_else(|| Fault::refuse(invalid))?;
+        let label = &mut text[page - 1];
+        if !word.is_empty() && label.len() < 4 * LABEL_CHAR_LIMIT {
+            if !label.is_empty() {
+                label.push(' ');
             }
-            require(
-                w > 0
-                    && h > 0
-                    && x.checked_add(w).is_some_and(|end| end <= width)
-                    && y.checked_add(h).is_some_and(|end| end <= height),
-                invalid,
-            )?;
-            let confidence = fields.next().and_then(|field| field.parse::<f32>().ok());
-            require(
-                confidence.is_some_and(|value| (0.0..=100.0).contains(&value)),
-                invalid,
-            )?;
-            let word = fields.next().ok_or_else(|| Fault::refuse(invalid))?;
-            let label = &mut text[page - 1];
-            if !word.is_empty() && label.len() < 4 * LABEL_CHAR_LIMIT {
-                if !label.is_empty() {
-                    label.push(' ');
-                }
-                label.push_str(word);
-            }
+            label.push_str(word);
         }
     }
     require(text.len() == extents.len(), invalid)?;
@@ -1619,65 +1465,36 @@ fn parse_ocr_blocks(
     const OCR_BLOCK_LIMIT: usize = 256;
     let mut rows = tsv.lines();
     require(rows.next() == Some(OCR_TSV_HEADER), "ocr_invalid_pages")?;
-
     let mut lines: Vec<([usize; 3], String, [usize; 4])> = Vec::new();
     for row in rows {
-        let mut fields = row.splitn(12, '\t');
-        let [
-            Some("5"),
-            _,
-            Some(block),
-            Some(paragraph),
-            Some(line),
-            _,
-            Some(x),
-            Some(y),
-            Some(w),
-            Some(h),
-            Some(confidence),
-            Some(word),
-        ] = std::array::from_fn(|_| fields.next())
-        else {
+        let fields: Vec<_> = row.splitn(12, '\t').collect();
+        let ["5", _, b, p, l, _, x, y, w, h, confidence, word] = fields[..] else {
             continue;
         };
-        let [
-            Some(block),
-            Some(paragraph),
-            Some(line),
-            Some(x),
-            Some(y),
-            Some(w),
-            Some(h),
-        ] = [block, paragraph, line, x, y, w, h].map(|field| field.parse::<usize>().ok())
-        else {
+        let numbers: Option<Vec<usize>> = [b, p, l, x, y, w, h]
+            .iter()
+            .map(|f| f.parse().ok())
+            .collect();
+        let Some(&[block, paragraph, line, x, y, w, h]) = numbers.as_deref() else {
             continue;
         };
         let word = word.trim();
+        let confidence = confidence.parse::<f32>();
         if word.is_empty()
             || word.chars().any(char::is_control)
-            || !confidence
-                .parse::<f32>()
-                .is_ok_and(|value| (0.0..=100.0).contains(&value))
+            || !confidence.is_ok_and(|value| (0.0..=100.0).contains(&value))
+            || !fits((x, y, w, h), width, height)
         {
             continue;
         }
-        let (Some(right), Some(bottom)) = (x.checked_add(w), y.checked_add(h)) else {
-            continue;
-        };
-        if w == 0 || h == 0 || right > width || bottom > height {
-            continue;
-        }
-
-        let key = [block, paragraph, line];
+        let (key, right, bottom) = ([block, paragraph, line], x + w, y + h);
         if let Some((last_key, text, [left, top, max_right, max_bottom])) = lines.last_mut()
             && *last_key == key
         {
             text.push(' ');
             text.push_str(word);
-            *left = (*left).min(x);
-            *top = (*top).min(y);
-            *max_right = (*max_right).max(right);
-            *max_bottom = (*max_bottom).max(bottom);
+            (*left, *top) = ((*left).min(x), (*top).min(y));
+            (*max_right, *max_bottom) = ((*max_right).max(right), (*max_bottom).max(bottom));
         } else {
             if lines.len() == OCR_BLOCK_LIMIT {
                 break;
@@ -1685,33 +1502,26 @@ fn parse_ocr_blocks(
             lines.push((key, word.to_owned(), [x, y, right, bottom]));
         }
     }
-
-    let mut full_text = String::new();
-    let mut blocks = Vec::with_capacity(lines.len());
-    for (_, text, [x, y, right, bottom]) in lines {
-        if !full_text.is_empty() {
-            full_text.push('\n');
-        }
-        full_text.push_str(&text);
-        blocks.push((text, (x, y, right - x, bottom - y)));
-    }
-    Ok((full_text, blocks))
+    let full_text = lines
+        .iter()
+        .map(|line| line.1.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let blocks = lines
+        .into_iter()
+        .map(|(_, text, [x, y, right, bottom])| (text, (x, y, right - x, bottom - y)));
+    Ok((full_text, blocks.collect()))
 }
 
 impl Ocr {
     fn check_traineddata(&self) -> Result<()> {
-        for file in &self.traineddata {
-            file.unchanged(OCR_DATA_UNAVAILABLE)
-                .map_err(|fault| ocr_unavailable(fault, OCR_DATA_UNAVAILABLE))?;
-        }
-        Ok(())
+        self.traineddata
+            .iter()
+            .try_for_each(|file| unchanged(file, OCR_DATA_UNAVAILABLE))
     }
 
     fn check_label_dependencies(&self) -> Result<()> {
-        self.binary
-            .image
-            .unchanged(OCR_BINARY_UNAVAILABLE)
-            .map_err(|fault| ocr_unavailable(fault, OCR_BINARY_UNAVAILABLE))?;
+        unchanged(&self.binary.image, OCR_BINARY_UNAVAILABLE)?;
         self.check_traineddata()
     }
 
@@ -1730,10 +1540,7 @@ impl Ocr {
         )?;
         let first = &pages[0];
         // The CLI uses one segmentation mode for the batch. Reserve block mode for multiline crops.
-        let segmentation = if pages
-            .iter()
-            .all(|page| page.segmentation == first.segmentation)
-        {
+        let segmentation = if pages.iter().all(|p| p.segmentation == first.segmentation) {
             first.segmentation
         } else if pages.iter().all(|page| page.segmentation != "6") {
             "7"
@@ -1756,9 +1563,12 @@ impl Ocr {
             whitelist,
             pages: page_keys,
         };
-        let cached = LABEL_BATCH_CACHE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let cache = || {
+            LABEL_BATCH_CACHE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
+        let cached = cache()
             .iter()
             .find(|batch| batch.key == key)
             .map(|batch| batch.labels.clone());
@@ -1771,28 +1581,22 @@ impl Ocr {
             )?;
             return Ok(labels);
         }
-
-        let tsv = self.read(
-            deadline,
-            workers,
-            OcrMode::Labels {
-                segmentation,
-                whitelist,
-            },
-            |out| encode_label_pages(pages, out, deadline),
-        )?;
+        let mode = OcrMode::Labels {
+            segmentation,
+            whitelist,
+        };
+        let tsv = self.read(deadline, workers, mode, |out| {
+            encode_label_pages(pages, out, deadline)
+        })?;
         let extents: Vec<_> = pages.iter().map(|page| (page.width, page.height)).collect();
-        let labels = read_label_pages(&tsv, &extents)?;
-        let labels: Vec<_> = labels
+        let labels: Vec<_> = read_label_pages(&tsv, &extents)?
             .into_iter()
             .zip(pages)
             .map(|(text, page)| {
                 // Small one-band glyphs can be misread as two disconnected bars.
-                if (page.ink_height <= 12 && text == "=" && page.ink_bands != 2)
-                    || page
-                        .whitelist
-                        .is_some_and(|allowed| !text.chars().all(|c| allowed.contains(c)))
-                {
+                let bars = page.ink_height <= 12 && text == "=" && page.ink_bands != 2;
+                let allowed = |set: &str| text.chars().all(|c| set.contains(c));
+                if bars || !page.whitelist.is_none_or(allowed) {
                     None
                 } else {
                     MarkLabel::from_ocr(&text)
@@ -1804,9 +1608,7 @@ impl Ocr {
             key,
             labels: labels.clone(),
         };
-        let mut cache = LABEL_BATCH_CACHE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut cache = cache();
         check_label_deadline(
             deadline,
             #[cfg(test)]
@@ -1825,21 +1627,21 @@ impl Ocr {
     ) -> Result<String> {
         remaining(deadline)?;
         // An anonymous seekable stdin avoids a blocked input writer if the child stalls.
-        let mut input = File::from(
-            memfd_create("standpoint-ocr", MemfdFlags::CLOEXEC).map_err(Fault::runtime)?,
-        );
+        let memfd = memfd_create("standpoint-ocr", MemfdFlags::CLOEXEC).map_err(Fault::runtime)?;
+        let mut input = File::from(memfd);
         encode(&mut input)?;
         input.rewind()?;
         remaining(deadline)?;
-        let (segmentation, config, whitelist) = match mode {
-            OcrMode::Text => ("6", None, None),
-            OcrMode::Blocks => ("11", Some("tsv"), None),
+        let (segmentation, config, whitelist, labels) = match mode {
+            OcrMode::Text => ("6", None, None, false),
+            OcrMode::Blocks => ("11", Some("tsv"), None, false),
             OcrMode::Labels {
                 segmentation,
                 whitelist,
-            } => (segmentation, None, whitelist),
+            } => (segmentation, None, whitelist, true),
         };
         let mut command = self.binary.command();
+        let languages = self.languages.join("+");
         command
             .env_clear()
             .env("OMP_THREAD_LIMIT", "1")
@@ -1847,7 +1649,7 @@ impl Ocr {
             .arg(&self.directory)
             .args([
                 "-l",
-                &self.languages.join("+"),
+                &languages,
                 "--psm",
                 segmentation,
                 "-c",
@@ -1856,7 +1658,7 @@ impl Ocr {
         if let Some(characters) = whitelist {
             command.args(["-c", &format!("tessedit_char_whitelist={characters}")]);
         }
-        if matches!(mode, OcrMode::Labels { .. }) {
+        if labels {
             // Set the renderer explicitly so cached labels do not depend on a named config file.
             command.args(["-c", "tessedit_create_tsv=1"]);
         }
@@ -1865,18 +1667,22 @@ impl Ocr {
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let check_dependencies = || {
-            if matches!(mode, OcrMode::Labels { .. }) {
+        let check = || {
+            if labels {
                 self.check_label_dependencies()
             } else {
                 self.check_traineddata()
             }
         };
-        let text = OCR_WORKERS.run(&mut command, deadline, workers, check_dependencies)?;
-        check_dependencies()?;
+        let text = OCR_WORKERS.run(&mut command, deadline, workers, check)?;
+        check()?;
         remaining(deadline)?;
         Ok(text)
     }
+}
+
+fn unchanged(file: &FileIdentity, reason: &str) -> Result<()> {
+    unavailable(file.unchanged(reason), reason)
 }
 
 fn remaining(end: Instant) -> Result<Duration> {
@@ -1924,13 +1730,12 @@ impl OcrWorkers {
         check()?;
         remaining(deadline)?;
         let child = command.spawn().map_err(|e| match e.kind() {
-            ErrorKind::NotFound | ErrorKind::PermissionDenied => ocr_unavailable(
-                Fault::refuse(OCR_BINARY_UNAVAILABLE),
-                OCR_BINARY_UNAVAILABLE,
-            ),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied => {
+                Fault::refuse(OCR_BINARY_UNAVAILABLE)
+            }
             _ => Fault::runtime(e),
-        })?;
-        OcrChild(child).text(deadline)
+        });
+        OcrChild(unavailable(child, OCR_BINARY_UNAVAILABLE)?).text(deadline)
     }
 }
 
@@ -1951,14 +1756,10 @@ impl Drop for OcrChild {
 }
 impl OcrChild {
     fn text(&mut self, deadline: Instant) -> Result<String> {
-        let mut stdout = self
-            .0
-            .stdout
-            .take()
-            .ok_or_else(|| Fault::runtime("missing OCR stdout"))?;
+        let stdout = self.0.stdout.take();
+        let mut stdout = stdout.ok_or_else(|| Fault::runtime("missing OCR stdout"))?;
         fcntl_setfl(&stdout, OFlags::NONBLOCK).map_err(Fault::runtime)?;
-        let mut bytes = Vec::new();
-        let mut buf = [0; 8192];
+        let (mut bytes, mut buf) = (Vec::new(), [0; 8192]);
         loop {
             remaining(deadline)?;
             match stdout.read(&mut buf) {
@@ -1966,15 +1767,14 @@ impl OcrChild {
                 Ok(n) => {
                     require(bytes.len() + n <= 64 * 1024, "ocr_output_limit")?;
                     bytes.extend_from_slice(&buf[..n]);
-                    continue;
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     let mut fds = [PollFd::new(&stdout, PollFlags::IN | PollFlags::HUP)];
                     let timeout = remaining(deadline)?.try_into().map_err(Fault::runtime)?;
                     match poll(&mut fds, Some(&timeout)) {
                         Ok(0) => return Err(Fault::refuse("ocr_timeout")),
-                        Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
                         Err(err) => return Err(Fault::runtime(err)),
                     }
                 }
@@ -1982,15 +1782,15 @@ impl OcrChild {
             }
         }
         let mut delay = Duration::from_millis(1);
-        loop {
+        let status = loop {
             let time_left = remaining(deadline)?;
             if let Some(status) = self.0.try_wait()? {
-                require(status.success(), "ocr_child_failed")?;
-                break;
+                break status;
             }
             thread::sleep(delay.min(time_left));
             delay = (delay * 2).min(Duration::from_millis(32));
-        }
+        };
+        require(status.success(), "ocr_child_failed")?;
         let mut text = String::from_utf8(bytes).map_err(|_| Fault::refuse("ocr_invalid_utf8"))?;
         text.truncate(text.trim_end_matches(['\n', '\x0c']).len());
         Ok(text)

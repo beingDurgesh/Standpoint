@@ -11,12 +11,194 @@ if [ "${1-}" = native ]; then
         exit 2
     fi
     exec /usr/bin/python3 -IBS -c '
+import errno
 import fcntl
 import hashlib
 import os
 import re
+import secrets
+import signal
 import stat
 import sys
+
+# An LSM such as the Ubuntu 26.04 AppArmor "bwrap" profile can deny executing a
+# memfd (a disconnected path). The verified bytes then run once from a private
+# regular file, or the wrapper refuses with a named reason.
+LSM_DENIED = (errno.EACCES, errno.EPERM)
+REMEDY = ("remedy: run the installer outside the confining sandbox, or set TMPDIR to an owner-only "
+          "directory on a filesystem that permits exec (see docs/AGENT_INSTALL.md, Ubuntu 26.04)")
+
+
+class Refusal(Exception):
+    pass
+
+
+def digest(fd):
+    with os.fdopen(os.dup(fd), "rb") as copy:
+        copy.seek(0)
+        return hashlib.file_digest(copy, "sha256").hexdigest()
+
+
+def private_dir():
+    base = os.environ.get("TMPDIR") or "/tmp"
+    if not os.path.isabs(base):
+        raise Refusal(f"installer_private_dir_unsafe: TMPDIR must be absolute: {base}")
+    try:
+        info = os.stat(base)
+    except OSError as error:
+        raise Refusal(f"installer_private_dir_unsafe: {base}: {error.strerror}") from None
+    mode = info.st_mode
+    if (not stat.S_ISDIR(mode) or info.st_uid not in (0, os.geteuid())
+            or (mode & 0o002 and not mode & stat.S_ISVTX)):
+        raise Refusal(f"installer_private_dir_unsafe: {base} mode={stat.S_IMODE(mode):o} uid={info.st_uid}")
+    for _ in range(16):
+        path = os.path.join(base, "standpoint-install-" + secrets.token_hex(8))
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise Refusal(f"installer_private_dir_unsafe: {base}: {error.strerror}") from None
+        dfd = None
+        try:
+            dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            info = os.fstat(dfd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise Refusal(f"installer_private_dir_unsafe: {path} is not owned by this user")
+            os.fchmod(dfd, 0o700)
+            if stat.S_IMODE(os.fstat(dfd).st_mode) != 0o700:
+                raise Refusal(f"installer_private_dir_unsafe: {path} is not owner-only")
+            return path, dfd
+        except BaseException as error:
+            if dfd is not None:
+                os.close(dfd)
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+            if isinstance(error, OSError):
+                raise Refusal(f"installer_private_dir_unsafe: {path}: {error.strerror}") from None
+            raise
+    raise Refusal(f"installer_private_dir_unsafe: no fresh directory under {base}")
+
+
+def private_copy(sealed, size, pin, dfd):
+    out = os.open("standpoint-install", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                  0o700, dir_fd=dfd)
+    try:
+        offset = 0
+        while offset < size:
+            chunk = os.pread(sealed, min(size - offset, 1 << 20), offset)
+            if not chunk:
+                raise ValueError("sealed installer shortened")
+            offset += os.write(out, chunk)
+        os.fchmod(out, 0o500)
+        os.fsync(out)
+    finally:
+        os.close(out)
+    copy = os.open("standpoint-install", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    info = os.fstat(copy)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o500 or info.st_size != size or digest(copy) != pin):
+        os.close(copy)
+        raise Refusal("installer_private_copy_mismatch: private installer copy differs from the pinned digest")
+    return copy
+
+
+class Forward:
+    """Forward termination signals to the running private installer; queue them otherwise."""
+    SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
+
+    def __init__(self):
+        self.child = self.pid = None
+        self.pending = []
+        for sig in self.SIGNALS:
+            signal.signal(sig, self.handle)
+
+    def handle(self, number, _frame):
+        if self.pid is None:
+            self.pending.append(number)
+            return
+        try:
+            os.kill(self.pid, number)
+        except ProcessLookupError:
+            pass
+
+    def bind(self, pid):
+        """Forward to pid only once it runs the installer, not the pre-exec wrapper copy."""
+        self.pid, pending, self.pending = pid, self.pending, []
+        for number in pending:
+            self.handle(number, None)
+
+    def reap(self):
+        """Wait for the child; later signals queue so a reused pid is never signalled."""
+        _, status = os.waitpid(self.child, 0)
+        self.child = self.pid = None
+        return status
+
+    def abandon(self):
+        if self.child is not None:
+            try:
+                os.kill(self.child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.reap()
+
+    def restore(self):
+        for sig in self.SIGNALS:
+            signal.signal(sig, signal.SIG_DFL)
+        for number in self.pending:
+            os.kill(os.getpid(), number)
+
+
+def run_private(copy, argv, forward):
+    """Exec the verified copy in a child and report its exec failure, if any."""
+    ready, failed = os.pipe2(os.O_CLOEXEC)
+    # Signals stay blocked across fork so the child can only take them with default
+    # dispositions, never through the inherited queueing handler.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, Forward.SIGNALS)
+    try:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(ready)
+                for sig in Forward.SIGNALS:
+                    signal.signal(sig, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                os.execve(copy, argv, os.environ)
+            except BaseException as error:
+                os.write(failed, str(getattr(error, "errno", None) or errno.EIO).encode())
+            finally:
+                os._exit(127)
+        forward.child = pid
+    except BaseException:
+        os.close(ready)
+        os.close(failed)
+        raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    os.close(failed)
+    with os.fdopen(ready, "rb") as reply:
+        report = reply.read()
+    if report:
+        return int(report)
+    # The close-on-exec pipe closed without a report: the child now runs the installer.
+    forward.bind(pid)
+    return None
+
+
+def finish(status):
+    print("standpoint installer: route=private_file", file=sys.stderr, flush=True)
+    if os.WIFSIGNALED(status):
+        number = os.WTERMSIG(status)
+        try:
+            signal.signal(number, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass  # SIGKILL and SIGSTOP keep their default disposition.
+        os.kill(os.getpid(), number)
+        sys.exit(128 + number)
+    sys.exit(os.WEXITSTATUS(status))
+
 
 try:
     source, pin = sys.argv[2], sys.argv[4]
@@ -27,7 +209,7 @@ try:
         mode = info.st_mode
         if not stat.S_ISREG(mode) or mode & 0o7000 or not mode & 0o111:
             raise ValueError("installer must be a regular executable")
-        left = info.st_size
+        size = left = info.st_size
         if not 64 <= left <= 64 << 20:
             raise ValueError("bootstrap size out of bounds")
         fd = os.memfd_create("standpoint-install", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
@@ -43,10 +225,8 @@ try:
     os.fchmod(fd, 0o500)
     fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
                 fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
-    with os.fdopen(os.dup(fd), "rb") as copy:
-        copy.seek(0)
-        if hashlib.file_digest(copy, "sha256").hexdigest() != pin:
-            raise ValueError("bootstrap digest mismatch")
+    if digest(fd) != pin:
+        raise ValueError("bootstrap digest mismatch")
     header = os.pread(fd, 64, 0)
     machine = {"aarch64": 183, "x86_64": 62}.get(os.uname().machine)
     if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
@@ -54,7 +234,50 @@ try:
             or int.from_bytes(header[18:20], "little") != machine
             or not any(header[24:32])):
         raise ValueError("bootstrap ELF architecture or role mismatch")
-    os.execve(fd, [source, *sys.argv[6:]], os.environ)
+    argv = [source, *sys.argv[6:]]
+    try:
+        os.execve(fd, argv, os.environ)
+    except OSError as error:
+        if error.errno not in LSM_DENIED:
+            raise
+        denied = error
+    # The private copy and its directory stay until the installer is reaped: the
+    # installer hashes /proc/self/exe and refuses if its ctime or link count changes.
+    # A termination signal that arrives before launch cancels it: the cleanup below
+    # runs and forward.restore() re-raises the queued signal.
+    forward = Forward()
+    failure = status = None
+    try:
+        path, dfd = private_dir()
+        try:
+            if not forward.pending:
+                copy = private_copy(fd, size, pin, dfd)
+                try:
+                    if not forward.pending:
+                        failure = run_private(copy, argv, forward)
+                finally:
+                    os.close(copy)
+            if forward.child is not None:
+                status = forward.reap()
+        finally:
+            forward.abandon()
+            try:
+                os.unlink("standpoint-install", dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            os.close(dfd)
+            os.rmdir(path)
+    finally:
+        forward.restore()
+    if failure in LSM_DENIED:
+        raise Refusal(f"installer_exec_denied_by_lsm: memfd exec: {denied.strerror}; private file exec under "
+                      f"{os.path.dirname(path)}: {os.strerror(failure)}\n{REMEDY}")
+    if failure is not None:
+        raise OSError(failure, f"private installer exec: {os.strerror(failure)}")
+    finish(status)
+except Refusal as refusal:
+    print(refusal, file=sys.stderr)
+    sys.exit(2)
 except (OSError, ValueError) as error:
     sys.exit(f"standpoint installer: {error}")
 ' "$@"

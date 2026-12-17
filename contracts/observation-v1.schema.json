@@ -1,69 +1,96 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Standpoint public observation",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema",
-    "session_id",
-    "observation_id",
-    "context",
-    "surface",
-    "capabilities",
-    "targets",
-    "inventory_sha256",
-    "limitations"
-  ],
-  "oneOf": [
-    {
-      "required": ["frame"],
-      "not": {"required": ["text_screen"]},
-      "properties": {"surface": {"$ref": "#/$defs/Surface"}}
-    },
-    {
-      "required": ["text_screen", "image", "ocr", "structure"],
-      "not": {"required": ["frame"]},
-      "properties": {
-        "surface": {"$ref": "#/$defs/SerialSurface"},
-        "image": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
-        "ocr": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
-        "targets": {"maxItems": 0}
-      }
-    }
-  ],
-  "dependentSchemas": {
-    "ax_readiness": {
-      "$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility",
-      "properties": {"surface": {"properties": {"kind": {"const": "program"}}}}
-    }
-  },
-  "dependentRequired": {"reason": ["ax_readiness"], "next_action": ["ax_readiness"]},
-  "properties": {
-    "schema": {"const": "standpoint.observation/v1"},
-    "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
-    "observation_id": {"type": "string", "minLength": 1, "maxLength": 256},
-    "context": {"$ref": "control-v2.schema.json#/$defs/Session"},
-    "frame": {"$ref": "#/$defs/Frame"},
-    "surface": {"oneOf": [{"$ref": "#/$defs/Surface"}, {"$ref": "#/$defs/SerialSurface"}]},
-    "text_screen": {"$ref": "#/$defs/TextScreen"},
-    "capabilities": {"$ref": "#/$defs/Capabilities"},
-    "image": {"$ref": "#/$defs/Image"},
-    "ocr": {"$ref": "#/$defs/Ocr"},
-    "structure": {"$ref": "#/$defs/Structure"},
-    "targets": {"type": "array", "items": {"$ref": "#/$defs/Target"}},
-    "inventory_sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
-    "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}},
-    "ax_readiness": {"enum": ["pending", "ready", "unavailable"]},
-    "reason": {"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibilityReason"},
-    "next_action": {"const": "observe"},
-    "next_context": {"$ref": "control-v2.schema.json#/$defs/Session"},
-    "image_reason": {"enum": ["requested", "no_actionable_target"]},
-    "targets_omitted": {"type": "integer", "minimum": 1},
-    "visual_marks": {"$ref": "#/$defs/VisualMarks"},
-    "windows": {"type": "array", "items": {"type": "object"}},
-    "tabs": {"type": "array", "items": {"type": "object"}}
-  },
+  "description": "Standalone observation returned by observe. It carries its raw session binding in context. Open and propose replies nest the context-free view in $defs/NestedObservation.",
+  "$ref": "#/$defs/ObservationShape",
+  "required": ["context"],
   "$defs": {
+    "ObservationShape": {
+      "description": "Closed shape shared by the standalone observation and the nested view. The variants differ only in the raw session binding.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "session_id",
+        "observation_id",
+        "surface",
+        "capabilities",
+        "targets",
+        "inventory_sha256",
+        "limitations"
+      ],
+      "oneOf": [
+        {
+          "required": ["frame"],
+          "not": {"required": ["text_screen"]},
+          "properties": {"surface": {"$ref": "#/$defs/Surface"}}
+        },
+        {
+          "required": ["text_screen", "image", "ocr", "structure"],
+          "not": {"required": ["frame"]},
+          "properties": {
+            "surface": {"$ref": "#/$defs/SerialSurface"},
+            "image": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
+            "ocr": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
+            "targets": {"maxItems": 0}
+          }
+        }
+      ],
+      "dependentSchemas": {
+        "ax_readiness": {
+          "$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility",
+          "properties": {"surface": {"properties": {"kind": {"const": "program"}}}}
+        },
+        "ax_click_targets_omitted": {
+          "required": ["ax_readiness"],
+          "properties": {
+            "ax_readiness": {"const": "ready"},
+            "limitations": {"contains": {"const": "ax_click_budget_omitted"}}
+          }
+        }
+      },
+      "dependentRequired": {"reason": ["ax_readiness"], "next_action": ["ax_readiness"]},
+      "properties": {
+        "schema": {"const": "standpoint.observation/v1"},
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "observation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "context": {"$ref": "control-v2.schema.json#/$defs/Session"},
+        "frame": {"$ref": "#/$defs/Frame"},
+        "surface": {"oneOf": [{"$ref": "#/$defs/Surface"}, {"$ref": "#/$defs/SerialSurface"}]},
+        "text_screen": {"$ref": "#/$defs/TextScreen"},
+        "capabilities": {"$ref": "#/$defs/Capabilities"},
+        "image": {"$ref": "#/$defs/Image"},
+        "ocr": {"$ref": "#/$defs/Ocr"},
+        "structure": {"$ref": "#/$defs/Structure"},
+        "targets": {"type": "array", "items": {"$ref": "#/$defs/Target"}},
+        "inventory_sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+        "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "ax_readiness": {"enum": ["pending", "ready", "unavailable"]},
+        "reason": {"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibilityReason"},
+        "next_action": {"const": "observe"},
+        "next_context": {"$ref": "control-v2.schema.json#/$defs/Session"},
+        "image_reason": {"enum": ["requested", "no_actionable_target"]},
+        "ax_click_targets_omitted": {
+          "description": "Known minimum number of eligible Program click targets excluded by the native AT-SPI JSON byte limit in the joined capture.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "targets_omitted": {
+          "description": "Number of available targets dropped by the compact projection's row limit.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "visual_marks": {"$ref": "#/$defs/VisualMarks"},
+        "windows": {"type": "array", "items": {"type": "object"}},
+        "tabs": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "NestedObservation": {
+      "title": "Standpoint nested observation view",
+      "description": "Version 1 view nested at result.observation of session open and propose replies. The reply-level context is the opaque action reference bound to this view, and result.context or result.next_context carries the session binding. The view itself never carries a raw binding.",
+      "$ref": "#/$defs/ObservationShape",
+      "propertyNames": {"not": {"enum": ["context", "next_context"]}}
+    },
     "VisualMarks": {
       "type": "object",
       "additionalProperties": false,
@@ -255,8 +282,35 @@
           "type": "array",
           "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "click_at"]},
           "uniqueItems": true
-        }
+        },
+        "select": {"$ref": "#/$defs/Select"}
       }
-    }
+    },
+    "Select": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "label", "options", "options_omitted", "text_omitted"],
+      "properties": {
+        "value": {"$ref": "#/$defs/SelectText"},
+        "label": {"$ref": "#/$defs/SelectText"},
+        "options": {
+          "type": "array",
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["value", "label", "disabled"],
+            "properties": {
+              "value": {"$ref": "#/$defs/SelectText"},
+              "label": {"$ref": "#/$defs/SelectText"},
+              "disabled": {"type": "boolean"}
+            }
+          }
+        },
+        "options_omitted": {"type": "boolean"},
+        "text_omitted": {"type": "boolean"}
+      }
+    },
+    "SelectText": {"type": "string", "maxLength": 120}
   }
 }

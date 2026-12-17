@@ -103,7 +103,7 @@ pub(crate) type EditSnapshot = std::result::Result<Editable, String>;
 pub(crate) struct ProgramSnapshot {
     pub(crate) editable: EditSnapshot,
     pub(crate) targets: Vec<ClickTarget>,
-    pub(crate) click_budget_omitted: bool,
+    pub(crate) click_budget_omitted_count: usize,
 }
 
 impl ProgramSnapshot {
@@ -1036,7 +1036,7 @@ impl ProgramWindow {
             snapshot: ProgramSnapshot {
                 editable: Err(reason.into()),
                 targets: Vec::new(),
-                click_budget_omitted: false,
+                click_budget_omitted_count: 0,
             },
         }
     }
@@ -1132,7 +1132,7 @@ async fn program_tree(
     let mut spreadsheet = None;
     let mut targets = Vec::new();
     let mut click_bytes = 2;
-    let mut click_budget_omitted = false;
+    let mut click_budget_omitted_count = 0;
     while let Some((node, mut viewport, depth)) = stack.pop().or_else(|| deferred.pop()) {
         require(
             seen.len() < 384 && depth <= PROGRAM_TREE_DEPTH,
@@ -1161,7 +1161,8 @@ async fn program_tree(
                 candidate = None;
                 ambiguous_edit = false;
                 targets.clear();
-                click_budget_omitted = false;
+                click_bytes = 2;
+                click_budget_omitted_count = 0;
             }
             if matches!(Role::try_from(role), Ok(Role::Table | Role::TreeTable)) {
                 if spreadsheet.is_some() {
@@ -1218,12 +1219,14 @@ async fn program_tree(
                     viewport,
                     focused: states.contains(State::Focused),
                 };
-                let size = serde_json::to_vec(&target.view())?.len() + 1;
-                if click_bytes + size <= CLICK_JSON_LIMIT {
-                    click_bytes += size;
+                let next_bytes = click_bytes
+                    + serde_json::to_vec(&target.view())?.len()
+                    + usize::from(!targets.is_empty());
+                if next_bytes <= CLICK_JSON_LIMIT {
+                    click_bytes = next_bytes;
                     targets.push(target);
                 } else {
-                    click_budget_omitted = true;
+                    click_budget_omitted_count += 1;
                 }
             }
         }
@@ -1258,7 +1261,7 @@ async fn program_tree(
         snapshot: ProgramSnapshot {
             editable,
             targets,
-            click_budget_omitted,
+            click_budget_omitted_count,
         },
     })
 }

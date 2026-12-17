@@ -274,6 +274,27 @@ pub(super) struct SearchDamage {
     drawable: u32,
     id: u32,
     dirty: Option<Rect>,
+    // The Lab lane keeps every rectangle in arrival order. None after more
+    // than it can hold: ordered coverage is then lost, never assumed.
+    #[cfg(test)]
+    ordered: Option<Vec<(u16, u16, u16, u16)>>,
+}
+
+#[cfg(test)]
+impl SearchDamage {
+    const ORDERED_LIMIT: usize = 256;
+
+    pub(super) fn lane(x: &Arc<X>, drawable: u32) -> Result<Option<Self>> {
+        Ok(Self::arm(x, drawable)?.map(|mut damage| {
+            damage.ordered = Some(Vec::new());
+            damage
+        }))
+    }
+
+    /// Everything read since the previous call, in order.
+    pub(super) fn ordered(&mut self) -> Option<Vec<(u16, u16, u16, u16)>> {
+        self.ordered.as_mut().map(std::mem::take)
+    }
 }
 
 impl SearchDamage {
@@ -309,6 +330,8 @@ impl SearchDamage {
             drawable,
             id,
             dirty: None,
+            #[cfg(test)]
+            ordered: None,
         }))
     }
 
@@ -321,6 +344,14 @@ impl SearchDamage {
             && bytes[8..12] == self.id.to_ne_bytes()
         {
             let at = |i| u32::from(u16::from_ne_bytes([bytes[i], bytes[i + 1]]));
+            #[cfg(test)]
+            if let Some(all) = &mut self.ordered {
+                if all.len() < Self::ORDERED_LIMIT {
+                    all.push((at(16) as u16, at(18) as u16, at(20) as u16, at(22) as u16));
+                } else {
+                    self.ordered = None;
+                }
+            }
             self.dirty = Some(Rect {
                 x: at(16),
                 y: at(18),
@@ -839,6 +870,8 @@ pub(super) struct Grounding<'b> {
 impl Drop for Grounding<'_> {
     fn drop(&mut self) {
         self.binding.dead.search.take();
+        #[cfg(test)]
+        overlap::Lane::disarm(self.binding);
         self.retire();
     }
 }
@@ -1300,6 +1333,107 @@ impl<'b> Grounding<'b> {
             self.retire();
         }
         checked
+    }
+}
+
+// Isolated Lab builds only. The lane splits execute_visual after its checked
+// ACK. Nothing here hands a frame to a successor: every later input still
+// grounds on a fresh publication taken after the previous ACK.
+#[cfg(test)]
+impl Grounding<'_> {
+    /// A fresh publication and grant after the previous ACK. Use it before
+    /// each lane input and before returning to the serial route.
+    pub(super) fn reground(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        self.pending = None;
+        self.ready = true;
+        if self.original.is_none() {
+            // No locator has displaced the initial publication: a first step
+            // refused before start() left it in place with its grant and
+            // credit. It still grounds the first input, and the serial
+            // route reports that step's own refusal.
+            return Ok(());
+        }
+        let result = with_child_deadline(window.deadline(), || self.capture(window));
+        if result.is_err() {
+            self.ready = false;
+            self.retire();
+        }
+        result
+    }
+
+    /// The whole-window bytes of the publication the next input will use.
+    pub(super) fn sample(&self) -> Result<(&Frame, &[u8])> {
+        let (f, rgb, _) = self.live()?;
+        Ok((f, rgb))
+    }
+
+    /// The dispatch half of execute_visual: the same pin, admission, staged
+    /// motion and final guards under the grab, ending at the checked ACK.
+    /// `strict` also requires erratum 2 before the press. The spent
+    /// publication is retired whatever the outcome.
+    pub(super) fn dispatch_visual(
+        &mut self,
+        guard: &VisualGuard<'_>,
+        p: &Proposal,
+        record: &mut Value,
+        hover: RunHover<'_>,
+        strict: bool,
+    ) -> Result<(overlap::Sent, bool)> {
+        let result = with_child_deadline(hover.window.deadline(), || {
+            self.validate(hover.window)?;
+            require(
+                record["dispatch_count"] == 0
+                    && record["effect"].is_null()
+                    && record["ack"].is_null(),
+                "stale_record",
+            )?;
+            guard.pin.check(self.frame()?, hover.window)?;
+            guard.admits(p)?;
+            require(
+                self.binding.visual.as_ref().is_some_and(|v| v.run == p.run),
+                "stale_target",
+            )?;
+            let mut visual = self
+                .binding
+                .visual
+                .take()
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            self.binding.dead.overlap = Some(Box::new(overlap::Detach {
+                strict,
+                ..Default::default()
+            }));
+            let result =
+                visual.execute_grounded(self.binding, p, record, None, Some(hover), Some(guard));
+            self.binding.visual = Some(visual);
+            let detached = self.binding.dead.overlap.take();
+            self.trace.full += guard.full.get();
+            self.trace.narrow += guard.narrow.get();
+            result?;
+            let detached = detached.ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+            let clean = detached.hover_clean == Some(true);
+            let sent = detached
+                .sent
+                .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+            require(record["dispatch_count"] == 1, "unjoined_effect")?;
+            Ok((sent, clean))
+        });
+        // Whether this publication was spent or refused, it grounds nothing
+        // else. The writer's own acknowledged input is the only epoch change.
+        self.control = self.binding.control;
+        self.ready = false;
+        self.retire();
+        result
+    }
+
+    /// Bookkeeping of a published lane ordinal, as committed() does it.
+    pub(super) fn overlapped_commit(&mut self, region: Rect) -> Result<()> {
+        self.visual_effects.push(region);
+        self.targets.commit(self.index, None);
+        self.index = self
+            .index
+            .checked_add(1)
+            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
+        Ok(())
     }
 }
 

@@ -9,15 +9,22 @@ use atspi_common::{Role, State, StateSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::runtime::{Builder, Runtime};
-use zbus::Connection;
+use zbus::{
+    Connection,
+    zvariant::{DynamicDeserialize, DynamicType},
+};
 
 // Private resident integration surface. No new endpoint or advertised route.
 #[path = "run_serial.rs"]
 pub mod run_serial;
 
-const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +49,17 @@ enum Protocol {
     Spice,
 }
 
+impl Protocol {
+    fn scheme(self) -> &'static str {
+        ["vnc", "spice"][self as usize]
+    }
+    fn parse(scheme: &str) -> Option<Self> {
+        [Self::Vnc, Self::Spice]
+            .into_iter()
+            .find(|p| p.scheme() == scheme)
+    }
+}
+
 type Rect = (i32, i32, i32, i32);
 struct Widget {
     path: String,
@@ -59,22 +77,17 @@ pub(crate) struct Viewer {
 }
 
 fn arguments(raw: &[u8], protocol: Protocol, target: Option<&str>) -> Result<()> {
-    let bad = || Fault::refuse("viewer_arguments");
+    let code = "viewer_arguments";
+    let bad = || Fault::refuse(code);
     let mut args = raw.strip_suffix(&[0]).ok_or_else(bad)?.split(|&c| c == 0);
-    require(
-        !args.next().unwrap_or_default().is_empty(),
-        "viewer_arguments",
-    )?;
+    require(!args.next().unwrap_or_default().is_empty(), code)?;
     let first = args.next().ok_or_else(bad)?;
     let uri = if let Some(value) = first.strip_prefix(b"--zoom=") {
         let zoom = std::str::from_utf8(value)
             .ok()
             .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
             .and_then(|s| s.parse::<u16>().ok());
-        require(
-            zoom.is_some_and(|n| (10..=400).contains(&n)),
-            "viewer_arguments",
-        )?;
+        require(zoom.is_some_and(|n| (10..=400).contains(&n)), code)?;
         args.next().ok_or_else(bad)?
     } else {
         first
@@ -93,13 +106,10 @@ fn arguments(raw: &[u8], protocol: Protocol, target: Option<&str>) -> Result<()>
             && scheme
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c)),
-        "viewer_arguments",
+        code,
     )?;
     require(
-        matches!(
-            (scheme, protocol),
-            ("vnc", Protocol::Vnc) | ("spice", Protocol::Spice)
-        ),
+        Protocol::parse(scheme) == Some(protocol),
         "viewer_protocol_mismatch",
     )
 }
@@ -134,57 +144,36 @@ impl Registration {
     }
     pub fn validate_pin(&self) -> Result<()> {
         require(
-            self.executable_sha256.len() == 64
-                && self
-                    .executable_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            crate::native::digest_form(&self.executable_sha256, 64),
             "viewer_binary_digest",
         )
     }
 
     async fn widget(&self, bus: &Connection, w: &Witness) -> Result<Widget> {
         identity(bus, &self.bus_id, &self.app, w.pid).await?;
-        let windows = children(bus, &self.app, ROOT).await?;
+        let windows = children(bus, &self.app, "/org/a11y/atspi/accessible/root").await?;
         let [window] = windows.as_slice() else {
             return Err(Fault::refuse("viewer_window_ambiguous"));
         };
-        let mut stack = vec![window.clone()];
-        let mut seen = HashSet::new();
-        let mut found = None;
+        let frame = (w.x.into(), w.y.into(), w.width.into(), w.height.into());
+        let (mut stack, mut seen, mut found) = (vec![window.clone()], HashSet::new(), None);
         while let Some(node) = stack.pop() {
             require(seen.insert(node.clone()), "ax_tree_incomplete")?;
             let path = node.path_as_str();
             let states: StateSet = call(bus, &self.app, path, ACCESSIBLE, "GetState", &()).await?;
             require(!states.contains(State::Defunct), "ax_defunct")?;
             let role: u32 = call(bus, &self.app, path, ACCESSIBLE, "GetRole", &()).await?;
-            if node == *window
-                || role == Role::DrawingArea as u32 && states.contains(State::Showing)
-            {
-                let rect: Rect = call(
-                    bus,
-                    &self.app,
-                    path,
-                    "org.a11y.atspi.Component",
-                    "GetExtents",
-                    &0u32,
-                )
-                .await?;
-                let (wx, wy, ww, wh) = (
-                    i32::from(w.x),
-                    i32::from(w.y),
-                    i32::from(w.width),
-                    i32::from(w.height),
-                );
+            let showing = states.contains(State::Showing);
+            if node == *window || role == Role::DrawingArea as u32 && showing {
+                let iface = "org.a11y.atspi.Component";
+                let rect: Rect = call(bus, &self.app, path, iface, "GetExtents", &0u32).await?;
                 if node == *window {
                     require(
-                        role == Role::Frame as u32
-                            && states.contains(State::Showing)
-                            && rect == (wx, wy, ww, wh),
+                        role == Role::Frame as u32 && showing && rect == frame,
                         "viewer_window_mismatch",
                     )?;
                 } else {
-                    accept_widget(&mut found, path, rect, (wx, wy, ww, wh))?;
+                    accept_widget(&mut found, path, rect, frame)?;
                 }
             }
             let descendants = children(bus, &self.app, path).await?;
@@ -196,6 +185,18 @@ impl Registration {
         }
         found.ok_or_else(|| Fault::refuse("viewer_widget_missing"))
     }
+}
+
+async fn port<T: for<'d> DynamicDeserialize<'d>, B: Serialize + DynamicType>(
+    bus: &Connection,
+    method: &str,
+    body: &B,
+) -> Result<T> {
+    let iface = Some("org.standpoint.Viewport1");
+    bus.call_method(None::<&str>, "/Viewport", iface, method, body)
+        .await
+        .and_then(|m| m.body().deserialize())
+        .map_err(Fault::runtime)
 }
 
 impl Viewer {
@@ -215,21 +216,16 @@ impl Viewer {
         let mut hash = Sha256::new();
         let mut exe = fs::File::open(format!("/proc/{}/exe", w.pid))?;
         let mut buf = [0; 16384];
-        loop {
-            let n = std::io::Read::read(&mut exe, &mut buf)?;
-            if n == 0 {
-                break;
-            }
+        while let n @ 1.. = std::io::Read::read(&mut exe, &mut buf)? {
             hash.update(&buf[..n]);
         }
         require(
             hex(&hash.finalize()) == r.executable_sha256,
             "viewer_binary_mismatch",
         )?;
-        // Scope protocol reporting to a direct, explicitly selected URI. Never
-        // expose the URI or infer its backend from the remote window title.
-        let args = fs::read(format!("/proc/{}/cmdline", w.pid))?;
-        r.validate_launch(&args)?;
+        // Bind to the explicitly selected direct URI. Never expose the URI or
+        // infer its backend from the remote window title.
+        r.validate_launch(&fs::read(format!("/proc/{}/cmdline", w.pid))?)?;
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let (bus, widget) = bounded(&runtime, async {
             let bus = connect(&r.socket).await?;
@@ -256,7 +252,9 @@ impl Viewer {
                         .build()
                         .await
                         .map_err(Fault::runtime)?;
-                    let layout = initial_layout(&bus, w.xid, r.protocol, widget.rect).await?;
+                    let (layout, _) = sample(&bus, w.xid).await?;
+                    require(layout.protocol == r.protocol, "viewer_protocol_mismatch")?;
+                    widget_bounds(layout.rect, widget.rect)?;
                     Ok((bus, layout))
                 })
             })
@@ -279,19 +277,9 @@ impl Viewer {
         require(widget.path == self.widget.path, "viewer_widget_replaced")?;
         x11::unobscured(x, w)?;
         require(widget.rect == self.widget.rect, "viewer_geometry_changed")?;
-        if let Some((bus, layout)) = &self.bridge {
-            let current: bool = bounded(&self.runtime, async {
-                bus.call_method(
-                    None::<&str>,
-                    "/Viewport",
-                    Some(INTERFACE),
-                    "Current",
-                    &(w.xid, layout.generation, layout.rect),
-                )
-                .await
-                .and_then(|m| m.body().deserialize())
-                .map_err(Fault::runtime)
-            })?;
+        if let Some((bus, l)) = &self.bridge {
+            let pin = (w.xid, l.generation, l.rect);
+            let current: bool = bounded(&self.runtime, port(bus, "Current", &pin))?;
             require(current, "viewer_generation_changed")?;
         }
         Ok(json!({"protocol":self.registration.protocol,"widget_root_xywh":widget.rect}))
@@ -340,13 +328,14 @@ impl Viewport {
         Ok((gx as i32, gy as i32))
     }
     pub(crate) fn valid(&self, w: u16, h: u16) -> bool {
-        self.layout.width == w
-            && self.layout.height == h
-            && self.layout.generation != 0
-            && self.layout.rect.2 > 0
-            && self.layout.rect.3 > 0
-            && self.layout.rect.0.checked_add(self.layout.rect.2).is_some()
-            && self.layout.rect.1.checked_add(self.layout.rect.3).is_some()
+        let l = &self.layout;
+        let (x, y, rw, rh) = l.rect;
+        (l.width, l.height) == (w, h)
+            && l.generation != 0
+            && rw > 0
+            && rh > 0
+            && x.checked_add(rw).is_some()
+            && y.checked_add(rh).is_some()
             && self
                 .target
                 .as_ref()
@@ -354,45 +343,23 @@ impl Viewport {
     }
 }
 
-const INTERFACE: &str = "org.standpoint.Viewport1";
-async fn initial_layout(
-    bus: &Connection,
-    xid: u32,
-    protocol: Protocol,
-    widget: Rect,
-) -> Result<Layout> {
-    let (layout, _) = sample(bus, xid).await?;
-    require(layout.protocol == protocol, "viewer_protocol_mismatch")?;
-    widget_bounds(layout.rect, widget)?;
-    Ok(layout)
-}
-
 async fn sample(bus: &Connection, xid: u32) -> Result<(Layout, Vec<u8>)> {
-    let reply = bus
-        .call_method(None::<&str>, "/Viewport", Some(INTERFACE), "Sample", &xid)
-        .await
-        .map_err(Fault::runtime)?;
     let (generation, protocol, rect, width, height, rgb): (u64, String, Rect, u16, u16, Vec<u8>) =
-        reply.body().deserialize().map_err(Fault::runtime)?;
-    let protocol = match protocol.as_str() {
-        "vnc" => Protocol::Vnc,
-        "spice" => Protocol::Spice,
-        _ => return Err(Fault::refuse("viewer_protocol_mismatch")),
-    };
+        port(bus, "Sample", &xid).await?;
+    let protocol =
+        Protocol::parse(&protocol).ok_or_else(|| Fault::refuse("viewer_protocol_mismatch"))?;
     require(
         generation > 0 && rgb.len() == crate::frame::extent(width, height)?,
         "invalid_guest_raster",
     )?;
-    Ok((
-        Layout {
-            generation,
-            protocol,
-            rect,
-            width,
-            height,
-        },
-        rgb,
-    ))
+    let layout = Layout {
+        generation,
+        protocol,
+        rect,
+        width,
+        height,
+    };
+    Ok((layout, rgb))
 }
 
 struct Grant {
@@ -439,7 +406,7 @@ impl Viewer {
         gesture: bool,
     ) -> Result<(Value, Vec<u8>)> {
         use crate::frame::{Frame, digest, ns};
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let rgb = self.raster(w)?;
         let capture_ns = ns(start);
         let layout = self.bridge()?.1.clone();
@@ -452,7 +419,7 @@ impl Viewer {
                 rgb: rgb.clone(),
             });
         }
-        let hash_start = std::time::Instant::now();
+        let hash_start = Instant::now();
         let sha256 = digest(&rgb);
         let f = Frame {
             session: session.into(),
@@ -486,14 +453,13 @@ impl Viewer {
             .ok_or_else(|| Fault::refuse("target_not_issued"))?;
         require(p.frame == g.frame && p.target == g.target, "invalid_target")?;
         let (_, layout) = self.bridge()?;
-        let a = &p.decision.action;
+        let (a, (rx, ry, rw, rh)) = (&p.decision.action, layout.rect);
         let landing = if let (Some(x), Some(y)) = (a.x, a.y) {
             require(
                 (0..i32::from(layout.width)).contains(&x)
                     && (0..i32::from(layout.height)).contains(&y),
                 "guest_point_outside",
             )?;
-            let (rx, ry, rw, rh) = layout.rect;
             let project = |p: i32, extent: u16, root: i32, size: i32| {
                 i32::try_from(i64::from(root) + i64::from(p) * i64::from(size) / i64::from(extent))
                     .map_err(Fault::runtime)
@@ -527,37 +493,34 @@ impl Viewer {
     ) -> Result<()> {
         use crate::action::mono_ns;
         let (bus, layout) = self.bridge()?;
-        let a = &p.decision.action;
+        let (a, generation) = (&p.decision.action, layout.generation);
+        let keysym = a
+            .keysym
+            .as_deref()
+            .map_or(0, |s| u32::from(s.as_bytes()[0]));
         let args = (
             w.xid,
-            layout.generation,
+            generation,
             a.kind.as_str(),
             a.x.unwrap_or(0),
             a.y.unwrap_or(0),
-            a.keysym
-                .as_deref()
-                .map_or(0, |s| u32::from(s.as_bytes()[0])),
+            keysym,
             layout.rect,
             intent.region,
             intent.prior.as_str(),
         );
-        record["before"] = json!({"region":intent.region,"sha256":intent.prior,"generation":layout.generation,"projected_root":intent.landing});
+        record["before"] = json!({"region":intent.region,"sha256":intent.prior,"generation":generation,"projected_root":intent.landing});
         record["dispatch_begin_mono_ns"] = json!(mono_ns());
         record["dispatch_count"] = Value::Null;
-        let ack: bool = bounded(&self.runtime, async {
-            bus.call_method(None::<&str>, "/Viewport", Some(INTERFACE), "Gesture", &args)
-                .await
-                .and_then(|m| m.body().deserialize())
-                .map_err(Fault::runtime)
-        })?;
+        let ack: bool = bounded(&self.runtime, port(bus, "Gesture", &args))?;
         record["dispatch_end_mono_ns"] = json!(mono_ns());
         record["dispatch_count"] = json!(u8::from(ack));
         require(ack, "viewer_gesture_refused")?;
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(2);
         loop {
             let after = region_digest(&self.raster(w)?, layout.width, intent.region);
             if after != intent.prior {
-                record["effect"] = json!({"region":intent.region,"sha256":after,"generation":layout.generation,"verified_mono_ns":mono_ns()});
+                record["effect"] = json!({"region":intent.region,"sha256":after,"generation":generation,"verified_mono_ns":mono_ns()});
                 return Ok(());
             }
             require(crate::authority::retry_poll(until), "guest_effect_missing")?;
@@ -568,7 +531,10 @@ impl Viewer {
 pub mod endpoint {
     use super::{Protocol, Registration, bounded, bounded_for, call, connect, x11};
     use crate::{Fault, Result, action::Proposal, hex, ipc, native, provider, require, token};
-    use rustix::fs::{self as fd, AtFlags, Mode, OFlags};
+    use rustix::{
+        fs::{self as fd, AtFlags, Mode, OFlags},
+        process::getuid,
+    };
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::{
@@ -657,17 +623,11 @@ pub mod endpoint {
     }
 
     fn target(uri: &str) -> Result<(Protocol, String)> {
-        let invalid = || Fault::refuse("invalid_endpoint_target");
-        require(
-            uri.len() <= TARGET_LIMIT && uri.is_ascii(),
-            "invalid_endpoint_target",
-        )?;
+        let code = "invalid_endpoint_target";
+        let invalid = || Fault::refuse(code);
+        require(uri.len() <= TARGET_LIMIT && uri.is_ascii(), code)?;
         let (scheme, address) = uri.split_once("://").ok_or_else(invalid)?;
-        let protocol = match scheme {
-            "vnc" => Protocol::Vnc,
-            "spice" => Protocol::Spice,
-            _ => return Err(invalid()),
-        };
+        let protocol = Protocol::parse(scheme).ok_or_else(invalid)?;
         let (host, port) = address.rsplit_once(':').ok_or_else(invalid)?;
         let host = if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
             format!("[{}]", ip.parse::<Ipv6Addr>().map_err(|_| invalid())?)
@@ -686,7 +646,7 @@ pub mod endpoint {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     }),
-                "invalid_endpoint_target",
+                code,
             )?;
             host.to_ascii_lowercase()
         };
@@ -761,16 +721,14 @@ pub mod endpoint {
                 ipc::endpoint(&self.console)?;
                 let before = fs::symlink_metadata(&self.console)?;
                 require(
-                    before.file_type().is_socket()
-                        && before.uid() == rustix::process::getuid().as_raw()
-                        && self.owns_listener()?,
+                    socket(&before) && self.owns_listener()?,
                     "vm_identity_unproved",
                 )?;
                 let stream = ipc::connect_local(&self.console)?;
                 let peer = rustix::net::sockopt::socket_peercred(&stream)?;
                 require(
                     u32::try_from(peer.pid.as_raw_pid()).ok() == Some(self.pid)
-                        && peer.uid == rustix::process::getuid()
+                        && peer.uid == getuid()
                         && self.owns_listener()?
                         && identity(&before) == identity(&fs::symlink_metadata(&self.console)?),
                     "vm_identity_unproved",
@@ -875,8 +833,8 @@ pub mod endpoint {
                         }
                         thread::sleep(Duration::from_millis(10));
                     };
-                    // This listener is one-use and the upstream is the same connected
-                    // socket authenticated before launch. There is no reconnect path.
+                    // One-use listener. The upstream is the socket authenticated
+                    // before launch, with no reconnect path.
                     drop(listener);
                     guest.set_nonblocking(true)?;
                     viewer.set_nonblocking(true)?;
@@ -946,6 +904,45 @@ pub mod endpoint {
         (m.dev(), m.ino())
     }
 
+    fn mine(m: &Metadata) -> bool {
+        m.uid() == getuid().as_raw()
+    }
+
+    fn socket(m: &Metadata) -> bool {
+        m.file_type().is_socket() && mine(m)
+    }
+
+    /// Read an owned private file of at most `LIMIT` bytes without following links.
+    fn read_private(dir: &File, name: &str, code: &str) -> Result<Option<(Metadata, Vec<u8>)>> {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+        let file = match fd::openat(dir, name, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(Fault::refuse(code)),
+        };
+        let m = file.metadata()?;
+        require(
+            m.is_file()
+                && mine(&m)
+                && m.mode() & 0o7777 == 0o600
+                && m.nlink() == 1
+                && m.len() <= LIMIT as u64,
+            code,
+        )?;
+        let mut bytes = vec![];
+        file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(Some((m, bytes)))
+    }
+
+    /// Whether the bridge exists. A present bridge must be an owned socket.
+    fn bridge_socket(path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(m) => require(socket(&m), "invalid_viewer_bridge").map(|()| true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     #[derive(PartialEq)]
     struct Snapshot {
         identity: (u64, u64),
@@ -978,37 +975,18 @@ pub mod endpoint {
             let m = self.dir.metadata()?;
             require(
                 m.is_dir()
-                    && m.uid() == rustix::process::getuid().as_raw()
+                    && mine(&m)
                     && m.mode() & 0o7777 == 0o700
                     && identity(&m) == identity(&fs::symlink_metadata(&self.path)?),
                 "endpoint_directory_changed",
             )?;
-            let file = match fd::openat(
-                &self.dir,
-                FILE,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-                Mode::empty(),
-            ) {
-                Ok(file) => File::from(file),
-                Err(rustix::io::Errno::NOENT) => return Ok(None),
-                Err(_) => return Err(Fault::refuse("invalid_endpoint_store")),
+            let Some((m, bytes)) = read_private(&self.dir, FILE, "invalid_endpoint_store")? else {
+                return Ok(None);
             };
-            let m = file.metadata()?;
-            require(
-                m.is_file()
-                    && m.uid() == rustix::process::getuid().as_raw()
-                    && m.mode() & 0o7777 == 0o600
-                    && m.nlink() == 1
-                    && m.len() <= LIMIT as u64,
-                "invalid_endpoint_store",
-            )?;
-            let mut bytes = vec![];
-            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-            let corrupt = || Fault::refuse("corrupt_endpoint_store");
+            let corrupt = "corrupt_endpoint_store";
             let (sha, records): (String, Records) =
-                serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
-            let mut handles = HashSet::new();
-            let mut keys = HashSet::new();
+                serde_json::from_slice(&bytes).map_err(|_| Fault::refuse(corrupt))?;
+            let (mut handles, mut keys) = (HashSet::new(), HashSet::new());
             require(
                 bytes.len() as u64 == m.len()
                     && records.version == 1
@@ -1029,7 +1007,7 @@ pub mod endpoint {
                             }
                     })
                     && hex(&Sha256::digest(serde_json::to_vec(&records)?)) == sha,
-                "corrupt_endpoint_store",
+                corrupt,
             )?;
             if self.commit_pending.get() {
                 require(
@@ -1150,12 +1128,11 @@ pub mod endpoint {
                 retired: false,
                 guest,
             };
-            let mut rows = rows.to_vec();
-            rows.push(Row {
+            let row = Row {
                 key,
                 record: record.clone(),
-            });
-            self.publish(rows)?;
+            };
+            self.publish([rows, &[row]].concat())?;
             Ok(record)
         }
 
@@ -1215,33 +1192,15 @@ pub mod endpoint {
 
     impl ViewerRuntime {
         fn read(work: &Path, guest: &PreparedGuest) -> Result<Option<Self>> {
-            let invalid = || Fault::refuse("invalid_viewer_runtime");
-            let directory = native::open(work)?;
-            let file = match fd::openat(
-                &directory,
-                "viewer-runtime.json",
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-                Mode::empty(),
-            ) {
-                Ok(file) => File::from(file),
-                Err(rustix::io::Errno::NOENT) => return Ok(None),
-                Err(_) => return Err(invalid()),
+            let code = "invalid_viewer_runtime";
+            let file = read_private(&native::open(work)?, "viewer-runtime.json", code)?;
+            let Some((m, bytes)) = file else {
+                return Ok(None);
             };
-            let meta = file.metadata()?;
+            let config: Self = serde_json::from_slice(&bytes).map_err(|_| Fault::refuse(code))?;
             require(
-                meta.is_file()
-                    && meta.uid() == rustix::process::getuid().as_raw()
-                    && meta.mode() & 0o7777 == 0o600
-                    && meta.nlink() == 1
-                    && meta.len() <= LIMIT as u64,
-                "invalid_viewer_runtime",
-            )?;
-            let mut bytes = vec![];
-            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-            let config: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            require(
-                bytes.len() as u64 == meta.len() && config.registration_digest == guest.digest,
-                "invalid_viewer_runtime",
+                bytes.len() as u64 == m.len() && config.registration_digest == guest.digest,
+                code,
             )?;
             Ok(Some(config))
         }
@@ -1303,14 +1262,12 @@ pub mod endpoint {
             stop: &AtomicBool,
             staged: &mut Option<ViewerChild>,
         ) -> Result<(ViewerChild, provider::Registration)> {
-            let viewer_runtime = if let Some(guest) = &record.guest {
-                ViewerRuntime::read(work, guest)?
-            } else {
-                None
-            };
-            let relay = record
-                .guest
-                .as_ref()
+            let guest = record.guest.as_ref();
+            let viewer_runtime = guest
+                .map(|g| ViewerRuntime::read(work, g))
+                .transpose()?
+                .flatten();
+            let relay = guest
                 .map(|guest| {
                     let upstream = guest.connect()?;
                     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
@@ -1318,12 +1275,11 @@ pub mod endpoint {
                 })
                 .transpose()?;
             let (protocol, uri) = if let Some((listener, _)) = &relay {
-                let protocol = record.guest.as_ref().unwrap().protocol;
-                let scheme = match protocol {
-                    Protocol::Vnc => "vnc",
-                    Protocol::Spice => "spice",
-                };
-                (protocol, format!("{scheme}://{}", listener.local_addr()?))
+                let protocol = guest.unwrap().protocol;
+                (
+                    protocol,
+                    format!("{}://{}", protocol.scheme(), listener.local_addr()?),
+                )
             } else {
                 target(&record.target)?
             };
@@ -1332,16 +1288,9 @@ pub mod endpoint {
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let socket = bounded(&runtime, async {
                 let bus = connect(&self.session_bus).await?;
-                let address: String = call(
-                    &bus,
-                    "org.a11y.Bus",
-                    "/org/a11y/bus",
-                    "org.a11y.Bus",
-                    "GetAddress",
-                    &(),
-                )
-                .await?;
-                let path = address
+                let ab = "org.a11y.Bus";
+                let a: String = call(&bus, ab, "/org/a11y/bus", ab, "GetAddress", &()).await?;
+                let path = a
                     .strip_prefix("unix:path=")
                     .and_then(|a| a.split(',').next())
                     .ok_or_else(|| Fault::refuse("invalid_ax_socket"))?;
@@ -1389,7 +1338,7 @@ pub mod endpoint {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                if record.guest.is_some() {
+                if guest.is_some() {
                     command
                         .env_remove("LD_LIBRARY_PATH")
                         .env_remove("XDG_DATA_DIRS");
@@ -1419,18 +1368,9 @@ pub mod endpoint {
                         if viewer.relay.as_ref().is_some_and(|relay| !relay.ready()) {
                             return Ok(Probe::Pending);
                         }
-                        let m = match fs::symlink_metadata(&bridge) {
-                            Ok(m) => m,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                return Ok(Probe::Pending);
-                            }
-                            Err(e) => return Err(e.into()),
-                        };
-                        require(
-                            m.file_type().is_socket()
-                                && m.uid() == rustix::process::getuid().as_raw(),
-                            "invalid_viewer_bridge",
-                        )?;
+                        if !bridge_socket(&bridge)? {
+                            return Ok(Probe::Pending);
+                        }
                         let Some(limit) = probe_limit(ready) else {
                             return Ok(Probe::Pending);
                         };
@@ -1444,18 +1384,10 @@ pub mod endpoint {
                             return Ok(Probe::Pending);
                         };
                         let app = bounded_for(&runtime, limit, async {
+                            let by_pid = "GetConnectionUnixProcessID";
                             for name in owners.into_iter().filter(|name| name.starts_with(':')) {
-                                if call::<u32, _>(
-                                    &bus,
-                                    DB,
-                                    DB_PATH,
-                                    DB,
-                                    "GetConnectionUnixProcessID",
-                                    &name,
-                                )
-                                .await
-                                .is_ok_and(|owner| owner == pid)
-                                {
+                                let owner = call::<u32, _>(&bus, DB, DB_PATH, DB, by_pid, &name);
+                                if owner.await.is_ok_and(|owner| owner == pid) {
                                     return Ok(Some(name));
                                 }
                             }
@@ -1492,22 +1424,21 @@ pub mod endpoint {
                         let Some(limit) = probe_limit(ready) else {
                             return Ok(Probe::Pending);
                         };
-                        // GTK can map its connecting screen or rebuild a transient node before the guest widget exists.
+                        // GTK can show a connecting screen or transient node before the guest widget.
                         let widget =
                             match bounded_for(&runtime, limit, registration.widget(&bus, &w)) {
                                 Ok(widget) => widget,
                                 Err(error)
-                                    if record.guest.is_some()
-                                        && error.code == "viewer_widget_bounds" =>
+                                    if guest.is_some() && error.code == "viewer_widget_bounds" =>
                                 {
                                     stable = None;
                                     return Ok(Probe::Pending);
                                 }
                                 Err(error) => return Ok(Probe::WidgetFault(error)),
                             };
-                        if record.guest.is_some() {
-                            // A stopped guest can resize its console during boot. Delay
-                            // attachment until consecutive witnesses agree over startup.
+                        if guest.is_some() {
+                            // A booting guest can resize its console. Attach only after
+                            // consecutive witnesses agree for the whole settle window.
                             let shape = (w.clone(), widget.path, widget.rect);
                             let now = Instant::now();
                             match &stable {
@@ -1555,17 +1486,6 @@ pub mod endpoint {
         WidgetFault(Fault),
     }
 
-    fn startup_retryable(code: &str) -> bool {
-        matches!(
-            code,
-            "viewer_widget_missing"
-                | "viewer_window_ambiguous"
-                | "viewer_window_mismatch"
-                | "ax_defunct"
-                | "runtime"
-        )
-    }
-
     pub(super) fn probe_limit(ready: Instant) -> Option<Duration> {
         let left = ready.saturating_duration_since(Instant::now());
         (!left.is_zero()).then(|| left.min(Duration::from_secs(3)))
@@ -1594,7 +1514,15 @@ pub mod endpoint {
                 {
                     break;
                 }
-                Ok(Probe::WidgetFault(e)) if startup_retryable(&e.code) => {}
+                Ok(Probe::WidgetFault(e))
+                    if matches!(
+                        e.code.as_str(),
+                        "viewer_widget_missing"
+                            | "viewer_window_ambiguous"
+                            | "viewer_window_mismatch"
+                            | "ax_defunct"
+                            | "runtime"
+                    ) => {}
                 Err(e) | Ok(Probe::WidgetFault(e)) => return Err(e),
             }
             let left = ready.saturating_duration_since(Instant::now());
@@ -1622,11 +1550,8 @@ pub mod endpoint {
             require(bridge.as_os_str().len() < 108, "invalid_viewer_bridge")?;
             fs::DirBuilder::new().mode(0o700).create(&directory)?;
             let meta = fs::symlink_metadata(&directory).map_err(Fault::cleanup)?;
-            require(
-                meta.is_dir() && meta.uid() == rustix::process::getuid().as_raw(),
-                "viewer_directory_changed",
-            )
-            .map_err(Fault::cleanup)?;
+            require(meta.is_dir() && mine(&meta), "viewer_directory_changed")
+                .map_err(Fault::cleanup)?;
             if meta.mode() & 0o7777 != 0o700 {
                 // Without owner search the directory hides its bridge from `close`.
                 fs::remove_dir(&directory).map_err(Fault::cleanup)?;
@@ -1664,17 +1589,8 @@ pub mod endpoint {
                     identity(&fs::symlink_metadata(&self.directory)?) == self.identity,
                     "viewer_directory_changed",
                 )?;
-                match fs::symlink_metadata(&self.bridge) {
-                    Ok(m) => {
-                        require(
-                            m.file_type().is_socket()
-                                && m.uid() == rustix::process::getuid().as_raw(),
-                            "invalid_viewer_bridge",
-                        )?;
-                        fs::remove_file(&self.bridge)?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e.into()),
+                if bridge_socket(&self.bridge)? {
+                    fs::remove_file(&self.bridge)?;
                 }
                 fs::remove_dir(&self.directory)?;
                 self.closed = true;

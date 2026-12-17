@@ -1,7 +1,9 @@
 """Open a dynamic Program through the resident's executable identity check."""
 
 import ctypes
+import inspect
 import json
+import math
 import os
 import re
 import stat
@@ -33,6 +35,41 @@ def _dispatch_span(name, *, enabled=True, spans=None):
         yield
     finally:
         spans.append((name, begin, time.monotonic_ns()))
+
+
+class ParentDeadline(Exception):
+    """A native child stopped at the allowance its parent passed down."""
+
+
+_CHILD_DEADLINES = frozenset({"deadline", "child_deadline"})
+
+
+def bounded_child(call, deadline):
+    """Run native child work inside the parent's absolute monotonic deadline.
+
+    A native that accepts ``deadline_ns`` refuses once the allowance is spent and
+    carries the remainder as the resident's operation budget, so capture and its
+    AX reads end with the parent. Other callables keep their own budget once
+    started. ``None`` and positive infinity mean no parent allowance. Any other
+    deadline, including NaN and negative infinity, must still be ahead of the
+    clock, so a queued or late caller never starts child work.
+    """
+    if deadline is None or deadline == math.inf:
+        return call()
+    if not time.monotonic() < deadline:
+        raise ParentDeadline("deadline")
+    try:
+        accepts = "deadline_ns" in inspect.signature(call).parameters
+    except (TypeError, ValueError):
+        accepts = False
+    if not accepts:
+        return call()
+    try:
+        return call(deadline_ns=max(0, int(deadline * 1_000_000_000)))
+    except (OSError, ValueError) as error:
+        if getattr(error, "code", None) in _CHILD_DEADLINES:
+            raise ParentDeadline(error.code) from error
+        raise
 
 
 class LaunchUnavailable(Exception):
@@ -953,12 +990,14 @@ def _editor_startup_limitation(session, binding, deadline, stopping, progress):
     from standpoint.computer_use import cancel_native_frame
     from standpoint.observation import _edit_witness, _program_witness
 
+    # The parent's absolute deadline bounds every child. The worker never
+    # starts a fresh allowance, even when it was queued behind other work.
     last = None
     while not stopping() and time.monotonic() < deadline:
         frame = meta = None
         try:
             with _startup_capture_span(progress):
-                frame = session.capture()
+                frame = bounded_child(session.capture, deadline)
             meta = json.loads(frame.metadata)
             if (meta["host"] != binding["host"] or meta["session"] != session.id
                     or any(meta[key] != binding["binding"][key] for key in ("xid", "pid", "start_time"))):
@@ -966,17 +1005,28 @@ def _editor_startup_limitation(session, binding, deadline, stopping, progress):
                 return _editor_startup_unready(progress.failure)
             if stopping() or time.monotonic() >= deadline:
                 break
-            witness, witness_reason, ax = _program_witness(frame, meta)
+            witness_frame = frame
+            if callable(read := getattr(frame, "program_editable", None)):
+                witness_frame = SimpleNamespace(program_editable=partial(bounded_child, read, deadline))
+            witness, witness_reason, ax = _program_witness(witness_frame, meta)
             edit, reason = _edit_witness(witness, witness_reason, meta)
             if ax.get("ax_readiness") == "unavailable" or reason == "ax_witness_unavailable":
                 progress.failure = reason
                 return _editor_startup_unready(reason)
-            if stopping() or time.monotonic() >= deadline:
+            if stopping():
                 break
             progress.failure = None
+            # The bounded read returned inside the allowance. Its focus proof
+            # survives a clock tick and the frame disposal that follow it, so
+            # record it before either can reach the waiter.
             if edit is not None and edit["focused"] and edit["selection"] is None:
-                return ax, None
+                progress.ready = ax, None
+                return progress.ready
+            if time.monotonic() >= deadline:
+                break
             last = ax, reason or "editable_unavailable"
+        except ParentDeadline:
+            break
         except (OSError, ValueError, KeyError, TypeError):
             if last is None:
                 progress.failure = "ax_witness_unavailable"

@@ -370,9 +370,13 @@ fn decode_frame<T: serde::de::DeserializeOwned>(
 
 impl Segment {
     fn prepare(stage: &Stage<'_>, record: &Record) -> Result<Option<Self>> {
-        let count = record.steps.len();
-        let extent = (1 + 2 * count) * BLOCK;
-        let (mut image, tip) = frame(0, "", record)?;
+        Self::reserve(stage, record, 2 * record.steps.len())
+    }
+
+    // One claim block and a fixed number of later frames, whatever they carry.
+    fn reserve(stage: &Stage<'_>, header: impl Serialize, frames: usize) -> Result<Option<Self>> {
+        let extent = (1 + frames) * BLOCK;
+        let (mut image, tip) = frame(0, "", header)?;
         if image.len() > BLOCK || extent > MAX_JOURNAL_BYTES {
             return Ok(None);
         }
@@ -490,11 +494,21 @@ impl Segment {
         terminal: Option<&Receipt>,
         intent: Option<&Intent>,
     ) -> Result<()> {
-        self.check(current, spare)?;
-        let (bytes, tip) = frame(self.next, &self.tip, (terminal, intent))?;
-        let offset = self.next * BLOCK;
         // Never spend the last reserved frame on an intent.
         let required = if intent.is_some() { 2 } else { 1 };
+        self.write(current, spare, (terminal, intent), required)
+    }
+
+    fn write(
+        &mut self,
+        current: &Stage<'_>,
+        spare: &Stage<'_>,
+        body: impl Serialize,
+        required: usize,
+    ) -> Result<()> {
+        self.check(current, spare)?;
+        let (bytes, tip) = frame(self.next, &self.tip, body)?;
+        let offset = self.next * BLOCK;
         require(
             bytes.len() <= BLOCK && offset + required * BLOCK <= self.image.len(),
             "journal_capacity",
@@ -664,7 +678,7 @@ impl Stage<'_> {
 
 /// A live dispatch hides the provisional receipt from concurrent readers.
 /// On error or unwind they must see the unresolved intent, even before restart.
-struct InFlight<'a> {
+pub(crate) struct InFlight<'a> {
     ledger: &'a Ledger,
     name: String,
 }
@@ -698,7 +712,7 @@ impl Drop for Run<'_> {
     }
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     pub fn plan(&self) -> &Plan {
         &self.plan
     }
@@ -756,9 +770,24 @@ impl Run<'_> {
         next_proposal: Option<&str>,
         dispatch: impl FnOnce(&Step, &mut Receipt) -> Result<()>,
     ) -> Result<&Receipt> {
+        let (mut terminal, flight) = self.begin(index, proposal, epoch, sequence)?;
+        dispatch(&self.plan.steps[usize::from(index)], &mut terminal)?;
+        self.finish(terminal, next_proposal, flight)
+    }
+
+    /// The intent barrier alone. The returned receipt is the provisional
+    /// terminal for this same step and the flight hides it from readers.
+    /// Dropping the flight without finish leaves the durable uncertainty fence.
+    pub(crate) fn begin(
+        &mut self,
+        index: u8,
+        proposal: Option<&str>,
+        epoch: u64,
+        sequence: u64,
+    ) -> Result<(Receipt, InFlight<'a>)> {
         require(!self.fenced, "run_fenced")?;
         let i = usize::from(index);
-        let mut terminal = self
+        let terminal = self
             .record
             .begin_step(i, proposal, epoch, sequence)
             .inspect_err(|_| {
@@ -806,13 +835,31 @@ impl Run<'_> {
         }
         active.insert(self.current.name.clone());
         drop(active);
-        dispatch(&self.plan.steps[i], &mut terminal)?;
+        Ok((terminal, flight))
+    }
+
+    /// The terminal barrier for the step opened by begin. It can jointly
+    /// reserve the exact next proposal at the verified successor's stamps.
+    pub(crate) fn finish(
+        &mut self,
+        terminal: Receipt,
+        next_proposal: Option<&str>,
+        flight: InFlight<'a>,
+    ) -> Result<&Receipt> {
+        let opened = self
+            .record
+            .intent
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("run_fenced"))?;
+        let index = opened.index;
+        let i = usize::from(index);
         require(
-            terminal.proposal_id.as_deref() == proposal
-                && terminal.epoch[0] == epoch
-                && terminal.sequence[0] == sequence,
+            terminal.proposal_id == opened.proposal_id
+                && terminal.epoch[0] == opened.epoch
+                && terminal.sequence[0] == opened.sequence,
             "receipt_mismatch",
         )?;
+        let ledger = self.current.ledger;
         self.record.check_receipt(i, &terminal)?;
         let (epoch, sequence) = (terminal.epoch[1], terminal.sequence[1]);
         self.record.receipts.push(terminal);
@@ -847,5 +894,437 @@ impl Run<'_> {
         let committed = &self.record.receipts[i];
         self.fenced = !verified(committed.status);
         Ok(committed)
+    }
+}
+
+/// Isolated Lab builds only. An append-only record of every overlapped
+/// ordinal, on the run journal's own frames and barriers. It can hold several
+/// unresolved intents. The single-intent record above remains the only source
+/// of the public reply, and no fact here advances it.
+#[cfg(test)]
+pub(crate) mod overlap {
+    use super::*;
+    use crate::run_protocol::Custody;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+
+    pub(crate) const DEPTHS: std::ops::RangeInclusive<u8> = 2..=4;
+    pub(crate) const SCHEMA: &str = "standpoint.lab.overlap/v1";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Header {
+        binding: String,
+        run_id: String,
+        plan_digest: String,
+        evidence_policy: String,
+        max_in_flight: u8,
+        steps: Vec<(String, String)>,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    pub(crate) enum Fact {
+        /// Synced before any motion or press of this ordinal.
+        Intent {
+            index: u8,
+            proposal_id: String,
+            epoch: u64,
+            sequence: u64,
+        },
+        /// A no-send proved under the final grab. Only the ordinary serial
+        /// route may attempt this ordinal again, with another proposal.
+        Withdrawn {
+            index: u8,
+            proposal_id: String,
+            motion: bool,
+            reason: String,
+        },
+        /// Synced after this ordinal's own ACK, proof and custody.
+        Terminal {
+            receipt: Box<Receipt>,
+            taint: Option<String>,
+        },
+    }
+
+    struct State {
+        header: Header,
+        facts: Vec<Fact>,
+        open: Vec<(u8, String, u64, u64)>,
+        seen: HashSet<String>,
+        last: Option<u8>,
+    }
+
+    impl State {
+        fn new(header: Header) -> Self {
+            Self {
+                header,
+                facts: Vec::new(),
+                open: Vec::new(),
+                seen: HashSet::new(),
+                last: None,
+            }
+        }
+
+        fn opened(&self, index: u8, proposal: &str) -> Result<&(u8, String, u64, u64)> {
+            self.open
+                .iter()
+                .find(|intent| intent.0 == index && intent.1 == proposal)
+                .ok_or_else(|| Fault::refuse("receipt_mismatch"))
+        }
+
+        // The writer and recovery apply the same rules, in the same order.
+        fn check(&self, fact: &Fact) -> Result<()> {
+            let depth = usize::from(self.header.max_in_flight);
+            match fact {
+                Fact::Intent {
+                    index, proposal_id, ..
+                } => {
+                    require(
+                        usize::from(*index) < self.header.steps.len()
+                            && self.last.is_none_or(|last| *index > last),
+                        "invalid_step_index",
+                    )?;
+                    require(
+                        valid_id(proposal_id) && !self.seen.contains(proposal_id),
+                        "invalid_proposal",
+                    )?;
+                    require(self.open.len() < depth, "overlap_occupancy")?;
+                    require(
+                        self.open
+                            .first()
+                            .is_none_or(|oldest| usize::from(*index - oldest.0) < depth),
+                        "overlap_distance",
+                    )
+                }
+                Fact::Withdrawn {
+                    index,
+                    proposal_id,
+                    reason,
+                    ..
+                } => {
+                    self.opened(*index, proposal_id)?;
+                    require(reason.len() <= 48 && valid_id(reason), "invalid_receipt")
+                }
+                Fact::Terminal { receipt: r, taint } => {
+                    let proposal = r
+                        .proposal_id
+                        .as_deref()
+                        .ok_or_else(|| Fault::refuse("receipt_mismatch"))?;
+                    let (_, _, epoch, sequence) = self.opened(r.index, proposal)?;
+                    let (action, expectation) = &self.header.steps[usize::from(r.index)];
+                    require(
+                        r.epoch[0] == *epoch
+                            && r.sequence[0] == *sequence
+                            && r.plan_digest == self.header.plan_digest
+                            && r.evidence_policy == self.header.evidence_policy
+                            && r.action_digest == *action
+                            && r.expectation_digest == *expectation
+                            && r.status != StepStatus::NotAttempted
+                            && r.status != StepStatus::Passed
+                            && taint
+                                .as_deref()
+                                .is_none_or(|t| t.len() <= 48 && valid_id(t))
+                            && (taint.is_none() || r.status != StepStatus::Settled),
+                        "receipt_mismatch",
+                    )?;
+                    r.encode().map(drop)
+                }
+            }
+        }
+
+        fn push(&mut self, fact: Fact) {
+            match &fact {
+                Fact::Intent {
+                    index,
+                    proposal_id,
+                    epoch,
+                    sequence,
+                } => {
+                    self.seen.insert(proposal_id.clone());
+                    self.last = Some(*index);
+                    self.open
+                        .push((*index, proposal_id.clone(), *epoch, *sequence));
+                }
+                Fact::Withdrawn { index, .. } => self.open.retain(|intent| intent.0 != *index),
+                Fact::Terminal { receipt, .. } => {
+                    self.open.retain(|intent| intent.0 != receipt.index)
+                }
+            }
+            self.facts.push(fact);
+        }
+
+        // Possible delivery without a terminal has exactly one reading once
+        // its writer is gone, here as in the single-intent record.
+        fn fenced(&self, intent: &(u8, String, u64, u64)) -> Receipt {
+            let (index, proposal, epoch, sequence) = intent;
+            let (action, expectation) = &self.header.steps[usize::from(*index)];
+            Receipt {
+                index: *index,
+                proposal_id: Some(proposal.clone()),
+                plan_digest: self.header.plan_digest.clone(),
+                action_digest: action.clone(),
+                expectation_digest: expectation.clone(),
+                status: StepStatus::InputUncertain,
+                reason: "intent_without_terminal".into(),
+                epoch: [*epoch; 2],
+                sequence: [*sequence; 2],
+                motion: false,
+                dispatch_count: None,
+                ack: None,
+                evidence_digest: None,
+                stability_policy: None,
+                stability_ms: None,
+                native_outcome: None,
+                wait_outcome: None,
+                custody: Custody::Fenced,
+                elapsed_ms: 0,
+                evidence_policy: self.header.evidence_policy.clone(),
+            }
+        }
+
+        fn evidence(&self, live: bool, torn: bool) -> Result<Value> {
+            let sealed = |source: &str, r: &Receipt, taint: Option<&String>| -> Result<Value> {
+                Ok(
+                    json!({"index":r.index,"source":source,"taint":taint,"receipt":r,
+                    "receipt_sha256":digest(&r.encode()?)}),
+                )
+            };
+            let mut ordinals = Vec::new();
+            let mut withdrawn = Vec::new();
+            for fact in &self.facts {
+                match fact {
+                    Fact::Terminal { receipt, taint } => {
+                        ordinals.push(sealed("terminal", receipt, taint.as_ref())?)
+                    }
+                    Fact::Withdrawn {
+                        index,
+                        proposal_id,
+                        motion,
+                        reason,
+                    } => withdrawn.push(json!({"index":index,"proposal_id":proposal_id,
+                        "motion":motion,"reason":reason,"dispatch_count":0})),
+                    Fact::Intent { .. } => (),
+                }
+            }
+            for intent in &self.open {
+                ordinals.push(if live {
+                    json!({"index":intent.0,"source":"open","proposal_id":intent.1})
+                } else {
+                    sealed("fenced_intent", &self.fenced(intent), None)?
+                });
+            }
+            ordinals.sort_by_key(|row| row["index"].as_u64());
+            Ok(json!({"schema":SCHEMA,"run_id":self.header.run_id,
+                "plan_digest":self.header.plan_digest,"max_in_flight":self.header.max_in_flight,
+                "live":live,"torn":torn,"facts":self.facts,"ordinals":ordinals,
+                "withdrawn":withdrawn}))
+        }
+    }
+
+    fn names(scope: RunScope<'_>, run_id: &str) -> Result<(String, String)> {
+        let components = [scope.principal, scope.incarnation, scope.session];
+        require(
+            components.iter().all(|s| !s.is_empty()) && valid_id(run_id),
+            "wrong_binding",
+        )?;
+        let binding = digest(&serde_json::to_vec(&components)?);
+        let key = digest(&serde_json::to_vec(&(&binding, run_id))?);
+        Ok((binding, format!("ovl-{key}.json")))
+    }
+
+    fn recover(bytes: &[u8]) -> Result<(State, bool)> {
+        let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+        let (header, mut tip) = blocks
+            .first()
+            .and_then(|block| packet(block))
+            .ok_or_else(|| Fault::refuse("corrupt_journal"))?;
+        let header: Header = decode_frame(header, 0, "")?;
+        require(
+            rest.is_empty()
+                && DEPTHS.contains(&header.max_in_flight)
+                && (1..=MAX_STEPS).contains(&header.steps.len())
+                && blocks.len() == 1 + 2 * header.steps.len(),
+            "corrupt_journal",
+        )?;
+        let mut state = State::new(header);
+        let mut torn = false;
+        for (i, block) in blocks.iter().enumerate().skip(1) {
+            let Some((payload, link)) = packet(block) else {
+                // Zeros are unused capacity. Damaged bytes can only be the
+                // last write, whose own fact is lost: an unsynced intent has
+                // moved nothing and a lost terminal leaves its intent open.
+                require(
+                    bytes[(i + 1) * BLOCK..].iter().all(|&b| b == 0),
+                    "corrupt_journal",
+                )?;
+                torn = block.iter().any(|&b| b != 0);
+                break;
+            };
+            let fact: Fact = decode_frame(payload, i, tip)?;
+            state
+                .check(&fact)
+                .map_err(|_| Fault::refuse("corrupt_journal"))?;
+            state.push(fact);
+            tip = link;
+        }
+        Ok((state, torn))
+    }
+
+    pub(crate) struct Overlap<'a> {
+        stage: Stage<'a>,
+        segment: Segment,
+        state: State,
+        _flight: InFlight<'a>,
+        /// Barrier name, ordinal and duration of each append.
+        pub(crate) syncs: Vec<(&'static str, u8, u64)>,
+    }
+
+    impl Ledger {
+        /// None leaves the plan on the serial schedule: this reservation is
+        /// taken before any claim of overlap, never in response to a fault.
+        pub(crate) fn admit_overlap(
+            &self,
+            scope: RunScope<'_>,
+            plan: &Plan,
+            plan_digest: &str,
+            max_in_flight: u8,
+        ) -> Result<Option<Overlap<'_>>> {
+            require(DEPTHS.contains(&max_in_flight), "unsupported")?;
+            let (binding, name) = names(scope, &plan.run_id)?;
+            let header = Header {
+                binding,
+                run_id: plan.run_id.clone(),
+                plan_digest: plan_digest.to_owned(),
+                evidence_policy: plan.evidence_policy.clone(),
+                max_in_flight,
+                steps: plan
+                    .steps
+                    .iter()
+                    .map(|s| Ok((s.action_digest()?, s.expectation_digest()?)))
+                    .collect::<Result<_>>()?,
+            };
+            let mut active = self.transaction()?;
+            self.check_dir()?;
+            self.require_absent(&name, "run_exists")?;
+            self.reserve_files(1)?;
+            let mut stage = Stage::new(self, 0)?;
+            let Some(segment) = Segment::reserve(&stage, &header, 2 * plan.steps.len())? else {
+                return Ok(None);
+            };
+            stage.install(&name, &segment.image, true)?;
+            segment.check(&stage, &stage)?;
+            active.insert(name.clone());
+            drop(active);
+            Ok(Some(Overlap {
+                stage,
+                segment,
+                state: State::new(header),
+                _flight: InFlight { ledger: self, name },
+                syncs: Vec::new(),
+            }))
+        }
+
+        /// Read-only. Committed facts are returned as written. An intent
+        /// whose writer is gone is possible delivery under a fence.
+        pub(crate) fn overlap_evidence(
+            &self,
+            scope: RunScope<'_>,
+            run_id: &str,
+        ) -> Result<Option<Value>> {
+            let (binding, name) = names(scope, run_id)?;
+            let active = self.transaction()?;
+            self.check_dir()?;
+            let Some((file, bytes)) = self.read_file(&name)? else {
+                return Ok(None);
+            };
+            let (state, torn) = recover(&bytes)?;
+            file.sync_all()?;
+            require(
+                state.header.binding == binding && state.header.run_id == run_id,
+                "unknown_run",
+            )?;
+            state.evidence(active.contains(&name), torn).map(Some)
+        }
+    }
+
+    impl Overlap<'_> {
+        pub(crate) fn max_in_flight(&self) -> u8 {
+            self.state.header.max_in_flight
+        }
+
+        /// The fenced reading of an open intent, for its own writer to complete.
+        pub(crate) fn provisional(&self, index: u8) -> Result<Receipt> {
+            self.state
+                .open
+                .iter()
+                .find(|intent| intent.0 == index)
+                .map(|intent| self.state.fenced(intent))
+                .ok_or_else(|| Fault::refuse("invalid_step_index"))
+        }
+
+        fn put(&mut self, barrier: &'static str, index: u8, fact: Fact) -> Result<()> {
+            self.state.check(&fact)?;
+            let start = Instant::now();
+            let written = {
+                let _guard = self.stage.ledger.transaction()?;
+                authority::timed("dispatch", || {
+                    self.segment.write(&self.stage, &self.stage, &fact, 1)
+                })
+            };
+            self.syncs.push((barrier, index, ns(start)));
+            written?;
+            self.state.push(fact);
+            Ok(())
+        }
+
+        pub(crate) fn intent(
+            &mut self,
+            index: u8,
+            proposal: &str,
+            epoch: u64,
+            sequence: u64,
+        ) -> Result<()> {
+            self.put(
+                "intent",
+                index,
+                Fact::Intent {
+                    index,
+                    proposal_id: proposal.to_owned(),
+                    epoch,
+                    sequence,
+                },
+            )
+        }
+
+        pub(crate) fn withdraw(
+            &mut self,
+            index: u8,
+            proposal: &str,
+            motion: bool,
+            reason: &str,
+        ) -> Result<()> {
+            self.put(
+                "withdrawn",
+                index,
+                Fact::Withdrawn {
+                    index,
+                    proposal_id: proposal.to_owned(),
+                    motion,
+                    reason: reason.to_owned(),
+                },
+            )
+        }
+
+        pub(crate) fn terminal(&mut self, receipt: &Receipt, taint: Option<&str>) -> Result<()> {
+            self.put(
+                "terminal",
+                receipt.index,
+                Fact::Terminal {
+                    receipt: Box::new(Receipt::decode(&receipt.encode()?)?),
+                    taint: taint.map(str::to_owned),
+                },
+            )
+        }
     }
 }

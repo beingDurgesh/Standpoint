@@ -253,6 +253,39 @@ def reply_without_timing(reply, label):
     return {key: value for key, value in reply.items() if key != "timing"}
 
 
+def nested_view_contract(reply, label):
+    """Validate a nested open or propose view in place, together with the reply that binds it."""
+    result = reply.get("result")
+    if not isinstance(result, dict) or "observation" not in result:
+        return reply
+    view = result["observation"]
+
+    from jsonschema import Draft202012Validator
+
+    contracts = ROOT / "contracts"
+    names = ("control-v2", "launch-v1", "observation-v1", "decision-v1", "timing-v1")
+    documents = {(contracts / f"{name}.schema.json").as_uri(): json.loads(
+        (contracts / f"{name}.schema.json").read_bytes()) for name in names}
+    control, observation = (contracts / "control-v2.schema.json").as_uri(), (
+        contracts / "observation-v1.schema.json").as_uri()
+    schemas = ({"$ref": f"{observation}#/$defs/NestedObservation"}, {"$ref": f"{control}#/$defs/Reply"})
+    try:
+        from referencing import Registry, Resource
+    except ImportError:
+        from jsonschema import RefResolver
+
+        resolver = RefResolver(control, documents[control], store=documents)
+        view_schema, reply_schema = (Draft202012Validator(schema, resolver=resolver) for schema in schemas)
+    else:
+        registry = Registry().with_resources(
+            (uri, Resource.from_contents(document)) for uri, document in documents.items())
+        view_schema, reply_schema = (Draft202012Validator(schema, registry=registry) for schema in schemas)
+    require(isinstance(view, dict) and view_schema.is_valid(view),
+            f"{label}: nested observation differs from NestedObservation")
+    require(reply_schema.is_valid(reply), f"{label}: reply with a nested observation differs from Reply")
+    return reply
+
+
 def make_environment(work):
     home = work / "h"
     home.mkdir(mode=0o700)
@@ -739,6 +772,7 @@ class Session:
         previous_runs = set(RUNS.glob("s*"))
         reply, _ = rpc.call("session_open", launch=launch, pace={"min_interval_ms": 0},
                             risk_ceiling="preparar", **options)
+        nested_view_contract(reply, "session_open")
         if not reply["ok"] or reply.get("code") != "OK":
             diagnostic = browser_open_diagnostic(reply) if launch["kind"] == "browser" else {}
             if diagnostic and report_row is not None:
@@ -784,6 +818,7 @@ class Session:
                         confidence=1.0, need_reasoning=None)
         reply, _ = self.rpc.call("propose", **self.context, observation_id=observation, decision=decision,
                                  successor_include=[])
+        nested_view_contract(reply, f"{kind} propose")
         if reply.get("code") != expected or reply["ok"] != (expected == "SETTLED"):
             reason = f"{kind} did not return {expected} (got {reply.get('code')})"
             if diagnose_click:

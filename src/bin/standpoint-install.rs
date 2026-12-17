@@ -23,7 +23,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 const RELEASE: &str = "runtime/runtime-manifest.json";
@@ -573,7 +573,7 @@ fn reopen(
         "installed_release_pin_mismatch",
     )?;
     // Reopen previous generations against the member inventory recorded in their release.
-    let release = Release::parse(&bytes, pin.is_none())?;
+    let mut release = Release::parse(&bytes, pin.is_none())?;
     let cfg = native::input_bytes(
         open_at(generation_fd, "app/pyvenv.cfg", READ, Mode::empty())
             .map_err(|e| lookup_error("invalid_venv_configuration", "app/pyvenv.cfg", e))?,
@@ -624,7 +624,7 @@ fn reopen(
             &system
         }
     };
-    check_python(python, &release, path)?;
+    release.interpreter = check_python(python, &release, path)?;
     let snapshot = check_inventory(generation_fd, path, &release, &bytes, python, false)?;
     Ok(Receipt {
         schema: RECEIPT_SCHEMA.into(),
@@ -893,18 +893,246 @@ print(json.dumps(dict(tag=f'{i}-{i}{sys.abiflags}-{p}', soabi=c.get_config_var('
     ext_suffix=c.get_config_var('EXT_SUFFIX'), platlib=plat)))
 "#;
 
-fn check_python(python: &Interpreter, release: &Release, work: &Path) -> Result<()> {
-    let mut binary = python.file.try_clone()?;
-    check_row(&mut binary, &release.interpreter, "python")?;
-    native::check_elf(&mut binary, true)?;
-    let abi: Abi = serde_json::from_slice(
+/// Name the CPython a release wheel needs, e.g. Ubuntu 26.04 ships 3.14 for a cp312 wheel.
+fn python_remedy(release: &Release) -> String {
+    format!(
+        "the release wheels need CPython for {}; pass that interpreter with --python \
+         (see docs/AGENT_INSTALL.md, Supported CPython)",
+        release.abi.tag
+    )
+}
+
+const DISTRO_PYTHON: &str = "/usr/bin/python3.12";
+
+/// Where `install.sh bootstrap` admits a patched system CPython for prebuilt assets:
+/// the dpkg architecture and the wheel ABI it serves (`release.py` `X86_TAG`/`X86_SOABI`).
+/// Other hosts and other ABIs accept only the pinned interpreter.
+struct DistroTarget<'a> {
+    arch: &'a str,
+    tag: &'a str,
+    soabi: &'a str,
+}
+
+fn distro_target() -> Option<DistroTarget<'static>> {
+    (ARCH == "x86_64").then_some(DistroTarget {
+        arch: "amd64",
+        tag: "cp312-cp312-linux_x86_64",
+        soabi: "cpython-312-x86_64-linux-gnu",
+    })
+}
+
+/// `3\.12\.[0-9]+-[0-9]+ubuntu[0-9.]+`, the Ubuntu package version form.
+fn ubuntu_312(version: &[u8]) -> bool {
+    let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let Some(rest) = version.strip_prefix(b"3.12.") else {
+        return false;
+    };
+    let n = digits(rest);
+    let Some(rest) = rest[n..].strip_prefix(b"-").filter(|_| n > 0) else {
+        return false;
+    };
+    let n = digits(rest);
+    rest[n..]
+        .strip_prefix(b"ubuntu")
+        .filter(|_| n > 0)
+        .is_some_and(|r| !r.is_empty() && r.iter().all(|b| b.is_ascii_digit() || *b == b'.'))
+}
+
+/// Same rule as `release.py::_is_distro_python`: the selected bytes are the dpkg-recorded
+/// `/usr/bin/python3.12` of an installed Ubuntu `python3.12-minimal` that `/usr/bin/python3`
+/// selects, root-owned and without setuid, setgid or group/other write. Returns the failed
+/// attribute.
+fn distro_python(
+    python: &Interpreter,
+    row: &FileRow,
+    arch: &str,
+) -> std::result::Result<(), String> {
+    let selected = fs::canonicalize("/usr/bin/python3").ok();
+    if python.path != Path::new(DISTRO_PYTHON)
+        || selected.as_deref() != Some(Path::new(DISTRO_PYTHON))
+    {
+        return Err(format!(
+            "only {DISTRO_PYTHON} selected by /usr/bin/python3 can differ from the pin"
+        ));
+    }
+    let info = python.file.metadata().map_err(|e| e.to_string())?;
+    if info.uid() != 0 || info.mode() & 0o7022 != 0 {
+        return Err(format!(
+            "{DISTRO_PYTHON} must be root-owned without setuid, setgid or group/other write \
+             (uid {}, mode {:04o})",
+            info.uid(),
+            info.mode() & 0o7777
+        ));
+    }
+    let package = format!("python3.12-minimal:{arch}");
+    let run = |program: &str, args: &[&str], input: Stdio| {
+        Command::new(program)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(input)
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout)
+    };
+    let query = |args: &[&str]| {
+        let mut argv = vec!["--admindir=/var/lib/dpkg"];
+        argv.extend(args);
+        run("/usr/bin/dpkg-query", &argv, Stdio::null())
+    };
+    let status = query(&["-W", "-f=${Status}\t${Architecture}\t${Version}", &package])
+        .ok_or_else(|| format!("dpkg package {package} is not installed"))?;
+    let fields: Vec<_> = status.split(|b| *b == b'\t').collect();
+    if !(fields.len() == 3
+        && fields[0] == b"install ok installed"
+        && fields[1] == arch.as_bytes()
+        && ubuntu_312(fields[2]))
+    {
+        return Err(format!(
+            "dpkg package {package} is not an installed Ubuntu 3.12 build ({})",
+            String::from_utf8_lossy(&status)
+        ));
+    }
+    let sums = query(&["--control-show", &package, "md5sums"])
+        .ok_or_else(|| format!("dpkg md5sums of {package} are unavailable"))?;
+    let mut image = python.file.try_clone().map_err(|e| e.to_string())?;
+    image.rewind().map_err(|e| e.to_string())?;
+    let md5 = run("/usr/bin/md5sum", &[], Stdio::from(image))
+        .ok_or_else(|| "md5sum of the selected interpreter failed".to_owned())?;
+    let md5 = md5.split(|b| *b == b' ').next().unwrap_or_default();
+    let listed = sums.split(|b| *b == b'\n').any(|line| {
+        line.split(|b| *b == b' ')
+            .filter(|f| !f.is_empty())
+            .eq([md5, &DISTRO_PYTHON.as_bytes()[1..]])
+    });
+    if !listed {
+        return Err(format!(
+            "the selected bytes are not the dpkg-recorded {DISTRO_PYTHON} of {package}"
+        ));
+    }
+    // Bind the bytes checked against dpkg to the row admitted for installation.
+    match native::file_row(&mut python.file.try_clone().map_err(|e| e.to_string())?) {
+        Ok(after) if after == *row => Ok(()),
+        _ => Err(format!("{DISTRO_PYTHON} changed during the check")),
+    }
+}
+
+fn probe_abi(binary: &File, python: &Interpreter, work: &Path) -> Result<Abi> {
+    Ok(serde_json::from_slice(
         &checked(
-            interpreter(&binary, &python.path, work).args(["-IBS", "-c", ABI_PROBE]),
+            interpreter(binary, &python.path, work).args(["-IBS", "-c", ABI_PROBE]),
             "python_probe",
         )?
         .stdout,
-    )?;
-    require(abi == release.abi, "wrong_python_abi")
+    )?)
+}
+
+/// The single interpreter-identity check for install and verify: the pinned row, or the
+/// distro CPython `install.sh bootstrap` admits as `distro_patch`. Returns the admitted row.
+fn check_python(python: &Interpreter, release: &Release, work: &Path) -> Result<FileRow> {
+    check_python_for(python, release, work, distro_target())
+}
+
+fn check_python_for(
+    python: &Interpreter,
+    release: &Release,
+    work: &Path,
+    distro: Option<DistroTarget>,
+) -> Result<FileRow> {
+    let mut binary = python.file.try_clone()?;
+    let row = native::file_row(&mut binary)?;
+    let pinned = &release.interpreter;
+    let abi = &release.abi;
+    let admitted = if row == *pinned {
+        Ok(())
+    } else if row.mode != pinned.mode {
+        Err(format!(
+            "its mode {:04o} differs from the pinned {:04o}",
+            row.mode, pinned.mode
+        ))
+    } else if row.sha256 == pinned.sha256 {
+        Err(format!(
+            "its size {} bytes differs from the pinned {} bytes under the same sha256",
+            row.bytes, pinned.bytes
+        ))
+    } else {
+        match distro {
+            Some(target)
+                if abi.tag == target.tag
+                    && abi.soabi == target.soabi
+                    && abi.ext_suffix == format!(".{}.so", target.soabi) =>
+            {
+                distro_python(python, &row, target.arch)
+            }
+            Some(target) => Err(format!(
+                "the patched {DISTRO_PYTHON} qualifies only for {} wheels, not {}",
+                target.tag, abi.tag
+            )),
+            None => Err(format!("only the pinned interpreter qualifies on {ARCH}")),
+        }
+    };
+    let reason = match admitted {
+        Ok(()) => {
+            native::check_elf(&mut binary, true)?;
+            let abi = probe_abi(&binary, python, work)?;
+            if abi != release.abi {
+                return Err(mismatch(
+                    "wrong_python_abi",
+                    format_args!(
+                        "observed {} ({}); {}",
+                        abi.tag,
+                        abi.soabi,
+                        python_remedy(release)
+                    ),
+                ));
+            }
+            return Ok(row);
+        }
+        Err(reason) => reason,
+    };
+    // Name a different CPython by its ABI. Only a machine ELF that no other user can
+    // replace is probed, and never inside an installed generation.
+    let info = binary.metadata()?;
+    let trusted = info.mode() & 0o7022 == 0
+        && (info.uid() == 0 || info.uid() == rustix::process::geteuid().as_raw());
+    let observed = trusted
+        .then(|| {
+            native::check_elf(&mut binary, true)
+                .and_then(|()| probe_abi(&binary, python, Path::new("/")))
+                .ok()
+        })
+        .flatten();
+    let short = |tag: &str| tag.split('-').next().unwrap_or_default().to_owned();
+    if let Some(abi) = observed.filter(|abi| short(&abi.tag) != short(&release.abi.tag)) {
+        return Err(mismatch(
+            "python_abi_mismatch",
+            format_args!(
+                "wheel {}, found {} ({}); {}",
+                short(&release.abi.tag),
+                short(&abi.tag),
+                python.path.display(),
+                python_remedy(release)
+            ),
+        ));
+    }
+    Err(mismatch(
+        "python_identity_mismatch",
+        format_args!(
+            "{}: expected sha256 {} ({} bytes, mode {:04o}), found sha256 {} ({} bytes, mode {:04o}); \
+             {reason}. Pass the release's pinned interpreter with --python, or on Ubuntu 24.04 \
+             x86_64 its dpkg-verified {DISTRO_PYTHON}; {}",
+            python.path.display(),
+            pinned.sha256,
+            pinned.bytes,
+            pinned.mode,
+            row.sha256,
+            row.bytes,
+            row.mode,
+            python_remedy(release)
+        ),
+    ))
 }
 
 fn open_python(path: &Path) -> Result<Interpreter> {
@@ -937,6 +1165,7 @@ launcher = json.loads(sys.argv[4])
 manifest = (root / 'runtime/runtime-manifest.json').read_bytes()
 assert hashlib.sha256(manifest).hexdigest() == sys.argv[5], 'manifest changed'
 release = json.loads(manifest)
+interpreter = json.loads(sys.argv[6])
 app = root / 'app'
 base = str(app)
 scheme = {key: Path(path) for key, path in sysconfig.get_paths('venv', vars=dict(
@@ -970,7 +1199,7 @@ def seal(value):
 
 
 for name in {'python', 'python3', 'python' + version, source.name}:
-    add(scheme['scripts'] / name, release['interpreter'])
+    add(scheme['scripts'] / name, interpreter)
 
 add(app / 'pyvenv.cfg', row((
     f'home = {source.parent}\ninclude-system-site-packages = false\n'
@@ -1150,6 +1379,7 @@ fn probe_records(
     lib64: bool,
     launcher: &FileRow,
     digest: &str,
+    interpreter_row: &FileRow,
     stage: bool,
 ) -> Result<Inventory> {
     let output = checked(
@@ -1159,7 +1389,8 @@ fn probe_records(
             .arg(if stage { "stage" } else { "verify" })
             .arg(if lib64 { "link" } else { "directory" })
             .arg(serde_json::to_string(launcher)?)
-            .arg(digest),
+            .arg(digest)
+            .arg(serde_json::to_string(interpreter_row)?),
         "installed_record_mismatch",
     )?;
     match serde_json::from_slice(&output.stdout)? {
@@ -1199,6 +1430,7 @@ fn check_inventory(
         actual.lib64,
         &launcher,
         &manifest.sha256,
+        &release.interpreter,
         stage,
     )?;
     if stage {
@@ -1784,7 +2016,7 @@ fn run() -> Result<()> {
     };
     let path = path_arg("prefix")?;
     // A newer installer removes older generations; install.sh pins its executed bytes.
-    let release = if released {
+    let mut release = if released {
         let manifest = path_arg("manifest")?;
         let pin = arg("pin")?
             .to_str()
@@ -1806,13 +2038,14 @@ fn run() -> Result<()> {
         None
     };
 
+    let mut admitted = None;
     let inputs = if let (true, Some((source, _, _, release))) = (install_mode, &release) {
         let root = path_arg("wheelhouse")?;
         let (wheel_parent, wheel_leaf) = artifact_parent(root)?;
         let wheelhouse = open_at(&wheel_parent, wheel_leaf, READ | DIR, Mode::empty())
             .map_err(|e| artifact_error(root.display(), e))?;
         let python = open_python(path_arg("python")?)?;
-        check_python(&python, release, Path::new("/"))?;
+        admitted = Some(check_python(&python, release, Path::new("/"))?);
         let helper = admit_file(source, HELPER, &release.helper)?;
         native::check_elf(&mut helper.try_clone()?, true)?;
         (&helper).rewind()?;
@@ -1835,6 +2068,15 @@ fn run() -> Result<()> {
     } else {
         None
     };
+    // The installed venv copies the admitted interpreter; the manifest bytes keep their pin.
+    let pinned_python = release.as_ref().map(|(.., r)| FileRow {
+        mode: r.interpreter.mode,
+        bytes: r.interpreter.bytes,
+        sha256: r.interpreter.sha256.clone(),
+    });
+    if let (Some(row), Some((.., release))) = (admitted, &mut release) {
+        release.interpreter = row;
+    }
     let python = if !install_mode && options.contains_key("python") {
         Some(open_python(path_arg("python")?)?)
     } else {
@@ -1921,9 +2163,15 @@ fn run() -> Result<()> {
         let generation = path.join(name);
         reopen_verified(&generation_fd, &generation, Some(*pin), python.as_ref())?
     };
+    let interpreter = if receipt.files.get(PYTHON) == pinned_python.as_ref() {
+        "pinned"
+    } else {
+        "distro_patch"
+    };
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", serde_json::json!({"revision": receipt.revision, "generation": receipt.prefix,
-        "launcher": receipt.launcher, "runtime_manifest_sha256": receipt.runtime_manifest_sha256, "files": receipt.files.len()}))
+        "launcher": receipt.launcher, "runtime_manifest_sha256": receipt.runtime_manifest_sha256, "files": receipt.files.len(),
+        "interpreter": interpreter}))
         .map_err(|e| Fault::cleanup(format!("selected {}: {e}", receipt.prefix.display())))?;
     Ok(())
 }
@@ -2003,4 +2251,299 @@ fn release_inventory_distinguishes_current_and_installed_legacy() {
     assert_eq!(refusal(&legacy, false), "missing_product_resource");
     legacy.pop();
     assert_eq!(refusal(&legacy, true), "missing_product_resource");
+}
+
+#[test]
+fn python_refusals_name_the_required_cpython_tag() {
+    let python = open_python(&fs::canonicalize("/usr/bin/python3").unwrap()).unwrap();
+    let pinned = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
+    let row = |sha256: &str| FileRow {
+        mode: pinned.mode,
+        bytes: pinned.bytes,
+        sha256: sha256.into(),
+    };
+    let required = format!("cp30-cp30-linux_{ARCH}");
+    let release = |interpreter| Release {
+        schema: "standpoint.native-release/v1".into(),
+        revision: "0".repeat(40),
+        arch: ARCH.into(),
+        abi: Abi {
+            tag: required.clone(),
+            soabi: format!("cpython-30-{ARCH}-linux-gnu"),
+            ext_suffix: format!(".cpython-30-{ARCH}-linux-gnu.so"),
+            platlib: "lib/python3.0/site-packages".into(),
+        },
+        interpreter,
+        installer: row(""),
+        helper: row(""),
+        wheel: Wheel {
+            filename: String::new(),
+            row: row(""),
+        },
+        dependencies: Vec::new(),
+        files: Vec::new(),
+    };
+    let work = env::temp_dir();
+    let refusal = |release: Release| check_python(&python, &release, &work).err().unwrap();
+
+    // A different minor version is named by its ABI before any identity detail, also
+    // when the mode matches and the production distro rule is consulted.
+    let other = refusal(release(row(&"0".repeat(64))));
+    assert_eq!(other.code, "python_abi_mismatch");
+    let path = python.path.display();
+    assert!(
+        other.detail.starts_with("wheel cp30, found cp3"),
+        "{}",
+        other.detail
+    );
+    assert!(other.detail.contains(&format!(" ({path}); ")));
+    assert!(other.detail.contains(&format!("CPython for {required};")));
+
+    // Same ABI, different bytes: expected and found digests and the failed attribute.
+    let mut same = release(FileRow {
+        mode: pinned.mode ^ 0o100,
+        ..row(&"0".repeat(64))
+    });
+    same.abi = probe_abi(&python.file, &python, &work).unwrap();
+    let drift = check_python(&python, &same, &work).err().unwrap();
+    assert_eq!(drift.code, "python_identity_mismatch");
+    assert!(
+        drift.detail.starts_with(&format!(
+            "{path}: expected sha256 {} ({} bytes, mode {:04o}), found sha256 {} ({} bytes, mode {:04o}); \
+             its mode {:04o} differs from the pinned {:04o}. Pass the release's pinned interpreter",
+            "0".repeat(64),
+            pinned.bytes,
+            pinned.mode ^ 0o100,
+            pinned.sha256,
+            pinned.bytes,
+            pinned.mode,
+            pinned.mode,
+            pinned.mode ^ 0o100,
+        )),
+        "{}",
+        drift.detail
+    );
+    assert!(
+        drift
+            .detail
+            .contains(&format!("dpkg-verified {DISTRO_PYTHON}"))
+    );
+
+    let abi = refusal(release(row(&pinned.sha256)));
+    assert_eq!(abi.code, "wrong_python_abi");
+    assert!(abi.detail.starts_with("observed cp3"), "{}", abi.detail);
+    assert!(abi.detail.contains(&format!("-linux_{ARCH} (cpython-3")));
+    assert!(abi.detail.contains(&format!("CPython for {required};")));
+    assert!(abi.detail.contains("--python"));
+    assert_eq!(check_python(&python, &same, &work).ok(), None);
+    same.interpreter = row(&pinned.sha256);
+    assert_eq!(check_python(&python, &same, &work).unwrap(), pinned);
+}
+
+#[test]
+fn ubuntu_python_version_form() {
+    for version in [
+        "3.12.3-1ubuntu0.17",
+        "3.12.10-2ubuntu1",
+        "3.12.3-1ubuntu0.1.2",
+    ] {
+        assert!(ubuntu_312(version.as_bytes()), "{version}");
+    }
+    for version in [
+        "3.12.3-1",
+        "3.12.3-1ubuntu",
+        "3.12.-1ubuntu1",
+        "3.12.3-ubuntu1",
+        "3.13.0-1ubuntu1",
+        "3.12.3-1ubuntu1~",
+        "3.12.3-1debian1",
+        "",
+    ] {
+        assert!(!ubuntu_312(version.as_bytes()), "{version}");
+    }
+}
+
+/// The bootstrap distro rule against this host's dpkg database; the production rule
+/// applies it only to `amd64` (`distro_target`).
+#[test]
+fn distro_python_binds_dpkg_identity_path_and_bytes() {
+    let Some(arch) = (match ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }) else {
+        return;
+    };
+    let foreign = if arch == "amd64" { "arm64" } else { "amd64" };
+    let Ok(python) = open_python(Path::new(DISTRO_PYTHON)) else {
+        eprintln!("{DISTRO_PYTHON} AUSENTE");
+        return;
+    };
+    let row = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
+    let other = |error: std::result::Result<(), String>, needle: &str| {
+        let reason = error.unwrap_err();
+        assert!(reason.contains(needle), "{reason}");
+    };
+    other(distro_python(&python, &row, foreign), "is not installed");
+    let changed = FileRow {
+        sha256: "0".repeat(64),
+        ..native::file_row(&mut python.file.try_clone().unwrap()).unwrap()
+    };
+    let installed = Command::new("/usr/bin/dpkg-query")
+        .args(["-W", &format!("python3.12-minimal:{arch}")])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if installed
+        && fs::canonicalize("/usr/bin/python3").ok().as_deref() == Some(Path::new(DISTRO_PYTHON))
+    {
+        assert_eq!(distro_python(&python, &row, arch), Ok(()));
+        other(
+            distro_python(&python, &changed, arch),
+            "changed during the check",
+        );
+    }
+    let dir = env::temp_dir().join(format!("sp-distro-{}", token().unwrap()));
+    fs::create_dir(&dir).unwrap();
+    let copy = dir.join("python3.12");
+    fs::copy(DISTRO_PYTHON, &copy).unwrap();
+    let tampered = open_python(&copy).unwrap();
+    let result = distro_python(&tampered, &row, arch);
+    fs::remove_dir_all(&dir).unwrap();
+    other(
+        result,
+        "only /usr/bin/python3.12 selected by /usr/bin/python3",
+    );
+}
+
+/// `check_python_for` with this host's dpkg architecture and CPython ABI standing in for
+/// the `amd64` `cp312` target, so every host exercises the full distro admission path.
+#[test]
+fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(arch) = (match ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Ok(python) = open_python(Path::new(DISTRO_PYTHON)) else {
+        eprintln!("{DISTRO_PYTHON} AUSENTE");
+        return;
+    };
+    let work = env::temp_dir();
+    let host = probe_abi(&python.file, &python, &work).unwrap();
+    let actual = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
+    let target = || {
+        Some(DistroTarget {
+            arch,
+            tag: &host.tag,
+            soabi: &host.soabi,
+        })
+    };
+    let other_abi = || Abi {
+        tag: format!("cp30-cp30-linux_{ARCH}"),
+        soabi: format!("cpython-30-{ARCH}-linux-gnu"),
+        ext_suffix: format!(".cpython-30-{ARCH}-linux-gnu.so"),
+        platlib: "lib/python3.0/site-packages".into(),
+    };
+    let host_abi = || Abi {
+        tag: host.tag.clone(),
+        soabi: host.soabi.clone(),
+        ext_suffix: host.ext_suffix.clone(),
+        platlib: host.platlib.clone(),
+    };
+    let filler = || FileRow {
+        mode: 0o644,
+        bytes: 1,
+        sha256: "1".repeat(64),
+    };
+    let release = |abi: Abi, interpreter: FileRow| Release {
+        schema: "standpoint.native-release/v1".into(),
+        revision: "0".repeat(40),
+        arch: ARCH.into(),
+        abi,
+        interpreter,
+        installer: filler(),
+        helper: filler(),
+        wheel: Wheel {
+            filename: String::new(),
+            row: filler(),
+        },
+        dependencies: Vec::new(),
+        files: Vec::new(),
+    };
+    let foreign = |of: &FileRow| FileRow {
+        mode: of.mode,
+        bytes: of.bytes,
+        sha256: "0".repeat(64),
+    };
+    let check = |python: &Interpreter, release: &Release| {
+        check_python_for(python, release, &work, target())
+    };
+
+    // The dpkg-verified distro CPython is admitted for its own ABI despite a foreign digest.
+    let installed = Command::new("/usr/bin/dpkg-query")
+        .args(["-W", &format!("python3.12-minimal:{arch}")])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if installed
+        && fs::canonicalize("/usr/bin/python3").ok().as_deref() == Some(Path::new(DISTRO_PYTHON))
+    {
+        assert_eq!(
+            check(&python, &release(host_abi(), foreign(&actual))).unwrap(),
+            actual
+        );
+    }
+
+    // Another wheel ABI never enters the distro rule: the refusal names both ABIs.
+    let short = host.tag.split('-').next().unwrap();
+    let other = check(&python, &release(other_abi(), foreign(&actual)))
+        .err()
+        .unwrap();
+    assert_eq!(other.code, "python_abi_mismatch");
+    assert!(
+        other
+            .detail
+            .starts_with(&format!("wheel cp30, found {short} ({DISTRO_PYTHON}); ")),
+        "{}",
+        other.detail
+    );
+
+    // Same digest, different size: an identity refusal naming the size.
+    let sized = FileRow {
+        mode: actual.mode,
+        bytes: actual.bytes + 1,
+        sha256: actual.sha256.clone(),
+    };
+    let size = check(&python, &release(host_abi(), sized)).err().unwrap();
+    assert_eq!(size.code, "python_identity_mismatch");
+    assert!(
+        size.detail.contains(&format!(
+            "its size {} bytes differs from the pinned {} bytes under the same sha256",
+            actual.bytes,
+            actual.bytes + 1
+        )),
+        "{}",
+        size.detail
+    );
+
+    // A copy others can write is never executed to name its ABI; a private copy is.
+    let dir = work.join(format!("sp-distro-gate-{}", token().unwrap()));
+    fs::create_dir(&dir).unwrap();
+    let copy = dir.join("python3.12");
+    fs::copy(DISTRO_PYTHON, &copy).unwrap();
+    let outcome = |mode: u32| {
+        fs::set_permissions(&copy, fs::Permissions::from_mode(mode)).unwrap();
+        let tampered = open_python(&copy).unwrap();
+        let row = native::file_row(&mut tampered.file.try_clone().unwrap()).unwrap();
+        check(&tampered, &release(other_abi(), foreign(&row)))
+            .err()
+            .unwrap()
+            .code
+    };
+    let (writable, private) = (outcome(0o777), outcome(0o755));
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(writable, "python_identity_mismatch");
+    assert_eq!(private, "python_abi_mismatch");
 }

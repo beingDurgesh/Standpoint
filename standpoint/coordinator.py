@@ -31,8 +31,8 @@ from standpoint.computer_use import (
 from standpoint.control import (
     BOUND, CAPABILITIES, LAUNCH_LIST, OBSERVE, PROPOSE, SESSION, SESSION_CLOSE,
     SESSION_LIST, SESSION_OPEN, SESSION_RESUME, WAIT_VERIFY, ControlLease, Dispatcher, LaneIdentity, Outcome,
-    RequestStore, _OBSERVATION_EXPIRY, _hold, _past_result, _reply as _control_reply, _request_scale,
-    _transient_context_read, _unbound, canonical,
+    RequestStore, _OBSERVATION_EXPIRY, _hold, _opaque_proposal_refusal, _past_result, _reply as _control_reply,
+    _request_scale, _transient_context_read, _unbound, canonical,
 )
 from standpoint.decision_source import SuppliedDecision
 from standpoint.effects import (
@@ -43,7 +43,7 @@ from standpoint.protocol import (
     _minimal_decision, negotiated_run, program_ax_state, remedy, validate, validate_run, visual_text,
 )
 from standpoint.observation import (
-    BROWSER_FIRST_PAINT_PENDING, DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS,
+    BROWSER_FIRST_PAINT_PENDING, BROWSER_VISUAL_PENDING, DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS,
     SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
     compact_browser_tabs, observation_expiry, observation_remaining_ns, program_editable, public_observation,
     public_target, _program_witness,
@@ -53,9 +53,9 @@ from standpoint.prepared_vm import (
     PreparedVmError, PreparedVmHandle, _NativeSerial, _SerialConsole, _registration, serial_action_allowed, serial_provider,
 )
 from standpoint.program import (
-    LaunchUnavailable, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS, _editor_startup_limitation,
-    _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat, _save_delta,
-    _execute_edit, open_program, program_interaction,
+    LaunchUnavailable, ParentDeadline, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS,
+    _editor_startup_limitation, _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat, _save_delta,
+    _execute_edit, bounded_child, open_program, program_interaction,
     program_reply, program_window, program_window_key, select_program_window,
 )
 from standpoint.session import DisplayRangeExhausted, LaunchPrerequisiteError, digest, json_bytes, require
@@ -165,6 +165,10 @@ def _with_error_detail(reply, supplied=None):
 def _no_lease(reason, next_action="inspect_session", *, next_context=None):
     result = {"next_context": next_context} if next_context is not None else {}
     return Outcome(False, "NO_LEASE", result, error_detail={"reason": reason, "next_action": next_action})
+
+
+def _capacity_hold(stage, reason):
+    return _hold(stage, reason, remedy(reason)["next_action"])
 
 
 def _reply(request, sha, outcome):
@@ -382,6 +386,19 @@ def _context(lease):
     return {key: getattr(lease, key) for key in (*BOUND, "session_id")}
 
 
+# A nested view carries no binding. The reply context and result.context or result.next_context bind it.
+_VIEW_BINDINGS = frozenset({"context", "next_context"})
+
+
+def _nested_view(reply):
+    result = reply.get("result")
+    view = result.get("observation") if isinstance(result, Mapping) else None
+    if not isinstance(view, Mapping) or view.get("schema") != OBSERVATION_SCHEMA or _VIEW_BINDINGS.isdisjoint(view):
+        return reply
+    view = {key: value for key, value in view.items() if key not in _VIEW_BINDINGS}
+    return reply | {"result": result | {"observation": view}}
+
+
 def _original_next_action(reply, action, replace_actions):
     current = dict(reply)
     if "next_action" in reply and reply["next_action"] in replace_actions:
@@ -483,6 +500,20 @@ class _ScopedProgramProjection:
 
     def program_editable(self):
         return self.witness
+
+    def __getattr__(self, name):
+        return getattr(self.frame, name)
+
+
+@dataclass(frozen=True)
+class _BoundedProgramProjection:
+    """Route a Program frame's AX reads through the parent allowance."""
+
+    frame: object
+    deadline: float
+
+    def program_editable(self):
+        return bounded_child(self.frame.program_editable, self.deadline)
 
     def __getattr__(self, name):
         return getattr(self.frame, name)
@@ -808,6 +839,18 @@ _CLICK_READ_REFUSAL = re.compile(
 _UNSUPPORTED = {"unsupported_capability", "invalid_browser_text", "unproved_browser_field",
                 "browser_effect_already_present", "invalid_field_selection"}
 _BROWSER_RECAPTURE = {"rotated_document", "late_frame"}
+# A Browser document proved unpainted is recaptured inside the request deadline
+# and this scaled readiness window. Late paints were measured near 1.5 s.
+_VISUAL_READY_SECONDS = 3
+_VISUAL_READY_PAUSE = 0.1
+# A pending capture skips OCR and mark labels. A painted successor pays for
+# them before publication, so a recapture keeps this scaled headroom too. Its
+# OCR is also bounded to end before the deadline.
+_VISUAL_PAINTED_RESERVE = 0.5
+# A successor's OCR stops this scaled interval before the request deadline,
+# leaving room for projection, publication and the transport reply.
+_VISUAL_PUBLISH_ROOM = 0.25
+_VISUAL_PENDING = (BROWSER_FIRST_PAINT_PENDING, BROWSER_VISUAL_PENDING)
 _OBSERVE_REFUSALS = {"drawable_clipped", "drawable_obscured", "window_not_viewable", "stale_geometry",
                      "ocr_invalid_lang"}
 _NATIVE_CANCEL_REASONS = {"cancelled", "disconnected"}
@@ -1321,6 +1364,7 @@ class OwnedBrowser:
         self.modal = False
         self.handoff = False
         self.first_paint_pending = False
+        self.paint_pending = False
         self.profile = {"profile_id": binding["profile_id"], "profile_mode": binding["profile_mode"]}
         # The native receipt field of the keyring route's end, when the browser has a route receipt.
         self.removal = None
@@ -1349,6 +1393,7 @@ class OwnedBrowser:
         self.modal = False
         self.handoff = False
         self.first_paint_pending = False
+        self.paint_pending = False
         projection = json.loads(self.session.browser_observe(frame["frame_id"]))
         require(projection["publication"] == frame["frame_id"] and
                 projection["sequence"] == frame["sequence"] and
@@ -1366,6 +1411,7 @@ class OwnedBrowser:
             self.tabs = projection
         self.handoff = not self.modal and projection.get("handoff") is True
         self.first_paint_pending = not self.modal and projection.get("first_paint_pending") is True
+        self.paint_pending = not self.modal and projection.get("paint_pending") is True
         return projection["document_id"], targets
 
     @staticmethod
@@ -1497,6 +1543,8 @@ class OwnedBrowser:
                 browser_effect = ("structured-field-value", native_action["target"])
             elif kind == "click" and effect.get("kind") == "focused_control":
                 browser_effect = ("structured-field-focus", native_action["target"])
+            elif not modal and kind == "click" and effect.get("kind") == "dom_changed":
+                browser_effect = ("structured-dom-change", native_action["target"])
             elif (kind == "click" and effect.get("kind") == "form_submitted"
                   and effect.get("trusted") is True and effect.get("default_prevented") is True):
                 browser_effect = ("form-submitted", native_action["target"])
@@ -1584,6 +1632,8 @@ class SessionActor:
         self.program_image = None
         self.browser = None
         self.ready_views = False
+        # A bounded visual successor's OCR cutoff, scoped to that capture.
+        self._visual_ocr_by = None
         self.closing = Event()
         self.close_context = None
         self.cleanup_grant = None
@@ -2316,7 +2366,7 @@ class SessionActor:
             if self.stopping.is_set():
                 return Outcome(False, "CANCELLED", error_detail=detail)
             if exhausted:
-                return _hold(detail["stage"], detail["reason"], "close_session_and_submit_new_request")
+                return _capacity_hold(detail["stage"], detail["reason"])
             return Outcome(False, code, error_detail=detail)
         self.state = "AGENT"
         context = _context(self.lease)
@@ -2355,9 +2405,15 @@ class SessionActor:
             return ax, ax["reason"]
         scale = getattr(request, "scale", None) or 1
         deadline = time.monotonic() + _EDITOR_STARTUP_SECONDS * scale
+        # The open request's response deadline is the parent allowance. Readiness
+        # fan-in, capture and AX reads all inherit the earlier of the two.
+        if (parent := getattr(request, "deadline", None)) is not None:
+            deadline = min(deadline, parent)
+        if time.monotonic() >= deadline:
+            return _editor_startup_unready(None)
         # A known failure survives a timeout while capture or frame retirement drains.
         trace = _dispatch_trace.get()
-        progress = SimpleNamespace(failure=None, captures=[] if trace is not None else None)
+        progress = SimpleNamespace(failure=None, ready=None, captures=[] if trace is not None else None)
         future = self._capture_worker().submit(
             copy_context().run, _editor_startup_limitation, self.session, binding, deadline,
             lambda: self.stopping.is_set() or self.closing.is_set(), progress)
@@ -2366,8 +2422,16 @@ class SessionActor:
             return future.result(timeout=max(0, deadline - time.monotonic()))
         except TimeoutError:
             timeout_ns = time.monotonic_ns()
+            if future.done() and not future.cancelled() and future.exception() is None:
+                # Focus proved inside the budget can complete as the waiter times out.
+                timeout_ns = None
+                return future.result()
             if not future.cancel():
+                # The worker owns its frame until it drains. Observe holds the slot.
                 self.startup_capture = future
+            if progress.ready is not None:
+                # Focus proved inside the budget while the worker still disposes of its frame.
+                return progress.ready
             return _editor_startup_unready(progress.failure)
         finally:
             if trace is not None:
@@ -2395,6 +2459,15 @@ class SessionActor:
             except Exception:
                 return fallback
             if not observed.ok:
+                if observed.code != "UNCERTAIN_OUTCOME":
+                    return fallback
+                # A known lost attachment is not recovered by observing again. The
+                # transport publishes the registered fallback, so it carries the advice.
+                fallback = replace(fallback, result=outcome.result | {"next_action": "inspect_session"})
+                with self.view_lock:
+                    view = self.successor_view
+                    if view is not None and view.request_id == request["request_id"] and not view.abandoned:
+                        view.fallback = fallback
                 return fallback
             result, observation = outcome.result, observed.result
             binding = observation.get("next_context")
@@ -2438,7 +2511,11 @@ class SessionActor:
         worker = self._capture_worker()
         trace = _dispatch_trace.get() if self.kind == "program" else None
         submitted_ns = time.monotonic_ns() if trace is not None else None
-        capture = worker.submit(session.capture if capture_frame is None else capture_frame)
+        if capture_frame is None:
+            capture_frame = session.capture
+            if self.kind == "program":
+                capture_frame = partial(bounded_child, session.capture, deadline)
+        capture = worker.submit(capture_frame)
         discarded = True
         try:
             try:
@@ -2446,6 +2523,11 @@ class SessionActor:
             except TimeoutError:
                 if trace is not None:
                     capture_spans = (("discarded_capture", submitted_ns, time.monotonic_ns()),)
+            except ParentDeadline:
+                # The child stopped at the view deadline. It left no frame to retire.
+                if trace is not None and not capture_spans:
+                    capture_spans = (("discarded_capture", submitted_ns, time.monotonic_ns()),)
+                return None
             else:
                 if time.monotonic() < deadline:
                     discarded = frame is None
@@ -2529,27 +2611,84 @@ class SessionActor:
             if getattr(error, "code", None) not in _BROWSER_RECAPTURE:
                 return self._browser_observe_failure(error)
         else:
-            if (self.browser is None or not observed.ok or deadline is None
-                    or BROWSER_FIRST_PAINT_PENDING not in observed.result.get("limitations", ())
-                    or self.closing.is_set() or self.stopping.is_set()):
-                return observed
-            now = time.monotonic()
-            # Recapture retires the first grant. Reserve time for a second
-            # capture and projection, including any compact labels or OCR.
-            if deadline - now <= max(0.5, 2 * (now - started)):
-                return observed
-        # A pending paint or a rotated document can justify one fresh capture.
-        # The successor must pass the complete native join.
+            return self._await_visual(request, deadline, started, observed)
+        # A rotated document can justify one fresh capture. The successor must
+        # pass the complete native join.
         try:
-            return self._observe(request)
+            started = time.monotonic()
+            observed = self._observe(request)
         except ValueError as error:
             return _observe_refusal(error) or self._browser_observe_failure(error)
+        return self._await_visual(request, deadline, started, observed)
+
+    def _await_visual(self, request, deadline, started, observed):
+        """Replace a view proved before first paint while the bounded window allows.
+
+        Each successor is a complete capture and native join. The last view is
+        returned whether pending or painted, so a page that never paints still
+        replies inside the request deadline.
+        """
+        def settled(observed):
+            return (self.browser is None or not observed.ok or deadline is None
+                    or not any(code in observed.result.get("limitations", ()) for code in _VISUAL_PENDING)
+                    or self.closing.is_set() or self.stopping.is_set())
+
+        if settled(observed):
+            return observed
+        scale = getattr(request, "scale", None) or _request_scale()
+        ready_by = started + _VISUAL_READY_SECONDS * scale
+        include = request["args"].get("include")
+        paid = (include is None or isinstance(request, _FacadeRequest) or self.ready_views
+                or bool({"labels", "ocr"} & set(include)))
+        while not settled(observed):
+            now = time.monotonic()
+            # Recapture retires the previous grant. Reserve time for a second
+            # capture and projection, plus the labels or OCR a painted
+            # successor pays for before publication.
+            reserve = max(0.5, 2 * (now - started)) + (_VISUAL_PAINTED_RESERVE * scale if paid else 0)
+            resume = now + _VISUAL_READY_PAUSE
+            if resume >= ready_by or deadline - resume <= reserve:
+                return observed
+            if self.closing.wait(_VISUAL_READY_PAUSE):
+                return observed
+            # The pending view stays valid until a successor is admitted.
+            now = time.monotonic()
+            if (self.closing.is_set() or self.stopping.is_set()
+                    or now >= ready_by or deadline - now <= reserve):
+                return observed
+            prior = getattr(self, "_visual_ocr_by", None)
+            self._visual_ocr_by = deadline - _VISUAL_PUBLISH_ROOM * scale
+            try:
+                started = time.monotonic()
+                observed = self._observe(request)
+            except ValueError as error:
+                return _observe_refusal(error) or self._browser_observe_failure(error)
+            finally:
+                self._visual_ocr_by = prior
+        return observed
 
     @staticmethod
     def _browser_observe_failure(error):
         if getattr(error, "code", None) in _STALE | _BROWSER_RECAPTURE:
             return Outcome(False, "STALE_FRAME")
         return _observe_failure(error)
+
+    @staticmethod
+    def _program_allowance(request, view_deadline):
+        """Return the absolute deadline that bounds a Program observe's children.
+
+        A view is discarded at its own deadline. An ordinary observe is not
+        discarded at its response deadline: the transport replies ACCEPTED and the
+        original request ID resolves it later. Its children inherit the longer of
+        that deadline and the default response budget from admission.
+        """
+        if view_deadline is not None:
+            return view_deadline
+        deadline = getattr(request, "deadline", None)
+        started = getattr(request, "started", None)
+        if deadline is None or started is None:
+            return deadline
+        return max(deadline, started + FACADE_SECONDS * (getattr(request, "scale", None) or _request_scale()))
 
     def _observe(self, request, retained=None):
         # Release the previous ordinary credit before capture, leaving room for native readers.
@@ -2559,12 +2698,17 @@ class SessionActor:
         deadline = getattr(request, "view_deadline", None)
         if deadline is None and self.browser is not None:
             deadline = getattr(request, "deadline", None)
+        # The view deadline selects the capture route. A Program's children inherit
+        # the parent allowance on either route.
+        program_deadline = self._program_allowance(request, deadline) if self.kind == "program" else None
         trace = _dispatch_trace.get() if self.kind == "program" and retained is None else None
         capture_spans = []
         if retained is not None:
             frame = retained.take()
         else:
             native_capture = self.session.capture
+            if self.kind == "program":
+                native_capture = partial(bounded_child, native_capture, program_deadline)
 
             def capture():
                 if trace is None:
@@ -2578,6 +2722,10 @@ class SessionActor:
                 frame = None
                 try:
                     frame = capture()
+                except ParentDeadline:
+                    # The child refused or stopped at the parent allowance. It left no
+                    # frame, and the traced span is attributed as a discarded capture.
+                    pass
                 finally:
                     if frame is None and trace is not None:
                         trace.extend(capture_spans)
@@ -2620,6 +2768,7 @@ class SessionActor:
             browser_tabs = None
             browser_modal = False
             first_paint_pending = False
+            paint_pending = False
             document = getattr(self.allocation, "program_document", None)
             readback = getattr(self.allocation, "program_readback", None)
 
@@ -2640,6 +2789,7 @@ class SessionActor:
                     browser_tabs = getattr(self.browser, "tabs", None)
                     browser_modal = getattr(self.browser, "modal", False)
                     first_paint_pending = getattr(self.browser, "first_paint_pending", False)
+                    paint_pending = getattr(self.browser, "paint_pending", False)
                     if browser_modal:
                         limitations.append("js_dialog_open")
                     source = "cdp"
@@ -2658,8 +2808,11 @@ class SessionActor:
                     raster = raster and (browser_tabs is None or browser_tabs["tab_selected"])
             controls = None
             projection_frame = frame
+            if program_deadline is not None and callable(getattr(frame, "program_editable", None)):
+                # Projection reads AX through the same parent allowance as capture.
+                projection_frame = _BoundedProgramProjection(frame, program_deadline)
             if readback is not None and window is not None and can_execute:
-                read_ax = getattr(frame, "program_editable", None)
+                read_ax = getattr(projection_frame, "program_editable", None)
                 try:
                     witness = read_ax() if callable(read_ax) else None
                     native_ax = json.loads(witness) if witness is not None else {}
@@ -2673,11 +2826,13 @@ class SessionActor:
                     projection_frame = _ScopedProgramProjection(frame, witness)
                 else:
                     scale = getattr(request, "scale", None)
-                    if scale is None:
+                    if scale is None and program_deadline is None:
                         controls = readback.read(window)
                     else:
-                        read_deadline = time.monotonic() + 5 * scale
-                        controls = readback.read(window, deadline=min(deadline, read_deadline) if deadline else read_deadline)
+                        read_deadline = time.monotonic() + (3 if scale is None else 5 * scale)
+                        if program_deadline is not None:
+                            read_deadline = min(program_deadline, read_deadline)
+                        controls = readback.read(window, deadline=read_deadline)
 
             def click_filter(target):
                 return controls is not None and controls.click_refusal(target, calculator=readback.calculator) is None
@@ -2685,17 +2840,27 @@ class SessionActor:
             retained_targets = []
             raster_actions = set()
             ocr_deadline = getattr(request, "deadline", deadline)
+            ocr_by = getattr(self, "_visual_ocr_by", None)
+            if ocr_by is not None:
+                ocr_deadline = ocr_by if ocr_deadline is None else min(ocr_deadline, ocr_by)
+            program_image = getattr(self, "program_image", None)
+            program_editor = (
+                self.kind == "program" and window is not None and not window.dialog
+                and program_image is not None and Path(program_image["path"]).name == "gedit"
+            )
             result = public_observation(_context(self.lease), identity, metadata, projection_frame, self.images,
                                         kind=self.kind, modal=browser_modal or (window is not None and window.dialog),
                                         include=include, input_available=can_execute,
                                         targets=targets, source=source, limitations=limitations,
-                                        first_paint_pending=first_paint_pending,
+                                        first_paint_pending=first_paint_pending, visual_pending=paint_pending,
+                                        program_editor=program_editor,
                                         program_save=save_offer, compact=compact,
                                         calculator=readback is not None and readback.calculator,
                                         raster=raster and callable(getattr(frame, "resolve_mark", None)),
                                         retained_targets=retained_targets, retained_raster_actions=raster_actions,
                                         click_filter=click_filter, windows=windows,
-                                        window_input=can_execute, ocr_languages=request["args"].get("ocr_languages"),
+                                        window_input=can_execute and window is not None,
+                                        ocr_languages=request["args"].get("ocr_languages"),
                                         ocr_expires_ns=None if ocr_deadline is None else int(ocr_deadline * 1e9))
             if browser_modal and "key" in result["capabilities"]["actions"]:
                 result["capabilities"]["effects"] = ["structured-modal-closed"]
@@ -2749,7 +2914,8 @@ class SessionActor:
                     current = _program_window(self.session, binding["binding"], metadata)
                 if current != window:
                     return Outcome(False, "STALE_FRAME")
-            if deadline is not None and time.monotonic() >= deadline:
+            publish_deadline = deadline if program_deadline is None else program_deadline
+            if publish_deadline is not None and time.monotonic() >= publish_deadline:
                 return _hold("observe", "capture_deadline_exceeded", "observe")
             if retained is not None and (observation_remaining_ns(retained.expires_ns) <= 0
                                          or not self._current_authority(metadata["control_epoch"])):
@@ -2768,6 +2934,9 @@ class SessionActor:
             if windows is not None and self.lease != self.published_lease:
                 result["next_context"] = _context(self.lease)
             return Outcome(True, "OK", result, evidence, expires_ns=self.observation.expires_ns)
+        except ParentDeadline:
+            # An AX read stopped at the parent allowance. The frame is disposed below.
+            return _hold("observe", "capture_deadline_exceeded", "observe")
         finally:
             try:
                 if self.observation is None:
@@ -3862,6 +4031,9 @@ class TransportCoordinator(Dispatcher):
                 or (actor is not None and actor.browser is not None and OwnedBrowser.blocks_visual_key(action)))
 
     def _finish_context(self, request, reply, identity, *, publish):
+        return _nested_view(self._publish_view(request, reply, identity, publish=publish))
+
+    def _publish_view(self, request, reply, identity, *, publish):
         if not publish or not (reply["ok"] or reply["code"] == "UNPROVED"):
             return super()._finish_context(request, reply, identity, publish=publish)
         result = reply["result"]
@@ -3900,7 +4072,6 @@ class TransportCoordinator(Dispatcher):
                     {"op": OBSERVE, "context": observed["context"], "args": {}, "request_id": request["request_id"]},
                     {"ok": True, "result": observed, _OBSERVATION_EXPIRY: expires_ns}, identity, publish=True)
                 reply |= {key: delivery[key] for key in ("context", "context_ttl_ms") if key in delivery}
-                observed = {key: value for key, value in observed.items() if key != "context"}
                 result = result | {"observation": observed}
             else:
                 reply = super()._finish_context(request, reply | {"result": observed}, identity, publish=True)
@@ -4727,6 +4898,8 @@ class TransportCoordinator(Dispatcher):
 
     def _dispatch_request(self, request, identity):
         started = getattr(request, "started", time.monotonic())
+        # Live admission compares the actual published entry under the context lock.
+        opaque = getattr(request, "opaque_claim", None)
         request = deepcopy(request) if isinstance(request, _TimedRequest) else _TimedRequest(deepcopy(request))
         request.started = started
         if "timeout_ms" not in request["args"]:
@@ -4740,7 +4913,6 @@ class TransportCoordinator(Dispatcher):
         request_id, op = request["request_id"], request["op"]
         if op == WAIT_VERIFY and "original_request_id" in request["args"]:
             return self._wait_original(request, identity, sha, deadline)
-        opaque = getattr(request, "opaque_claim", None)
         call = getattr(request, "mcp_call", None)
         with (self._contexts_lock if opaque is not None else nullcontext()), self.lock:
             if identity != self.identity:
@@ -4849,20 +5021,18 @@ class TransportCoordinator(Dispatcher):
                     else:
                         status = self._dynamic_context_snapshot(current if current is not None else opaque.context)
                         # The unlocked native check belongs only to its original publication.
-                        if isinstance(status, tuple) and current != opaque.context:
-                            status = "STALE_FRAME"
-                        native = getattr(request, "opaque_status", "STALE_FRAME")
-                        if isinstance(status, tuple):
-                            status = native
-                        elif status == "STALE_FRAME" and native in {"NO_LEASE", "INPUT_UNCERTAIN"}:
-                            status = native
-                        if status == "HOLD":
-                            return _reply(request, sha, _hold(PROPOSE, "session_busy", "retry_original",
-                                                               retry_after_ms=50))
+                        if current is not opaque.context:
+                            if isinstance(status, tuple) or status == "HOLD":
+                                status = "STALE_FRAME"
+                        else:
+                            native = getattr(request, "opaque_status", "STALE_FRAME")
+                            if isinstance(status, tuple) or (
+                                    status in {"STALE_FRAME", "HOLD"} and native in {"NO_LEASE", "INPUT_UNCERTAIN"}):
+                                status = native
                         if status == "NO_LEASE":
                             return denied
                         if status is not True:
-                            return _reply(request, sha, Outcome(False, status))
+                            return _reply(request, sha, _opaque_proposal_refusal(status))
                         if self._check_action(current, request.opaque_action) is False:
                             return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
                 if actor is not None and not actor.admits(request):
@@ -4906,8 +5076,7 @@ class TransportCoordinator(Dispatcher):
                     if op == SESSION_OPEN:
                         active = set(self.flights.values()) | set(self.sessions.values())
                         if len(active) >= self.max_open_sessions:
-                            return self._record(request, sha, _hold("session_open", "active_session_limit",
-                                                                  "close_session_and_submit_new_request"))
+                            return self._record(request, sha, _capacity_hold("session_open", "active_session_limit"))
                         actor_type = (self.vm_actor if request["args"]["launch"]["kind"] == "vm" and self.vm_actor
                                       else SessionActor)
                         actor = actor_type(self.identity, self.allocate, self.stopping, self.images, self.requests)

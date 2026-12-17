@@ -32,6 +32,7 @@ _EFFECTS = {
     "painted-target-selection": ("state_changed", {"click"}),
     "form-submitted": ("state_changed", {"click", "key"}),
     "structured-document-change": ("state_changed", {"click", "key"}),
+    "structured-dom-change": ("state_changed", {"click"}),
     "structured-modal-opened": ("state_changed", {"click", "key", "type"}),
     "structured-modal-closed": ("state_changed", {"key"}),
     "save-as-dialog-open": ("state_changed", {"key"}),

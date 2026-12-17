@@ -2,6 +2,8 @@
 //! and executes without holding the service lock. Only the journal can turn
 //! a step into a returned success or a successor into input authority.
 use super::*;
+#[cfg(test)]
+use crate::action::run_journal::{InFlight, overlap::Overlap};
 use crate::{
     action::{
         mono_ns,
@@ -270,6 +272,15 @@ impl RunJob {
             "unsupported_target",
         )?;
         let first = writer.step(&plan.steps[0], live.observation_end, live.provider_end)?;
+        // The Lab's one-shot opt-in names one admitted body. The reader and
+        // custody for its liveness observer outlive the executor below.
+        #[cfg(test)]
+        let (selected, reader, receiver, custody) = (
+            b.dead.overlap_select.take(),
+            Arc::clone(&b.x),
+            b.w.clone(),
+            b.program.as_ref().map(|p| p.display.clone()),
+        );
         let mut scheduler = SerialScheduler {
             claim: &claim,
             observation_end: live.observation_end,
@@ -300,19 +311,67 @@ impl RunJob {
             raster: HashMap::new(),
             stop: None,
             failed_barrier: false,
+            #[cfg(test)]
+            lab: None,
         };
-        if let Err(fault) = scheduler.run(&mut writer, &plan, &mut executor)
+        #[cfg(test)]
+        if let Some((digest, depth)) = selected
+            && digest == claim.plan_digest
+        {
+            let liveness = x11::WmPing::new(&reader, &receiver, move || {
+                let display = custody
+                    .as_deref()
+                    .ok_or_else(|| Fault::refuse("ping_unavailable"))?;
+                deadline_display_lock(display)?.observe_display()
+            });
+            executor.lab = Lab::open(
+                &self.ledger,
+                self.scope(),
+                &plan,
+                &claim.plan_digest,
+                depth,
+                executor.grounding.binding,
+                Box::new(liveness),
+            )?;
+        }
+        #[cfg(test)]
+        let mut lane = executor.lab.as_ref().map(|lab| OverlapScheduler {
+            claim: &claim,
+            observation_end: live.observation_end,
+            provider_end: live.provider_end,
+            first_end: scheduler.first_end,
+            max_in_flight: lab.record.max_in_flight(),
+            decisions: Vec::new(),
+        });
+        #[cfg(test)]
+        let outcome = match &mut lane {
+            Some(lane) => lane.run(&mut writer, &plan, &mut executor),
+            None => scheduler.run(&mut writer, &plan, &mut executor),
+        };
+        #[cfg(not(test))]
+        let outcome = scheduler.run(&mut writer, &plan, &mut executor);
+        if let Err(fault) = outcome
             && !executor.failed_barrier
         {
             // Cancellation/deadline between steps cannot leave a permanent
             // PENDING prefix. Commit an explicit no-send at the next ordinal.
-            let i = executor.trace.len();
-            if let Some(step) = plan.steps.get(i) {
+            #[cfg(not(test))]
+            let (i, stopped) = (executor.trace.len(), false);
+            // Every lane ordinal already sent keeps its own factual terminal.
+            #[cfg(test)]
+            let (i, stopped) = executor
+                .abort_lane(&fault)?
+                .unwrap_or((executor.trace.len(), false));
+            if stopped {
+                // The lane's own stop is already the public one.
+            } else if let Some(step) = plan.steps.get(i) {
                 executor.stop_before(i as u8, step, fault)?;
             } else {
                 return Err(fault);
             }
         }
+        #[cfg(test)]
+        let lab = executor.lab_report(lane.map(|lane| lane.decisions));
         let failed = executor.failed_barrier;
         let trace = std::mem::take(&mut executor.trace);
         let raster = std::mem::take(&mut executor.raster);
@@ -327,6 +386,12 @@ impl RunJob {
             })
             .collect();
         drop(executor);
+        #[cfg(test)]
+        if let Some(mut report) = lab {
+            // Read back what a later rejoin will read: the durable facts.
+            report["journal"] = json!(self.ledger.overlap_evidence(self.scope(), &plan.run_id)?);
+            OVERLAP_REPORT.set(Some(report));
+        }
         let mut reply = self.lookup(bytes)?;
         if failed {
             // Only a sealed unresolved intent can report the failed step.
@@ -437,6 +502,8 @@ struct GuiExecutor<'a, 'b> {
     raster: HashMap<u8, RasterObservation>,
     stop: Option<Fault>,
     failed_barrier: bool,
+    #[cfg(test)]
+    lab: Option<Box<Lab<'a>>>,
 }
 
 impl StepTrace {
@@ -651,6 +718,13 @@ impl GuiExecutor<'_, '_> {
         {
             Ok(Ready::Region)
         } else {
+            // `standpoint_propose` refuses LF on the AT-SPI editable. Refuse it
+            // before the live guards so caret paint cannot change the reason.
+            require(
+                self.route != Route::Atspi
+                    || !matches!(&step.action, Command::Type { text } if text.contains('\n')),
+                "multiline_text_use_one_key_visible_per_call",
+            )?;
             Ok(Ready::Semantic(Box::new(run.semantic(step, window)?)))
         }
     }
@@ -833,6 +907,991 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         #[cfg(test)]
         tests::interpose(&AFTER_STEP);
         Ok(receipt)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Isolated Lab builds only. S1 stays off in release: the request fields
+// remain `unsupported` there and none of this is compiled. A Lab test opts
+// one admitted plan digest into an overlapped lane of depth 2 to 4.
+// ---------------------------------------------------------------------
+
+/// What a lane ordinal is waiting for. The serial executor never returns one.
+#[cfg(test)]
+pub enum Overlapped {
+    /// Checked press and ACK. `anchored` is a validated F that still stands
+    /// on a step that entered the window with erratum 2 evidence.
+    Pending {
+        anchored: bool,
+        closed: Option<&'static str>,
+        end: Instant,
+    },
+    /// Its own terminal is durable. The public record waits for its turn.
+    Sealed,
+    /// Returned once, in ordinal order. `public` is false beyond a stop.
+    Terminal { receipt: Box<Receipt>, public: bool },
+    /// Nothing was sent: a proved no-send or no input at all. Only the
+    /// ordinary serial route may attempt this ordinal again.
+    Withdrawn,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Admit {
+    Lane,
+    Serial,
+    Wait(&'static str),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InLane {
+    pub index: usize,
+    /// False for an ordinal whose own terminal is already durable.
+    pub open: bool,
+    pub anchored: bool,
+    pub end: Option<Instant>,
+}
+
+/// An independent raster click on a declared point with a region proof and
+/// no dependency on any other result.
+#[cfg(test)]
+pub(super) fn overlap_shape(step: &Step) -> Option<((u32, u32), Rect)> {
+    match (&step.action, &step.target, &step.expect) {
+        (Command::ClickAt {}, Some(Locator::Point { x, y }), Some(Expect::Region { r#box }))
+            if step.independent == Some(true)
+                && step.precondition.is_none()
+                && step.wait_until.is_none() =>
+        {
+            Some(((*x, *y), *r#box))
+        }
+        _ => None,
+    }
+}
+
+/// Lane admission for the next ordinal, in the order the brief names the
+/// conditions. Reads and dependent steps are barriers: they wait for an
+/// empty lane and then run on the serial route.
+#[cfg(test)]
+pub(super) fn admit(
+    plan: &Plan,
+    next: usize,
+    lane: &[InLane],
+    max_in_flight: u8,
+    serial: bool,
+    closed: Option<&'static str>,
+) -> Admit {
+    let shape = (!serial && closed.is_none())
+        .then(|| overlap_shape(&plan.steps[next]))
+        .flatten();
+    if lane.is_empty() {
+        return if shape.is_some() {
+            Admit::Lane
+        } else {
+            Admit::Serial
+        };
+    }
+    let Some((point, region)) = shape else {
+        return Admit::Wait(if closed.is_some() {
+            "overlap_closed"
+        } else {
+            "overlap_barrier"
+        });
+    };
+    let depth = usize::from(max_in_flight);
+    let open = || lane.iter().filter(|o| o.open);
+    if open().any(|o| !o.anchored) {
+        return Admit::Wait("overlap_unanchored");
+    }
+    if open().count() >= depth {
+        return Admit::Wait("overlap_occupancy");
+    }
+    // A newer completed slot frees capacity, never distance.
+    if open()
+        .next()
+        .is_some_and(|oldest| next - oldest.index >= depth)
+    {
+        return Admit::Wait("overlap_distance");
+    }
+    for other in open() {
+        let Some((at, held)) = overlap_shape(&plan.steps[other.index]) else {
+            return Admit::Wait("overlap_barrier");
+        };
+        if region.x < held.x + held.w
+            && held.x < region.x + region.w
+            && region.y < held.y + held.h
+            && held.y < region.y + region.h
+        {
+            return Admit::Wait("overlap_region");
+        }
+        if point.0.abs_diff(at.0) < overlap::POINT_GAP
+            && point.1.abs_diff(at.1) < overlap::POINT_GAP
+        {
+            return Admit::Wait("overlap_point_gap");
+        }
+    }
+    Admit::Lane
+}
+
+#[cfg(test)]
+pub(super) struct OverlapScheduler<'a> {
+    pub claim: &'a run_protocol::Claim,
+    pub observation_end: Instant,
+    pub provider_end: Instant,
+    pub first_end: Instant,
+    pub max_in_flight: u8,
+    /// Every change of the admission decision, witnessed in order.
+    pub decisions: Vec<Value>,
+}
+
+#[cfg(test)]
+impl OverlapScheduler<'_> {
+    // The window in which an ordinal is dispatched, as the serial schedule
+    // cuts it.
+    fn dispatch_cut(&self, index: usize) -> Instant {
+        if index == 0 {
+            self.first_end.min(self.provider_end)
+        } else {
+            self.provider_end
+        }
+    }
+
+    // A later window for an ordinal already sent. Keep its original deadline
+    // while that is ahead. At or past it the executor still needs one live
+    // window to seal the factual outcome. That window carries a fresh local
+    // timeout, so lane_poll never samples, asks the application or settles
+    // in it: see the ordinal's own deadline there.
+    fn poll_cut(&self, end: Option<Instant>) -> Instant {
+        match end {
+            Some(end) if Instant::now() + Duration::from_millis(20) < end => {
+                self.provider_end.min(end)
+            }
+            _ => self.provider_end,
+        }
+    }
+
+    fn note(&mut self, next: usize, decision: Admit, lane: &[InLane]) {
+        let decision = match decision {
+            Admit::Lane => "lane",
+            Admit::Serial => "serial",
+            Admit::Wait(reason) => reason,
+        };
+        if self
+            .decisions
+            .last()
+            .is_some_and(|last| last["index"] == next && last["decision"] == decision)
+        {
+            return;
+        }
+        let open: Vec<_> = lane.iter().filter(|o| o.open).map(|o| o.index).collect();
+        let sealed: Vec<_> = lane.iter().filter(|o| !o.open).map(|o| o.index).collect();
+        self.decisions
+            .push(json!({"event":"admit","index":next,"decision":decision,
+            "open":open,"sealed":sealed,"max_in_flight":self.max_in_flight,"mono_ns":mono_ns()}));
+    }
+
+    fn accept(
+        &self,
+        plan: &Plan,
+        index: usize,
+        receipt: Receipt,
+        out: &mut Vec<Receipt>,
+    ) -> Result<bool> {
+        let step = &plan.steps[index];
+        receipt.encode()?;
+        require(
+            usize::from(receipt.index) == index
+                && index == out.len()
+                && receipt.plan_digest == self.claim.plan_digest
+                && receipt.action_digest == step.action_digest()?
+                && receipt.expectation_digest == step.expectation_digest()?
+                && receipt.evidence_policy == plan.evidence_policy,
+            "receipt_mismatch",
+        )?;
+        let success = matches!(receipt.status, Settled | Passed);
+        if success {
+            require(
+                (receipt.status == Passed) == step.is_read()
+                    && out.last().is_none_or(|prior| {
+                        prior.epoch[1] == receipt.epoch[0]
+                            && prior.sequence[1] <= receipt.sequence[0]
+                    })
+                    && receipt
+                        .proposal_id
+                        .as_ref()
+                        .is_none_or(|id| !out.iter().any(|r| r.proposal_id.as_ref() == Some(id)))
+                    && (step.wait_until.is_none()
+                        || receipt.wait_outcome.as_deref() == Some("verified")),
+                "receipt_mismatch",
+            )?;
+        }
+        out.push(receipt);
+        Ok(success)
+    }
+}
+
+#[cfg(test)]
+impl SettlementScheduler<Overlapped> for OverlapScheduler<'_> {
+    fn run(
+        &mut self,
+        writer: &mut Writer,
+        plan: &Plan,
+        executor: &mut dyn StepExecutor<Overlapped>,
+    ) -> Result<Vec<Receipt>> {
+        let mut request = serde_json::to_value(plan)?;
+        request["mode"] = json!("execute");
+        run_protocol::admit(
+            &serde_json::to_vec(&request)?,
+            &self.claim.binding,
+            Some(self.claim),
+            None,
+        )?;
+        let steps = &plan.steps;
+        let mut out: Vec<Receipt> = Vec::with_capacity(steps.len());
+        let mut lane: Vec<InLane> = Vec::new();
+        let mut serial = HashSet::new();
+        let (mut next, mut stopped, mut closed) = (0, false, None);
+        loop {
+            // One pass over the lane in ordinal order. The oldest open
+            // ordinal takes the shared whole-window sample. Only the front
+            // can reach the public record.
+            let mut at = 0;
+            while at < lane.len() {
+                let slot = lane[at];
+                let step = &steps[slot.index];
+                let mut window =
+                    writer.step(step, self.observation_end, self.poll_cut(slot.end))?;
+                match executor.execute(slot.index as u8, step, &mut window)? {
+                    Overlapped::Pending {
+                        anchored,
+                        closed: reason,
+                        end,
+                    } => {
+                        lane[at] = InLane {
+                            anchored,
+                            end: Some(end),
+                            ..slot
+                        };
+                        closed = closed.or(reason);
+                        at += 1;
+                    }
+                    Overlapped::Sealed => {
+                        lane[at].open = false;
+                        at += 1;
+                    }
+                    Overlapped::Terminal { receipt, public } => {
+                        require(at == 0, "event_order")?;
+                        lane.remove(0);
+                        if public {
+                            stopped |= !self.accept(plan, slot.index, *receipt, &mut out)?;
+                        }
+                    }
+                    Overlapped::Withdrawn => return Err(Fault::refuse("event_order")),
+                }
+            }
+            // A stop closes admission at once. What was sent still drains.
+            if stopped || next == steps.len() {
+                if lane.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            let decision = admit(
+                plan,
+                next,
+                &lane,
+                self.max_in_flight,
+                serial.contains(&next),
+                closed,
+            );
+            self.note(next, decision, &lane);
+            if let Admit::Wait(_) = decision {
+                continue;
+            }
+            let step = &steps[next];
+            let mut window = writer.step(step, self.observation_end, self.dispatch_cut(next))?;
+            match executor.execute(next as u8, step, &mut window)? {
+                Overlapped::Pending {
+                    anchored,
+                    closed: reason,
+                    end,
+                } => {
+                    lane.push(InLane {
+                        index: next,
+                        open: true,
+                        anchored,
+                        end: Some(end),
+                    });
+                    closed = closed.or(reason);
+                    next += 1;
+                }
+                Overlapped::Sealed => {
+                    lane.push(InLane {
+                        index: next,
+                        open: false,
+                        anchored: false,
+                        end: None,
+                    });
+                    next += 1;
+                }
+                Overlapped::Terminal { receipt, public } => {
+                    require(public && lane.is_empty(), "event_order")?;
+                    stopped |= !self.accept(plan, next, *receipt, &mut out)?;
+                    next += 1;
+                }
+                Overlapped::Withdrawn => require(serial.insert(next), "event_order")?,
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+struct Sent<'a> {
+    index: u8,
+    proposal: String,
+    region: Rect,
+    receipt: Receipt,
+    trace: StepTrace,
+    start: Instant,
+    // The public record's intent, when this ordinal opened it before input.
+    flight: Option<InFlight<'a>>,
+    sealed: bool,
+}
+
+/// One writer and one Lab record for the whole run. `sent` holds every lane
+/// ordinal that is pressed or sealed, in ordinal order.
+#[cfg(test)]
+struct Lab<'a> {
+    lane: overlap::Lane,
+    record: Overlap<'a>,
+    liveness: Box<dyn AppLiveness + 'a>,
+    session: String,
+    host: String,
+    sent: Vec<Sent<'a>>,
+    serial: HashSet<u8>,
+    // Receipts in the public record, and whether one of them is its stop.
+    public: usize,
+    stopped: bool,
+    outside: Vec<Value>,
+    // A lane input spent the grounding publication.
+    stale: bool,
+}
+
+#[cfg(test)]
+impl<'a> Lab<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        ledger: &'a Ledger,
+        scope: RunScope<'_>,
+        plan: &Plan,
+        plan_digest: &str,
+        depth: u8,
+        b: &mut Binding,
+        liveness: Box<dyn AppLiveness + 'a>,
+    ) -> Result<Option<Box<Self>>> {
+        // None of these refusals is a fault: the plan stays on the serial
+        // schedule, as it does without any opt-in.
+        if !overlap_depths().contains(&depth) {
+            return Ok(None);
+        }
+        let Some(lane) = overlap::Lane::arm(b)? else {
+            return Ok(None);
+        };
+        let Some(record) = ledger.admit_overlap(scope, plan, plan_digest, depth)? else {
+            overlap::Lane::disarm(b);
+            return Ok(None);
+        };
+        Ok(Some(Box::new(Self {
+            lane,
+            record,
+            liveness,
+            session: scope.session.to_owned(),
+            host: scope.incarnation.to_owned(),
+            sent: Vec::new(),
+            serial: HashSet::new(),
+            public: 0,
+            stopped: false,
+            outside: Vec::new(),
+            stale: false,
+        })))
+    }
+}
+
+#[cfg(test)]
+fn overlap_depths() -> std::ops::RangeInclusive<u8> {
+    crate::action::run_journal::overlap::DEPTHS
+}
+
+#[cfg(test)]
+impl<'a> GuiExecutor<'a, '_> {
+    fn lab(&mut self) -> Result<&mut Lab<'a>> {
+        self.lab
+            .as_deref_mut()
+            .ok_or_else(|| Fault::refuse("unsupported"))
+    }
+
+    fn barrier_failed(&mut self, error: Fault) -> Fault {
+        self.failed_barrier = true;
+        self.fence();
+        error
+    }
+
+    /// Dispatch one lane ordinal: fresh grounding after the previous ACK,
+    /// both intents synced before any motion, the same guards under the
+    /// grab, then the checked ACK. Its proof stays open in the window.
+    fn lane_dispatch(
+        &mut self,
+        index: u8,
+        step: &Step,
+        window: &mut StepWindow<'_>,
+    ) -> Result<Overlapped> {
+        let start = Instant::now();
+        let admitted = self
+            .journal
+            .plan()
+            .steps
+            .get(usize::from(index))
+            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
+        require(
+            serde_json::to_vec(step)? == serde_json::to_vec(admitted)?,
+            "run_body_changed",
+        )?;
+        overlap_cut("ground", index);
+        if self.lab()?.stale {
+            if self.grounding.reground(window).is_err() {
+                // Nothing was journaled or sent. The serial route grounds
+                // again and reports whatever it then finds.
+                window.check()?;
+                self.lab()?.serial.insert(index);
+                return Ok(Overlapped::Withdrawn);
+            }
+            self.lab()?.stale = false;
+        }
+        let proposal = token()?;
+        let ready = with_child_deadline(window.deadline(), || {
+            self.prepare(step, Some(&proposal), window)
+        });
+        let Ok(Ready::Visual(guard, p, _)) = ready else {
+            // Nothing was journaled or sent. Stale grounding is not a stop.
+            window.check()?;
+            let lab = self.lab()?;
+            lab.stale = true;
+            lab.serial.insert(index);
+            return Ok(Overlapped::Withdrawn);
+        };
+        let Some((_, region)) = overlap_shape(step) else {
+            return Err(Fault::refuse("unsupported_action"));
+        };
+        // With no proof open the lane starts over from this publication,
+        // before anything is journaled. A lane that lost its ordered
+        // evidence takes no input at all: the serial route runs this step.
+        let lab = self
+            .lab
+            .as_deref_mut()
+            .ok_or_else(|| Fault::refuse("unsupported"))?;
+        let rejoined = with_child_deadline(window.deadline(), || {
+            lab.lane.rejoin(self.grounding.binding)
+        });
+        if rejoined.is_err() || lab.lane.closed().is_some() {
+            window.check()?;
+            lab.stale = true;
+            lab.serial.insert(index);
+            return Ok(Overlapped::Withdrawn);
+        }
+        let b = &*self.grounding.binding;
+        let (epoch, sequence) = (b.control, b.sequence);
+        let frame_id = b.grant.as_ref().map(|g| g.0.clone());
+        let head = self.lab()?.sent.is_empty();
+        // The public record stays single-intent: only the head opens it
+        // before input. A later ordinal's durable intent is the Lab's.
+        let flight = if head {
+            match self.journal.begin(index, Some(&proposal), epoch, sequence) {
+                Ok((_, flight)) => Some(flight),
+                Err(error) => return Err(self.barrier_failed(error)),
+            }
+        } else {
+            None
+        };
+        if let Err(error) = self.lab()?.record.intent(index, &proposal, epoch, sequence) {
+            return Err(self.barrier_failed(error));
+        }
+        let lab = self
+            .lab
+            .as_deref_mut()
+            .ok_or_else(|| Fault::refuse("unsupported"))?;
+        let mut r = lab.record.provisional(index)?;
+        r.dispatch_count = Some(0);
+        let run = &mut self.grounding;
+        let mut trace = StepTrace::new(index, Route::Visual);
+        trace.frame_id = frame_id;
+        let strict = !lab.lane.is_empty();
+        let mut record = json!({"dispatch_count":0});
+        lab.lane.mark(
+            "intent",
+            index,
+            json!({"proposal_id":proposal,"strict":strict}),
+        );
+        overlap_cut("intent", index);
+        let sent = with_child_deadline(window.deadline(), || {
+            reserve(&r)?;
+            window.check()?;
+            let (f, rgb) = run.sample()?;
+            lab.lane.ground(f, rgb);
+            if let Some(reason) = lab.lane.closed() {
+                // This very publication shows paint outside the union of
+                // open regions. No motion or press enters a closed window:
+                // the step is withdrawn unsent and runs after the drain.
+                return Err(Fault::refuse(reason));
+            }
+            lab.lane.input();
+            trace.input_ns = Some(mono_ns());
+            let hover = RunHover {
+                motion: Stamp {
+                    generation: epoch,
+                    sequence,
+                },
+                window,
+                // No hover witness shortens this wait in the lane.
+                terminal: &|_, _| Ok(false),
+            };
+            run.dispatch_visual(&guard, &p, &mut record, hover, strict)
+        });
+        lab.stale = true;
+        r.motion = record["motion"] == true;
+        let b = &mut *run.binding;
+        if b.uncertain {
+            r.dispatch_count = None;
+        } else if record["dispatch_count"] == 1 {
+            r.dispatch_count = Some(1);
+            let ack = &record["ack"];
+            if ack["frame_id"] == p.frame
+                && ack["control_epoch"].as_u64() == epoch.checked_add(1)
+                && ack["events"].as_u64().is_some_and(|n| n > 0)
+                && ack["native"] == "checked_xtest"
+            {
+                trace.ack_ns = record["dispatch_end_mono_ns"].as_u64();
+                r.ack = Some(true);
+            } else {
+                b.uncertain = true;
+                r.dispatch_count = None;
+            }
+        }
+        if r.dispatch_count == Some(0) && !r.motion {
+            trace.input_ns = None;
+        }
+        let end = window.deadline();
+        let mut entry = Sent {
+            index,
+            proposal,
+            region,
+            receipt: r,
+            trace,
+            start,
+            flight,
+            sealed: false,
+        };
+        match sent {
+            Ok((sent, clean)) if entry.receipt.ack == Some(true) => {
+                lab.lane.mark(
+                    "ack",
+                    index,
+                    json!({"ack_ns":entry.trace.ack_ns,"input_ns":entry.trace.input_ns,
+                        "hover_clean":clean,"proposal_id":entry.proposal}),
+                );
+                lab.lane
+                    .pressed(b, index, end, clean, sent, record["ack"].take());
+                lab.sent.push(entry);
+                Ok(Overlapped::Pending {
+                    anchored: false,
+                    closed: lab.lane.closed(),
+                    end,
+                })
+            }
+            outcome => {
+                let fault = outcome
+                    .err()
+                    .unwrap_or_else(|| Fault::refuse("delivery_uncertain"));
+                let sent = entry.receipt.dispatch_count != Some(0);
+                if !sent && !head {
+                    // A proved no-send with predecessors open. Record it and
+                    // leave this ordinal to the serial route after the drain.
+                    let withdrawn = lab.record.withdraw(
+                        index,
+                        &entry.proposal,
+                        entry.receipt.motion,
+                        &reason(&fault),
+                    );
+                    // The public trace has one row per public receipt. This
+                    // attempt's own milestones stay with the Lab's.
+                    lab.lane.mark(
+                        "withdrawn",
+                        index,
+                        json!({"reason":reason(&fault),"motion":entry.receipt.motion,
+                            "trace":entry.trace}),
+                    );
+                    lab.serial.insert(index);
+                    return match withdrawn {
+                        Ok(()) => Ok(Overlapped::Withdrawn),
+                        Err(error) => Err(self.barrier_failed(error)),
+                    };
+                }
+                // Its own factual terminal: a known refusal for the head, or
+                // possible delivery under the binding's fence.
+                let uncertain = b.uncertain || entry.receipt.dispatch_count.is_none();
+                stamp(b, &mut entry.receipt);
+                entry.receipt.elapsed_ms = duration_ms(start.elapsed());
+                stop(&mut entry.receipt, &fault, uncertain);
+                if uncertain {
+                    lab.lane.abandon("delivery_uncertain");
+                }
+                lab.sent.push(entry);
+                let at = lab.sent.len() - 1;
+                self.seal_written(at, None)?;
+                if at == 0 {
+                    self.publish()
+                } else {
+                    Ok(Overlapped::Sealed)
+                }
+            }
+        }
+    }
+
+    // The Lab terminal for a receipt that is already complete.
+    fn seal_written(&mut self, at: usize, taint: Option<&'static str>) -> Result<()> {
+        let lab = self.lab()?;
+        let entry = &mut lab.sent[at];
+        overlap_cut("terminal", entry.index);
+        let written = lab.record.terminal(&entry.receipt, taint);
+        entry.trace.commit_ns = Some(mono_ns());
+        entry.sealed = true;
+        lab.lane.mark(
+            "terminal",
+            entry.index,
+            json!({"status":entry.receipt.status,"reason":entry.receipt.reason,"taint":taint,
+                "proposal_id":entry.proposal,"dispatch_count":entry.receipt.dispatch_count}),
+        );
+        written.map_err(|error| self.barrier_failed(error))
+    }
+
+    /// This ordinal's own factual outcome, after its ACK, proof and custody.
+    fn seal(&mut self, at: usize, verdict: overlap::Verdict) -> Result<()> {
+        let lab = self
+            .lab
+            .as_deref_mut()
+            .ok_or_else(|| Fault::refuse("unsupported"))?;
+        let b = &mut *self.grounding.binding;
+        let index = lab.sent[at].index;
+        let ordinal = lab.lane.retire(b, index);
+        // An overlapped receipt closes at its successor's input publication
+        // when one was sent, which is the frame the next intent names.
+        let successor = lab
+            .sent
+            .get(at + 1)
+            .filter(|next| next.index == index + 1)
+            .map(|next| next.receipt.sequence[0]);
+        let entry = &mut lab.sent[at];
+        let r = &mut entry.receipt;
+        r.elapsed_ms = duration_ms(entry.start.elapsed());
+        let mut taint = ordinal.as_ref().and_then(|o| o.taint);
+        match verdict {
+            overlap::Verdict::Settled(proof) if !b.uncertain => {
+                let proof = *proof;
+                r.epoch[1] = r.epoch[0].saturating_add(1);
+                r.sequence[1] = successor.unwrap_or(proof.sequence);
+                r.status = Settled;
+                r.custody = Custody::Released;
+                r.reason = "verified".into();
+                r.native_outcome = Some("verified".into());
+                r.stability_policy = Some("full-region".into());
+                r.stability_ms = Some(joined_stability_ms(proof.proved_ns).min(r.elapsed_ms));
+                r.evidence_digest = Some(frame::digest(&serde_json::to_vec(&(
+                    &r.proposal_id,
+                    &r.action_digest,
+                    &r.expectation_digest,
+                    &proof.frame,
+                    &proof.frame_sha256,
+                    &proof.effect,
+                ))?));
+                entry.trace.effect_ns = Some(proof.proved_ns);
+                entry.trace.visible_sha256 = Some(proof.visible);
+                entry.trace.successor_id = Some(proof.frame);
+                RUN_EVIDENCE.with_borrow_mut(|evidence| {
+                    evidence.insert(
+                        index,
+                        Evidence {
+                            frame_sha256: proof.frame_sha256,
+                            proof: proof.effect,
+                            wait: None,
+                        },
+                    );
+                });
+                taint = None;
+            }
+            overlap::Verdict::Settled(_) => {
+                stamp(b, r);
+                stop(r, &Fault::refuse("delivery_uncertain"), true);
+            }
+            overlap::Verdict::Unproved(why) => {
+                stamp(b, r);
+                stop(r, &Fault::refuse(why), b.uncertain);
+            }
+            overlap::Verdict::Open => return Err(Fault::refuse("event_order")),
+        }
+        if let Some(ordinal) = &ordinal {
+            lab.lane
+                .mark("proof", index, json!({"marks":ordinal.marks,"taint":taint}));
+        }
+        self.seal_written(at, taint)
+    }
+
+    /// Move the front lane ordinal into the public record, in ordinal order.
+    /// Beyond a stop the public reply cannot carry it: the Lab record does.
+    fn publish(&mut self) -> Result<Overlapped> {
+        let lab = self
+            .lab
+            .as_deref_mut()
+            .ok_or_else(|| Fault::refuse("unsupported"))?;
+        require(lab.sent.first().is_some_and(|s| s.sealed), "event_order")?;
+        let entry = lab.sent.remove(0);
+        let receipt = Receipt::decode(&entry.receipt.encode()?)?;
+        let success = receipt.status == Settled;
+        let public = !lab.stopped;
+        overlap_cut("publish", entry.index);
+        if public {
+            // Reserve the next lane ordinal's exact proposal in the same
+            // barrier, when it was grounded on this receipt's closing stamps.
+            let next = lab
+                .sent
+                .first()
+                .filter(|next| {
+                    success
+                        && next.index == entry.index + 1
+                        && (next.receipt.epoch[0], next.receipt.sequence[0])
+                            == (receipt.epoch[1], receipt.sequence[1])
+                })
+                .map(|next| next.proposal.clone());
+            let flight = match entry.flight {
+                Some(flight) => Ok(flight),
+                None => self
+                    .journal
+                    .begin(
+                        entry.index,
+                        Some(&entry.proposal),
+                        receipt.epoch[0],
+                        receipt.sequence[0],
+                    )
+                    .map(|(_, flight)| flight),
+            };
+            let finished = flight.and_then(|flight| {
+                self.journal
+                    .finish(entry.receipt, next.as_deref(), flight)
+                    .map(drop)
+            });
+            if let Err(error) = finished {
+                return Err(self.barrier_failed(error));
+            }
+            lab.public += 1;
+            lab.stopped = !success;
+            self.trace.push(entry.trace);
+            if success {
+                self.slots.push(entry.index);
+                self.grounding.overlapped_commit(entry.region)?;
+            }
+        } else {
+            lab.outside
+                .push(json!({"index":entry.index,"proposal_id":entry.proposal,
+                "status":receipt.status,"reason":receipt.reason,"custody":receipt.custody,
+                "dispatch_count":receipt.dispatch_count,"ack":receipt.ack,
+                "receipt_sha256":frame::digest(&receipt.encode()?),"trace":entry.trace}));
+        }
+        lab.lane
+            .mark("published", entry.index, json!({"public":public}));
+        if receipt.status == InputUncertain {
+            self.fence();
+        }
+        Ok(Overlapped::Terminal {
+            receipt: Box::new(receipt),
+            public,
+        })
+    }
+
+    fn lane_poll(&mut self, index: u8, window: &mut StepWindow<'_>) -> Result<Overlapped> {
+        let lab = self
+            .lab
+            .as_deref_mut()
+            .ok_or_else(|| Fault::refuse("unsupported"))?;
+        let at = lab
+            .sent
+            .iter()
+            .position(|s| s.index == index)
+            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
+        if !lab.sent[at].sealed {
+            let b = &mut *self.grounding.binding;
+            // The shared sample, its pause and the application reply run
+            // only in a window cut at this ordinal's original deadline. The
+            // window minted to seal an expiring ordinal is later than that
+            // and never advances F, G or J.
+            let end = lab.lane.end(index);
+            let own = end.is_some_and(|end| Instant::now() < end && window.deadline() <= end);
+            let oldest = lab.lane.oldest() == Some(index);
+            if oldest && own && !b.uncertain {
+                let sampled: Result<()> = with_child_deadline(window.deadline(), || {
+                    lab.lane.pause(window)?;
+                    // A joined reply asks for one more sample at once: J.
+                    // Anything still open after it waits for the next pass.
+                    for _ in 0..2 {
+                        if !lab.lane.probe(
+                            b,
+                            &lab.session,
+                            &lab.host,
+                            lab.liveness.as_mut(),
+                            window,
+                        )? {
+                            break;
+                        }
+                    }
+                    Ok(())
+                });
+                match sampled {
+                    Err(error) if error.code == CHILD_DEADLINE => (),
+                    // The ordinal's own original deadline. Its verdict below
+                    // is the factual one. The run's clock is checked again
+                    // by the next window.
+                    Err(error)
+                        if error.code == "deadline"
+                            && lab.lane.end(index).is_some_and(|end| Instant::now() >= end) => {}
+                    other => other?,
+                }
+            }
+            if b.uncertain {
+                lab.lane.abandon("delivery_uncertain");
+            }
+            match lab.lane.verdict(index) {
+                overlap::Verdict::Open => {
+                    if let Some(end) = end.filter(|_| oldest && !own) {
+                        // Wait out the last instants of its deadline unsampled.
+                        std::thread::sleep(
+                            end.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(5)),
+                        );
+                    }
+                    return Ok(Overlapped::Pending {
+                        anchored: lab.lane.anchored(index),
+                        closed: lab.lane.closed(),
+                        end: end.unwrap_or_else(Instant::now),
+                    });
+                }
+                verdict => self.seal(at, verdict)?,
+            }
+        }
+        if at == 0 {
+            self.publish()
+        } else {
+            Ok(Overlapped::Sealed)
+        }
+    }
+
+    /// A barrier, a withdrawn ordinal or a closed lane: the ordinary guarded
+    /// serial route, on fresh grounding after a complete drain.
+    fn lane_serial(
+        &mut self,
+        index: u8,
+        step: &Step,
+        window: &mut StepWindow<'_>,
+    ) -> Result<Overlapped> {
+        require(self.lab()?.sent.is_empty(), "overlap_barrier")?;
+        if self.lab()?.stale {
+            match self.grounding.reground(window) {
+                Ok(()) => self.lab()?.stale = false,
+                Err(error) => {
+                    self.stop.get_or_insert(error);
+                }
+            }
+        }
+        self.lab()?.lane.mark("serial", index, json!({}));
+        let receipt = StepExecutor::<Receipt>::execute(self, index, step, window)?;
+        let lab = self.lab()?;
+        lab.public += 1;
+        lab.stopped = !matches!(receipt.status, Settled | Passed);
+        Ok(Overlapped::Terminal {
+            receipt: Box::new(receipt),
+            public: true,
+        })
+    }
+
+    /// The scheduler lost its writer. Every lane ordinal already sent still
+    /// gets its own terminal. Returns the next public ordinal and whether
+    /// the public record already has its stop.
+    fn abort_lane(&mut self, fault: &Fault) -> Result<Option<(usize, bool)>> {
+        if self.lab.is_none() {
+            return Ok(None);
+        }
+        let why = match fault.code.as_str() {
+            "cancelled" => "cancelled",
+            "disconnected" => "disconnected",
+            "deadline" => "deadline",
+            "takeover" => "takeover",
+            "closed" => "closed",
+            "input_uncertain" => "input_uncertain",
+            _ => "run_stopped",
+        };
+        self.lab()?.lane.abandon(why);
+        for at in 0..self.lab()?.sent.len() {
+            if !self.lab()?.sent[at].sealed {
+                let index = self.lab()?.sent[at].index;
+                let verdict = self.lab()?.lane.verdict(index);
+                self.seal(at, verdict)?;
+            }
+        }
+        while !self.lab()?.sent.is_empty() {
+            self.publish()?;
+        }
+        let lab = self.lab()?;
+        Ok(Some((lab.public, lab.stopped)))
+    }
+
+    fn lab_report(&mut self, decisions: Option<Vec<Value>>) -> Option<Value> {
+        let lab = self.lab.as_deref_mut()?;
+        overlap::Lane::disarm(self.grounding.binding);
+        let mut serial: Vec<_> = lab.serial.iter().copied().collect();
+        serial.sort_unstable();
+        Some(json!({"max_in_flight":lab.record.max_in_flight(),
+            "boundaries":std::mem::take(&mut lab.lane.log),
+            "decisions":decisions,"measure":lab.lane.measure,"syncs":lab.record.syncs,
+            "outside_prefix":std::mem::take(&mut lab.outside),"serial_route":serial,
+            "public_receipts":lab.public,"public_stop":lab.stopped}))
+    }
+}
+
+#[cfg(test)]
+impl StepExecutor<Overlapped> for GuiExecutor<'_, '_> {
+    fn execute(
+        &mut self,
+        index: u8,
+        step: &Step,
+        window: &mut StepWindow<'_>,
+    ) -> Result<Overlapped> {
+        let lab = self.lab()?;
+        if lab.sent.iter().any(|s| s.index == index) {
+            self.lane_poll(index, window)
+        } else if lab.serial.contains(&index)
+            || lab.lane.closed().is_some()
+            || overlap_shape(step).is_none()
+            || self.stop.is_some()
+        {
+            self.lane_serial(index, step, window)
+        } else {
+            self.lane_dispatch(index, step, window)
+        }
+    }
+}
+
+#[cfg(test)]
+impl RunJob {
+    /// The Lab record's durable facts for one run, as a rejoin reads them.
+    pub fn overlap_evidence(&self, run_id: &str) -> Result<Option<Value>> {
+        self.ledger.overlap_evidence(self.scope(), run_id)
     }
 }
 
@@ -1440,24 +2499,46 @@ fn reader(b: &Binding) -> Result<ax::Reader> {
         .run_reader()
 }
 
-fn editable(b: &mut Binding) -> Result<Editable> {
+fn editable(b: &mut Binding, w: &StepWindow<'_>) -> Result<Editable> {
     let main = b.main();
     let multiple = b.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
-    let title = x11::title(&b.x, b.w.xid)?;
-    let edit = b
-        .program_edit
-        .as_mut()
-        .ok_or_else(|| Fault::refuse("ax_target_missing"))?;
-    edit.probe(
-        &b.w,
-        Some(&title),
-        main,
-        multiple,
-        ProgramRead::Recheck(None),
-    )?
-    .snapshot
-    .editable
-    .map_err(|reason| Fault::refuse(&reason))
+    // Retry only while the next probe keeps its post-probe reserve.
+    let end = DEADLINE
+        .get()
+        .map_or(w.deadline(), |d| w.deadline().min(d.end()));
+    let room = end.checked_sub(PROGRAM_POST_PROBE_RESERVE).unwrap_or(end);
+    let mut mismatch = None;
+    loop {
+        // Cancellation and transport faults win. A lapsed window keeps the mismatch.
+        w.check().map_err(|e| match mismatch.take() {
+            Some(m) if e.code == "deadline" => m,
+            _ => e,
+        })?;
+        let title = x11::title(&b.x, b.w.xid)?;
+        let edit = b
+            .program_edit
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("ax_target_missing"))?;
+        match edit.probe(
+            &b.w,
+            Some(&title),
+            main,
+            multiple,
+            ProgramRead::Recheck(None),
+        ) {
+            // An edit can retitle the window (gedit marks it modified). X and
+            // AT-SPI publish the new title separately, so poll until they join.
+            Err(e) if e.code == WINDOW_MISMATCH && retry_poll(room) => mismatch = Some(e),
+            // Running out of probe room keeps the concrete mismatch.
+            Err(e) if e.code == "ax_deadline" => return Err(mismatch.unwrap_or(e)),
+            sample => {
+                return sample?
+                    .snapshot
+                    .editable
+                    .map_err(|reason| Fault::refuse(&reason));
+            }
+        }
+    }
 }
 
 // A region can remain byte-identical across navigation. Bracket the X
@@ -1488,6 +2569,13 @@ thread_local! {
     // Test readback for the latest fresh run on this thread. Replay leaves it intact.
     pub(super) static RUN_EVIDENCE: RefCell<std::collections::BTreeMap<u8, Evidence>> = const { RefCell::new(std::collections::BTreeMap::new()) };
     pub(super) static AFTER_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    // The Lab lane's ordered boundaries, measurements and durable facts for
+    // the latest fresh overlapped run on this thread.
+    pub(super) static OVERLAP_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
+    // Named cuts of the lane, for the Lab to interrupt: "intent" after both
+    // intents and before any motion, "terminal" before an ordinal's own
+    // terminal and "publish" between it and the public record.
+    pub(super) static OVERLAP_CUT: RefCell<Option<CutHook>> = const { RefCell::new(None) };
     pub(super) static AFTER_BROWSER_EDIT_PROOF: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     pub(super) static AFTER_BROWSER_TRANSITION_ACK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     pub(super) static BEFORE_HANDOFF: RefCell<Option<PredicateHook>> = const { RefCell::new(None) };
@@ -1499,6 +2587,19 @@ thread_local! {
 }
 #[cfg(test)]
 type AckHook = Box<dyn FnOnce(&mut Value)>;
+#[cfg(test)]
+type CutHook = Box<dyn FnMut(&str, u8)>;
+
+#[cfg(test)]
+fn overlap_cut(point: &str, index: u8) {
+    // Run it outside the borrow: a cut may unwind.
+    if let Some(mut hook) = OVERLAP_CUT.take() {
+        hook(point, index);
+        OVERLAP_CUT.with_borrow_mut(|slot| {
+            slot.get_or_insert(hook);
+        });
+    }
+}
 #[cfg(test)]
 type StepHook = Box<dyn FnOnce(&mut Step)>;
 
@@ -1560,7 +2661,7 @@ fn sample(
             }
         }
         Subject::Editor(object) => {
-            let e = editable(b)?;
+            let e = editable(b, w)?;
             require(e.object() == object, "ax_target_changed")?;
             e.view("")[property].clone()
         }
@@ -1983,7 +3084,7 @@ impl Visible {
                     "ax_target_changed",
                 )?;
             }
-            Witnessed::Editor(after) => require(editable(b)? == **after, "ax_editable_changed")?,
+            Witnessed::Editor(after) => require(editable(b, w)? == **after, "ax_editable_changed")?,
             Witnessed::Browser(readback) => {
                 let id = f.frame_id.clone();
                 let browser = b
@@ -2057,7 +3158,14 @@ impl Delivery<'_, '_> {
             },
             _ => return Err(Fault::refuse("unsupported_action")),
         };
-        if matches!(input, BrowserInput::Key { .. })
+        // A click on a non-editable target takes the activation path that
+        // `standpoint_propose` uses. The edit path proves editable focus only.
+        let activation = matches!(input, BrowserInput::Click { .. })
+            && (self.b.owned_browser.as_ref())
+                .and_then(|browser| browser.publication.as_ref()?.field(id).ok())
+                .is_some_and(|field| !field.editable());
+        if activation
+            || matches!(input, BrowserInput::Key { .. })
             || matches!(step.expect, Some(Expect::Document {}))
         {
             return self.browser_transition(step, input);
@@ -2276,7 +3384,7 @@ impl Delivery<'_, '_> {
             let baseline = self.send_program(step, &gesture, target, area)?;
             let after = loop {
                 self.window.check()?;
-                let after = editable(self.b)?;
+                let after = editable(self.b, self.window)?;
                 require(before.object() == after.object(), "ax_editable_changed")?;
                 let changed = match &gesture {
                     Gesture::VisualText(text) => before.proves_insert(&after, text),
@@ -2469,11 +3577,20 @@ impl Delivery<'_, '_> {
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
         let before_doc = at.document_id.clone();
         let field = at.field(input.target())?;
-        let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
+        // The same order as `cdp_steps` in the run capabilities: the offer,
+        // then the select refusal, then the expectation.
         require(
-            navigation == matches!(step.expect, Some(Expect::Document {})),
-            "unsupported_expectation",
+            browser_actions(browser.click, browser.type_text, browser.key, field)
+                .contains(&input.kind())
+                && field.row.get("select").is_none(),
+            "unsupported_capability",
         )?;
+        let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
+        let document = matches!(step.expect, Some(Expect::Document {}));
+        require(navigation || !document, "unsupported_expectation")?;
+        // An activation is sent once. Only a link or form activation can prove
+        // `document`. The run has no state proof for any activation.
+        let unproved = navigation && !(document && field.navigates());
         let kind = if navigation {
             Input::Navigation
         } else {
@@ -2504,17 +3621,19 @@ impl Delivery<'_, '_> {
             .as_deref()
             .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
         owned_cdp_deadline(&mut browser.port)?;
-        let readback = browser
-            .port
-            .prepare_raster_readback(
-                &at.document,
-                &b.w,
-                fields,
-                Some(fields),
-                &gesture,
-                rect(area)?,
-            )?
-            .ok_or_else(|| Fault::refuse("unsupported_expectation"))?;
+        let readback = browser.port.prepare_raster_readback(
+            &at.document,
+            &b.w,
+            fields,
+            Some(fields),
+            &gesture,
+            rect(area)?,
+        )?;
+        // A link or form readback is its hit-tested activation.
+        if readback.is_none() {
+            require(navigation, "unsupported_expectation")?;
+            require(!field.navigates(), "stale_browser_target")?;
+        }
         let cold = capture(b, area)?;
         let mut pressed = Vec::new();
         let press = BrowserPress {
@@ -2554,6 +3673,8 @@ impl Delivery<'_, '_> {
                 effect["reason"].as_str().unwrap_or("unjoined_effect"),
             ));
         }
+        require(!unproved, "unjoined_effect")?;
+        let readback = readback.ok_or_else(|| Fault::refuse("unjoined_effect"))?;
         if navigation {
             require(
                 effect["kind"] == "document_changed"

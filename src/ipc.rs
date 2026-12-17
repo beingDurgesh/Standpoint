@@ -526,6 +526,27 @@ pub fn call_pinned_with_budget(
     checked_call(path, op, pin, None, Some(budget))
 }
 
+/// Bound a child call by its parent's absolute `CLOCK_MONOTONIC` deadline.
+/// A spent allowance refuses before connecting. The remainder travels as the
+/// wire budget, so the resident's operation and its AX reads end with the parent.
+pub fn call_pinned_within(
+    path: &Path,
+    op: Operation,
+    pin: Option<PeerPin>,
+    deadline_ns: u64,
+) -> Result<Received> {
+    let budget = parent_budget(Kind::Ordinary, deadline_ns)?;
+    checked_call(path, op, pin, None, Some(&budget))
+}
+
+fn parent_budget(kind: Kind, deadline_ns: u64) -> Result<RequestBudget> {
+    let budget = request_budget(kind);
+    // Read the clock after the budget starts so its deadlines cannot pass the parent's.
+    let left = deadline_ns.saturating_sub(crate::action::mono_ns());
+    require(left > 0, "deadline")?;
+    Ok(budget.limit(Duration::from_nanos(left)))
+}
+
 pub fn close_owned(
     path: &Path,
     pin: PeerPin,
@@ -758,6 +779,29 @@ fn run_capabilities() -> Value {
     caps["max_reply_bytes"] = json!(run::MAX_REPLY_BYTES);
     caps["max_receipt_bytes"] = json!(run::MAX_RECEIPT_BYTES);
     caps["max_steps"] = json!(run::MAX_STEPS);
+    // Semantic CDP steps, keyed only by fields of the observed target. An
+    // action absent from its `actions` is `unoffered` and a target with
+    // `select` is `select`. Otherwise the class is `editable` or
+    // `activation` (`editable: false`), and for keys `enter` (Enter or
+    // Return) or `other`. `settles` sends once and settles on proof,
+    // `unproved` sends once and stops UNPROVED, and `settles_on_navigation`
+    // settles only on a proved link or form navigation. Any other value is
+    // the refusal before input. Activations and Enter need
+    // `activation_min_room_ms` instead of `min_room_ms.cdp`.
+    caps["cdp_steps"] = json!({
+        "unoffered": "unsupported_capability",
+        "select": "unsupported_capability",
+        "activation_min_room_ms": RunInput::Navigation.room().as_millis() as u32,
+        "click": {
+            "state": {"editable": "settles", "activation": "unproved"},
+            "document": {"editable": "unsupported_expectation", "activation": "settles_on_navigation"},
+        },
+        "type": {"value": {"editable": "settles"}},
+        "key": {
+            "state": {"enter": "unproved", "other": "settles"},
+            "document": {"enter": "settles_on_navigation", "other": "unsupported_expectation"},
+        },
+    });
     caps
 }
 
@@ -4521,6 +4565,50 @@ mod budget_tests {
             effective_cpus: Some(2.0),
         };
         Calibration::from_load(Some(probe), Some(probe), cpu)
+    }
+
+    #[test]
+    fn hv013_parent_deadline_bounds_the_child_budget() {
+        // A spent allowance refuses before touching the socket.
+        let missing = std::env::temp_dir().join(token().unwrap());
+        let capture = || Operation::Capture {
+            session: "session".into(),
+        };
+        let spent = call_pinned_within(&missing, capture(), None, crate::action::mono_ns())
+            .err()
+            .unwrap();
+        assert_eq!(spent.code, "deadline");
+        let end = crate::action::mono_ns() + 300_000_000;
+        let report = |budget: &RequestBudget| {
+            serde_json::to_value(budget.report(None, None).unwrap()).unwrap()
+        };
+        let budget = parent_budget(Kind::Ordinary, end).unwrap();
+        let sent = report(&budget);
+        assert!(sent["operation_deadline_ns"].as_u64().unwrap() <= end);
+        assert!(sent["ipc_deadline_ns"].as_u64().unwrap() <= end);
+        assert!(budget.connect_deadline() <= budget.ipc_deadline());
+        let wire = budget.wire().unwrap();
+        assert!(
+            serde_json::to_value(&wire).unwrap()["ipc_ns"]
+                .as_u64()
+                .unwrap()
+                <= 300_000_000
+        );
+        // The resident admits the remainder, not a fresh local allowance.
+        let admitted = wire.admit(
+            Instant::now(),
+            crate::action::mono_ns(),
+            RequestBudget::current(Kind::Ordinary),
+        );
+        let admitted = report(&admitted);
+        assert!(admitted["operation_deadline_ns"].as_u64().unwrap() <= end);
+        assert!(admitted["ipc_deadline_ns"].as_u64().unwrap() <= end);
+        // An unreachable socket fails at its own bound, never after the parent.
+        let refused = call_pinned_within(&missing, capture(), None, end)
+            .err()
+            .unwrap();
+        assert_ne!(refused.code, "");
+        assert!(crate::action::mono_ns() <= end + 50_000_000);
     }
 
     #[test]

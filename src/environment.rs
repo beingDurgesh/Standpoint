@@ -1,19 +1,23 @@
 use crate::{
     Fault, Result,
+    atspi::ProgramAccess,
     authority::{
-        authority_live, deadline_display_lock, open_cleanup_end, open_cleanup_grace, open_deadline,
-        with_open_cleanup_grace,
+        authority_live, child_deadline, deadline_display_lock, open_cleanup_end,
+        open_cleanup_grace, open_deadline, retry_poll, with_open_cleanup_grace,
     },
     budget::{Kind, RequestBudget},
+    cdp::ProfilePort,
     frame::digest,
+    profile::{self, Candidate},
     require, token,
     x11::{self, Witness, X},
 };
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{
-    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions, getpgid, getpgrp, getuid,
-    kill_process_group, pidfd_open, test_kill_process_group, waitid, waitpgid,
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitIdStatus, WaitOptions, getpgid, getpgrp,
+    getuid, kill_process_group, pidfd_open, pidfd_send_signal, test_kill_process,
+    test_kill_process_group, waitid, waitpgid,
 };
 use rustix::{fs as fd, io::Errno};
 use serde::{Deserialize, Serialize};
@@ -98,7 +102,7 @@ impl BrowserWindowEvents {
                             && !e.override_redirect
                             && owned(e.window) =>
                     {
-                        // Chrome can set the role or launch title after mapping.
+                        // Chrome can set the role or title after mapping.
                         if let Ok(cookie) = x.change_window_attributes(
                             e.window,
                             &ChangeWindowAttributesAux::new()
@@ -146,14 +150,10 @@ struct BrowserWindowWake {
 impl BrowserWindowWake {
     fn wait(&self, until: Instant) {
         let now = Instant::now();
-        let until = until.min(crate::authority::child_deadline(
-            4.0,
-            until.saturating_duration_since(now),
-        ));
+        let until = until.min(child_deadline(4.0, until.saturating_duration_since(now)));
         let tick = until.min(now + Duration::from_millis(25));
         crate::authority::timed("poll_wait", || {
-            // Selected events are only hints. Keep the bounded retry for profile
-            // marker changes and any window event that precedes its subscription.
+            // Events are hints: keep the bounded retry for marker changes and early events.
             if self
                 .ready
                 .recv_timeout(tick.saturating_duration_since(Instant::now()))
@@ -182,15 +182,23 @@ struct ProfileStartup {
 impl ProfileStartup {
     fn current(kind: Kind) -> Self {
         Self {
-            deadline: open_deadline()
-                .unwrap_or_else(|| RequestBudget::current(kind).operation_deadline()),
+            deadline: startup_deadline(kind),
             seed_home: std::env::var_os("HOME").map(PathBuf::from),
         }
     }
 }
 
+fn startup_deadline(kind: Kind) -> Instant {
+    open_deadline().unwrap_or_else(|| RequestBudget::current(kind).operation_deadline())
+}
+
 pub(crate) fn startup_span(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds * crate::budget::Calibration::process().scale())
+}
+
+/// Refuse with `reason` unless `end` is still ahead.
+fn in_time(end: Instant, reason: &str) -> Result<()> {
+    require(Instant::now() < end, reason)
 }
 
 fn refusal_detail(code: &str, detail: impl Into<String>) -> Fault {
@@ -250,13 +258,29 @@ pub struct FileIdentity {
     launcher: Option<Box<LauncherIdentity>>,
 }
 
-fn system_io(error: std::io::Error, reason: &str) -> Fault {
+fn system_io(error: io::Error, reason: &str) -> Fault {
+    use io::ErrorKind::*;
     match error.kind() {
-        std::io::ErrorKind::NotFound
-        | std::io::ErrorKind::NotADirectory
-        | std::io::ErrorKind::PermissionDenied => Fault::refuse(reason),
+        NotFound | NotADirectory | PermissionDenied => Fault::refuse(reason),
         _ => Fault::runtime(error),
     }
+}
+
+/// `Ok(None)` for a missing entry.
+fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn access(path: impl AsRef<Path>, mode: fd::Access) -> rustix::io::Result<()> {
+    fd::accessat(fd::CWD, path.as_ref(), mode, fd::AtFlags::EACCESS)
+}
+
+/// Replace a refusal (rc 2) and pass any other fault through.
+fn on_refusal(refusal: impl Fn() -> Fault) -> impl Fn(Fault) -> Fault {
+    move |e| if e.rc == 2 { refusal() } else { e }
 }
 
 impl FileIdentity {
@@ -293,7 +317,7 @@ impl FileIdentity {
     pub(crate) fn open(path: &Path, root: &Path, reason: &str) -> Result<(FileIdentity, fs::File)> {
         let real = path.canonicalize().map_err(|e| system_io(e, reason))?;
         require(real.starts_with(root), reason)?;
-        // A private user namespace may represent the system installation's owner with an overflow UID.
+        // A private user namespace may show the system owner as an overflow UID.
         let system_owner = fs::metadata("/usr")?.uid();
         let namespace_root = fs::symlink_metadata("/")?;
         Self::check_trust(
@@ -309,7 +333,7 @@ impl FileIdentity {
             .take_while(|p| p.parent().is_some())
         {
             let m = fs::symlink_metadata(dir).map_err(|e| system_io(e, reason))?;
-            // A private mount layout can create ancestors above the system-owned dependency root.
+            // A private mount layout can add ancestors above the system-owned root.
             let trusted = Self::trusted(&m, system_owner)
                 || (!dir.starts_with(root) && Self::trusted(&m, root_owner));
             Self::check_trust(m.is_dir() && trusted, dir, &m, reason)?;
@@ -342,13 +366,7 @@ impl FileIdentity {
     }
 
     pub(crate) fn executable(&self, reason: &str) -> Result<()> {
-        fd::accessat(
-            fd::CWD,
-            &self.path,
-            fd::Access::EXEC_OK,
-            fd::AtFlags::EACCESS,
-        )
-        .map_err(|e| system_io(e.into(), reason))
+        access(&self.path, fd::Access::EXEC_OK).map_err(|e| system_io(e.into(), reason))
     }
 
     fn matches(&self, m: &fs::Metadata) -> bool {
@@ -383,9 +401,12 @@ pub(crate) struct Executable {
 
 impl Executable {
     pub(crate) fn system(name: &str, reason: &str) -> Result<Self> {
-        let root = Path::new(SYSTEM_BIN);
-        let path = root.join(name);
-        let binary = Self::open(&path, root, reason)?;
+        Self::pinned(SYSTEM_BIN, name, reason)
+    }
+
+    fn pinned(root: &str, name: &str, reason: &str) -> Result<Self> {
+        let path = Path::new(root).join(name);
+        let binary = Self::open(&path, Path::new(root), reason)?;
         require(binary.image.path == path, reason)?;
         Ok(binary)
     }
@@ -396,15 +417,14 @@ impl Executable {
     }
 
     fn from_file(image: FileIdentity, mut file: fs::File, reason: &str) -> Result<Self> {
-        crate::native::check_elf(&mut file, true)
-            .map_err(|e| if e.rc == 2 { Fault::refuse(reason) } else { e })?;
+        crate::native::check_elf(&mut file, true).map_err(on_refusal(|| Fault::refuse(reason)))?;
         image.executable(reason)?;
         image.unchanged(reason)?;
         Ok(Self { image, file })
     }
 
     pub(crate) fn command(&self) -> Command {
-        // Keep this file open through spawn. The kernel opens the same image before closing it.
+        // Keep this file open through spawn: the kernel execs this exact image.
         let mut command = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
         command.arg0(&self.image.path);
         command
@@ -440,10 +460,7 @@ impl InstalledPath {
     }
 
     fn executable(self) -> Result<Executable> {
-        let path = self.path();
-        let executable = Executable::open(&path, Path::new(self.0), LAUNCH_POLICY)?;
-        require(executable.image.path == path, LAUNCH_POLICY)?;
-        Ok(executable)
+        Executable::pinned(self.0, self.1, LAUNCH_POLICY)
     }
 }
 
@@ -539,13 +556,6 @@ impl AuditedLauncher {
     fn interpreter(&self) -> &Path {
         Path::new(&self.shebang[2..])
     }
-
-    fn bus_name(&self) -> Option<&'static str> {
-        match self.mode {
-            LauncherMode::PrivateBus(name) => Some(name),
-            LauncherMode::Direct { .. } => None,
-        }
-    }
 }
 
 fn launch_policy_detail(detail: &str) -> Fault {
@@ -553,11 +563,9 @@ fn launch_policy_detail(detail: &str) -> Fault {
 }
 
 fn require_launch_policy(proved: bool, detail: &str) -> Result<()> {
-    if proved {
-        Ok(())
-    } else {
-        Err(launch_policy_detail(detail))
-    }
+    proved
+        .then_some(())
+        .ok_or_else(|| launch_policy_detail(detail))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,7 +697,10 @@ impl ProgramExecutable {
             companion: LauncherFile::executable(&companion)?,
             owner: LauncherFile::executable(&owner)?,
             interpreter_kind: spec.interpreter_kind.name().into(),
-            bus_name: spec.bus_name().map(str::to_owned),
+            bus_name: match spec.mode {
+                LauncherMode::PrivateBus(name) => Some(name.into()),
+                LauncherMode::Direct { .. } => None,
+            },
         }));
         Ok(Self {
             owner,
@@ -706,8 +717,8 @@ impl ProgramExecutable {
 
     fn game_wrapper(image: FileIdentity, script: fs::File, roots: &[&Path]) -> Result<Self> {
         let unaudited = || launch_policy_detail("unaudited_wrapper");
-        // The entire script must be a fixed exec with argument forwarding.
-        // Dispatch the pinned ELF directly, so no script code runs.
+        // The whole script must be a fixed exec forwarding its arguments.
+        // The pinned ELF runs directly, so no script code runs.
         const MAX_SCRIPT_BYTES: u64 = 4096;
         require_launch_policy(image.bytes <= MAX_SCRIPT_BYTES, "unaudited_wrapper")?;
         let mut bytes = vec![0; image.bytes as usize];
@@ -748,20 +759,16 @@ impl ProgramExecutable {
             roots.iter().any(|root| target_entry.starts_with(root)),
             "unaudited_target_outside_program_roots",
         )?;
+        let unaudited_target = || launch_policy_detail("unaudited_wrapper_target");
         let (path, root) = program_path(target, roots, None).map_err(|e| {
             if e.rc == 2 && e.code != LAUNCH_POLICY {
-                launch_policy_detail("unaudited_wrapper_target")
+                unaudited_target()
             } else {
                 e
             }
         })?;
-        let mut owner = Executable::open(&path, &root, LAUNCH_POLICY).map_err(|e| {
-            if e.rc == 2 {
-                launch_policy_detail("unaudited_wrapper_target")
-            } else {
-                e
-            }
-        })?;
+        let mut owner =
+            Executable::open(&path, &root, LAUNCH_POLICY).map_err(on_refusal(unaudited_target))?;
         let interpreter_path = Path::new(interpreter);
         let interpreter = launcher_interpreter(interpreter_path, kind)?;
         image.executable(LAUNCH_POLICY)?;
@@ -860,11 +867,7 @@ fn program_argv(argv: &[String]) -> Result<&str> {
 }
 
 fn canonical_program_path(path: &Path) -> Result<Option<PathBuf>> {
-    match path.canonicalize() {
-        Ok(real) => Ok(Some(real)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(system_io(e, LAUNCH_POLICY)),
-    }
+    existing(path.canonicalize()).map_err(|e| system_io(e, LAUNCH_POLICY))
 }
 
 fn program_roots_on_disk(roots: &[&Path]) -> Result<BTreeSet<PathBuf>> {
@@ -872,7 +875,7 @@ fn program_roots_on_disk(roots: &[&Path]) -> Result<BTreeSet<PathBuf>> {
     for root in roots {
         canonical.extend(canonical_program_path(root)?);
     }
-    require(!canonical.is_empty(), "unsupported_launch_policy")?;
+    require(!canonical.is_empty(), LAUNCH_POLICY)?;
     Ok(canonical)
 }
 
@@ -886,7 +889,7 @@ fn program_path(
     let entries: Vec<_> = if path.is_absolute() {
         require(
             roots.iter().any(|root| path.starts_with(root)),
-            "unsupported_launch_policy",
+            LAUNCH_POLICY,
         )?;
         vec![path.to_owned()]
     } else {
@@ -897,8 +900,7 @@ fn program_path(
         let Some(real) = canonical_program_path(&entry)? else {
             continue;
         };
-        // Audited launchers can have pinned targets outside the program roots.
-        // Entries from the games directory use the ordinary root boundary.
+        // Audited launchers may pin targets outside the roots; games entries may not.
         let root = if let Some(script) = script
             && !entry.starts_with(SYSTEM_GAMES)
         {
@@ -935,9 +937,8 @@ fn program_executable(argv: &[String]) -> Result<ProgramExecutable> {
         }
         return Err(launch_policy_detail("unaudited_wrapper"));
     }
-    let owner = Executable::from_file(image, file, LAUNCH_POLICY)?;
     Ok(ProgramExecutable {
-        owner,
+        owner: Executable::from_file(image, file, LAUNCH_POLICY)?,
         launcher: None,
     })
 }
@@ -949,13 +950,7 @@ pub fn resolve_program(argv: &[String]) -> Result<FileIdentity> {
 
 fn pin_program(argv: &[String], expected: &FileIdentity) -> Result<ProgramExecutable> {
     program_argv(argv)?;
-    let binary = program_executable(argv).map_err(|error| {
-        if error.rc == 2 {
-            Fault::refuse("executable_replaced")
-        } else {
-            error
-        }
-    })?;
+    let binary = program_executable(argv).map_err(on_refusal(|| Fault::refuse(REPLACED)))?;
     require(binary.owner.image == *expected, REPLACED)?;
     Ok(binary)
 }
@@ -969,13 +964,7 @@ pub fn installed_program_names() -> Result<Vec<String>> {
             if let Ok(name) = entry.file_name().into_string()
                 && program_name(&name)
                 && entry.path().is_file()
-                && fd::accessat(
-                    fd::CWD,
-                    entry.path(),
-                    fd::Access::EXEC_OK,
-                    fd::AtFlags::EACCESS,
-                )
-                .is_ok()
+                && access(entry.path(), fd::Access::EXEC_OK).is_ok()
             {
                 names.insert(name);
             }
@@ -1004,12 +993,12 @@ pub fn effective_dependencies() -> Value {
     report["xvfb"] = executable(Executable::system("Xvfb", "xvfb_unavailable"));
     report["session_bus"] = executable(Executable::system("dbus-daemon", "bus_unavailable"));
     report["editor"] = executable(editor());
-    report["chrome"] = crate::profile::chrome_dependency();
+    report["chrome"] = profile::chrome_dependency();
     report
 }
 
 fn present(path: &Path) -> std::io::Result<bool> {
-    Ok(crate::profile::optional_meta(path)?.is_some())
+    Ok(profile::optional_meta(path)?.is_some())
 }
 
 fn pin_path(path: &Path) -> Result<fs::File> {
@@ -1021,7 +1010,7 @@ fn pin_path(path: &Path) -> Result<fs::File> {
     .map(fs::File::from)?)
 }
 
-// Readiness only wakes the caller. The caller still has to prove exit, reap, or absence.
+// Readiness only wakes; the caller still proves exit, reap or absence.
 fn wait_for_exit_wake(handles: &[OwnedFd], until: Instant, fallback: Duration) {
     let mut fds: Vec<_> = handles
         .iter()
@@ -1050,9 +1039,8 @@ fn recorded_pidfd(pid: Pid, birth: u64) -> Option<OwnedFd> {
     (x11::start(pid.as_raw_pid() as u32).ok() == Some(birth)).then_some(handle)
 }
 
-/// A Linux PTY with no reopen-by-name step. The locked nix/rustix feature
-/// sets don't expose the termios/pty wrappers. Keep the ioctl ABI here and
-/// never transfer an unowned integer to the session.
+/// A Linux PTY with no reopen-by-name step. The locked nix/rustix features lack
+/// termios/pty wrappers: keep the ioctl ABI here and never pass an unowned fd.
 pub(crate) struct SerialPty {
     master: Option<OwnedFd>,
     slave: Option<OwnedFd>,
@@ -1073,8 +1061,7 @@ impl SerialPty {
         )?;
         let raw = master.as_raw_fd();
         let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-        // SAFETY: master stays open throughout. TIOCGPTPEER returns a fresh
-        // descriptor on success, immediately and uniquely owned by slave.
+        // SAFETY: master stays open; TIOCGPTPEER's fresh fd is owned by slave at once.
         let slave = unsafe {
             if libc::grantpt(raw) < 0 || libc::unlockpt(raw) < 0 {
                 return Err(io::Error::last_os_error().into());
@@ -1085,9 +1072,8 @@ impl SerialPty {
             }
             OwnedFd::from_raw_fd(peer)
         };
-        // SAFETY: TIOCSPTLCK consumes an int pointer. tcgetattr fills the
-        // local termios before use. Neither call retains a pointer. Relocking
-        // prevents another open of this slave while the guest holds it.
+        // SAFETY: TIOCSPTLCK reads an int; tcgetattr fills the local termios; neither
+        // keeps a pointer. Relocking blocks another open of the guest's slave.
         unsafe {
             let mut attrs = std::mem::zeroed::<libc::termios>();
             if libc::ioctl(raw, libc::TIOCSPTLCK, &1_i32) < 0
@@ -1117,7 +1103,7 @@ impl SerialPty {
         use nix::libc;
         let mut index = 0_u32;
         let mut locked = 0_i32;
-        // SAFETY: these getters write one unsigned int and one int respectively.
+        // SAFETY: the getters write one u32 and one i32.
         unsafe {
             if libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut index) < 0
                 || libc::ioctl(master.as_raw_fd(), libc::TIOCGPTLCK, &mut locked) < 0
@@ -1167,10 +1153,8 @@ impl SerialPty {
 
     pub(crate) fn check_supervisor(&self) -> Result<()> {
         for entry in fs::read_dir("/proc/self/fd")? {
-            match fs::metadata(entry?.path()) {
-                Ok(m) => require(!self.matches(&m), "VM_IDENTITY_UNPROVED")?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
+            if let Some(m) = existing(fs::metadata(entry?.path()))? {
+                require(!self.matches(&m), "VM_IDENTITY_UNPROVED")?;
             }
         }
         Ok(())
@@ -1196,8 +1180,8 @@ impl SerialPty {
     }
 }
 
-/// Keep the leader waitable until the last possible group signal. A reaped
-/// leader never authorizes another signal, even if its PGID still exists.
+/// The leader stays waitable through the last group signal. A reaped leader never
+/// authorizes another signal, even if its PGID still exists.
 pub(crate) struct SerialChild {
     child: Child,
     birth: Option<u64>,
@@ -1217,8 +1201,7 @@ pub(crate) struct SerialExit {
 }
 
 impl SerialChild {
-    /// Match the prepared registry's explicit accelerator selection. A KVM
-    /// registration must not silently launch an emulated or fake guest.
+    /// A KVM registration must never silently launch an emulated or fake guest.
     pub(crate) fn require_kvm() -> Result<()> {
         use nix::libc;
         const KVM_GET_API_VERSION: libc::Ioctl = libc::_IO(0xae, 0);
@@ -1230,8 +1213,7 @@ impl SerialChild {
         )
         .map(fs::File::from)
         .map_err(|_| Fault::refuse("kvm_unavailable"))?;
-        // SAFETY: KVM_GET_API_VERSION takes no pointer argument. The
-        // descriptor is held through the synchronous ioctl.
+        // SAFETY: KVM_GET_API_VERSION takes no pointer; the fd outlives the ioctl.
         require(
             device.metadata()?.file_type().is_char_device()
                 && unsafe { libc::ioctl(device.as_raw_fd(), KVM_GET_API_VERSION, 0) }
@@ -1247,9 +1229,8 @@ impl SerialChild {
 
     pub(crate) fn spawn(mut command: Command, images: [fs::File; 2], end: Instant) -> Result<Self> {
         use nix::libc;
-        // SAFETY: only async-signal-safe descriptor operations and setsid
-        // run between fork and exec. Never clear CLOEXEC in the supervisor.
-        // The two sealed descriptors are owned by this closure through exec.
+        // SAFETY: only async-signal-safe fd operations and setsid run between fork and
+        // exec. CLOEXEC is never cleared in the supervisor; the closure owns both sealed fds.
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0
@@ -1270,10 +1251,9 @@ impl SerialChild {
                 Ok(())
             });
         }
-        // Keep the resident's other session censuses from claiming this
-        // leader or any adopted member of its group as an escapee.
+        // Other session censuses must not claim this group as an escapee.
         let mut launched = LAUNCHED.lock().map_err(Fault::cleanup)?;
-        require(Instant::now() < end, "deadline")?;
+        in_time(end, "deadline")?;
         let child = command.spawn().map_err(startup_io)?;
         launched.insert(Pid::from_child(&child).as_raw_pid());
         // No fallible work until the caller has retained the child.
@@ -1325,12 +1305,8 @@ impl SerialChild {
         )
     }
 
-    fn status(&self) -> Result<Option<rustix::process::WaitIdStatus>> {
-        waitid(
-            WaitId::Pid(self.pgid()),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        )
-        .map_err(Fault::cleanup)
+    fn status(&self) -> Result<Option<WaitIdStatus>> {
+        peek_exit(self.pgid())
     }
 
     fn wait_exit(&self, end: Instant) -> Result<bool> {
@@ -1353,8 +1329,7 @@ impl SerialChild {
     }
 
     fn group_member(&self, pid: Pid) -> Result<bool> {
-        // Linux can report PGID zero for a process whose group is outside
-        // this namespace. Keep the raw value until it can be compared.
+        // A group outside this namespace reads as PGID zero: compare the raw value.
         // SAFETY: getpgid takes a process ID and no pointers.
         let group = unsafe { nix::libc::getpgid(pid.as_raw_pid()) };
         if group >= 0 {
@@ -1370,8 +1345,8 @@ impl SerialChild {
     fn group_members(&self) -> Result<Vec<Pid>> {
         let leader = self.pgid();
         let mut members = Vec::new();
-        // setsid isolates the guest's group, including processes the guest
-        // has reparented. The waitable leader pins the PGID during the scan.
+        // setsid isolates the guest's group, reparented members included.
+        // The waitable leader pins the PGID during the scan.
         for entry in fs::read_dir("/proc").map_err(Fault::cleanup)? {
             let entry = entry.map_err(Fault::cleanup)?;
             let Some(pid) = entry
@@ -1390,7 +1365,7 @@ impl SerialChild {
         Ok(members)
     }
 
-    fn collect(&mut self, observed: rustix::process::WaitIdStatus) -> Result<SerialExit> {
+    fn collect(&mut self, observed: WaitIdStatus) -> Result<SerialExit> {
         use std::os::unix::process::ExitStatusExt;
         let code =
             wait_exit_code(observed).ok_or_else(|| Fault::cleanup("missing serial exit status"))?;
@@ -1405,7 +1380,7 @@ impl SerialChild {
             exit_to_reap_ns: seen.elapsed().as_nanos(),
             grace_ns: self.grace.as_nanos(),
         };
-        // Record that the leader was reaped before making any fallible checks.
+        // Record the reap before any fallible check.
         self.exit = Some(exit);
         self.pidfd.take();
         require(
@@ -1445,7 +1420,7 @@ impl SerialChild {
 
     fn signal(&mut self, signal: Signal, method: &'static str) -> Result<()> {
         self.check_leader()?;
-        self.status()?; // WNOWAIT also proves that the leader is our child.
+        self.status()?; // WNOWAIT also proves the leader is our child.
         match kill_process_group(self.pgid(), signal) {
             Ok(()) => self.method = method,
             Err(Errno::SRCH) => (),
@@ -1465,7 +1440,7 @@ impl SerialChild {
         self.check_leader()?;
         let mut gone = self.status()?.is_some();
         if !gone && self.method == "natural" {
-            require(Instant::now() < end, "deadline")?;
+            in_time(end, "deadline")?;
             self.signal(Signal::TERM, "term")?;
             let start = Instant::now();
             let grace = Duration::from_secs(2).min(end.saturating_duration_since(start) / 2);
@@ -1473,7 +1448,7 @@ impl SerialChild {
             self.grace = start.elapsed();
         }
         if !gone {
-            require(Instant::now() < end, "deadline")?;
+            in_time(end, "deadline")?;
             self.signal(Signal::KILL, "kill")?;
             require(self.wait_exit(end)?, "deadline")?;
         }
@@ -1482,12 +1457,12 @@ impl SerialChild {
             .ok_or_else(|| Fault::cleanup("serial child still live"))?;
         let mut members = self.group_members()?;
         if !members.is_empty() {
-            require(Instant::now() < end, "deadline")?;
-            // The leader's exit is fixed. Sweep survivors while it still pins
-            // this group, then reap adopted descendants by their own pidfds.
+            in_time(end, "deadline")?;
+            // Sweep survivors while the exited leader pins the group, then reap
+            // adopted descendants by their own pidfds.
             self.signal(Signal::KILL, self.method)?;
             loop {
-                require(Instant::now() < end, "deadline")?;
+                in_time(end, "deadline")?;
                 for pid in members {
                     let handle = match pidfd_open(pid, PidfdFlags::empty()) {
                         Ok(handle) => handle,
@@ -1519,7 +1494,6 @@ impl SerialChild {
 }
 
 fn open_cleanup_deadline(until: Instant) -> Instant {
-    // A failed helper may be reaped while construction is still in progress.
     // Only the rollback scope receives the separate teardown allowance.
     open_cleanup_end()
         .or_else(open_deadline)
@@ -1533,11 +1507,10 @@ fn reap_profile_crashpad(root: &Path) -> Result<()> {
     // Crashpad detaches from Chrome's group and the resident adopts it.
     for pid in host_children()? {
         let proc = PathBuf::from(format!("/proc/{pid}"));
-        match fs::read_to_string(proc.join("comm")) {
-            Ok(comm) if comm.trim() == "chrome_crashpad" => (),
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        if existing(fs::read_to_string(proc.join("comm")))?
+            .is_none_or(|c| c.trim() != "chrome_crashpad")
+        {
+            continue;
         }
         let birth = match x11::start(pid.as_raw_pid() as u32) {
             Ok(birth) => birth,
@@ -1549,13 +1522,10 @@ fn reap_profile_crashpad(root: &Path) -> Result<()> {
             Err(Errno::SRCH) => continue,
             Err(e) => return Err(e.into()),
         };
-        let args = match fs::read(proc.join("cmdline")) {
-            Ok(args) => args,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let Some(args) = existing(fs::read(proc.join("cmdline")))? else {
+            continue;
         };
-        // An empty command line identifies an exited helper. A running
-        // helper for another clone must be left alone.
+        // An empty command line is an exited helper; another clone's live helper stays.
         if !args.is_empty() && !args.split(|&b| b == 0).any(|a| a == database.as_bytes()) {
             continue;
         }
@@ -1586,8 +1556,7 @@ fn reap_profile_crashpad(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Every host thread's children. The host is a child subreaper, so it adopts detached
-/// descendants.
+/// Every host thread's children; the host is a subreaper of detached descendants.
 fn host_children() -> Result<Vec<Pid>> {
     process_children(Path::new("/proc/self"))
 }
@@ -1595,10 +1564,8 @@ fn host_children() -> Result<Vec<Pid>> {
 fn process_children(proc: &Path) -> Result<Vec<Pid>> {
     let mut pids = vec![];
     for task in fs::read_dir(proc.join("task"))? {
-        let children = match fs::read_to_string(task?.path().join("children")) {
-            Ok(children) => children,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let Some(children) = existing(fs::read_to_string(task?.path().join("children")))? else {
+            continue;
         };
         let parsed = children
             .split_whitespace()
@@ -1612,15 +1579,14 @@ fn process_children(proc: &Path) -> Result<Vec<Pid>> {
     }
     Ok(pids)
 }
-// A managed client has WM_STATE; a bare client is a root child. Stop at
-// client boundaries so toolkit children cannot masquerade as top-levels.
+// A managed client has WM_STATE; a bare client is a root child. Stopping at clients
+// keeps toolkit children from posing as top-levels.
 pub(crate) fn profile_clients(x: &X, pid: u32, birth: u64) -> Result<Vec<Witness>> {
     let role = x.intern_atom(true, b"WM_WINDOW_ROLE")?.reply()?.atom;
     let mut result = vec![];
     clients(x, |id| match x11::witness(x, id, pid, birth) {
         Ok(w) => {
-            // For a bare X server, confirm this is a browser toplevel.
-            // On a reparenting WM, WM_STATE identifies the client instead of its frame.
+            // Confirm a browser toplevel; under a reparenting WM, WM_STATE marks the client.
             let browser = role != 0
                 && x11::sibling_reply(
                     id,
@@ -1647,7 +1613,7 @@ fn racing(e: &Fault) -> bool {
 }
 
 fn focus_program_window(x: &X, xid: u32, fresh: bool) -> Result<()> {
-    // Only the first open may focus, and only from a neutral display.
+    // Only the first open focuses, and only from a neutral display.
     let focus = x.get_input_focus()?.reply()?.focus;
     if fresh && (focus <= 1 || focus == x11::root(x)) {
         x.set_input_focus(InputFocus::PARENT, xid, 0u32)?.check()?;
@@ -1656,8 +1622,7 @@ fn focus_program_window(x: &X, xid: u32, fresh: bool) -> Result<()> {
 }
 
 fn ready_program_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, String)> {
-    // Keep ownership, viewability, and focus checks on the same live window while
-    // allowing its geometry and class to change between selection and readiness.
+    // Ownership, viewability and focus hold on one live window; geometry and class may change.
     x11::grabbed(x, || {
         let owner = (main.pid, main.start_time, main.executable.clone());
         let ready = x11::drawable(x, main.xid, owner, false, true)?;
@@ -1675,8 +1640,7 @@ fn ready_program_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, 
     })
 }
 
-/// Walk candidate client windows; `claim` returns true for a client it recognises,
-/// whose subtree is then skipped.
+/// Walk candidate clients; a client `claim` recognises has its subtree skipped.
 fn clients(x: &X, mut claim: impl FnMut(u32) -> Result<bool>) -> Result<()> {
     let root = x11::root(x);
     let state = x.intern_atom(true, b"WM_STATE")?.reply()?.atom;
@@ -1688,7 +1652,7 @@ fn clients(x: &X, mut claim: impl FnMut(u32) -> Result<bool>) -> Result<()> {
         .map(|id| (id, true))
         .collect();
     let list = x.intern_atom(true, b"_NET_CLIENT_LIST")?.reply()?.atom;
-    let mut listed = std::collections::BTreeSet::new();
+    let mut listed = BTreeSet::new();
     if list != 0 {
         let v = x
             .get_property(false, root, list, AtomEnum::WINDOW, 0, 4096)?
@@ -1741,7 +1705,7 @@ fn clients(x: &X, mut claim: impl FnMut(u32) -> Result<bool>) -> Result<()> {
     Ok(())
 }
 
-/// The golden standalone gedit recipe: private keyfile settings and no session or system bus.
+/// Standalone gedit: private keyfile settings, no session or system bus.
 fn gedit(
     binary: &Executable,
     home: &Path,
@@ -1755,7 +1719,6 @@ fn gedit(
         conf.join("keyfile"),
         "[org/gnome/gedit/preferences/editor]\nensure-trailing-newline=false\n",
     )?;
-    // A standalone editor uses a private settings tree and never activates the user's desktop.
     let mut editor = binary.command();
     private_env(&mut editor, home, display, auth)
         .current_dir(cwd)
@@ -1810,7 +1773,7 @@ struct TermSurvivor {
     name: Option<String>,
 }
 
-fn wait_idle(profile: &crate::profile::Candidate, timeout: Duration) -> ClosePhase {
+fn wait_idle(profile: &Candidate, timeout: Duration) -> ClosePhase {
     let started = Instant::now();
     let end = open_cleanup_grace(started + timeout);
     while profile.native_idle().is_err() {
@@ -1824,7 +1787,7 @@ fn wait_idle(profile: &crate::profile::Candidate, timeout: Duration) -> ClosePha
 }
 
 fn server_time(x: &X) -> Result<u32> {
-    use x11rb::{connection::Connection, protocol::Event, wrapper::ConnectionExt as _};
+    use x11rb::wrapper::ConnectionExt as _;
     let id = x.generate_id().map_err(Fault::runtime)?;
     x.create_window(
         0,
@@ -1861,20 +1824,20 @@ fn server_time(x: &X) -> Result<u32> {
     result
 }
 
+/// Field `n` after the command name of `/proc/<pid>/stat`.
+fn stat_field<T: std::str::FromStr>(pid: impl std::fmt::Display, n: usize) -> Option<T> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(n)?
+        .parse()
+        .ok()
+}
+
 // A process group led outside this PID namespace can be reported as zero.
 fn in_profile_group(pid: Pid, group: Pid) -> bool {
-    group.as_raw_pid() > 1
-        && fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid()))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(')')?
-                    .1
-                    .split_whitespace()
-                    .nth(2)?
-                    .parse::<i32>()
-                    .ok()
-            })
-            == Some(group.as_raw_pid())
+    group.as_raw_pid() > 1 && stat_field(pid.as_raw_pid(), 2) == Some(group.as_raw_pid())
 }
 
 fn owned_profile_process(pid: u32, pgid: Pid) -> Result<Pid> {
@@ -1981,14 +1944,12 @@ impl LaunchStderr {
             let _ = finished.send(eof);
         })?;
         let writer = Stdio::from(OwnedFd::from(writer));
-        Ok((
-            Self {
-                reader,
-                buffer,
-                done,
-            },
-            writer,
-        ))
+        let capture = Self {
+            reader,
+            buffer,
+            done,
+        };
+        Ok((capture, writer))
     }
 
     fn tail(&self, exited: bool) -> String {
@@ -2008,7 +1969,7 @@ impl LaunchStderr {
         if !eof || tail.bytes.ends_with(b"\n") {
             lines.next_back();
         }
-        // The clipped prefix may have split a path or a secret. Do not publish the fragment.
+        // A clipped prefix may hold part of a path or secret: never publish it.
         let clipped = tail.partial_start.then_some(b"[truncated]".as_slice());
         redact_stderr_tail(clipped.into_iter().chain(lines))
     }
@@ -2057,34 +2018,34 @@ fn redact_stderr_tail<'a>(lines: impl DoubleEndedIterator<Item = &'a [u8]>) -> S
 
 fn secret_name(name: &str) -> bool {
     name.to_ascii_uppercase().split(['_', '-']).any(|part| {
-        matches!(
-            part,
-            "TOKEN"
-                | "TOKENS"
-                | "SECRET"
-                | "SECRETS"
-                | "KEY"
-                | "APIKEY"
-                | "ACCESSTOKEN"
-                | "AUTHTOKEN"
-                | "REFRESHTOKEN"
-                | "IDTOKEN"
-                | "SESSIONTOKEN"
-                | "CLIENTSECRET"
-                | "PRIVATEKEY"
-                | "PASS"
-                | "PASSWD"
-                | "PASSWORD"
-                | "PASSPHRASE"
-                | "AUTH"
-                | "AUTHORIZATION"
-                | "COOKIE"
-                | "COOKIES"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "BEARER"
-                | "JWT"
-        )
+        [
+            "TOKEN",
+            "TOKENS",
+            "SECRET",
+            "SECRETS",
+            "KEY",
+            "APIKEY",
+            "ACCESSTOKEN",
+            "AUTHTOKEN",
+            "REFRESHTOKEN",
+            "IDTOKEN",
+            "SESSIONTOKEN",
+            "CLIENTSECRET",
+            "PRIVATEKEY",
+            "PASS",
+            "PASSWD",
+            "PASSWORD",
+            "PASSPHRASE",
+            "AUTH",
+            "AUTHORIZATION",
+            "COOKIE",
+            "COOKIES",
+            "CREDENTIAL",
+            "CREDENTIALS",
+            "BEARER",
+            "JWT",
+        ]
+        .contains(&part)
     })
 }
 
@@ -2105,25 +2066,11 @@ fn stderr_secret_values(env: impl IntoIterator<Item = (OsString, OsString)>) -> 
                 .filter(|part| {
                     !part.is_empty()
                         && !(part.len() == 1 && part.as_bytes()[0].is_ascii_digit())
-                        && !matches!(
-                            part.to_ascii_lowercase().as_str(),
-                            "true"
-                                | "false"
-                                | "yes"
-                                | "no"
-                                | "on"
-                                | "off"
-                                | "none"
-                                | "null"
-                                | "auto"
-                                | "always"
-                                | "never"
-                                | "x11"
-                                | "wayland"
-                                | "tty"
-                                | "user"
-                                | "root"
-                        )
+                        && ![
+                            "true", "false", "yes", "no", "on", "off", "none", "null", "auto",
+                            "always", "never", "x11", "wayland", "tty", "user", "root",
+                        ]
+                        .contains(&part.to_ascii_lowercase().as_str())
                 })
                 .map(str::to_owned),
         );
@@ -2133,25 +2080,25 @@ fn stderr_secret_values(env: impl IntoIterator<Item = (OsString, OsString)>) -> 
 }
 
 fn stderr_credential_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "api-key"
-            | "x-api-key"
-            | "x-auth-token"
-            | "token"
-            | "secret"
-            | "pass"
-            | "password"
-            | "passwd"
-            | "passphrase"
-            | "cookie"
-            | "set-cookie"
-            | "credential"
-            | "credentials"
-            | "jwt"
-    )
+    [
+        "authorization",
+        "proxy-authorization",
+        "api-key",
+        "x-api-key",
+        "x-auth-token",
+        "token",
+        "secret",
+        "pass",
+        "password",
+        "passwd",
+        "passphrase",
+        "cookie",
+        "set-cookie",
+        "credential",
+        "credentials",
+        "jwt",
+    ]
+    .contains(&name.to_ascii_lowercase().as_str())
 }
 
 fn stderr_path_root(path: &str, root: &str) -> bool {
@@ -2181,7 +2128,7 @@ fn stderr_path_label(word: &str, paths: &[Option<String>; 3]) -> Option<&'static
         return Some("[runtime path]");
     }
     let lower = word.to_ascii_lowercase();
-    // Chromium prints a numeric MMDD/HHMMSS.microseconds field in its log prefix.
+    // Chromium's log prefix holds a numeric MMDD/HHMMSS.microseconds field.
     if lower.contains('\\')
         || lower.contains("%2f")
         || lower.contains("%5c")
@@ -2216,7 +2163,7 @@ fn stderr_token(word: &str) -> bool {
 }
 
 fn redact_stderr_line(line: &str, paths: &[Option<String>; 3], secrets: &[String]) -> String {
-    // Parse the original text so a secret value cannot rewrite a flag or hide a path.
+    // Parse the original text so a secret cannot rewrite a flag or hide a path.
     let mut spans = Vec::new();
     let mut rest = line;
     let mut secret_value = false;
@@ -2268,7 +2215,7 @@ fn redact_stderr_line(line: &str, paths: &[Option<String>; 3], secrets: &[String
                 start + 1 + count + usize::from(close.is_some()),
             )
         } else {
-            // A configured root can itself contain spaces, even in an unquoted error message.
+            // A configured root may contain spaces, even unquoted.
             let count = paths
                 .iter()
                 .flatten()
@@ -2359,19 +2306,24 @@ fn display_lock_path(display: u16) -> PathBuf {
     PathBuf::from(format!("/tmp/.X{display}-lock"))
 }
 
-fn wait_exit_code(status: rustix::process::WaitIdStatus) -> Option<i32> {
+fn wait_exit_code(status: WaitIdStatus) -> Option<i32> {
     status
         .exit_status()
         .or_else(|| status.terminating_signal().map(|n| -n))
 }
 
+/// The exit of `pid`, if any, without reaping it.
+fn peek_exit(pid: Pid) -> Result<Option<WaitIdStatus>> {
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map_err(Fault::cleanup)
+}
+
 impl Group {
-    fn status(&self) -> Result<Option<rustix::process::WaitIdStatus>> {
-        waitid(
-            WaitId::Pid(self.pgid),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        )
-        .map_err(Fault::cleanup)
+    fn status(&self) -> Result<Option<WaitIdStatus>> {
+        peek_exit(self.pgid)
     }
 
     fn exited(&self) -> Result<bool> {
@@ -2471,17 +2423,14 @@ impl Group {
             else {
                 continue;
             };
-            // Linux can return zero for a process whose group belongs to an outer
-            // PID namespace. Use the raw return value before reading any stat data.
-            // SAFETY: getpgid takes a numeric PID and has no pointer arguments.
+            // A group in an outer PID namespace reads as zero: compare the raw value first.
+            // SAFETY: getpgid takes a numeric PID and no pointers.
             let pgid = unsafe { nix::libc::getpgid(pid) };
             if pgid != self.pgid.as_raw_pid() {
                 continue;
             }
-            let stat = match fs::read(entry.path().join("stat")) {
-                Ok(stat) => stat,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            let Some(stat) = existing(fs::read(entry.path().join("stat")))? else {
+                continue;
             };
             let stat = String::from_utf8_lossy(&stat);
             let invalid = || io::Error::other("owned group member stat unreadable");
@@ -2500,7 +2449,7 @@ impl Group {
             if self.pgid.as_raw_pid() != group || (matches!(state, "Z" | "X") && threads <= 1) {
                 continue;
             }
-            // comm is mutable. Publish a simple name without paths or control characters.
+            // comm is mutable: publish only a simple name.
             let name = (!name.is_empty()
                 && name
                     .bytes()
@@ -2525,7 +2474,7 @@ impl Group {
         term_grace: Option<&mut Option<GroupTermGrace>>,
     ) -> Result<()> {
         if !self.reaped {
-            // The unreaped direct child pins the process group ID through the last signal.
+            // The unreaped direct child pins the PGID through the last signal.
             require(
                 self.pgid.as_raw_pid() > 1
                     && Pid::from_child(&self.child) == self.pgid
@@ -2550,8 +2499,8 @@ impl Group {
             let leader_exited =
                 self.wait_exit(handle.as_ref(), deadline, Duration::from_millis(10))?;
             if let Some(term_grace) = term_grace {
-                // Keep the leader unreaped while giving surviving browser members the
-                // remainder of the same grace period. A zombie cannot respond to TERM.
+                // The leader stays unreaped while survivors get the rest of the grace.
+                // A zombie cannot respond to TERM.
                 let (exited, survivors) = loop {
                     let members = self.live_members().ok();
                     if leader_exited && members.as_ref().is_some_and(Vec::is_empty) {
@@ -2563,7 +2512,7 @@ impl Group {
                     }
                     thread::sleep(remaining.min(Duration::from_millis(25)));
                 };
-                // Report this wait while preserving the close method across retries.
+                // Report this wait; keep the close method across retries.
                 let escalated = !exited || term_grace.as_ref().is_some_and(|phase| phase.escalated);
                 *term_grace = Some(GroupTermGrace {
                     timing: ClosePhase::waited(started, exited, "exited"),
@@ -2606,7 +2555,7 @@ impl Group {
                             in_profile_group(pid, self.pgid).then_some(handle)
                         })
                         .collect();
-                    // Group disappearance and adoption are independent of any one pidfd.
+                    // Group exit and adoption do not depend on any one pidfd.
                     let interval = Duration::from_millis(5);
                     wait_for_exit_wake(&handles, until.min(Instant::now() + interval), interval);
                 }
@@ -2649,7 +2598,7 @@ fn launch_stage_detail(error: &mut Fault, stage: &str, exit_status: Option<i32>)
         }
     }
     if error.code == "browser_window_timeout" {
-        // Existing clients use this code to classify a proved open refusal.
+        // Clients classify a proved open refusal by this code.
         error.code = "window_profile_unproved".into();
     }
     detail
@@ -2705,7 +2654,7 @@ fn unmapped_overflow_uid(uid_map: &str, overflow_uid: u32) -> Option<u32> {
         let inside = fields.next()??;
         let _outside = fields.next()??;
         let count = fields.next()??;
-        // A mapped overflow UID can identify a real owner in the namespace.
+        // A mapped overflow UID can be a real owner in the namespace.
         if inside == 0
             || count == 0
             || fields.next().is_some()
@@ -2726,8 +2675,8 @@ pub(crate) fn trusted_temporary_owner_mode(
     let caller = getuid().as_raw();
     let sticky = mode & 0o1000 != 0;
     if overflow_uid == Some(uid) && uid != caller {
-        // An unmapped final directory must be sticky. An unmapped ancestor can
-        // also be read-only to group and other, as on a typical /home.
+        // An unmapped final directory must be sticky; an unmapped ancestor may
+        // instead be read-only to group and other, as on a typical /home.
         return if final_path {
             sticky
         } else {
@@ -2780,13 +2729,7 @@ fn validate_temporary_root(configured: &Path) -> Result<PathBuf> {
             return Err(unusable());
         }
     }
-    fd::accessat(
-        fd::CWD,
-        &root,
-        fd::Access::WRITE_OK | fd::Access::EXEC_OK,
-        fd::AtFlags::EACCESS,
-    )
-    .map_err(|_| unusable())?;
+    access(&root, fd::Access::WRITE_OK | fd::Access::EXEC_OK).map_err(|_| unusable())?;
     Ok(root)
 }
 
@@ -2835,7 +2778,7 @@ fn chrome_temporary_directory(
     fallback: &Path,
 ) -> Result<(PathBuf, fs::File)> {
     let runtime = runtime.filter(|path| !path.as_os_str().is_empty());
-    // Chromium puts its singleton socket inside a randomly named subdirectory of TMPDIR.
+    // Chromium's singleton socket lives in a random subdirectory of TMPDIR.
     let singleton = Path::new(".org.chromium.Chromium.XXXXXX/SingletonSocket");
     let socket_path = |prefix| configured.join(format!("{prefix}00000000")).join(singleton);
     let create_configured = |prefix| {
@@ -2957,8 +2900,7 @@ fn create_private_directory_under(path: &Path, parent_policy: PrivateParent) -> 
         code: STAGING_CLEANUP_UNPROVED.into(),
         ..Fault::cleanup(format!("private directory {}: {detail}", path.display()))
     };
-    // Capture the directory identity without opening another descriptor. That leaves
-    // enough information to roll back even when openat fails with EMFILE.
+    // Capture the identity without another fd so rollback works even on EMFILE.
     let created = fd::statat(&parent, name, fd::AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| unproved(error.to_string()))?;
     if fd::FileType::from_raw_mode(created.st_mode) != fd::FileType::Directory
@@ -3022,7 +2964,7 @@ fn rollback_private_directory(
 }
 
 fn check_private_directory(path: &Path, directory: &fs::File) -> Result<()> {
-    let current = crate::profile::read_directory(path)?.metadata()?;
+    let current = profile::read_directory(path)?.metadata()?;
     let owned = directory.metadata()?;
     require(
         (current.dev(), current.ino()) == (owned.dev(), owned.ino())
@@ -3037,7 +2979,7 @@ fn remove_private_directory(path: &Path, directory: &fs::File) -> Result<()> {
         return Err(Fault::cleanup("startup staging cleanup deadline"));
     }
     check_private_directory(path, directory)?;
-    crate::profile::drain_directory(directory).map_err(Fault::cleanup)?;
+    profile::drain_directory(directory).map_err(Fault::cleanup)?;
     check_private_directory(path, directory)?;
     fs::remove_dir(path).map_err(Fault::cleanup)
 }
@@ -3061,7 +3003,7 @@ fn cleanup_proved(result: Result<()>, first: &mut Option<Fault>) -> bool {
 
 static LAUNCHED: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
 
-/// A program the host launches into an instance: an absolute argv or the gedit preset.
+/// A program launched into an instance: an absolute argv or the gedit preset.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Launch {
@@ -3080,7 +3022,7 @@ impl Launch {
     }
 }
 
-/// A run-owned seed directory, pinned by identity and the digest of its `manifest.json`.
+/// A run-owned seed directory pinned by identity and its `manifest.json` digest.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedRef {
@@ -3118,11 +3060,11 @@ fn entries(dir: &fs::File) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-/// Copy the pinned seeds into the leased exchange in listed order; return their names.
+/// Copy the pinned seeds into the leased exchange in order; return their names.
 fn stage_seeds(seeds: &SeedRef, exchange: &fs::File) -> Result<Vec<String>> {
     require(seeds.path.is_absolute(), "seed_mismatch")?;
     let source =
-        crate::profile::read_directory(&seeds.path).map_err(|_| Fault::refuse("seed_mismatch"))?;
+        profile::read_directory(&seeds.path).map_err(|_| Fault::refuse("seed_mismatch"))?;
     let m = source.metadata()?;
     require(
         (m.dev(), m.ino()) == (seeds.dev, seeds.ino)
@@ -3130,7 +3072,7 @@ fn stage_seeds(seeds: &SeedRef, exchange: &fs::File) -> Result<Vec<String>> {
             && m.mode() & 0o077 == 0,
         "seed_mismatch",
     )?;
-    // A FIFO or device in the seed directory must refuse, never block the host.
+    // A FIFO or device must refuse, never block the host.
     let read = |name: &str, cap: u64| -> Result<Vec<u8>> {
         authority_live()?;
         let flags =
@@ -3213,7 +3155,7 @@ fn stage_seeds(seeds: &SeedRef, exchange: &fs::File) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// A canonical `WxHx24` screen within signed X11 coordinate reach and the frame extent.
+/// A canonical `WxHx24` screen within signed X11 coordinates and the frame extent.
 pub(crate) fn screen(s: &str) -> Result<String> {
     let mut parts = s.split('x').map(|p| {
         p.parse::<u16>()
@@ -3229,17 +3171,17 @@ pub(crate) fn screen(s: &str) -> Result<String> {
     Ok(s.into())
 }
 
-/// The shared private Xvfb. Instances are members; the last one to leave closes it.
+/// The shared private Xvfb; the last member instance to leave closes it.
 pub(crate) struct DisplayCustody {
     server: Owned,
     screen: String,
     cookie: [u8; 16],
     pid: (u32, u64),
-    /// Member instance directories and, once launched, their app groups.
+    /// Member instance directories and their launched app groups.
     members: BTreeMap<PathBuf, Option<Pid>>,
     /// The HUMAN lease that holds display-wide input.
     input: Option<String>,
-    /// The last explicit focus activation and the revision of display custody.
+    /// The last focus activation and the display custody revision.
     pub(crate) focus: u64,
     pub(crate) revision: u64,
 }
@@ -3266,7 +3208,7 @@ impl DisplayCustody {
         Ok(x)
     }
 
-    /// Admit an instance before spawn: a join inherits the screen and waits out held input.
+    /// Admit an instance before spawn; a join inherits the screen and refuses held input.
     fn admit(&mut self, dir: &Path, asked: Option<&str>) -> Result<()> {
         if let Some(asked) = asked {
             require(screen(asked)? == self.screen, "screen_mismatch")?;
@@ -3285,7 +3227,7 @@ impl DisplayCustody {
         self.focus = self.revision;
         Ok(())
     }
-    /// Refuse AI input, activation and focus changes while a HUMAN lease holds the display.
+    /// Refuse AI input, activation and focus while a HUMAN lease holds the display.
     pub(crate) fn idle(&self) -> Result<()> {
         require(self.revision != u64::MAX, "epoch_exhausted")?;
         require(self.input.is_none(), "custody_unavailable")
@@ -3304,23 +3246,21 @@ impl DisplayCustody {
             self.advance();
         }
     }
-    /// Whether a window-owning PID is in any member's app group.
     pub(crate) fn owns(&self, pid: u32) -> bool {
         self.members.values().flatten().any(|&g| member(pid, g))
     }
 }
 
-/// Where an instance runs: a new private display with this screen, or a member's display.
+/// A new private display with this screen, or a member's display.
 pub(crate) enum Seat<'a> {
     New(String),
     Join(Display, Option<&'a str>),
 }
 
-/// An instance's program custody beside its staging tree.
 struct Program {
     display: Option<Display>,
     exchange: Option<fs::File>,
-    /// Host adoptees before launch; any later one escaped this instance.
+    /// Host adoptees before launch; any later one escaped.
     baseline: BTreeSet<(i32, u64)>,
     escaped: Vec<(i32, u64)>,
     audited_launcher: bool,
@@ -3328,23 +3268,22 @@ struct Program {
 
 impl Program {
     fn new(display: Option<Display>, baseline: BTreeSet<(i32, u64)>) -> Self {
-        let (exchange, escaped) = (None, vec![]);
         Self {
             display,
-            exchange,
+            exchange: None,
             baseline,
-            escaped,
+            escaped: vec![],
             audited_launcher: false,
         }
     }
 }
 
-/// Whether a window-owning PID is in an instance's recorded app group.
+/// Whether a window-owning PID is in a recorded app group.
 pub(crate) fn member(pid: u32, group: Pid) -> bool {
     owned_profile_process(pid, group).is_ok()
 }
 
-/// The unique primary window, else the unique primary holding focus; None while none is mapped.
+/// The unique primary window, else the unique focused primary; None while none is mapped.
 fn select_main(found: Vec<Witness>, focus: Option<u32>) -> Result<Option<Witness>> {
     let tied = found.len() > 1;
     let mut pick = found.into_iter().filter(|w| !tied || Some(w.xid) == focus);
@@ -3365,14 +3304,7 @@ fn launch_ancestry(pid: u32, birth: u64, root: (u32, u64), group: Pid) -> Option
         if (pid, birth) == root {
             return Some(ancestry);
         }
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let parent = stat
-            .rsplit_once(')')?
-            .1
-            .split_whitespace()
-            .nth(1)?
-            .parse()
-            .ok()?;
+        let parent = stat_field(pid, 1)?;
         let start = x11::start(parent).ok()?;
         if start > birth || ancestry.contains(&(parent, start)) {
             return None;
@@ -3390,7 +3322,7 @@ fn private_bus_owner(
 ) -> Result<String> {
     const UNPROVED: &str = "launcher_bus_owner_unproved";
     let until = deadline.min(Instant::now() + startup_span(4.0));
-    require(Instant::now() < until, UNPROVED)?;
+    in_time(until, UNPROVED)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -3431,7 +3363,7 @@ fn private_bus_owner(
                                     && x11::start(bus.0)? == bus.1,
                                 UNPROVED,
                             )?;
-                            require(Instant::now() < until, UNPROVED)?;
+                            in_time(until, UNPROVED)?;
                             return Ok(unique.to_string());
                         }
                         Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
@@ -3448,7 +3380,7 @@ fn private_bus_owner(
 }
 
 fn libreoffice_profile(home: &Path) -> Result<()> {
-    // The first-run tip covers Writer without an X11 transient link to its main window.
+    // The first-run tip covers Writer with no X11 transient link to its window.
     let profile = home.join(".config/libreoffice/4/user");
     fs::create_dir_all(&profile)?;
     fs::OpenOptions::new()
@@ -3467,8 +3399,8 @@ fn libreoffice_profile(home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The cleared environment of a generic instance: private HOME and XDG trees, its display
-/// and no system bus. Same-UID private state is isolation, not a sandbox.
+/// A cleared environment: private HOME and XDG trees, the display, no system bus.
+/// Same-UID private state is isolation, not a sandbox.
 fn private_env<'a>(
     cmd: &'a mut Command,
     home: &Path,
@@ -3608,7 +3540,7 @@ fn seed_fontconfig_cache(home: &Path, target: &fs::File, deadline: Instant) -> i
 }
 
 fn program_env(cmd: &mut Command, bus: &str, accessibility: bool) {
-    // Keep desktop integration helpers from escaping the owned app group.
+    // Keep desktop helpers inside the owned app group.
     cmd.env("GIO_USE_VFS", "local")
         .env("GTK_USE_PORTAL", "0")
         .env("GSETTINGS_BACKEND", "keyfile");
@@ -3619,8 +3551,8 @@ fn program_env(cmd: &mut Command, bus: &str, accessibility: bool) {
     }
 }
 
-/// Host children outside every launched group and the host's own (its OCR and viewer
-/// children), as (pid, birth, zombie). Unreadable evidence leaves the census unproved.
+/// Host children outside every launched group and the host's own, as (pid, birth,
+/// zombie). Unreadable evidence leaves the census unproved.
 fn adoptees() -> Result<Vec<(i32, u64, bool)>> {
     let launched = LAUNCHED.lock().map_err(Fault::cleanup)?;
     let own = getpgrp().as_raw_pid();
@@ -3629,10 +3561,8 @@ fn adoptees() -> Result<Vec<(i32, u64, bool)>> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
         #[cfg(test)]
         let stat = gte_census_stat(pid, stat);
-        let stat = match stat {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(Fault::cleanup(error)),
+        let Some(stat) = existing(stat).map_err(Fault::cleanup)? else {
+            continue;
         };
         let f: Vec<_> = stat
             .rsplit_once(')')
@@ -3653,12 +3583,11 @@ fn adoptees() -> Result<Vec<(i32, u64, bool)>> {
     Ok(found)
 }
 
-/// Census the host's adoptees after an instance's groups drained. One that is not in the
-/// pre-launch `baseline` escaped, whatever its environment names; only a recorded escapee that
-/// has exited is reaped, by identity.
+/// Census host adoptees after the groups drained. One outside `baseline` escaped, whatever
+/// its environment; only a recorded, exited escapee is reaped, by identity.
 fn census(baseline: &BTreeSet<(i32, u64)>, escaped: &mut Vec<(i32, u64)>) -> Result<()> {
     let found = adoptees()?;
-    // The pidfd pins the exited escapee before its birth is rechecked.
+    // The pidfd pins the escapee before its birth is rechecked.
     let reap =
         |pid: i32, start| match Pid::from_raw(pid).map(|p| pidfd_open(p, PidfdFlags::empty())) {
             Some(Ok(handle)) => {
@@ -3687,7 +3616,7 @@ fn census(baseline: &BTreeSet<(i32, u64)>, escaped: &mut Vec<(i32, u64)>) -> Res
 }
 
 struct SourceAccess {
-    source: crate::profile::SourceIdentity,
+    source: profile::SourceIdentity,
     samples: u64,
     peak: Option<u64>,
     complete: bool,
@@ -3695,7 +3624,7 @@ struct SourceAccess {
 }
 
 impl SourceAccess {
-    fn new(source: crate::profile::SourceIdentity) -> Self {
+    fn new(source: profile::SourceIdentity) -> Self {
         Self {
             source,
             samples: 0,
@@ -3715,24 +3644,21 @@ impl SourceAccess {
     }
 }
 
-/// The session keyring route of an owned browser: one filtering proxy from a private socket of
-/// the instance to the caller's session bus, open to `org.freedesktop.secrets` alone. The
-/// product asks the bus behind that proxy which names exist. It never calls the keyring, and
-/// keeps nothing the proxy prints but two counts.
+/// The owned browser's keyring route: one filtering proxy from a private instance socket to
+/// the caller's session bus, open to `org.freedesktop.secrets` alone. The product only asks
+/// the bus which names exist, never calls the keyring, and keeps two counts of the proxy log.
 const SECRETS: &str = "org.freedesktop.secrets";
-// Where an instance's own session bus would listen. The name is kept as short as that one,
-// so that an instance directory long enough for a session is long enough for the route.
+// As short as the instance's own bus socket name, so any directory fitting one fits both.
 const SECRETS_SOCKET: &str = "bus";
 const DB: &str = "org.freedesktop.DBus";
 
 #[derive(Default)]
 struct SecretsCalls {
-    /// Calls the proxy passed on to the keyring service.
+    /// Calls passed on to the keyring service.
     keyring: u64,
-    /// Messages it stopped because their destination is outside the scope.
+    /// Messages stopped for a destination outside the scope.
     refused: u64,
-    /// The unique name of the keyring service's owner, as the bus behind the route last told it.
-    /// A bus name alone: it says where a call went, and is never written to a receipt.
+    /// The keyring owner's unique name as the bus last told it; never written to a receipt.
     owner: Option<String>,
 }
 
@@ -3745,20 +3671,19 @@ struct SecretsProxy {
 
 #[derive(Default)]
 struct Secrets {
-    /// The session bus the caller named for the route, until the proxy is up.
+    /// The caller's session bus, until the proxy is up.
     upstream: Option<String>,
-    /// The proxy that holds the route, or held it until the route failed its check.
+    /// The proxy holding the route, or that held it until a failed check.
     proxy: Option<SecretsProxy>,
     image: Option<FileIdentity>,
     calls: Arc<Mutex<SecretsCalls>>,
     reason: Option<&'static str>,
     /// The password store named to Chrome.
     store: Option<&'static str>,
-    /// Whether the keyring service had an owner when the bus behind the route was last asked.
+    /// Whether the keyring had an owner when the bus was last asked.
     owner: Option<bool>,
-    /// Whether the proxy then showed the scope's own names alone.
+    /// Whether the proxy then showed only the scope's names.
     proved: Option<bool>,
-    /// Whether the route stands for this browser.
     granted: bool,
 }
 
@@ -3780,8 +3705,7 @@ pub(crate) fn bus_address(socket: &Path) -> String {
     address
 }
 
-/// Whether `address` is one Unix socket of a session bus, `unix:path=/…`, with an optional
-/// GUID. Nothing else is a bus the proxy may forward to.
+/// Only one session bus Unix socket, `unix:path=/…` with an optional GUID, may be forwarded to.
 fn session_bus(address: &str) -> bool {
     let Some(rest) = address.strip_prefix("unix:path=") else {
         return false;
@@ -3797,15 +3721,13 @@ fn session_bus(address: &str) -> bool {
             }))
 }
 
-/// The product's own questions to a bus socket, in the wire format the bus documents: the
-/// greeting, then one call at a time. An answer is read as one string or as a list of names.
+/// Questions to a bus socket in the documented wire format: the greeting, then one call at a time.
 struct BusAsk {
     stream: std::os::unix::net::UnixStream,
     serial: u32,
     until: Instant,
 }
 
-/// One answer of the bus: a body, or the name of an error.
 enum Answer {
     Body(Vec<u8>),
     Error(String),
@@ -3827,7 +3749,7 @@ impl BusAsk {
             serial: 0,
             until,
         };
-        // The UID check must also handle a kernel-reported PID of zero.
+        // The UID check also covers a kernel-reported PID of zero.
         require(
             getsockopt(&ask.stream, PeerCredentials)
                 .map_err(Fault::runtime)?
@@ -3835,13 +3757,13 @@ impl BusAsk {
                 == getuid().as_raw(),
             "secrets_peer_mismatch",
         )?;
-        // The bus takes the account of the peer the kernel reports for this connection.
+        // The bus authenticates the kernel-reported peer.
         let uid = getuid().as_raw().to_string();
         let hex: String = uid.bytes().map(|byte| format!("{byte:02x}")).collect();
         write!(ask, "\0AUTH EXTERNAL {hex}\r\n")?;
         let consent = ask.line(until)?;
         require(consent.starts_with("OK "), "secrets_bus_refused")?;
-        // The bus may follow its consent with its identity before the first message.
+        // The bus may send its identity after consent.
         let _ = ask.line(until.min(Instant::now() + Duration::from_millis(50)));
         ask.write_all(b"BEGIN\r\n")?;
         Ok(ask)
@@ -3854,7 +3776,6 @@ impl BusAsk {
             .ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
 
-    /// One authentication line, with its own limit within the bus deadline.
     fn line(&mut self, until: Instant) -> Result<String> {
         let mut line = Vec::new();
         loop {
@@ -3864,7 +3785,7 @@ impl BusAsk {
             match self.stream.read(&mut byte) {
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
             if byte[0] == b'\n' {
@@ -3878,26 +3799,23 @@ impl BusAsk {
             .to_owned())
     }
 
-    /// A method call on the bus daemon, with `body` marshalled under `signature`.
+    /// A bus daemon method call with `body` marshalled under `signature`.
     fn call(&mut self, member: &str, signature: &str, body: &[u8]) -> Result<Answer> {
-        // Each field ends on an eight-byte boundary; the array itself ends with its last field.
+        // Each field is padded to eight bytes; the array ends with its last field.
         let (mut fields, mut end) = (Vec::new(), 0);
         let mut field = |code: u8, kind: u8, value: &[u8]| {
             fields.extend([code, 1, kind, 0]);
-            // A string or a path stands on a four-byte boundary; a signature does not.
+            // A string or path is four-byte aligned with a u32 length; a signature has a u8 one.
             while kind != b'g' && fields.len() % 4 != 0 {
                 fields.push(0);
             }
             if kind == b'g' {
-                // A signature is its own length, its characters and a terminator.
-                fields.extend([value.len() as u8]);
-                fields.extend(value);
-                fields.push(0);
+                fields.push(value.len() as u8);
             } else {
                 fields.extend((value.len() as u32).to_le_bytes());
-                fields.extend(value);
-                fields.push(0);
             }
+            fields.extend(value);
+            fields.push(0);
             end = fields.len();
             while fields.len() % 8 != 0 {
                 fields.push(0);
@@ -3919,11 +3837,10 @@ impl BusAsk {
         while message.len() % 8 != 0 {
             message.push(0);
         }
-        // The frame ends with the body the header counts. Padding after it would be read as
-        // the start of the next message on the stream.
+        // No padding after the body: it would read as the next message.
         message.extend(body);
         self.write_all(&message)?;
-        // The bus sends its own signals as well; only the answer to this call is returned.
+        // Skip the bus's own signals; return only this call's answer.
         let serial = self.serial;
         loop {
             let (reply, answer) = self.answer()?;
@@ -3933,7 +3850,7 @@ impl BusAsk {
         }
     }
 
-    /// One message as it arrives: the call it answers, if any, and its answer.
+    /// One message: the call it answers, if any, and its answer.
     fn answer(&mut self) -> Result<(Option<u32>, Answer)> {
         let invalid = || Fault::refuse("invalid_bus_message");
         let mut message = [0u8; 16].to_vec();
@@ -3946,14 +3863,14 @@ impl BusAsk {
             message[0] == b'l' && message[3] == 1 && body_len <= 1 << 20 && fields_len <= 1 << 16,
             "invalid_bus_message",
         )?;
-        // The header ends on an eight-byte boundary, whatever its fields array says.
+        // The header ends on an eight-byte boundary.
         let header = (16 + fields_len).div_ceil(8) * 8;
         message.resize(header + body_len, 0);
         self.read_exact(&mut message[16..])?;
         let (mut at, mut reply, mut error) = (16, None, None);
         while at + 2 < 16 + fields_len && message[at] != 0 {
             let code = message[at];
-            // Each field is a code, a signature of one type and its value.
+            // A field is a code, a one-type signature and its value.
             require(
                 message.get(at + 1) == Some(&1) && message.get(at + 3) == Some(&0),
                 "invalid_bus_message",
@@ -3994,16 +3911,13 @@ impl BusAsk {
             }
             at += (8 - at % 8) % 8;
         }
-        // Offsets count from the start of the message, where the body starts too.
+        // Body offsets count from the body's start.
         let body = message[header..].to_vec();
-        Ok(match error {
-            Some(error) => (reply, Answer::Error(error)),
-            None => (reply, Answer::Body(body)),
-        })
+        Ok((reply, error.map_or(Answer::Body(body), Answer::Error)))
     }
 }
 
-/// The little-endian word at `at`, when four bytes stand there.
+/// The little-endian u32 at `at`, if present.
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
     bytes
         .get(at..at + 4)
@@ -4011,10 +3925,10 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
-/// The one string of a body.
+/// A body's single string.
 fn text(body: &[u8]) -> Result<String> {
     let size = word(body, 0).unwrap_or(u32::MAX);
-    // The body may end on padding of its own.
+    // The body may end with padding.
     require(
         size < 256 && body.len() >= 5 + size as usize && body[4 + size as usize] == 0,
         "invalid_bus_message",
@@ -4023,13 +3937,13 @@ fn text(body: &[u8]) -> Result<String> {
     Ok(String::from_utf8_lossy(&body[4..4 + size]).into_owned())
 }
 
-/// The strings of a body: the list an array holds.
+/// A body's string array.
 fn texts(body: &[u8]) -> Result<Vec<String>> {
     let end = 4 + word(body, 0).unwrap_or(u32::MAX) as usize;
     require(end <= body.len(), "invalid_bus_message")?;
     let (mut at, mut names) = (4, Vec::new());
     while at < end {
-        // A name never starts with a zero byte; alignment and end padding do.
+        // A name never starts with zero; padding does.
         while at < end && body[at] == 0 {
             at += 1;
         }
@@ -4067,7 +3981,6 @@ impl Write for BusAsk {
     }
 }
 
-/// A body holding the one string `value`.
 fn text_body(value: &str) -> Vec<u8> {
     let mut body = (value.len() as u32).to_le_bytes().to_vec();
     body.extend(value.bytes());
@@ -4075,9 +3988,8 @@ fn text_body(value: &str) -> Vec<u8> {
     body
 }
 
-/// What the bus behind the route answered when asked which names exist: the unique name of
-/// the keyring service's owner, when it has one, and whether the proxy showed the scope's own
-/// names alone. The questions go to the bus daemon; the keyring service is not called.
+/// Ask the bus daemon behind the route (never the keyring) for the keyring owner's unique
+/// name and whether the proxy shows only the scope's names.
 fn names_behind(socket: &Path, until: Instant) -> Result<(Option<String>, bool)> {
     let refused = || Fault::refuse("secrets_bus_refused");
     let mut ask = BusAsk::connect(socket, until)?;
@@ -4085,7 +3997,7 @@ fn names_behind(socket: &Path, until: Instant) -> Result<(Option<String>, bool)>
         Answer::Body(body) => text(&body)?,
         Answer::Error(_) => return Err(refused()),
     };
-    // This call is the one with a body: the list asked after it shows the stream stands past it.
+    // The later list proves the stream stayed aligned past this call's body.
     let owner = match ask.call("GetNameOwner", "s", &text_body(SECRETS))? {
         Answer::Body(body) => Some(text(&body)?),
         Answer::Error(name) if name == NO_OWNER => None,
@@ -4101,7 +4013,7 @@ fn names_behind(socket: &Path, until: Instant) -> Result<(Option<String>, bool)>
     Ok((owner, scoped))
 }
 
-/// The first `separator` in `bytes`, with what stands on either side of it.
+/// Split `bytes` at the first `separator`.
 fn cut<'a>(bytes: &'a [u8], separator: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     let at = bytes
         .windows(separator.len())
@@ -4109,7 +4021,7 @@ fn cut<'a>(bytes: &'a [u8], separator: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     Some((&bytes[..at], &bytes[at + separator.len()..]))
 }
 
-/// Count what the proxy prints on one pipe, without keeping it.
+/// Count the proxy's output on one pipe without keeping it.
 fn tally(mut pipe: impl Read, calls: Arc<Mutex<SecretsCalls>>) {
     let (mut line, mut buffer, mut signal) = (Vec::new(), [0u8; 4096], false);
     loop {
@@ -4131,21 +4043,18 @@ fn tally(mut pipe: impl Read, calls: Arc<Mutex<SecretsCalls>>) {
     account(&line, &mut signal, &calls);
 }
 
-/// One line of the proxy's log, in the order the proxy prints them. `signal` says the line
-/// before was a signal on its way from the bus to the browser.
+/// One proxy log line, in order; `signal` marks a preceding bus-to-browser signal line.
 ///
-/// A call of the browser, `C7: -> <destination> call <interface>.<member> at <path>`, reached
-/// the keyring service when its destination is the scope's name or the unique name of the
-/// service's owner. The line alone does not say whether the proxy passed the call: one it
-/// stopped is logged the same way, then marked with one line or two (`Filtering message …`,
-/// `*HIDDEN* (ping)`), and answered by the proxy itself, `B4: <- (no sender) return from C7`.
-/// That answer is what is counted, once for each stopped message. A signal it did not pass on
-/// is marked by `*FILTERED IN*` on the line after the signal's own. Nothing else is kept.
+/// A browser call `C7: -> <destination> call <iface>.<member> at <path>` reached the keyring
+/// when its destination is the scope's name or the owner's unique name. A stopped call logs
+/// the same way, then `Filtering message …` and/or `*HIDDEN* (ping)`, and the proxy answers
+/// it itself: `B4: <- (no sender) return from C7`; each such answer counts one refusal. A
+/// signal not passed on is followed by `*FILTERED IN*`. Nothing else is kept.
 fn account(line: &[u8], signal: &mut bool, calls: &Arc<Mutex<SecretsCalls>>) {
     let Ok(mut calls) = calls.lock() else {
         return;
     };
-    // `C7: -> <destination> call …`: the destination stands between the arrow and the kind.
+    // `C7: -> <destination> call …`
     let call = cut(line, b" -> ").and_then(|(_, rest)| cut(rest, b" "));
     if let Some((name, kind)) = call
         && kind.starts_with(b"call")
@@ -4158,15 +4067,11 @@ fn account(line: &[u8], signal: &mut bool, calls: &Arc<Mutex<SecretsCalls>>) {
                     .is_some_and(|owner| owner.as_bytes() == name),
         );
     }
-    // `B4: <- <sender> return …` and `B4: <- <sender> signal …`. The proxy writes no sender
-    // on the answers it makes itself; a service's answer always has one.
+    // `B4: <- <sender> return|signal …`: only the proxy's own answers lack a sender.
     let (unsent, kind) = cut(line, b" <- ")
-        .map(|(_, rest)| {
-            // `(no sender)` is two words; every other name is one.
-            match rest.strip_prefix(b"(no sender) ") {
-                Some(kind) => (true, Some(kind)),
-                None => (false, cut(rest, b" ").map(|(_, kind)| kind)),
-            }
+        .map(|(_, rest)| match rest.strip_prefix(b"(no sender) ") {
+            Some(kind) => (true, Some(kind)),
+            None => (false, cut(rest, b" ").map(|(_, kind)| kind)),
         })
         .unwrap_or((false, None));
     let stopped = unsent && kind.is_some_and(|kind| kind.starts_with(b"return"));
@@ -4179,9 +4084,8 @@ fn process_path(pid: u32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
 
-/// Read only descriptor metadata for a witnessed process. Retain positive hits when
-/// descriptors disappear or become unreadable during a sample.
-fn source_fds(source: &crate::profile::SourceIdentity, pid: u32, birth: u64) -> (u64, bool) {
+/// Read only fd metadata of a witnessed process; hits survive fds vanishing mid-sample.
+fn source_fds(source: &profile::SourceIdentity, pid: u32, birth: u64) -> (u64, bool) {
     if x11::start(pid).ok() != Some(birth) {
         return (0, false);
     }
@@ -4235,17 +4139,14 @@ fn browser_processes(
     let mut queue = vec![(leader, birth), (owner_pid, owner_birth)];
     let mut database = OsString::from("--database=");
     database.push(root.join("Crash Reports"));
-    // Crashpad can detach and be reparented to the resident. Join its private
-    // database argument to this clone before inspecting any descriptors.
+    // A reparented crashpad joins this clone by its database argument.
     for pid in host_children()? {
         let pid = pid.as_raw_pid() as u32;
         let proc = process_path(pid);
-        let crashpad = match fs::read_to_string(proc.join("comm")) {
-            Ok(comm) => comm.trim() == "chrome_crashpad",
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let Some(comm) = existing(fs::read_to_string(proc.join("comm")))? else {
+            continue;
         };
-        if crashpad {
+        if comm.trim() == "chrome_crashpad" {
             let birth = x11::start(pid)?;
             let mut args = Vec::new();
             fs::File::open(proc.join("cmdline"))?
@@ -4288,12 +4189,12 @@ pub struct Owned {
     profile_lease: Option<fs::File>,
     profile_child: Option<Pid>,
     profile_launch_attempted: bool,
-    profile: Option<crate::profile::Candidate>,
+    profile: Option<Candidate>,
     profile_cloned: bool,
     owned_browser: bool,
     source_access: Option<SourceAccess>,
     secrets: Secrets,
-    profile_markers: Option<crate::profile::NativeMarkers>,
+    profile_markers: Option<profile::NativeMarkers>,
     profile_tmp: Option<(PathBuf, fs::File)>,
     external_tmp_cleanup_error: Option<Fault>,
     socket_dir: Option<(PathBuf, fs::File)>,
@@ -4306,14 +4207,14 @@ pub struct Owned {
     bound_display: bool,
     display_image: Option<FileIdentity>,
     program: Option<Program>,
-    program_access: Option<crate::atspi::ProgramAccess>,
+    program_access: Option<ProgramAccess>,
 }
 impl Owned {
     pub fn new(work: &Path, display: u16) -> Result<Self> {
         let temp_root = temporary_root()?;
         let dir = work.join(format!("e-{}", &token()?[..16]));
         let directory = create_private_directory(&dir)?;
-        crate::profile::sweep_orphan_clones(work);
+        profile::sweep_orphan_clones(work);
         Ok(Self {
             temp_root,
             profile_lease: None,
@@ -4346,7 +4247,7 @@ impl Owned {
         })
     }
 
-    pub(crate) fn take_program_access(&mut self) -> Option<crate::atspi::ProgramAccess> {
+    pub(crate) fn take_program_access(&mut self) -> Option<ProgramAccess> {
         self.program_access.take()
     }
     fn check_staging(&self) -> Result<()> {
@@ -4386,7 +4287,7 @@ impl Owned {
         Ok(socket)
     }
 
-    // Chrome's singleton markers live in the user-data root: the fixture's own root, else the clone.
+    // Chrome's singleton markers live in the user-data root: the fixture root, else the clone.
     fn singleton_root(&self) -> &fs::File {
         self.fixture_root
             .as_ref()
@@ -4423,7 +4324,7 @@ impl Owned {
             .map(|(capture, errors)| (Some(capture), errors))
             .unwrap_or_else(|_| (None, Stdio::null()));
         let launched = self.spawn(cmd, errors, capture);
-        // Release the command's writer so an exited child can signal EOF.
+        // Drop the command's writer so an exited child yields EOF.
         cmd.stderr(Stdio::null());
         launched
     }
@@ -4436,7 +4337,7 @@ impl Owned {
     ) -> Result<(u32, u64)> {
         let mut launched = LAUNCHED.lock().map_err(Fault::runtime)?;
         if let Some(end) = open_deadline() {
-            require(Instant::now() < end, "deadline")?;
+            in_time(end, "deadline")?;
         }
         let child = cmd
             .stderr(errors)
@@ -4481,7 +4382,7 @@ impl Owned {
             ));
         }
         let check_startup_deadline = || {
-            require(Instant::now() < until, "display_not_ready")
+            in_time(until, "display_not_ready")
                 .map_err(|_| display_fault("display_not_ready", n, "Xvfb startup timed out"))
         };
         check_startup_deadline()?;
@@ -4520,10 +4421,9 @@ impl Owned {
         self.bound_display = !self.children.is_empty();
         let (server_pid, server_start) = launched?;
         self.children[0].wait_display(n, until)?;
-        // Xvfb's displayfd announces listener readiness. Only the authenticated
-        // connection and its peer PID establish custody of the socket.
+        // displayfd only announces readiness; the authenticated peer PID proves custody.
         let connect = || {
-            // Hold the inode so an unlinked Xvfb socket cannot be mistaken for an inode reuse.
+            // Hold the inode so an unlinked socket cannot pass as inode reuse.
             let pinned = pin_path(&socket)?;
             let before = pinned.metadata()?;
             let x = x11::connect(n, &secret, Some(server_pid))?;
@@ -4546,9 +4446,7 @@ impl Owned {
         if present(&lock)? {
             let f = fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(
-                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-                )
+                .custom_flags((fd::OFlags::NOFOLLOW | fd::OFlags::NONBLOCK).bits() as i32)
                 .open(&lock)?;
             let m = f.metadata()?;
             require(
@@ -4588,8 +4486,7 @@ impl Owned {
     }
 
     pub fn open(&mut self, seed: &str) -> Result<(X, Witness, Value)> {
-        let deadline = open_deadline()
-            .unwrap_or_else(|| RequestBudget::current(Kind::Ordinary).operation_deadline());
+        let deadline = startup_deadline(Kind::Ordinary);
         let binary = editor()?;
         let (x, auth, server_pid, server_start, _) =
             self.private_display("1024x768x24", deadline)?;
@@ -4599,12 +4496,12 @@ impl Owned {
         fs::write(&output, seed)?;
         let mut editor = gedit(&binary, &self.dir, &display, &auth, &self.dir)?;
         let until = deadline.min(Instant::now() + startup_span(6.0));
-        require(Instant::now() < until, "missing_editor_window")?;
+        in_time(until, "missing_editor_window")?;
         let (pid, since) = self.launch(editor.arg(&output))?;
         let mut dependencies = launch_dependencies();
         dependencies["xvfb"] = self.display_dependency(server_pid, server_start)?;
         loop {
-            require(Instant::now() < until, "missing_editor_window")?;
+            in_time(until, "missing_editor_window")?;
             require(!self.children[1].exited()?, "editor_exited")?;
             let mut found = Vec::new();
             for id in x.query_tree(x11::root(&x))?.reply()?.children {
@@ -4622,7 +4519,7 @@ impl Owned {
             }
             require(found.len() <= 1, "ambiguous_editor")?;
             if let Some(w) = found.pop() {
-                require(Instant::now() < until, "missing_editor_window")?;
+                in_time(until, "missing_editor_window")?;
                 dependencies["editor"] =
                     binary
                         .image
@@ -4630,14 +4527,14 @@ impl Owned {
                 x.set_input_focus(InputFocus::PARENT, w.xid, 0u32)?
                     .check()?;
                 let focus = x11::focus(&x, w.xid)?;
-                require(Instant::now() < until, "missing_editor_window")?;
+                in_time(until, "missing_editor_window")?;
                 return Ok((
                     x,
                     w,
                     json!({"display":display,"xauthority":auth,"output_path":output,"xvfb_pid":server_pid,"xvfb_start":server_start,"focus":focus,"effective_dependencies":dependencies}),
                 ));
             }
-            crate::authority::retry_poll(until);
+            retry_poll(until);
         }
     }
     pub(crate) fn is_profile(&self) -> bool {
@@ -4675,14 +4572,14 @@ impl Owned {
         (self.bound_display || member) && self.display == n
     }
 
-    // The X socket can disappear before the rest of the owned resources.
-    // A saved external cleanup fault alone has nothing left to retry.
+    // The X socket can vanish before other owned resources; a saved external
+    // cleanup fault alone leaves nothing to retry.
     pub(crate) fn blocks_display(&self, n: u16, remove_staging: bool) -> bool {
         self.display == n && self.retryable_custody(remove_staging)
     }
 
-    /// Launch a program into this instance on a new or joined private display. Membership and
-    /// each group are recorded before their fallible checks, so rollback releases them.
+    /// Launch a program on a new or joined private display. Membership and groups are
+    /// recorded before their fallible checks, so rollback releases them.
     pub(crate) fn open_program(
         &mut self,
         seat: Seat,
@@ -4706,8 +4603,7 @@ impl Owned {
         expected: Option<&FileIdentity>,
         application: &mut Option<usize>,
     ) -> Result<(X, Witness, Display, Pid, Value)> {
-        let deadline = open_deadline()
-            .unwrap_or_else(|| RequestBudget::current(Kind::Ordinary).operation_deadline());
+        let deadline = startup_deadline(Kind::Ordinary);
         let binary = match (launch, expected) {
             (Launch::Argv { argv }, Some(image)) => Some(pin_program(argv, image)?),
             (_, None) => {
@@ -4726,8 +4622,8 @@ impl Owned {
             Seat::Join(d, asked) => (d, asked, false),
         };
         let mut c = if fresh {
-            // This display has no other holders. Record it before checking the
-            // cutoff so rollback can remove the newly allocated server staging.
+            // No other holders: record it before the cutoff check so rollback
+            // removes the new server staging.
             d.try_lock().map_err(Fault::runtime)?
         } else {
             deadline_display_lock(&d)?
@@ -4757,8 +4653,8 @@ impl Owned {
             "xvfb_pid":server.0,"xvfb_start":server.1});
         let mut names = vec![];
         if let Some(seeds) = seeds {
-            let dir = crate::profile::create_directory(&self.directory, c"exchange")?;
-            let dir = crate::profile::exclusive(dir, "exchange_busy")?;
+            let dir = profile::create_directory(&self.directory, c"exchange")?;
+            let dir = profile::exclusive(dir, "exchange_busy")?;
             let m = dir.metadata()?;
             (info["exchange"], info["exchange_dev"], info["exchange_ino"]) =
                 (json!(exchange), json!(m.dev()), json!(m.ino()));
@@ -4774,7 +4670,7 @@ impl Owned {
                     open.as_ref().is_none_or(|o| names.contains(o)),
                     "invalid_seed",
                 )?;
-                // A named seed opens as the final argument; without one gedit starts in the exchange.
+                // A named seed is the last argument; otherwise gedit browses the exchange.
                 let browse = open.is_none() && seeds.is_some();
                 let cwd = if browse { &exchange } else { &self.dir };
                 let binary = editor()?;
@@ -4830,7 +4726,7 @@ impl Owned {
                     .map(|spec| spec.mode);
                 match mode {
                     Some(LauncherMode::PrivateBus(name)) => {
-                        // Keep the server as our direct child and the client in the owned group.
+                        // The server stays our direct child; the client joins the owned group.
                         cmd.arg(format!("--app-id={name}"));
                         terminal = Some((name, identity, bus.clone()));
                     }
@@ -4859,7 +4755,7 @@ impl Owned {
                 (cmd, None)
             }
         };
-        require(Instant::now() < deadline, "deadline")?;
+        in_time(deadline, "deadline")?;
         *application = Some(self.children.len());
         let (pid, start) = self.launch_application(&mut cmd)?;
         let group = self.children.last().unwrap().pgid;
@@ -4897,7 +4793,7 @@ impl Owned {
                 .process_group(group.as_raw_pid())
                 .stderr(Stdio::null());
             program_env(&mut client, address, self.program_access.is_some());
-            require(Instant::now() < deadline, "deadline")?;
+            in_time(deadline, "deadline")?;
             terminal_client = Some(client.spawn()?);
         }
         let until = deadline.min(Instant::now() + startup_span(10.0));
@@ -4927,7 +4823,7 @@ impl Owned {
             }
             let mut found = vec![];
             clients(&x, |id| {
-                // XRes names the owning child, which must be in the app group around its witness.
+                // XRes names the owner, which must be in the app group around its witness.
                 let owner = (|| {
                     let Some(window_pid) = x11::client_pid(&x, id)?.filter(|&p| member(p, group))
                     else {
@@ -4977,7 +4873,7 @@ impl Owned {
             };
             match select_main(found, focus) {
                 Ok(Some(w)) if Instant::now() < until => break w,
-                last if !crate::authority::retry_poll(until) => {
+                last if !retry_poll(until) => {
                     last?;
                     require(!launcher_exited()?, "launcher_exited")?;
                     return Err(Fault::refuse("window_unproved"));
@@ -4985,7 +4881,7 @@ impl Owned {
                 _ => (),
             }
         };
-        // The preset fills the task screen from the origin before it is ready.
+        // The preset fills the screen from the origin before it is ready.
         let main = if let Some(binary) = editor {
             dependencies["editor"] =
                 binary
@@ -5001,13 +4897,13 @@ impl Owned {
             x.configure_window(main.xid, &aux)?.check()?;
             let until = deadline.min(Instant::now() + Duration::from_secs(3));
             loop {
-                require(Instant::now() < until, "geometry_unproved")?;
+                in_time(until, "geometry_unproved")?;
                 let w = x11::witness_with(&x, main.xid, main.pid, main.start_time, false)?;
-                require(Instant::now() < until, "geometry_unproved")?;
+                in_time(until, "geometry_unproved")?;
                 if (w.x, w.y, w.width, w.height) == (0, 0, width, height) {
                     break w;
                 }
-                crate::authority::retry_poll(until);
+                retry_poll(until);
             }
         } else {
             main
@@ -5057,7 +4953,7 @@ impl Owned {
         };
         info["title"] = json!(title);
         info["effective_dependencies"] = dependencies;
-        require(Instant::now() < deadline, "deadline")?;
+        in_time(deadline, "deadline")?;
         Ok((x, main, d, group, info))
     }
 
@@ -5068,7 +4964,7 @@ impl Owned {
         address: &str,
         bus: (u32, u64),
         deadline: Instant,
-    ) -> Result<(crate::atspi::ProgramAccess, Value)> {
+    ) -> Result<(ProgramAccess, Value)> {
         const UNAVAILABLE: &str = "ax_registry_unavailable";
         let unavailable = |_| Fault::refuse(UNAVAILABLE);
         let root = Path::new("/usr/libexec");
@@ -5081,14 +4977,13 @@ impl Owned {
             .env("AT_SPI_BUS_ADDRESS", address)
             .stderr(Stdio::null())
             .process_group(i32::try_from(bus.0).map_err(|_| Fault::refuse(UNAVAILABLE))?);
-        // The bus group's close drains and reaps its registry alongside the
-        // bus daemon. The registry must never share the app's X11 custody.
-        require(Instant::now() < deadline, UNAVAILABLE)?;
+        // The bus group's close reaps the registry; it never shares the app's X11 custody.
+        in_time(deadline, UNAVAILABLE)?;
         let mut child = cmd.spawn().map_err(|_| Fault::refuse(UNAVAILABLE))?;
         let pid = child.id();
         let startup = (|| {
             let start = x11::start(pid).map_err(unavailable)?;
-            let access = crate::atspi::ProgramAccess {
+            let access = ProgramAccess {
                 socket: self.bus_socket(),
                 bus,
                 registry: (pid, start),
@@ -5099,22 +4994,19 @@ impl Owned {
             Ok((access, dependency))
         })();
         if startup.is_err() {
-            // The child is waitable throughout startup. The bus group still
-            // owns it if immediate cleanup cannot establish disappearance.
+            // The child stays waitable; the bus group owns it if this cleanup cannot prove exit.
             child.kill().map_err(Fault::cleanup)?;
             let end = deadline.min(Instant::now() + Duration::from_secs(2));
             while child.try_wait().map_err(Fault::cleanup)?.is_none() {
-                // At expiry the bus group owns the remaining reap in rollback.
-                require(Instant::now() < deadline, "deadline")?;
-                require(Instant::now() < end, "ax_registry_cleanup_timeout")
-                    .map_err(Fault::cleanup)?;
+                in_time(deadline, "deadline")?;
+                in_time(end, "ax_registry_cleanup_timeout").map_err(Fault::cleanup)?;
                 wait_for_exit_wake(&[], end, Duration::from_millis(5));
             }
         }
         startup
     }
 
-    /// Start the instance's private session bus in the foreground; return its verified address.
+    /// Start the private session bus in the foreground; return its verified address.
     fn bus(
         &mut self,
         display: &str,
@@ -5123,14 +5015,13 @@ impl Owned {
         deadline: Instant,
     ) -> Result<(String, Value)> {
         let until = deadline.min(Instant::now() + startup_span(4.0));
-        require(Instant::now() < until, "bus_unproved")?;
+        in_time(until, "bus_unproved")?;
         let socket = self.allocate_bus_socket()?;
         let address = bus_address(&socket);
         let binary = Executable::system("dbus-daemon", "bus_unavailable")?;
         let mut cmd = binary.command();
         if qualified {
-            // Bus clients can communicate within the instance. Activation via installed
-            // session service files can spawn helpers outside the app's process group.
+            // No activation: installed service files could spawn helpers outside the app group.
             let config = self.dir.join("session-bus.conf");
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -5158,7 +5049,7 @@ impl Owned {
             .current_dir(&self.dir)
             .stdout(Stdio::piped())
             .args(["--nofork", "--nopidfile", "--print-address=1"]);
-        require(Instant::now() < until, "bus_unproved")?;
+        in_time(until, "bus_unproved")?;
         let (pid, start) = self.launch(&mut cmd)?;
         let group = self.children.last_mut().unwrap();
         let line = child_first_line(&mut group.child, 4096).and_then(|line| {
@@ -5184,18 +5075,17 @@ impl Owned {
             "bus_unproved",
         )?;
         let dependency = binary.image.witnessed(pid, start, "bus_unproved")?;
-        require(Instant::now() < until, "bus_unproved")?;
+        in_time(until, "bus_unproved")?;
         Ok((line.into(), dependency))
     }
 
-    /// The receipt identity of the group launched last.
     fn last_group(&self) -> Value {
         let g = self.children.last().unwrap();
         json!({"pid":g.child.id(),"start_time":g.since,"pgid":g.pgid.as_raw_pid()})
     }
 
-    /// Drain this instance's groups, census escapes, remove its staging, then leave the
-    /// display: the last member closes the server. A failure keeps the outstanding custody.
+    /// Drain groups, census escapes, remove staging, then leave the display (the last
+    /// member closes the server). A failure keeps the outstanding custody.
     fn close_instance(&mut self) -> Result<Value> {
         let mut receipt = self.close_owned()?;
         let p = self.program.as_mut().unwrap();
@@ -5205,14 +5095,14 @@ impl Owned {
         loop {
             match census(&p.baseline, &mut p.escaped) {
                 Ok(()) => break,
-                // A terminal's PTY child may exit on hangup after its server does.
+                // A terminal's PTY child may exit on hangup after its server.
                 Err(_) if p.audited_launcher && Instant::now() < deadline => {
                     let handles: Vec<_> = p
                         .escaped
                         .iter()
                         .filter_map(|&(pid, birth)| recorded_pidfd(Pid::from_raw(pid)?, birth))
                         .collect();
-                    // The census must also run when adoption or group membership changes.
+                    // Rerun the census when adoption or membership changes.
                     let interval = Duration::from_millis(25);
                     wait_for_exit_wake(&handles, deadline.min(Instant::now() + interval), interval);
                 }
@@ -5222,8 +5112,8 @@ impl Owned {
         self.remove_staging()?;
         let p = self.program.as_mut().unwrap();
         if let Some(d) = p.display.clone() {
-            // An expired rollback can still release an uncontended display.
-            // Waiting for a sibling must respect any active request cutoff.
+            // An expired rollback can still release an uncontended display; waiting
+            // for a sibling respects the request cutoff.
             let mut c = match d.try_lock() {
                 Ok(c) => c,
                 Err(TryLockError::WouldBlock) => {
@@ -5258,11 +5148,11 @@ impl Owned {
     }
     pub(crate) fn open_profile(
         &mut self,
-        p: &mut crate::profile::Candidate,
+        p: &mut Candidate,
         lease: Option<fs::File>,
         desktop: Option<&Path>,
         cdp: bool,
-        observer: &mut Option<crate::cdp::ProfilePort>,
+        observer: &mut Option<ProfilePort>,
         entry: Option<(&str, Option<&str>)>,
     ) -> Result<(X, Witness, Value)> {
         self.open_profile_until(
@@ -5279,11 +5169,11 @@ impl Owned {
     #[allow(clippy::too_many_arguments)]
     fn open_profile_until(
         &mut self,
-        p: &mut crate::profile::Candidate,
+        p: &mut Candidate,
         lease: Option<fs::File>,
         desktop: Option<&Path>,
         cdp: bool,
-        observer: &mut Option<crate::cdp::ProfilePort>,
+        observer: &mut Option<ProfilePort>,
         entry: Option<(&str, Option<&str>)>,
         startup: ProfileStartup,
     ) -> Result<(X, Witness, Value)> {
@@ -5292,12 +5182,12 @@ impl Owned {
             deadline,
             seed_home,
         } = startup;
-        require(Instant::now() < deadline, "deadline")?;
+        in_time(deadline, "deadline")?;
         let mut copy = None;
         self.profile_lease = Some(if let Some(lease) = lease {
             lease
         } else {
-            // This staging directory is the user-data root, with one custody identity.
+            // The staging directory is the user-data root.
             self.profile_cloned = true;
             self.check_staging()?;
             let (clone, report) = p.copy_to(&self.dir, &self.directory, deadline)?;
@@ -5316,7 +5206,7 @@ impl Owned {
                 None,
             )
         } else {
-            // A fixture entry opens at the measured legacy browser geometry.
+            // A fixture entry opens at the legacy browser geometry.
             let screen = match entry {
                 Some((_, screen)) => screen.unwrap_or("1280x900x24"),
                 None => "1024x768x24",
@@ -5344,7 +5234,7 @@ impl Owned {
         if self.profile_cloned {
             private_env(&mut cmd, &self.dir, &display, &auth).current_dir(&self.dir);
             if let Some(home) = seed_home {
-                // Chrome can generate a cache when no verified source is available.
+                // Chrome builds a cache when no verified source exists.
                 let _ = seed_fontconfig_cache(&home, &self.directory, deadline);
             }
             if self.owned_browser {
@@ -5365,8 +5255,7 @@ impl Owned {
                     }
                     None => false,
                 };
-                // Chrome is told which store holds its keys. Without the route it keeps the
-                // basic store, as it did with the session bus disabled for it.
+                // Without the route Chrome keeps the basic store.
                 if routed {
                     self.secrets.store = Some("gnome-libsecret");
                     cmd.env("DBUS_SESSION_BUS_ADDRESS", bus_address(&self.bus_socket()))
@@ -5383,7 +5272,7 @@ impl Owned {
                     .inspect_err(|error| self.retain_external_tmp_failure(error))?;
             cmd.env("TMPDIR", &tmp);
             self.profile_tmp = Some((tmp, directory));
-            // Chrome's crash service otherwise uses the default data directory.
+            // Otherwise Chrome's crash service uses the default data directory.
             cmd.env("BREAKPAD_DUMP_LOCATION", self.dir.join("Crash Reports"))
                 .arg("--disable-breakpad");
         } else {
@@ -5396,12 +5285,12 @@ impl Owned {
                 .stdout(Stdio::null());
         }
         if cdp {
-            *observer = Some(crate::cdp::ProfilePort::pipe(&mut cmd)?);
+            *observer = Some(ProfilePort::pipe(&mut cmd)?);
         }
         let until = deadline.min(Instant::now() + BROWSER_WINDOW_TIMEOUT);
         let w = self.launch_profile(p, &x, cmd, until, window_events)?;
         dependencies["chrome"] = p.witnessed_dependency(&w)?;
-        require(Instant::now() < deadline, "browser_window_timeout")?;
+        in_time(deadline, "browser_window_timeout")?;
         let mut info =
             json!({"display":display,"xauthority":auth,"effective_dependencies":dependencies});
         if let Some((tmp, _)) = &self.profile_tmp {
@@ -5413,13 +5302,12 @@ impl Owned {
         Ok((x, w, info))
     }
 
-    /// Launch Google Chrome on a fresh private root inside this staging tree.
-    /// The root is removed with the staging tree; its lease is held through teardown.
+    /// Launch Chrome on a fresh private root in this staging tree, leased through teardown.
     pub(crate) fn open_fixture(
         &mut self,
         url: &str,
-        observer: &mut Option<crate::cdp::ProfilePort>,
-    ) -> Result<(X, Witness, crate::profile::Candidate, Value)> {
+        observer: &mut Option<ProfilePort>,
+    ) -> Result<(X, Witness, Candidate, Value)> {
         let startup = ProfileStartup::current(Kind::Ordinary);
         let mut p = self.fresh_browser_profile()?;
         let lease = p.lease()?;
@@ -5435,12 +5323,12 @@ impl Owned {
         Ok((x, w, p, info))
     }
 
-    fn fresh_browser_profile(&mut self) -> Result<crate::profile::Candidate> {
+    fn fresh_browser_profile(&mut self) -> Result<Candidate> {
         self.profile_cloned = true;
         self.check_staging()?;
         let path = self.dir.join("chrome");
         let root = create_private_directory(&path)?;
-        let default = crate::profile::create_directory(&root, c"Default")?;
+        let default = profile::create_directory(&root, c"Default")?;
         self.fixture_root = Some((path.clone(), root));
         let preferences = fd::openat(
             &default,
@@ -5454,25 +5342,24 @@ impl Owned {
         )?;
         fs::File::from(preferences).write_all(b"{}")?;
         self.check_root()?;
-        crate::profile::fixture(&path)
+        profile::fixture(&path)
     }
 
-    /// `secrets_bus` is the session bus a clone of a real profile may reach the keyring on.
-    /// `secrets_access` is the caller's opt-out. A fresh profile never gets the route.
-    /// `seeded` names the clone of a profile a handle seeded, which is not one of the account's
-    /// own: it never gets the route either, whatever the caller asked.
+    /// `secrets_bus` is the keyring bus for a clone of a real profile; `secrets_access` is the
+    /// caller's opt-out. Fresh and `seeded` (handle-seeded, not the account's) profiles never
+    /// get the route.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_owned_browser(
         &mut self,
-        source: Option<crate::profile::Candidate>,
+        source: Option<Candidate>,
         url: &str,
         screen: &str,
         identity: &FileIdentity,
-        observer: &mut Option<crate::cdp::ProfilePort>,
+        observer: &mut Option<ProfilePort>,
         secrets_access: bool,
         secrets_bus: Option<String>,
         seeded: bool,
-    ) -> Result<(X, Witness, crate::profile::Candidate, Value, Option<Value>)> {
+    ) -> Result<(X, Witness, Candidate, Value, Option<Value>)> {
         self.open_owned_browser_until(
             source,
             url,
@@ -5489,19 +5376,18 @@ impl Owned {
     #[allow(clippy::too_many_arguments)]
     fn open_owned_browser_until(
         &mut self,
-        source: Option<crate::profile::Candidate>,
+        source: Option<Candidate>,
         url: &str,
         screen: &str,
         identity: &FileIdentity,
-        observer: &mut Option<crate::cdp::ProfilePort>,
+        observer: &mut Option<ProfilePort>,
         secrets_access: bool,
         secrets_bus: Option<String>,
         seeded: bool,
         startup: ProfileStartup,
-    ) -> Result<(X, Witness, crate::profile::Candidate, Value, Option<Value>)> {
-        require(Instant::now() < startup.deadline, "deadline")?;
+    ) -> Result<(X, Witness, Candidate, Value, Option<Value>)> {
+        in_time(startup.deadline, "deadline")?;
         self.owned_browser = true;
-        // The account's keyring is for clones of the account's own profiles alone.
         let account = source.is_some() && !seeded;
         let secrets_bus = secrets_bus.filter(|_| account && secrets_access);
         self.secrets = Secrets {
@@ -5553,7 +5439,7 @@ impl Owned {
         Ok((x, w, p, info, clone))
     }
 
-    /// owned_ready has checked the exact browser switches on the owned CDP pipe.
+    /// After owned_ready checked the exact browser switches on the CDP pipe.
     pub(crate) fn confirm_clone_argv(&mut self) {
         if let Some(access) = &mut self.source_access {
             access.clone_argv = Some(true);
@@ -5565,7 +5451,7 @@ impl Owned {
         let mut complete = false;
         let mut peak = 0;
         if let Some((group, owner)) = self.profile_group().zip(self.owner) {
-            // Repeat a racing sample. A hit from an incomplete attempt still counts.
+            // Repeat a racing sample; hits from incomplete attempts count.
             for _ in 0..3 {
                 let Ok(processes) = browser_processes(&self.dir, group, owner) else {
                     continue;
@@ -5594,7 +5480,7 @@ impl Owned {
         Some(access.receipt())
     }
 
-    /// Ask the bus behind the route which names exist, keeping what it said of the owner.
+    /// Ask the bus behind the route which names exist; keep its owner answer.
     fn names_behind(&mut self, until: Instant) -> Result<(Option<String>, bool)> {
         let answer = names_behind(&self.bus_socket(), until);
         let scoped = match &answer {
@@ -5609,9 +5495,8 @@ impl Owned {
         answer
     }
 
-    /// Start the route to the caller's session bus and check its scope before the browser sees
-    /// it. An unavailable route lets the browser use the basic store. Nothing here reads a
-    /// message the browser or the keyring sends.
+    /// Start and scope-check the keyring route before the browser sees it; an unavailable
+    /// route leaves the basic store. No browser or keyring message is read.
     fn secrets_route(
         &mut self,
         upstream: &str,
@@ -5670,23 +5555,14 @@ impl Owned {
                 return Ok(Route::Failed("proxy_unavailable"));
             }
         };
-        let pipes = [
-            group
-                .child
-                .stdout
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-            group
-                .child
-                .stderr
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        ];
+        let (out, err) = (group.child.stdout.take(), group.child.stderr.take());
+        let pipes: [Option<Box<dyn Read + Send>>; 2] =
+            [out.map(|p| Box::new(p) as _), err.map(|p| Box::new(p) as _)];
         for pipe in pipes.into_iter().flatten() {
             let calls = Arc::clone(&self.secrets.calls);
             thread::spawn(move || tally(pipe, calls));
         }
-        // The socket exists before the proxy listens on it: ask until the bus answers.
+        // The socket exists before the proxy listens: ask until the bus answers.
         let mut answer = Err("bus_unreachable");
         while Instant::now() < until {
             if self.children.last().unwrap().exited()? {
@@ -5694,7 +5570,7 @@ impl Owned {
                 break;
             }
             match self.names_behind(until) {
-                // A service the bus starts on demand may have an owner by now.
+                // An on-demand service may have an owner by now.
                 Ok((_, true)) if Instant::now() < until => {
                     answer = Ok(());
                     break;
@@ -5705,7 +5581,7 @@ impl Owned {
                     break;
                 }
                 Err(_) => {
-                    crate::authority::retry_poll(until);
+                    retry_poll(until);
                 }
             }
         }
@@ -5740,10 +5616,10 @@ impl Owned {
     }
 
     fn retire_failed_proxy(&mut self, index: usize, deadline: Instant) -> Result<()> {
-        // At the launch cutoff leave the group and pending socket to rollback.
-        require(Instant::now() < deadline, "deadline")?;
+        // At the cutoff, rollback owns the group and pending socket.
+        in_time(deadline, "deadline")?;
         if let Err(error) = self.reap_group(index) {
-            require(Instant::now() < deadline, "deadline")?;
+            in_time(deadline, "deadline")?;
             return Err(error);
         }
         self.remove_pending_proxy_socket()
@@ -5782,7 +5658,7 @@ impl Owned {
         Ok(())
     }
 
-    /// Only release the group and record its receipt after proving disappearance.
+    /// Release the group and record its receipt only after proving disappearance.
     fn reap_group(&mut self, index: usize) -> Result<()> {
         let group = &mut self.children[index];
         if self.profile_child == Some(group.pgid) {
@@ -5799,13 +5675,12 @@ impl Owned {
         Ok(())
     }
 
-    /// The route as it stands once the browser is open: the grant, the store named to Chrome,
-    /// and what separates a keyring the browser cannot reach from a session the site refuses.
+    /// The route once the browser is open: grant, store, and whether the keyring is
+    /// unreachable rather than refused by the site.
     pub(crate) fn secrets_receipt(&mut self) -> Value {
-        // Only a route that stands is asked again. One that failed its check is gone, and its
-        // socket with it: nothing is sent to where it listened.
+        // Only a standing route is asked again; a failed one's socket is gone.
         if self.secrets.granted {
-            let until = crate::authority::child_deadline(4.0, startup_span(4.0));
+            let until = child_deadline(4.0, startup_span(4.0));
             let _ = self.names_behind(until);
         }
         let secrets = &self.secrets;
@@ -5849,7 +5724,7 @@ impl Owned {
         receipt
     }
 
-    /// The route's end: whether its proxy is gone and its socket left the staging tree.
+    /// Whether the proxy is gone and its socket left the staging tree.
     fn secrets_removal(&self) -> Value {
         let Some(proxy) = &self.secrets.proxy else {
             return json!({"proxy":null,"proxy_lifecycle":"not_created","socket_absent":null,
@@ -5876,13 +5751,13 @@ impl Owned {
 
     fn launch_profile(
         &mut self,
-        p: &mut crate::profile::Candidate,
+        p: &mut Candidate,
         x: &X,
         mut cmd: Command,
         until: Instant,
         window_events: Option<BrowserWindowEvents>,
     ) -> Result<Witness> {
-        require(Instant::now() < until, "browser_window_timeout")?;
+        in_time(until, "browser_window_timeout")?;
         let next = self.children.len();
         self.profile_launch_attempted = true;
         let launched = self.launch_application(&mut cmd);
@@ -5907,7 +5782,7 @@ impl Owned {
                 let birth = x11::start(pid)?;
                 let mut found = None;
                 if self.profile_cloned && self.profile_markers.is_none() {
-                    self.profile_markers = Some(crate::profile::NativeMarkers::witnessed(
+                    self.profile_markers = Some(profile::NativeMarkers::witnessed(
                         self.singleton_root(),
                         holder,
                     )?);
@@ -5933,14 +5808,14 @@ impl Owned {
                 }
                 if let Some((w, seal)) = found {
                     require(!group.exited()?, "launcher_exited")?;
-                    require(Instant::now() < until, "window_profile_unproved")?;
+                    in_time(until, "window_profile_unproved")?;
                     if self.profile_cloned {
-                        self.profile_markers = Some(crate::profile::NativeMarkers::witnessed(
+                        self.profile_markers = Some(profile::NativeMarkers::witnessed(
                             self.singleton_root(),
                             holder,
                         )?);
                     }
-                    require(Instant::now() < until, "window_profile_unproved")?;
+                    in_time(until, "window_profile_unproved")?;
                     p.seal(seal);
                     self.profile = Some(p.clone());
                     return Ok(w);
@@ -5949,7 +5824,7 @@ impl Owned {
             if let Some(wake) = &wake {
                 wake.wait(until);
             } else {
-                crate::authority::retry_poll(until);
+                retry_poll(until);
             }
         }
     }
@@ -5960,7 +5835,7 @@ impl Owned {
             .find(|g| !g.reaped && Some(g.pgid) == self.profile_child)
     }
 
-    fn notify(&self, x: &X, w: &Witness, p: &crate::profile::Candidate) -> Result<bool> {
+    fn notify(&self, x: &X, w: &Witness, p: &Candidate) -> Result<bool> {
         let pid = Pid::from_raw(i32::try_from(w.pid).map_err(Fault::runtime)?)
             .ok_or_else(|| Fault::refuse("invalid_child_group"))?;
         let Some(group) = self
@@ -5969,22 +5844,19 @@ impl Owned {
         else {
             return Ok(false);
         };
-        // A browser that has already left, as Chrome does when the session bus it was
-        // given goes away, has nothing to notify. Its exit is the host's own child, and
-        // the group is drained below as one that was not notified.
+        // A browser that already left (as when its session bus goes) has nothing to
+        // notify; its group drains as not notified.
         if group.exited()? {
             return Ok(false);
         }
         let stamp = server_time(x)?;
-        // A WM may reparent the client. Reacquire its sealed XID under the
-        // server grab so a replacement cannot receive the close notification.
+        // Reacquire the sealed XID under the grab so a replacement never gets the close.
         x11::grabbed(x, || {
             let now = match x11::witness(x, w.xid, w.pid, w.start_time) {
                 Err(e) if e.code == "stale_target" => return Ok(false),
                 result => result?,
             };
-            // The binding's per-connection subscription survives reparenting but
-            // is lost when the XID is destroyed, even if its owner reuses the ID.
+            // The subscription survives reparenting but not XID destruction or reuse.
             if !x
                 .get_window_attributes(w.xid)?
                 .reply()?
@@ -6028,7 +5900,7 @@ impl Owned {
 
     fn finish_with_notification(
         &mut self,
-        notify: impl FnOnce(&Self, &crate::profile::Candidate) -> Result<bool>,
+        notify: impl FnOnce(&Self, &Candidate) -> Result<bool>,
         after_notify: impl FnOnce(),
     ) -> Result<Value> {
         self.sample_source_access();
@@ -6071,7 +5943,7 @@ impl Owned {
         self.remove_staging()?;
         self.finish_cleanup(receipt)
     }
-    /// Unlink the staging tree by its pinned identity once nothing it holds is outstanding.
+    /// Unlink the pinned staging tree once nothing it holds is outstanding.
     fn remove_staging(&mut self) -> Result<()> {
         if !self.profile_cloned
             && self.children.is_empty()
@@ -6090,7 +5962,7 @@ impl Owned {
     }
 
     fn finish_cleanup(&self, receipt: Value) -> Result<Value> {
-        // The saved fault keeps custody after all independently proved cleanup.
+        // The saved fault keeps custody after all other proved cleanup.
         if let Some(error) = &self.external_tmp_cleanup_error {
             return Err(Fault::cleanup(error));
         }
@@ -6106,8 +5978,7 @@ impl Owned {
                 .map_or(&self.dir, |(path, _)| path);
             require(&profile.root == root, "staging_replaced")?;
         }
-        // Only a symlink can speak for Chrome's native lock. Other entries
-        // are drained with the pinned staging tree.
+        // Only a symlink is Chrome's native lock; other entries drain with the tree.
         match fd::statat(
             self.singleton_root(),
             "SingletonLock",
@@ -6121,10 +5992,7 @@ impl Owned {
         if let Some(owner) = profile.native_owner()? {
             let pid = Pid::from_raw(i32::try_from(owner.pid).map_err(Fault::cleanup)?)
                 .ok_or_else(|| Fault::cleanup("clone owner unproved"))?;
-            require(
-                rustix::process::test_kill_process(pid) == Err(Errno::SRCH),
-                "profile_busy",
-            )?;
+            require(test_kill_process(pid) == Err(Errno::SRCH), "profile_busy")?;
         }
         Ok(())
     }
@@ -6135,12 +6003,11 @@ impl Owned {
             && pid.as_raw_pid() > 1
             && let Some(group) = self.profile_group()
             && !self.notified
-            && let Ok(handle) =
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+            && let Ok(handle) = pidfd_open(pid, PidfdFlags::empty())
             && in_profile_group(pid, group.pgid)
             && x11::start(pid.as_raw_pid() as u32).ok() == Some(birth)
         {
-            match rustix::process::pidfd_send_signal(handle, Signal::TERM) {
+            match pidfd_send_signal(handle, Signal::TERM) {
                 Ok(()) => {
                     if let Some(profile) = &self.profile
                         && (!self.profile_cloned || self.check_profile_roots().is_ok())
@@ -6214,7 +6081,7 @@ impl Owned {
             } else if !self.owned_browser
                 && let Some(p) = &self.profile
             {
-                // A retained or foreign marker independently blocks a new lease.
+                // A retained or foreign marker blocks a new lease on its own.
                 let native = p.native_idle();
                 if native.is_ok() || native.as_ref().is_err_and(|e| e.code == "profile_busy") {
                     self.profile_lease.take();
@@ -6234,8 +6101,7 @@ impl Owned {
                     .all(|(path, _)| !path.starts_with(&self.dir))
                 && cleanup_proved(self.prove_clone_idle(), &mut first)
             {
-                // Retire witnessed legacy clone markers in their usual order. The pinned
-                // tree drain covers markers that appeared after the startup witness.
+                // Retire witnessed legacy markers in order; the tree drain covers later ones.
                 if !self.owned_browser
                     && let Some(markers) = &self.profile_markers
                 {

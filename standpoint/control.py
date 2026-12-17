@@ -132,6 +132,17 @@ def _hold(stage, reason, next_action, *, retry_after_ms=0, result=None, evidence
                    dict(stage=stage, reason=reason, retry_after_ms=retry_after_ms, next_action=next_action))
 
 
+def _opaque_proposal_refusal(code):
+    if code == "HOLD":
+        return _hold(PROPOSE, "session_busy", "retry_original", retry_after_ms=50)
+    reason, action = {
+        "STALE_FRAME": ("stale_frame", "observe"),
+        "NO_LEASE": ("lease_unavailable", "inspect_session"),
+        "INPUT_UNCERTAIN": ("input_uncertain", "wait_original"),
+    }[code]
+    return Outcome(False, code, error_detail=dict(stage=PROPOSE, reason=reason, next_action=action))
+
+
 def _with_hold_detail(reply):
     if reply["code"] != "HOLD":
         return reply
@@ -530,7 +541,7 @@ class Dispatcher:
                 return reply
             # A delayed observe reply can finish after a newer publication.
             if (prior is not None and prior.binding != binding and not prior.spent
-                    and self._facade_live(prior, False) is not False):
+                    and self._facade_live(prior, False) in (True, None, "HOLD")):
                 return reply
             self._forget_context(session_id)
             if type(expires_ns) is not int or observation_remaining_ns(expires_ns) <= 0:
@@ -874,17 +885,44 @@ class BoundControl(_ControlRegistry):
 
     def _action_context_live(self, context, check_native):
         with self.lock:
-            cycle = self.cycle
-            request = {"op": PROPOSE, "context": context.binding}
-            lease = self.lease
-            return (not self.stopping and not self.closing and not self.input_unsettled
-                    and not self.evidence_invalid and not self.authority_revoked and self.closed_lease is None
-                    and cycle is not None and not cycle.retired and not cycle.proposed
-                    and cycle.observation is not None and cycle.published_request is not None
-                    and cycle.expires_ns == context.expires_ns
-                    and cycle.observation.identity == context.binding["observation_id"]
-                    and lease is not None and lease.admits(request, context.identity)
-                    and (not check_native or self._current(cycle)))
+            cycle, lease = self.cycle, self.lease
+            binding = context.binding
+            if self.evidence_invalid:
+                # The lane cannot substantiate a runtime state after evidence integrity is lost.
+                return False
+            if (context.identity != self.identity or self.stopping or self.closing or self.authority_revoked
+                    or self.closed_lease is not None or lease is None
+                    or not replace(lease, control_epoch=binding["control_epoch"]).admits(
+                        {"context": binding}, context.identity)):
+                return "NO_LEASE"
+            if self.input_unsettled:
+                return "INPUT_UNCERTAIN"
+            if (context.spent or cycle is None or cycle.retired or cycle.proposed
+                    or cycle.observation is None or cycle.published_request is None
+                    or cycle.expires_ns != context.expires_ns or context.expires_ns is None
+                    or observation_remaining_ns(context.expires_ns) <= 0
+                    or cycle.observation.identity != binding["observation_id"]
+                    or lease.control_epoch != binding["control_epoch"]):
+                return "STALE_FRAME"
+            if not check_native:
+                return True
+            try:
+                status = self._status()
+                if status.get("input_fenced") is True:
+                    return "INPUT_UNCERTAIN"
+                self._track_custody(status)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                return "HOLD" if _transient_context_read(error) else "NO_LEASE"
+            if self.authority_revoked or status["holder"] != "ai" or status["control_epoch"] != self.expected_epoch:
+                return "NO_LEASE"
+            try:
+                if self._publication_current(cycle, status):
+                    return True
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if _transient_context_read(error):
+                    return "HOLD"
+            self._retire_unproposed()
+            return "STALE_FRAME"
 
     @property
     def reusable(self):
@@ -1458,18 +1496,21 @@ class BoundControl(_ControlRegistry):
             return Outcome(True, cycle.code, result, evidence)
         return self._deny(cycle.code, evidence=evidence)
 
+    def _publication_current(self, cycle, status):
+        capture = cycle.observation.capture
+        return ((cycle.expires_ns is None or observation_remaining_ns(cycle.expires_ns) > 0)
+                and status["control_epoch"] == capture.publication.control_epoch
+                and (capture.program is None or self.use.current(capture)))
+
     def _current(self, cycle):
         """Admit only while the host still grants AI custody at the observed control epoch."""
         try:
             status = self._status()
             self._track_custody(status)
-            capture = cycle.observation.capture
             current = (not self.authority_revoked
-                       and (cycle.expires_ns is None or observation_remaining_ns(cycle.expires_ns) > 0)
                        and status["holder"] == "ai"
                        and status["control_epoch"] == self.expected_epoch
-                       == capture.publication.control_epoch
-                       and (capture.program is None or self.use.current(capture)))
+                       and self._publication_current(cycle, status))
         except (wire.WireError, ValueError, KeyError, TypeError, OSError):
             current = False
         if not current:
@@ -1716,10 +1757,14 @@ def project_reply_remedy(reply):
     recovery = remedy(code)
     if recovery is None:
         return reply
-    if (isinstance(detail := reply.get("error_detail"), dict)
-            and (code == "NO_LEASE" or (code == "HOLD" and detail.get("reason") == "active_session_limit"))
-            and isinstance(action := detail.get("next_action"), str) and action):
-        return reply | recovery | {"next_action": action}
+    detail = reply.get("error_detail")
+    if isinstance(detail, dict):
+        reason, action = detail.get("reason"), detail.get("next_action")
+        if code == "HOLD" and reason in ("active_session_limit", "display_range_exhausted"):
+            return reply | remedy(reason)
+        if (isinstance(action, str) and action and
+                (code == "NO_LEASE" or (code == "HOLD" and (reason, action) == ("session_busy", "retry_original")))):
+            return reply | recovery | {"next_action": action}
     if "next_action" in reply:
         recovery = recovery | {"next_action": reply["next_action"]}
     return reply | recovery

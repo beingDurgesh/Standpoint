@@ -192,8 +192,8 @@
               "evidence": "absent"
             }
           ],
-          "remedies": ["HOLD", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "VM_IDENTITY_UNPROVED", "CLEANUP_UNPROVED"],
-          "recovery": "Repeat the original request while pending. Retain the allocation when teardown is unproved.",
+          "remedies": ["HOLD", "active_session_limit", "display_range_exhausted", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "VM_IDENTITY_UNPROVED", "CLEANUP_UNPROVED"],
+          "recovery": "Poll an admitted open by its original ID while pending. For a terminal capacity HOLD, close a session and submit a fresh ID. Retain the allocation when teardown is unproved.",
           "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
           "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
           "description": "Open an owned session.",
@@ -2097,6 +2097,14 @@
     "HOLD": {
       "retryable": true,
       "next_action": "Poll the original request within a deadline and inspect the owned session state."
+    },
+    "active_session_limit": {
+      "retryable": false,
+      "next_action": "close_session_and_submit_new_request"
+    },
+    "display_range_exhausted": {
+      "retryable": false,
+      "next_action": "close_session_and_submit_new_request"
     },
     "NO_LEASE": {
       "retryable": false,

@@ -17,10 +17,10 @@ import tomllib
 
 from standpoint.control import (
     OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, OpaqueClaim, Outcome,
-    _hold, _past_result, _reply as control_reply, _with_hold_detail, canonical, decode_message, project_reply_remedy,
-    stdio_lines,
+    _hold, _opaque_proposal_refusal, _past_result, _reply as control_reply, _with_hold_detail, canonical,
+    decode_message, project_reply_remedy, stdio_lines,
 )
-from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA, observation_remaining_ns
+from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
 from standpoint.program import _dispatch_trace
 from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, validate
 from standpoint.session import digest, json_bytes
@@ -540,8 +540,7 @@ def _bound_proposal(dispatcher, request, identity, sha, opaque, action, call):
         saved = dispatcher.requests.lookup(key, sha, opaque=opaque)
         if saved is not None:
             return replay(saved)
-        if (dispatcher._facade_live is None or dispatcher._contexts.get(entry.token) is not entry or entry.spent
-                or observation_remaining_ns(entry.expires_ns) <= 0):
+        if dispatcher._facade_live is None or dispatcher._contexts.get(entry.token) is not entry:
             raise dispatcher._invalid_context()
 
     with dispatcher._contexts_lock:
@@ -557,12 +556,20 @@ def _bound_proposal(dispatcher, request, identity, sha, opaque, action, call):
             if (reply := lookup()) is not None:
                 return reply
             current = dispatcher._facade_live(entry, False)
-            if status is not True or current is not True:
-                raise dispatcher._invalid_context(retry=status is not False and current is not False)
+            if status is False or current is False:
+                raise dispatcher._invalid_context()
+            refusal = status if current is True else current
+            if current in {"STALE_FRAME", "HOLD"}:
+                if status in {"NO_LEASE", "INPUT_UNCERTAIN"}:
+                    refusal = status
+                elif status is True and not admitted:
+                    refusal = "NO_LEASE"
+            if refusal is not True:
+                return control_reply(request, sha, _opaque_proposal_refusal(refusal))
             if dispatcher._check_action(entry, action) is False:
                 return control_reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
             if not admitted:
-                return control_reply(request, sha, Outcome(False, "NO_LEASE"))
+                return control_reply(request, sha, _opaque_proposal_refusal("NO_LEASE"))
             saved = dispatcher.requests.claim(key, sha, opaque=opaque)
             if saved is not None:
                 return replay(saved)

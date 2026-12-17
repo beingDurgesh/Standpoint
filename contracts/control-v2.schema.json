@@ -688,7 +688,7 @@
         "retry_after_ms": {"type": "integer", "minimum": 0},
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
         "next_context": {"$ref": "#/$defs/Session"},
-        "observation": {"$ref": "#/$defs/AccessibilityResult"},
+        "observation": {"$ref": "observation-v1.schema.json#/$defs/NestedObservation"},
         "windows": {"type": "array", "items": {"type": "object"}}
       },
       "if": {"anyOf": [
@@ -743,7 +743,10 @@
         },
         "result": {
           "type": "object",
-          "properties": {"observation": {"$ref": "#/$defs/AccessibilityResult"}}
+          "properties": {"observation": {
+            "description": "Context-free successor view. The reply-level context binds it.",
+            "$ref": "observation-v1.schema.json#/$defs/NestedObservation"
+          }}
         },
         "effective_request_sha256": {"$ref": "#/$defs/Digest"},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/Evidence"}},
@@ -762,6 +765,31 @@
         {
           "if": {"properties": {"ok": {"const": true}, "op": {"enum": ["standpoint.session.open", "standpoint.observe"]}}},
           "then": {"properties": {"result": {"$ref": "#/$defs/AccessibilityResult"}}}
+        },
+        {
+          "description": "A nested open view is bound by the raw session context in the same result.",
+          "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
+          "then": {"properties": {"result": {"dependentSchemas": {"observation": {
+            "required": ["context"], "properties": {"context": {"$ref": "#/$defs/Session"}}
+          }}}}}
+        },
+        {
+          "description": "A nested settled successor view is bound by the raw next_context in the same result.",
+          "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.propose"}, "code": {"const": "SETTLED"}}},
+          "then": {"properties": {"result": {"dependentSchemas": {"observation": {
+            "required": ["next_context"], "properties": {"next_context": {"$ref": "#/$defs/Session"}}
+          }}}}}
+        },
+        {
+          "description": "Other successful replies carry no nested view. Failures scope theirs through FailureResult.",
+          "if": {"properties": {"ok": {"const": true}, "code": {"not": {"const": "HOLD"}}}},
+          "then": {
+            "if": {"anyOf": [
+              {"properties": {"op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
+              {"properties": {"op": {"const": "standpoint.propose"}, "code": {"const": "SETTLED"}}}
+            ]},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "observation"}}}}}
+          }
         },
         {
           "if": {"properties": {"code": {"const": "HOLD"}}},

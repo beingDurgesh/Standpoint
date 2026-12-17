@@ -1008,6 +1008,14 @@ struct WatchedWindows {
     canvas: Option<Box<x11::canvas::Canvas>>,
     #[cfg(test)]
     canvas_step: Option<(String, u8)>,
+    // Lab opt-in for one admitted plan digest, the detached dispatch of one
+    // overlapped ordinal and the lane's ordered whole-drawable evidence.
+    #[cfg(test)]
+    overlap_select: Option<(String, u8)>,
+    #[cfg(test)]
+    overlap: Option<Box<overlap::Detach>>,
+    #[cfg(test)]
+    overlap_damage: Option<run_grounding::SearchDamage>,
     search: Option<run_grounding::SearchDamage>,
     run_region: Option<run_executor::RegionCheck>,
 }
@@ -1315,6 +1323,13 @@ fn same_target(w: &Witness, known: &Witness) -> Result<()> {
     )
 }
 fn joined(before: &Frame, after: &Frame, ack: &Value) -> bool {
+    joined_after(before, after, ack, 0)
+}
+
+// `later` counts only this writer's own acknowledged inputs after `ack`.
+// Any other advance of the control epoch still breaks the join.
+fn joined_after(before: &Frame, after: &Frame, ack: &Value, later: u64) -> bool {
+    let own = before.control_epoch.checked_add(1);
     let drawable = |f: &Frame| (f.xid, f.pid, f.start_time, f.width, f.height);
     before.host == after.host
         && before.session == after.session
@@ -1324,8 +1339,8 @@ fn joined(before: &Frame, after: &Frame, ack: &Value) -> bool {
         && before.depth == after.depth
         && before.bpp == after.bpp
         && ack["frame_id"].as_str() == Some(&before.frame_id)
-        && ack["control_epoch"].as_u64() == Some(after.control_epoch)
-        && before.control_epoch.checked_add(1) == Some(after.control_epoch)
+        && ack["control_epoch"].as_u64() == own
+        && own.and_then(|own| own.checked_add(later)) == Some(after.control_epoch)
         && after.sequence > before.sequence
         && after.geometry_epoch == before.geometry_epoch
         && drawable(before) == drawable(after)
@@ -1645,12 +1660,15 @@ impl ProgramEdit {
         {
             return Err(Fault::refuse(reason));
         }
+        let before_omitted = before.snapshot.click_budget_omitted_count;
+        let after_omitted = after.snapshot.click_budget_omitted_count;
         if before.snapshot.targets != after.snapshot.targets
-            || before.snapshot.click_budget_omitted != after.snapshot.click_budget_omitted
+            || (before_omitted > 0) != (after_omitted > 0)
         {
             after.snapshot.targets.clear();
         }
-        after.snapshot.click_budget_omitted |= before.snapshot.click_budget_omitted;
+        // The samples can omit the same controls. Their maximum is a lower bound.
+        after.snapshot.click_budget_omitted_count = before_omitted.max(after_omitted);
         Ok(after)
     }
 
@@ -1689,8 +1707,9 @@ impl ProgramEdit {
             if !snapshot.targets.is_empty() {
                 reply["click_targets"] = snapshot.click_views();
             }
-            if snapshot.click_budget_omitted {
+            if snapshot.click_budget_omitted_count > 0 {
                 reply["click_budget_omitted"] = json!(true);
+                reply["click_budget_omitted_count"] = json!(snapshot.click_budget_omitted_count);
             }
         }
         if let ProgramAx::Joined(sample) = &view.ax {
@@ -2214,6 +2233,10 @@ fn drain_pending(
         }
         if let Some(search) = &mut windows.search {
             search.note(&event);
+        }
+        #[cfg(test)]
+        if let Some(lane) = &mut windows.overlap_damage {
+            lane.note(&event);
         }
         *control += u64::from(windows.program_event(&event, x11::root(x), main));
         let window = match event {
@@ -2927,9 +2950,13 @@ impl Binding {
             && at.popups.is_empty()
             && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
                 .is_ok_and(|popups| popups.is_empty());
-        let first_paint_pending = targets.is_empty()
-            && at.first_paint_pending
-            && at.world_revision == b.port.owned_world_revision();
+        // The joined witness proves the captured document was held before its
+        // first paint. Fields can already have layout boxes while the pixels stay
+        // blank, so visual readiness is reported apart from the empty inventory.
+        // A barrier that clears during the capture leaves the pixels unproved.
+        let current = at.world_revision == b.port.owned_world_revision();
+        let paint_pending = current && at.paint_pending;
+        let first_paint_pending = current && targets.is_empty() && at.first_paint_pending;
         let mut projection = b.port.tab_projection(&at.document, b.key, b.type_text);
         self.browser_publication(id)?;
         authority_live()?;
@@ -2941,6 +2968,9 @@ impl Binding {
         projection["handoff"] = json!(handoff);
         if first_paint_pending {
             projection["first_paint_pending"] = json!(true);
+        }
+        if paint_pending {
+            projection["paint_pending"] = json!(true);
         }
         Ok(projection)
     }
@@ -3487,8 +3517,12 @@ impl Binding {
                         Ok::<_, Fault>((before, dialog))
                     })?;
                     let world_revision = b.port.owned_world_revision();
-                    let mut first_paint_pending =
+                    // Paint is sampled before and after the pixels independently.
+                    // A barrier held across the capture is ISS71's strict witness;
+                    // either sample proves the captured pixels unpainted.
+                    let pending_before =
                         dialog.is_none() && timed("cdp", || b.port.first_paint_pending(&before));
+                    let mut paint = (false, pending_before);
                     let result = timed("observe_capture", || {
                         x11::capture_browser(&self.x, &w, &mut browser_popups)
                     })?;
@@ -3506,14 +3540,17 @@ impl Binding {
                             )?;
                             browser_dialog = Some(dialog);
                         } else {
-                            first_paint_pending =
-                                first_paint_pending && b.port.first_paint_pending(&before);
+                            let pending_after = b.port.first_paint_pending(&before);
+                            paint = (
+                                pending_before && pending_after,
+                                pending_before || pending_after,
+                            );
                             b.port
                                 .check_owned_document(surface.0, surface.1, surface.2, &before)?;
                         }
                         Ok::<_, Fault>(())
                     })?;
-                    owned_document = Some((before, world_revision, first_paint_pending));
+                    owned_document = Some((before, world_revision, paint));
                     Ok(result)
                 }
                 Some(_) => timed("observe_capture", || {
@@ -3650,7 +3687,7 @@ impl Binding {
             publish_ns: ns(t),
         };
         let metadata = serde_json::to_value(&f)?;
-        if let (Some(b), Some((document, world_revision, first_paint_pending))) =
+        if let (Some(b), Some((document, world_revision, (first_paint_pending, paint_pending)))) =
             (&mut self.owned_browser, owned_document)
         {
             let document_id = b.document_id(&document)?;
@@ -3662,6 +3699,7 @@ impl Binding {
                 document_id,
                 world_revision,
                 first_paint_pending,
+                paint_pending,
                 popups: browser_popups,
                 fields: None,
             });
@@ -4216,6 +4254,17 @@ impl Binding {
                     if wait_remainder {
                         stage.early = false;
                         return Ok((None, staged));
+                    }
+                    #[cfg(test)]
+                    if let Some(lane) = &mut dead.overlap {
+                        // Erratum 2. The whole pre-button R against the
+                        // pre-hover baseline, under the grab of this press.
+                        let clean = pixels == proof.before_rgb;
+                        lane.hover_clean = Some(clean);
+                        if lane.strict && !clean {
+                            self.grant.take();
+                            return Err(Fault::refuse(overlap::UNQUALIFIED));
+                        }
                     }
                     proof.pre_input_rgb.replace(Some(pixels));
                     proof.positioned_program_click.set(program_click);
@@ -7247,7 +7296,10 @@ struct BrowserPublication {
     dialog_observed: bool,
     document_id: String,
     world_revision: u64,
+    // Held before and after the pixel capture.
     first_paint_pending: bool,
+    // Held before or after the pixel capture.
+    paint_pending: bool,
     popups: Vec<x11::SurfaceRect>,
     fields: Option<Vec<BrowserField>>,
 }
@@ -8521,6 +8573,691 @@ mod canvas {
             record["motion"] = json!(true);
         }
         result
+    }
+}
+
+/// Isolated Lab builds only: S1 stays off in release. A later press may cross
+/// once every open predecessor has a validated F, while their proofs are
+/// still open. Each ordinal keeps its own ACK, both baselines, F, G and J.
+/// This window can withhold or taint a proof. It never supplies one.
+#[cfg(test)]
+mod overlap {
+    use super::*;
+    use crate::{action::mono_ns, run_reactor::AppLiveness};
+
+    pub(super) const UNQUALIFIED: &str = "overlap_hover_unqualified";
+    pub(super) const TAINTED: &str = "overlap_tainted";
+    /// Between two click points, on at least one axis.
+    pub(super) const POINT_GAP: u32 = 96;
+    const TICK: Duration = Duration::from_millis(25);
+
+    /// The armed proof of one checked press, taken at the split point.
+    pub(super) struct Sent {
+        pub(super) proof: RasterProof,
+        pub(super) gesture: Gesture,
+        pub(super) before: Frame,
+        pub(super) source: Witness,
+        pub(super) revision: Option<u64>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Detach {
+        /// A predecessor is still open: refuse the press unless erratum 2 holds.
+        pub(super) strict: bool,
+        pub(super) hover_clean: Option<bool>,
+        pub(super) sent: Option<Sent>,
+    }
+
+    struct Matured {
+        f_frame: String,
+        f_sha256: String,
+        sha256: String,
+        frame: String,
+        sequence: u64,
+    }
+
+    pub(super) struct Proof {
+        pub(super) effect: Value,
+        /// The independent J, later than G and than the joined reply.
+        pub(super) frame: String,
+        pub(super) frame_sha256: String,
+        pub(super) sequence: u64,
+        pub(super) visible: String,
+        pub(super) proved_ns: u64,
+    }
+
+    pub(super) enum Verdict {
+        Open,
+        Settled(Box<Proof>),
+        Unproved(&'static str),
+    }
+
+    #[derive(Clone, Default, Serialize)]
+    pub(super) struct Marks {
+        pub(super) f_ns: Option<u64>,
+        pub(super) g_ns: Option<u64>,
+        pub(super) j_ns: Option<u64>,
+        pub(super) probes: u32,
+        pub(super) resets: u32,
+    }
+
+    pub(super) struct Ordinal {
+        pub(super) index: u8,
+        pub(super) end: Instant,
+        pub(super) region: RasterBox,
+        pub(super) hover_clean: bool,
+        pub(super) taint: Option<&'static str>,
+        pub(super) marks: Marks,
+        sent: Sent,
+        ack: Value,
+        // This ordinal's place among the lane's acknowledged presses, and
+        // the number of input attempts the lane had made by then.
+        own: u64,
+        inputs: u64,
+        dwell: RasterDwell,
+        f: Option<(String, Instant)>,
+        g: Option<Matured>,
+        proof: Option<Box<Proof>>,
+        fault: Option<&'static str>,
+    }
+
+    #[derive(Default, Serialize)]
+    pub(super) struct Measure {
+        pub(super) probes: u32,
+        pub(super) capture_ns: u64,
+        pub(super) diff_ns: u64,
+        pub(super) diff_ns_max: u64,
+        pub(super) pings: u32,
+        pub(super) ping_ns: u64,
+        pub(super) ping_ns_max: u64,
+        pub(super) withheld: u32,
+        pub(super) lost_samples: u32,
+        pub(super) resets: u32,
+    }
+
+    pub(super) struct Lane {
+        open: Vec<Ordinal>,
+        presses: u64,
+        inputs: u64,
+        last_press: Option<Instant>,
+        base: Option<Vec<u8>>,
+        closed: Option<&'static str>,
+        // The press frontier a joined application reply answered, and when.
+        live: Option<(u64, Instant)>,
+        due: Instant,
+        pub(super) log: Vec<Value>,
+        pub(super) measure: Measure,
+    }
+
+    fn intersects(a: RasterBox, b: RasterBox) -> bool {
+        let wide = |v: u16| u32::from(v);
+        wide(a.0) < wide(b.0) + wide(b.2)
+            && wide(b.0) < wide(a.0) + wide(a.2)
+            && wide(a.1) < wide(b.1) + wide(b.3)
+            && wide(b.1) < wide(a.1) + wide(a.3)
+    }
+
+    fn inside(outer: RasterBox, inner: RasterBox) -> bool {
+        let wide = |v: u16| u32::from(v);
+        outer.0 <= inner.0
+            && outer.1 <= inner.1
+            && wide(inner.0) + wide(inner.2) <= wide(outer.0) + wide(outer.2)
+            && wide(inner.1) + wide(inner.3) <= wide(outer.1) + wide(outer.3)
+    }
+
+    /// Whether any byte outside every open region differs between two
+    /// whole-window samples of the same layout.
+    pub(super) fn strayed(before: &[u8], after: &[u8], width: u16, open: &[RasterBox]) -> bool {
+        let stride = usize::from(width) * 3;
+        if before.len() != after.len() || stride == 0 || !before.len().is_multiple_of(stride) {
+            return true;
+        }
+        let rows = before.chunks_exact(stride).zip(after.chunks_exact(stride));
+        for (y, (old, new)) in rows.enumerate() {
+            if old == new {
+                continue;
+            }
+            let mut spans: Vec<_> = open
+                .iter()
+                .filter(|r| (usize::from(r.1)..usize::from(r.1) + usize::from(r.3)).contains(&y))
+                .map(|r| {
+                    let start = usize::from(r.0) * 3;
+                    (
+                        start.min(stride),
+                        (start + usize::from(r.2) * 3).min(stride),
+                    )
+                })
+                .collect();
+            spans.sort_unstable();
+            let mut at = 0;
+            for (start, end) in spans {
+                if start > at && old[at..start] != new[at..start] {
+                    return true;
+                }
+                at = at.max(end);
+            }
+            if old[at..] != new[at..] {
+                return true;
+            }
+        }
+        false
+    }
+
+    impl Lane {
+        /// Pure Program raster on its own main window, with ordered
+        /// whole-drawable DAMAGE on the authority reader. None is serial.
+        pub(super) fn arm(b: &mut Binding) -> Result<Option<Self>> {
+            if b.owned.is_none()
+                || b.profile.is_some()
+                || b.owned_browser.is_some()
+                || b.browser.is_some()
+                || b.fixture.is_some()
+                || b.program_edit.is_some()
+                || b.program.as_ref().is_none_or(|p| p.main != b.w)
+            {
+                return Ok(None);
+            }
+            let Some(damage) = run_grounding::SearchDamage::lane(&b.x, b.w.xid)? else {
+                return Ok(None);
+            };
+            b.dead.overlap_damage = Some(damage);
+            // Whatever the server reports for the subscription itself is
+            // ordered before any lane input. Read it now, on this reader.
+            b.x.get_input_focus()?.reply()?;
+            b.drain()?;
+            if Self::ordered(b).is_none() {
+                Self::disarm(b);
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                open: Vec::new(),
+                presses: 0,
+                inputs: 0,
+                last_press: None,
+                base: None,
+                closed: None,
+                live: None,
+                due: Instant::now(),
+                log: Vec::new(),
+                measure: Measure::default(),
+            }))
+        }
+
+        pub(super) fn disarm(b: &mut Binding) {
+            if b.dead.overlap_damage.take().is_some() {
+                b.dead.raster = None;
+            }
+            b.dead.overlap = None;
+        }
+
+        pub(super) fn mark(&mut self, event: &str, index: u8, detail: Value) {
+            let mut row = json!({"event":event,"index":index,"mono_ns":mono_ns()});
+            if let (Some(row), Some(detail)) = (row.as_object_mut(), detail.as_object()) {
+                row.extend(detail.clone());
+            }
+            self.log.push(row);
+        }
+
+        // Admission closes once. The lane's own log says when and why,
+        // whichever sample found it.
+        fn close(&mut self, reason: &'static str, mut detail: Value) {
+            if self.closed.is_none() {
+                self.closed = Some(reason);
+                detail["reason"] = json!(reason);
+                self.mark("closed", u8::MAX, detail);
+            }
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.open.is_empty()
+        }
+
+        pub(super) fn oldest(&self) -> Option<u8> {
+            self.open.first().map(|o| o.index)
+        }
+
+        pub(super) fn closed(&self) -> Option<&'static str> {
+            self.closed
+        }
+
+        /// A validated F that still stands, on a step that entered the
+        /// window with erratum 2 evidence.
+        pub(super) fn anchored(&self, index: u8) -> bool {
+            self.open.iter().any(|o| {
+                o.index == index
+                    && o.hover_clean
+                    && o.taint.is_none()
+                    && o.fault.is_none()
+                    && (o.f.is_some() || o.proof.is_some())
+            })
+        }
+
+        pub(super) fn end(&self, index: u8) -> Option<Instant> {
+            self.open.iter().find(|o| o.index == index).map(|o| o.end)
+        }
+
+        /// Call before the motion of a later ordinal. A reset observed after
+        /// this point can no longer be attributed to the earlier input alone.
+        pub(super) fn input(&mut self) {
+            self.inputs += 1;
+        }
+
+        /// With no proof open there is no union to defend: whatever the
+        /// serial route or a finished window painted is ordered before the
+        /// next lane input. Read it now and start from the next publication.
+        pub(super) fn rejoin(&mut self, b: &mut Binding) -> Result<()> {
+            if self.open.is_empty() {
+                b.x.get_input_focus()?.reply()?;
+                b.drain()?;
+                if Self::ordered(b).is_none() {
+                    self.close("overlap_lost_sample", json!({"at":"rejoin"}));
+                }
+                self.base = None;
+            }
+            Ok(())
+        }
+
+        /// The publication that grounds the next input is also a
+        /// whole-window sample for the union of open regions. Paint outside
+        /// that union closes admission before the input it would ground:
+        /// check closed() and send nothing. The refused publication never
+        /// becomes the baseline of a later sample.
+        pub(super) fn ground(&mut self, f: &Frame, rgb: &[u8]) {
+            let regions: Vec<_> = self.open.iter().map(|o| o.region).collect();
+            if self
+                .base
+                .as_ref()
+                .is_some_and(|base| strayed(base, rgb, f.width, &regions))
+            {
+                self.close(
+                    "overlap_outside_union",
+                    json!({"pixels":true,"at":"ground"}),
+                );
+                return;
+            }
+            self.base = Some(rgb.to_vec());
+        }
+
+        pub(super) fn pressed(
+            &mut self,
+            b: &mut Binding,
+            index: u8,
+            end: Instant,
+            hover_clean: bool,
+            sent: Sent,
+            ack: Value,
+        ) {
+            self.presses += 1;
+            self.last_press = Some(Instant::now());
+            self.due = Instant::now();
+            b.dead.raster.get_or_insert(RasterFence {
+                drawable: b.w.xid,
+                region: (0, 0, b.w.width, b.w.height),
+                damage: None,
+                dirty: false,
+            });
+            self.open.push(Ordinal {
+                index,
+                end,
+                region: sent.proof.region,
+                hover_clean,
+                taint: None,
+                marks: Marks::default(),
+                sent,
+                ack,
+                own: self.presses,
+                inputs: self.inputs,
+                dwell: RasterDwell::new(RASTER_STABILITY),
+                f: None,
+                g: None,
+                proof: None,
+                fault: None,
+            });
+        }
+
+        pub(super) fn retire(&mut self, b: &mut Binding, index: u8) -> Option<Ordinal> {
+            let at = self.open.iter().position(|o| o.index == index)?;
+            let ordinal = self.open.remove(at);
+            if self.open.is_empty() {
+                b.dead.raster = None;
+            }
+            Some(ordinal)
+        }
+
+        pub(super) fn verdict(&mut self, index: u8) -> Verdict {
+            let Some(o) = self.open.iter_mut().find(|o| o.index == index) else {
+                return Verdict::Unproved("unjoined_effect");
+            };
+            if o.taint.is_some() {
+                Verdict::Unproved(TAINTED)
+            } else if let Some(reason) = o.fault {
+                Verdict::Unproved(reason)
+            } else if Instant::now() >= o.end {
+                // Its original deadline: a proof in hand no longer settles.
+                o.proof = None;
+                Verdict::Unproved("region_change_unproved")
+            } else if let Some(proof) = o.proof.take() {
+                Verdict::Settled(proof)
+            } else {
+                Verdict::Open
+            }
+        }
+
+        /// Stop every proof at once. Delivery stays known, the effect unproved.
+        pub(super) fn abandon(&mut self, reason: &'static str) {
+            for o in &mut self.open {
+                if o.proof.is_none() {
+                    o.fault.get_or_insert(reason);
+                }
+            }
+        }
+
+        pub(super) fn pause(&self, window: &StepWindow<'_>) -> Result<()> {
+            while let Some(left) = self.due.checked_duration_since(Instant::now()) {
+                window.check()?;
+                authority_sleep(left.min(Duration::from_millis(10)))?;
+            }
+            window.check()
+        }
+
+        // A missing sample or lost order supplies no time. After a later
+        // input it also cannot be attributed.
+        fn lost(&mut self, reason: &'static str) {
+            self.measure.lost_samples += 1;
+            self.close(reason, json!({"at":"probe"}));
+            let inputs = self.inputs;
+            for o in &mut self.open {
+                if o.proof.is_some() {
+                    continue;
+                }
+                o.dwell.reset();
+                (o.f, o.g) = (None, None);
+                if inputs > o.inputs {
+                    o.taint.get_or_insert(reason);
+                }
+            }
+            self.due = Instant::now() + TICK;
+        }
+
+        fn ordered(b: &mut Binding) -> Option<Vec<RasterBox>> {
+            b.dead.overlap_damage.as_mut()?.ordered()
+        }
+
+        /// One whole-window sample for every open ordinal. True asks for the
+        /// next sample at once: a joined reply now precedes a possible J.
+        pub(super) fn probe(
+            &mut self,
+            b: &mut Binding,
+            session: &str,
+            host: &str,
+            liveness: &mut dyn AppLiveness,
+            window: &StepWindow<'_>,
+        ) -> Result<bool> {
+            window.check()?;
+            if self.open.iter().all(|o| o.proof.is_some()) {
+                return Ok(false);
+            }
+            b.dead.raster.get_or_insert(RasterFence {
+                drawable: b.w.xid,
+                region: (0, 0, b.w.width, b.w.height),
+                damage: None,
+                dirty: false,
+            });
+            // Paint ordered before this sample, the sample, and then whatever
+            // the sample's own drains read: that last set may postdate its pixels.
+            let drained = b.drain();
+            let before = Self::ordered(b);
+            let started = Instant::now();
+            let visual = b.visual.take();
+            let capture = drained.and_then(|()| b.capture_frame(session, host, false));
+            // No settlement sample, successful or otherwise, exports a grant.
+            b.grant.take();
+            b.visual = visual;
+            // The sample's private credit goes back before anything can end
+            // this probe: cancellation, a deadline or a takeover included.
+            let released = match &capture {
+                Ok((meta, _)) => release(
+                    &mut b.credits,
+                    meta["frame_id"].as_str().unwrap_or_default(),
+                ),
+                Err(_) => Ok(()),
+            };
+            let around = Self::ordered(b);
+            let structural = b
+                .dead
+                .raster
+                .as_mut()
+                .is_some_and(|f| std::mem::take(&mut f.dirty));
+            self.measure.probes += 1;
+            self.measure.capture_ns += ns(started);
+            window.check()?;
+            released?;
+            let sample = match capture {
+                Ok((meta, bytes)) => Some((serde_json::from_value::<Frame>(meta)?, bytes)),
+                Err(e) if matches!(e.code.as_str(), "deadline" | CHILD_DEADLINE) => return Err(e),
+                Err(_) => None,
+            };
+            let (Some((f, bytes)), Some(before), Some(around)) = (sample, before, around) else {
+                self.lost("overlap_lost_sample");
+                return Ok(false);
+            };
+            if structural {
+                self.lost("overlap_structural");
+                return Ok(false);
+            }
+            let regions: Vec<_> = self.open.iter().map(|o| o.region).collect();
+            let diff = Instant::now();
+            let pixels = self
+                .base
+                .as_ref()
+                .is_some_and(|base| strayed(base, &bytes, f.width, &regions));
+            let stray: Vec<_> = before
+                .iter()
+                .chain(&around)
+                .filter(|r| !regions.iter().any(|open| inside(*open, **r)))
+                .collect();
+            let diff = ns(diff);
+            self.measure.diff_ns += diff;
+            self.measure.diff_ns_max = self.measure.diff_ns_max.max(diff);
+            if pixels || !stray.is_empty() {
+                self.close(
+                    "overlap_outside_union",
+                    json!({"pixels":pixels,"ordered":stray}),
+                );
+            }
+            let program = b.program.as_ref().map(|p| p.focus.0);
+            let (presses, inputs, live) = (self.presses, self.inputs, self.live);
+            let held = tests::OVERLAP_HOLD
+                .get()
+                .filter(|(_, until)| Instant::now() < *until)
+                .map(|(index, _)| index);
+            let mut wants_reply = false;
+            let mut events = Vec::new();
+            let mut resets = 0;
+            for o in &mut self.open {
+                if o.proof.is_some() || o.fault.is_some() || o.taint.is_some() {
+                    continue;
+                }
+                if started >= o.end || Instant::now() >= o.end {
+                    // Its original deadline, whoever's window took this
+                    // sample. Nothing from here on is its F, G or J.
+                    o.fault = Some("region_change_unproved");
+                    events.push(("expired", o.index, json!({})));
+                    continue;
+                }
+                o.marks.probes += 1;
+                if o.sent.source != b.w
+                    || o.sent.revision != program
+                    || !joined_after(&o.sent.before, &f, &o.ack, presses - o.own)
+                {
+                    // Identity drift ends this ordinal's window.
+                    o.fault = Some("unjoined_effect");
+                    continue;
+                }
+                let rgb = RasterProof::crop(&f, &bytes, o.region)?;
+                let sha256 = frame::digest(&rgb);
+                let painted = |set: &[RasterBox]| set.iter().any(|r| intersects(*r, o.region));
+                let stood = o.f.is_some();
+                // Ordered paint into R after its F, even with equal pixels.
+                let mut reset = stood && (painted(&before) || painted(&around));
+                if let Some(g) = o.g.take() {
+                    let same = !reset && sha256 == g.sha256;
+                    if same
+                        && held != Some(Some(o.index))
+                        && f.frame_id != g.frame
+                        && f.sequence > g.sequence
+                        && live.is_some_and(|(frontier, replied)| {
+                            frontier == presses && replied <= started
+                        })
+                    {
+                        let (x, y, w, h) = o.region;
+                        let proved_ns = mono_ns();
+                        o.marks.j_ns = Some(proved_ns);
+                        events.push((
+                            "j",
+                            o.index,
+                            json!({"frame":f.frame_id,"own_later_inputs":presses - o.own}),
+                        ));
+                        o.proof = Some(Box::new(Proof {
+                            effect: json!({"kind":"program-region-change",
+                                "region":{"x":x,"y":y,"w":w,"h":h},
+                                "before_region_sha256":o.sent.proof.before_sha256,
+                                "region_changed":true,
+                                "after_region_sha256":g.f_sha256,
+                                "after_region_frame_id":g.f_frame,
+                                "recapture_region_sha256":g.sha256,
+                                "recapture_frame_id":g.frame,
+                                "own_later_inputs":presses - o.own}),
+                            frame: f.frame_id.clone(),
+                            frame_sha256: f.sha256.clone(),
+                            sequence: f.sequence,
+                            visible: sha256,
+                            proved_ns,
+                        }));
+                        continue;
+                    }
+                    if same {
+                        // Only the application reply is missing or stale.
+                        o.g = Some(g);
+                        wants_reply = true;
+                        continue;
+                    }
+                    reset = true;
+                }
+                if reset {
+                    o.dwell.reset();
+                    o.f = None;
+                }
+                let matured = o.dwell.observe(
+                    &o.sent.proof,
+                    &o.sent.gesture,
+                    false,
+                    RasterProbe {
+                        started,
+                        sequence: f.sequence,
+                        frame_id: &f.frame_id,
+                        document: None,
+                        rgb: &rgb,
+                        sha256: &sha256,
+                    },
+                    || Some(Instant::now()),
+                )?;
+                if let Some(first) = matured {
+                    o.marks.g_ns = Some(mono_ns());
+                    events.push(("g", o.index, json!({"frame":f.frame_id})));
+                    o.g = Some(Matured {
+                        f_frame: first.frame_id,
+                        f_sha256: first.sha256,
+                        sha256,
+                        frame: f.frame_id.clone(),
+                        sequence: f.sequence,
+                    });
+                    wants_reply = true;
+                } else {
+                    match o.dwell.first.as_ref() {
+                        Some(anchor) if anchor.image.frame_id == f.frame_id => {
+                            reset |= stood;
+                            if painted(&around) {
+                                // Its own drains read paint into R: wait for
+                                // a sample that certainly follows it.
+                                o.dwell.reset();
+                                o.f = None;
+                            } else {
+                                o.f = Some((f.frame_id.clone(), anchor.image.since));
+                                o.marks.f_ns = Some(mono_ns());
+                                events.push(("f", o.index, json!({"frame":f.frame_id})));
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            reset |= stood;
+                            o.f = None;
+                        }
+                    }
+                }
+                if reset {
+                    resets += 1;
+                    o.marks.resets += 1;
+                    if inputs > o.inputs {
+                        o.taint = Some("overlap_reset");
+                        events.push(("taint", o.index, json!({"reason":"overlap_reset"})));
+                    }
+                }
+            }
+            self.measure.resets += resets;
+            for (event, index, detail) in events {
+                self.mark(event, index, detail);
+            }
+            self.base = Some(bytes);
+            let mut again = false;
+            if wants_reply {
+                if held == Some(None) {
+                    // Nothing is asked or counted while the Lab holds it.
+                    self.measure.withheld += 1;
+                } else if self.live.is_some_and(|(frontier, _)| frontier == presses) {
+                    again = true;
+                } else if let Some(pressed) = self.last_press {
+                    // The frontier is the latest outstanding press. A reply
+                    // for an older frontier no longer counts.
+                    let asked = Instant::now();
+                    let reply = liveness.round_trip(pressed, window);
+                    let spent = ns(asked);
+                    self.measure.pings += 1;
+                    self.measure.ping_ns += spent;
+                    self.measure.ping_ns_max = self.measure.ping_ns_max.max(spent);
+                    match reply {
+                        Ok(()) => {
+                            self.live = Some((presses, Instant::now()));
+                            self.mark("reply", u8::MAX, json!({"frontier":presses,"ns":spent}));
+                            again = true;
+                        }
+                        Err(error) => {
+                            window.check()?;
+                            self.measure.withheld += 1;
+                            self.mark(
+                                "reply_withheld",
+                                u8::MAX,
+                                json!({"frontier":presses,"reason":error.code,"ns":spent}),
+                            );
+                        }
+                    }
+                }
+            }
+            // The next sample is due at the earliest maturity or original
+            // deadline still pending, so that an expiry is seen promptly.
+            let now = Instant::now();
+            let pending =
+                |o: &&Ordinal| o.proof.is_none() && o.fault.is_none() && o.taint.is_none();
+            self.due = self
+                .open
+                .iter()
+                .filter(|o| o.proof.is_none() && o.g.is_none())
+                .filter_map(|o| o.dwell.maturity())
+                .chain(self.open.iter().filter(pending).map(|o| o.end))
+                .fold(now + TICK, Instant::min)
+                .max(now);
+            Ok(again)
+        }
     }
 }
 
@@ -10298,6 +11035,19 @@ impl Visual {
         }
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_SETTLE);
+        // The Lab lane takes the armed proof at this split point. Its window
+        // settles this ordinal while a later press crosses.
+        #[cfg(test)]
+        if let Some(lane) = b.dead.overlap.as_mut() {
+            lane.sent = Some(overlap::Sent {
+                proof: raster.ok_or_else(|| Fault::refuse("unjoined_effect"))?,
+                gesture,
+                before: serde_json::from_value(json!(before))?,
+                source,
+                revision,
+            });
+            return Ok(());
+        }
         let expected = p.expected_change(before.width, before.height);
         let region = expected.unwrap_or((0, 0, before.width, before.height));
         let start = Instant::now();
@@ -10901,6 +11651,10 @@ mod tests {
         pub(super) static BEFORE_DISPATCH_CUSTODY: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DELIVERY_PROOF: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_RASTER_HOVER: Interposition = const { RefCell::new(None) };
+        // A Lab veto for the overlapped lane: withhold the application reply
+        // (None) or one ordinal's final join until an instant. It can only
+        // keep a proof open, never supply one.
+        pub(super) static OVERLAP_HOLD: Cell<Option<(Option<u8>, Instant)>> = const { Cell::new(None) };
         pub(super) static HOVER_DOCUMENT_CHECK: HoverDocumentCheck = const { RefCell::new(None) };
         pub(super) static HOVER_WAIT_RESULT: RefCell<Option<(Event, Result<()>)>> = const { RefCell::new(None) };
         pub(super) static BEFORE_SETTLE: Interposition = const { RefCell::new(None) };
@@ -11553,7 +12307,7 @@ mod tests {
             let snapshot = ProgramSnapshot {
                 editable: Err(reason.into()),
                 targets: Vec::new(),
-                click_budget_omitted: false,
+                click_budget_omitted_count: 0,
             };
             assert_eq!(
                 ProgramEdit::joined_raster_input(&snapshot, &drawable, drawable.xid),
@@ -11780,16 +12534,23 @@ Gtk.main()
             let ready = |sample: &ProgramSample| {
                 sample.snapshot.editable.is_ok() && !sample.snapshot.targets.is_empty()
             };
-            for omitted_before in [true, false] {
+            for (omitted_before, omitted_after) in [(2, 0), (0, 3), (2, 3)] {
                 let mut before = probe(ready);
                 let mut after = probe(ready);
                 assert_eq!(before.snapshot.targets, after.snapshot.targets);
-                before.snapshot.click_budget_omitted = omitted_before;
-                after.snapshot.click_budget_omitted = !omitted_before;
+                before.snapshot.click_budget_omitted_count = omitted_before;
+                after.snapshot.click_budget_omitted_count = omitted_after;
                 let joined = view(ProgramEdit::join(before, after, false).unwrap(), &drawable);
                 assert_eq!(joined["status"], "available");
                 assert_eq!(joined["click_budget_omitted"], true);
-                assert!(joined.get("click_targets").is_none());
+                assert_eq!(
+                    joined["click_budget_omitted_count"],
+                    omitted_before.max(omitted_after)
+                );
+                assert_eq!(
+                    joined.get("click_targets").is_some(),
+                    omitted_before > 0 && omitted_after > 0
+                );
             }
             let targets = std::mem::take(&mut sample.snapshot.targets);
             sample.snapshot.editable.as_mut().unwrap().focused = true;
