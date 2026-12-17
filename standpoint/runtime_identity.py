@@ -10,8 +10,10 @@ from importlib.util import find_spec
 import inspect
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
+import sys
 import sysconfig
 import types
 
@@ -22,6 +24,9 @@ from tools.check_pins import contained_file, digest, read_json
 _MODULE = "standpoint._native"
 _HOST = "bin/standpoint-host"
 RUNTIME_MANIFEST = "runtime/runtime-manifest.json"
+# Stable-ABI releases ship one ``_native.abi3.so`` for every CPython from their minimum on.
+_ABI3_SUFFIX = ".abi3.so"
+_ABI3_MINIMUM = (3, 12)
 _ABI = {
     "Client": ("verify_peer", "open_fixture", "open_program", "proposal"),
     "Session": ("capture", "status", "program_window", "elements", "storage", "close_owned", "close"),
@@ -106,11 +111,34 @@ def _check_selected(artifact, expected, kind, *, code=None):
              f"native {kind} differs from selected release", code=code)
 
 
-def _extension_path():
+def _extension_path(root=None):
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     _require(isinstance(suffix, str) and suffix.startswith(".") and "/" not in suffix,
              "native extension suffix unavailable")
+    if root is not None and not sys.abiflags:
+        # The import system's order: this CPython's own extension first, then the stable ABI.
+        for candidate in (suffix, _ABI3_SUFFIX):
+            if os.path.lexists(root / "standpoint" / ("_native" + candidate)):
+                return "standpoint/_native" + candidate
     return "standpoint/_native" + suffix
+
+
+def _abi3_release(abi):
+    """Whether this CPython loads the stable-ABI release ``abi`` (``cp3XY-abi3-<platform>``).
+
+    A stable-ABI row is refused unless it targets this host's Linux platform with a wheel
+    minimum of at least 3.12 that this CPython, without ABI flags, meets.
+    """
+    match = re.fullmatch(r"cp3([0-9]{1,3})-abi3-([A-Za-z0-9_]+)", str(abi.get("tag")))
+    if match is None or abi.get("soabi") != "abi3" or abi.get("ext_suffix") != _ABI3_SUFFIX:
+        return False
+    minimum = (3, int(match.group(1)))
+    platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+    _require(sys.implementation.name == "cpython" and sys.platform == "linux" and not sys.abiflags
+             and minimum >= _ABI3_MINIMUM and sys.version_info[:2] >= minimum
+             and platform.startswith("linux_") and match.group(2) == platform,
+             "selected native release layout or ABI differs")
+    return True
 
 
 def _readable_field(cls, field):
@@ -169,8 +197,8 @@ def check_native_runtime(root):
     try:
         root = Path(root).resolve(strict=True)
         if (root / ".git").exists():
-            return _extension(root, _extension_path(), None, checkout_revision(root))
-        return _extension(root, _extension_path(), _record(root))
+            return _extension(root, _extension_path(root), None, checkout_revision(root))
+        return _extension(root, _extension_path(root), _record(root))
     except NativeRuntimeError:
         raise
     except (ImportError, OSError, RuntimeError, TypeError, ValueError, csv.Error) as exc:
@@ -200,10 +228,19 @@ def _selected_native_rows(app, root, release, extension):
         _require(release["schema"] == "standpoint.native-release/v1" and digest(revision, 40),
                  "selected native release revision unavailable or malformed")
         platlib = Path(abi["platlib"])
-        _require(not platlib.is_absolute() and ".." not in platlib.parts and bool(platlib.parts)
-                 and root.is_relative_to(app) and (app / platlib).resolve(strict=True) == root
-                 and abi["ext_suffix"] == sysconfig.get_config_var("EXT_SUFFIX")
-                 and abi["soabi"] == sysconfig.get_config_var("SOABI"), "selected native release layout or ABI differs")
+        _require(not platlib.is_absolute() and ".." not in platlib.parts and bool(platlib.parts),
+                 "selected native release layout or ABI differs")
+        if _abi3_release(abi):
+            # standpoint-install placed the release's members in this CPython's venv platlib.
+            local = sysconfig.get_path("platlib", scheme="venv", vars={"base": "", "platbase": ""}).lstrip("/")
+            _require(root.is_relative_to(app) and (app / local).resolve(strict=True) == root
+                     and extension == "standpoint/_native" + _ABI3_SUFFIX,
+                     "selected native release layout or ABI differs")
+        else:
+            _require(root.is_relative_to(app) and (app / platlib).resolve(strict=True) == root
+                     and abi["ext_suffix"] == sysconfig.get_config_var("EXT_SUFFIX")
+                     and abi["soabi"] == sysconfig.get_config_var("SOABI"),
+                     "selected native release layout or ABI differs")
         return revision, _release_row(release, _HOST), _release_row(release, (platlib / extension).as_posix())
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         raise NativeRuntimeError(code="invalid_runtime_manifest") from exc
@@ -221,7 +258,7 @@ def admit_native_runtime(root, host_path, *, selected_release=None):
         app = host_path.parent.parent.resolve(strict=True)
         _require(host_path.name == Path(_HOST).name and host_path.parent.name == "bin",
                  "foreign standpoint-host installation path")
-        relative = _extension_path()
+        relative = _extension_path(root)
         revision, host_row, extension_row = _selected_native_rows(app, root, selected_release, relative)
         record = _record(root)
         host = _artifact(contained_file(app, _HOST))

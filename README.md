@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-Python owns session custody and publishes observations, proposals and verification. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D advertises `standpoint_run` and `result.run` together when the installed build, tool map and authenticated native branch agree. Read `result.run.cdp_steps` for the Browser proof matrix and `result.run.serial_sessions` for eligible prepared guests. Runs retain a verified prefix for rejoin. Lab provides independent effect and custody witnesses. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
+Python owns session custody and publishes observations, proposals and verification. Rust binds input and proof through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D publishes `standpoint_run` with `result.run`. An identity-matched probe startup failure reports `available=false` and a remedy. An identity or negotiation mismatch withdraws both. Run retains a verified prefix for rejoin. Lab supplies independent effect and custody witnesses. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
 
 ## Support
 
-Version 0.0.25 tightens Browser Run click proof, restores Program visual actions in target-bearing observations, and improves invalid-request diagnostics and gedit Save As. Source-build and fixture tests cover these changes. Full installed qualification is pending. [Release notes](CHANGELOG.md#0025--2026-12-17)
+Version 0.0.26 adds CPython stable-ABI wheels, follows attributed Browser tab redirects and replaced fields, improves Program shutdown, and preserves typed session-open diagnostics. Source-build and fixture tests cover these changes. Full installed qualification is pending. [Release notes](CHANGELOG.md#0026--2026-12-17)
 
 | Surface | Evidence |
 |---|---|

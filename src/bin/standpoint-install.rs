@@ -53,6 +53,30 @@ struct Abi {
     platlib: String,
 }
 
+impl Abi {
+    /// The minimum CPython minor `XY` of a stable-ABI `cp3XY-abi3-linux_ARCH` release
+    /// (`release.py` `_abi`): one `_native.abi3.so` that every CPython from 3.XY on loads.
+    fn abi3_minimum(&self) -> Option<u32> {
+        let minor = self
+            .tag
+            .strip_prefix("cp3")?
+            .strip_suffix(&format!("-abi3-linux_{ARCH}"))
+            .filter(|m| !m.is_empty() && m.len() <= 3 && m.bytes().all(|b| b.is_ascii_digit()))?
+            .parse()
+            .ok()?;
+        (self.soabi == "abi3" && self.ext_suffix == ".abi3.so" && minor >= 12).then_some(minor)
+    }
+}
+
+/// The mode `venv.EnvBuilder.setup_python` gives every copied interpreter in `app/bin`.
+const VENV_PYTHON_MODE: u32 = 0o755;
+
+/// An admitted interpreter: its file row and the venv platlib it installs into.
+struct Admission {
+    row: FileRow,
+    platlib: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wheel {
@@ -276,6 +300,30 @@ impl Release {
 
     fn wheels(&self) -> impl Iterator<Item = &Wheel> {
         std::iter::once(&self.wheel).chain(&self.dependencies)
+    }
+
+    /// Bind the admitted interpreter row. `venv --copies` copies those bytes and always sets
+    /// the copy to mode 0755, so the installed row keeps the bytes and digest and takes that
+    /// mode. An abi3 release installs into that CPython's own venv platlib
+    /// (`lib/python3.14/...` for a `cp312-abi3` wheel), so its member paths move there; a
+    /// legacy release has already proved the exact platlib.
+    fn admit(&mut self, admission: Admission) -> Result<()> {
+        self.interpreter = FileRow {
+            mode: VENV_PYTHON_MODE,
+            ..admission.row
+        };
+        if self.abi.abi3_minimum().is_none() || admission.platlib == self.abi.platlib {
+            return Ok(());
+        }
+        require(relative(&admission.platlib), "wrong_python_abi")?;
+        let logical = format!("{}/", self.abi.platlib);
+        for member in &mut self.files {
+            if let Some(rest) = member.path.strip_prefix(&logical) {
+                member.path = format!("{}/{rest}", admission.platlib);
+            }
+        }
+        self.abi.platlib = admission.platlib;
+        Ok(())
     }
 }
 
@@ -624,7 +672,8 @@ fn reopen(
             &system
         }
     };
-    release.interpreter = check_python(python, &release, path)?;
+    let admission = check_python(python, &release, path)?;
+    release.admit(admission)?;
     let snapshot = check_inventory(generation_fd, path, &release, &bytes, python, false)?;
     Ok(Receipt {
         schema: RECEIPT_SCHEMA.into(),
@@ -895,18 +944,60 @@ print(json.dumps(dict(tag=f'{i}-{i}{sys.abiflags}-{p}', soabi=c.get_config_var('
 
 /// Name the CPython a release wheel needs, e.g. Ubuntu 26.04 ships 3.14 for a cp312 wheel.
 fn python_remedy(release: &Release) -> String {
+    let need = match release.abi.abi3_minimum() {
+        Some(minor) => format!("CPython 3.{minor} or later for {}", release.abi.tag),
+        None => format!("CPython for {}", release.abi.tag),
+    };
     format!(
-        "the release wheels need CPython for {}; pass that interpreter with --python \
-         (see docs/AGENT_INSTALL.md, Supported CPython)",
-        release.abi.tag
+        "the release wheels need {need}; pass that interpreter with --python \
+         (see docs/AGENT_INSTALL.md, Supported CPython)"
     )
+}
+
+/// Admit a probed CPython for a stable-ABI release needing 3.`minimum`: the same Linux
+/// platform, no ABI flags (free-threaded and debug builds cannot load abi3) and a minor
+/// version from `minimum` on.
+fn check_abi3(abi: &Abi, minimum: u32, python: &Interpreter, release: &Release) -> Result<()> {
+    let mut parts = abi.tag.splitn(3, '-');
+    let (found, flags, platform) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    let minor = found
+        .strip_prefix("cp3")
+        .filter(|m| !m.is_empty() && m.len() <= 3 && m.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|m| m.parse::<u32>().ok());
+    let wheel = format!("cp3{minimum}-abi3");
+    match minor {
+        Some(minor) if minor < minimum => Err(mismatch(
+            "python_abi_mismatch",
+            format_args!(
+                "wheel {wheel} needs CPython 3.{minimum} or later, found {found} ({}); {}",
+                python.path.display(),
+                python_remedy(release)
+            ),
+        )),
+        Some(_) if flags == found && platform == format!("linux_{ARCH}") => Ok(()),
+        _ => Err(mismatch(
+            "wrong_python_abi",
+            format_args!(
+                "observed {} ({}); a {wheel} wheel needs a linux_{ARCH} CPython without ABI \
+                 flags; {}",
+                abi.tag,
+                abi.soabi,
+                python_remedy(release)
+            ),
+        )),
+    }
 }
 
 const DISTRO_PYTHON: &str = "/usr/bin/python3.12";
 
-/// Where `install.sh bootstrap` admits a patched system CPython for prebuilt assets:
-/// the dpkg architecture and the wheel ABI it serves (`release.py` `X86_TAG`/`X86_SOABI`).
-/// Other hosts and other ABIs accept only the pinned interpreter.
+/// Where `install.sh bootstrap` admits a patched system CPython for prebuilt legacy assets:
+/// the dpkg architecture and the wheel ABI it serves (`release.py`
+/// `X86_LEGACY_TAG`/`X86_LEGACY_SOABI`). Other hosts and other non-abi3 ABIs accept only the
+/// pinned interpreter; abi3 releases admit any trusted CPython they load into.
 struct DistroTarget<'a> {
     arch: &'a str,
     tag: &'a str,
@@ -1029,9 +1120,11 @@ fn probe_abi(binary: &File, python: &Interpreter, work: &Path) -> Result<Abi> {
     )?)
 }
 
-/// The single interpreter-identity check for install and verify: the pinned row, or the
-/// distro CPython `install.sh bootstrap` admits as `distro_patch`. Returns the admitted row.
-fn check_python(python: &Interpreter, release: &Release, work: &Path) -> Result<FileRow> {
+/// The single interpreter-identity check for install and verify: the pinned row, the
+/// distro CPython `install.sh bootstrap` admits as `distro_patch` for a legacy `cp312`
+/// release, or for an abi3 release any trusted CPython from its minimum version on.
+/// Returns the admitted row and platlib.
+fn check_python(python: &Interpreter, release: &Release, work: &Path) -> Result<Admission> {
     check_python_for(python, release, work, distro_target())
 }
 
@@ -1040,22 +1133,40 @@ fn check_python_for(
     release: &Release,
     work: &Path,
     distro: Option<DistroTarget>,
-) -> Result<FileRow> {
+) -> Result<Admission> {
     let mut binary = python.file.try_clone()?;
     let row = native::file_row(&mut binary)?;
     let pinned = &release.interpreter;
     let abi = &release.abi;
+    let abi3 = abi.abi3_minimum();
+    // Only a machine ELF that no other user can replace is probed or admitted by ABI.
+    let info = binary.metadata()?;
+    let trusted = info.mode() & 0o7022 == 0
+        && (info.uid() == 0 || info.uid() == rustix::process::geteuid().as_raw());
     let admitted = if row == *pinned {
         Ok(())
+    } else if row.sha256 == pinned.sha256 && row.bytes != pinned.bytes {
+        // A pin whose size contradicts its digest admits nothing, whatever the release ABI.
+        Err(format!(
+            "its size {} bytes differs from the pinned {} bytes under the same sha256",
+            row.bytes, pinned.bytes
+        ))
+    } else if abi3.is_some() {
+        // Same bytes under another mode, or another CPython: the trust rule decides.
+        if trusted {
+            Ok(())
+        } else {
+            Err(format!(
+                "an abi3 release admits another CPython only when root or the installing user \
+                 owns it without setuid, setgid or group/other write (uid {}, mode {:04o})",
+                info.uid(),
+                info.mode() & 0o7777
+            ))
+        }
     } else if row.mode != pinned.mode {
         Err(format!(
             "its mode {:04o} differs from the pinned {:04o}",
             row.mode, pinned.mode
-        ))
-    } else if row.sha256 == pinned.sha256 {
-        Err(format!(
-            "its size {} bytes differs from the pinned {} bytes under the same sha256",
-            row.bytes, pinned.bytes
         ))
     } else {
         match distro {
@@ -1077,7 +1188,9 @@ fn check_python_for(
         Ok(()) => {
             native::check_elf(&mut binary, true)?;
             let abi = probe_abi(&binary, python, work)?;
-            if abi != release.abi {
+            if let Some(minimum) = abi3 {
+                check_abi3(&abi, minimum, python, release)?;
+            } else if abi != release.abi {
                 return Err(mismatch(
                     "wrong_python_abi",
                     format_args!(
@@ -1088,15 +1201,14 @@ fn check_python_for(
                     ),
                 ));
             }
-            return Ok(row);
+            return Ok(Admission {
+                row,
+                platlib: abi.platlib,
+            });
         }
         Err(reason) => reason,
     };
-    // Name a different CPython by its ABI. Only a machine ELF that no other user can
-    // replace is probed, and never inside an installed generation.
-    let info = binary.metadata()?;
-    let trusted = info.mode() & 0o7022 == 0
-        && (info.uid() == 0 || info.uid() == rustix::process::geteuid().as_raw());
+    // Name a different CPython by its ABI, never probing inside an installed generation.
     let observed = trusted
         .then(|| {
             native::check_elf(&mut binary, true)
@@ -1150,8 +1262,8 @@ fn data_row(data: &[u8], mode: u32) -> FileRow {
 }
 
 const RECORD_PROBE: &str = r#"
-import base64, configparser, csv, ensurepip, hashlib, io, json, os, stat
-import sys, sysconfig, venv, warnings, zipfile
+import atexit, base64, configparser, contextlib, csv, ensurepip, hashlib, io, json, os, stat
+import sys, sysconfig, tempfile, venv, warnings, zipfile
 from email.parser import Parser
 from importlib.util import cache_from_source
 from importlib._bootstrap_external import _code_to_timestamp_pyc
@@ -1173,7 +1285,6 @@ scheme = {key: Path(path) for key, path in sysconfig.get_paths('venv', vars=dict
 source = Path(sys.executable)
 venv_python = scheme['scripts'] / source.name
 native_python = app / 'bin/python'
-version = '%d.%d' % sys.version_info[:2]
 files = {}
 
 
@@ -1187,6 +1298,14 @@ def row(data, mode=0o644):
     return dict(mode=mode, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
+def member(path):
+    # An abi3 release installs into this CPython's own platlib (standpoint-install admit).
+    logical = release['abi']['platlib'] + '/'
+    if release['abi']['soabi'] == 'abi3' and path.startswith(logical):
+        return scheme['platlib'].relative_to(app).as_posix() + '/' + path[len(logical):]
+    return path
+
+
 def add(path, value):
     key = str(physical(path).relative_to(root))
     assert key not in files, 'overlapping installed file: ' + key
@@ -1198,8 +1317,32 @@ def seal(value):
     return 'sha256=' + digest, str(value['bytes'])
 
 
-for name in {'python', 'python3', 'python' + version, source.name}:
+class Shape(venv.EnvBuilder):
+    # This CPython's own `venv --copies` steps, with each copy an empty file.
+    def symlink_or_copy(self, src, dst, relative_symlinks_ok=False):
+        Path(dst).touch()
+
+
+# Replay the layout in private scratch outside the generation: the copied interpreter
+# names (3.14 adds a UTF-8 alias), the include directory (`include/python3.12` on 3.12,
+# `include` from 3.13), the activation prompt ('(app) ' on 3.12, 'app' from 3.13) and the
+# .gitignore that `python -m venv` writes from 3.13 on.
+shape = Shape()
+with tempfile.TemporaryDirectory(prefix='sp-venv-shape-', dir='/tmp') as scratch:
+    context = shape.ensure_directories(os.path.join(scratch, 'app'))
+    shape.setup_python(context)
+    copies = sorted(path.name for path in Path(context.bin_path).iterdir())
+    include = physical(root / Path(context.inc_path).relative_to(scratch)).relative_to(root)
+    prompt = context.prompt
+    ignore = None
+    if hasattr(shape, 'create_git_ignore_file'):
+        shape.create_git_ignore_file(context)
+        ignore = (Path(context.env_dir) / '.gitignore').read_bytes()
+assert source.name in copies and 'python' in copies, 'venv interpreter copies'
+for name in copies:
     add(scheme['scripts'] / name, interpreter)
+if ignore is not None:
+    add(app / '.gitignore', row(ignore))
 
 add(app / 'pyvenv.cfg', row((
     f'home = {source.parent}\ninclude-system-site-packages = false\n'
@@ -1210,7 +1353,7 @@ templates = Path(venv.__file__).parent / 'scripts'
 for group in ('common', os.name):
     for template in sorted((templates / group).rglob('*')):
         if template.is_file():
-            context = SimpleNamespace(env_dir=base, env_name='app', prompt='(app) ',
+            context = SimpleNamespace(env_dir=base, env_name='app', prompt=prompt,
                                       bin_name='bin', env_exe=str(venv_python), script_path=str(template))
             script = builder.replace_variables(template.read_bytes().decode(), context)
             add(scheme['scripts'] / template.relative_to(templates / group),
@@ -1218,13 +1361,28 @@ for group in ('common', os.name):
 
 # The host's ensurepip wheels provide the same inputs as venv --copies.
 # The interpreter runs with site disabled and never loads installed packages.
-seeds = {name: Path(pkg.wheel_path) if pkg.wheel_path else
-         Path(ensurepip.__file__).parent / '_bundled' / pkg.wheel_name
-         for name, pkg in ensurepip._get_packages().items()}
+held = contextlib.ExitStack()
+# Closed on every exit, including the missing-member SystemExit, so an extracted seed is removed.
+atexit.register(held.close)
+if hasattr(ensurepip, '_get_packages'):
+    seeds = {name: Path(pkg.wheel_path) if pkg.wheel_path else
+             Path(ensurepip.__file__).parent / '_bundled' / pkg.wheel_name
+             for name, pkg in ensurepip._get_packages().items()}
+else:
+    # CPython 3.13+ resolves its pip wheel through a context held until exit.
+    seeds = {'pip': Path(held.enter_context(ensurepip._get_pip_whl_path_ctx()))}
 sys.path.insert(0, str(seeds['pip']))
 from pip._internal.operations.install.wheel import PipScriptMaker, get_console_script_specs
 from pip._internal.utils.unpacking import zip_item_is_executable
 from pip._vendor.distlib.scripts import enquote_executable
+try:
+    from pip._internal.cli.index_command import _create_truststore_ssl_context
+except ImportError:
+    pass
+else:
+    # pip >= 24.2 loads truststore while installing itself. Its interned names change the
+    # marshalled seed bytecode from CPython 3.13 on, so load it the same way here.
+    _create_truststore_ssl_context()
 
 
 class ScriptRows(PipScriptMaker):
@@ -1304,7 +1462,7 @@ def wheel(archive, product=False, pin=None):
                     add(cache, row(bytecode))
                     installed[cache] = ('', '')
             if product:
-                expected = {physical(app / item['path']): item['row'] for item in release['files']}
+                expected = {physical(app / member(item['path'])): item['row'] for item in release['files']}
                 assert layout == expected, 'product wheel inventory'
                 profile = json.loads(pack.read('profiles/linux.json'))
                 pins = {'task_map_sha256', 'public_stimuli_sha256'}
@@ -1361,7 +1519,6 @@ for seed in seeds.values():
 for item in [release['wheel'], *release['dependencies']]:
     wheel(root / 'runtime' / item['filename'], item is release['wheel'], item['row']['sha256'])
 
-include = physical(scheme['include']).relative_to(root)
 directories = {str(parent): 0o755 for path in (*files, include)
                for parent in Path(path).parents if parent != Path('.')}
 # The include directory can be empty, and runtime is private.
@@ -2074,8 +2231,8 @@ fn run() -> Result<()> {
         bytes: r.interpreter.bytes,
         sha256: r.interpreter.sha256.clone(),
     });
-    if let (Some(row), Some((.., release))) = (admitted, &mut release) {
-        release.interpreter = row;
+    if let (Some(admission), Some((.., release))) = (admitted, &mut release) {
+        release.admit(admission)?;
     }
     let python = if !install_mode && options.contains_key("python") {
         Some(open_python(path_arg("python")?)?)
@@ -2165,6 +2322,8 @@ fn run() -> Result<()> {
     };
     let interpreter = if receipt.files.get(PYTHON) == pinned_python.as_ref() {
         "pinned"
+    } else if release.abi.abi3_minimum().is_some() {
+        "abi3"
     } else {
         "distro_patch"
     };
@@ -2335,9 +2494,9 @@ fn python_refusals_name_the_required_cpython_tag() {
     assert!(abi.detail.contains(&format!("-linux_{ARCH} (cpython-3")));
     assert!(abi.detail.contains(&format!("CPython for {required};")));
     assert!(abi.detail.contains("--python"));
-    assert_eq!(check_python(&python, &same, &work).ok(), None);
+    assert!(check_python(&python, &same, &work).is_err());
     same.interpreter = row(&pinned.sha256);
-    assert_eq!(check_python(&python, &same, &work).unwrap(), pinned);
+    assert_eq!(check_python(&python, &same, &work).unwrap().row, pinned);
 }
 
 #[test]
@@ -2491,7 +2650,9 @@ fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
         && fs::canonicalize("/usr/bin/python3").ok().as_deref() == Some(Path::new(DISTRO_PYTHON))
     {
         assert_eq!(
-            check(&python, &release(host_abi(), foreign(&actual))).unwrap(),
+            check(&python, &release(host_abi(), foreign(&actual)))
+                .unwrap()
+                .row,
             actual
         );
     }
@@ -2546,4 +2707,259 @@ fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(writable, "python_identity_mismatch");
     assert_eq!(private, "python_abi_mismatch");
+}
+
+/// An abi3 release admits any trusted CPython from its minimum version on and moves its
+/// members into that interpreter's platlib; an older CPython, an interpreter others can
+/// write and a legacy `cpXY-cpXY` release under a foreign digest still refuse.
+#[test]
+fn abi3_release_admits_trusted_newer_cpython() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(python) = open_python(&fs::canonicalize("/usr/bin/python3").unwrap()) else {
+        eprintln!("/usr/bin/python3 AUSENTE");
+        return;
+    };
+    let work = env::temp_dir();
+    let host = probe_abi(&python.file, &python, &work).unwrap();
+    let actual = || native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
+    let foreign = || FileRow {
+        sha256: "0".repeat(64),
+        ..actual()
+    };
+    let abi3 = |minimum: &str, platlib: &str| Abi {
+        tag: format!("cp3{minimum}-abi3-linux_{ARCH}"),
+        soabi: "abi3".into(),
+        ext_suffix: ".abi3.so".into(),
+        platlib: platlib.into(),
+    };
+    let release = |abi: Abi| Release {
+        schema: "standpoint.native-release/v1".into(),
+        revision: "0".repeat(40),
+        arch: ARCH.into(),
+        files: vec![
+            Member {
+                path: "bin/standpoint-host".into(),
+                row: foreign(),
+            },
+            Member {
+                path: format!("{}/standpoint/_native.abi3.so", abi.platlib),
+                row: foreign(),
+            },
+        ],
+        abi,
+        interpreter: foreign(),
+        installer: foreign(),
+        helper: foreign(),
+        wheel: Wheel {
+            filename: String::new(),
+            row: foreign(),
+        },
+        dependencies: Vec::new(),
+    };
+    assert_eq!(abi3("12", "x").abi3_minimum(), Some(12));
+    assert_eq!(abi3("11", "x").abi3_minimum(), None);
+    assert_eq!(
+        Abi {
+            soabi: host.soabi.clone(),
+            ..abi3("12", "x")
+        }
+        .abi3_minimum(),
+        None
+    );
+
+    // The host CPython (3.12 or later) under a foreign pin and another platlib is admitted.
+    let mut admitted = release(abi3("12", "lib/python3.12x/site-packages"));
+    let admission = check_python(&python, &admitted, &work).unwrap();
+    assert_eq!(
+        (&admission.row, &admission.platlib),
+        (&actual(), &host.platlib)
+    );
+    admitted.admit(admission).unwrap();
+    assert_eq!(admitted.interpreter, actual());
+    assert_eq!(admitted.abi.platlib, host.platlib);
+    assert_eq!(
+        admitted
+            .files
+            .iter()
+            .map(|m| m.path.clone())
+            .collect::<Vec<_>>(),
+        [
+            "bin/standpoint-host".to_owned(),
+            format!("{}/standpoint/_native.abi3.so", host.platlib)
+        ]
+    );
+
+    // Negative: a CPython older than the wheel minimum is refused by its ABI.
+    let old = check_python(&python, &release(abi3("99", "lib")), &work)
+        .err()
+        .unwrap();
+    assert_eq!(old.code, "python_abi_mismatch");
+    let found = host.tag.split('-').next().unwrap();
+    assert!(
+        old.detail.starts_with(&format!(
+            "wheel cp399-abi3 needs CPython 3.99 or later, found {found} ("
+        )),
+        "{}",
+        old.detail
+    );
+    assert!(
+        old.detail
+            .contains("CPython 3.99 or later for cp399-abi3-linux_")
+    );
+
+    // Negative: a legacy (non-abi3) release of the host ABI still needs the exact pin.
+    let legacy = Release {
+        files: Vec::new(),
+        ..release(Abi {
+            tag: host.tag.clone(),
+            soabi: host.soabi.clone(),
+            ext_suffix: host.ext_suffix.clone(),
+            platlib: host.platlib.clone(),
+        })
+    };
+    let exact = check_python_for(&python, &legacy, &work, None)
+        .err()
+        .unwrap();
+    assert_eq!(exact.code, "python_identity_mismatch");
+
+    // Negative: a copy others can write is neither admitted nor probed.
+    let dir = work.join(format!("sp-abi3-gate-{}", token().unwrap()));
+    fs::create_dir(&dir).unwrap();
+    let copy = dir.join("python3");
+    fs::copy(&python.path, &copy).unwrap();
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o777)).unwrap();
+    let writable = open_python(&copy).unwrap();
+    let refused = check_python(&writable, &release(abi3("12", "lib")), &work)
+        .err()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(refused.code, "python_identity_mismatch");
+    assert!(
+        refused
+            .detail
+            .contains("an abi3 release admits another CPython only")
+    );
+    assert!(refused.detail.contains("mode 0777"));
+}
+
+/// Install and bootstrap agree on abi3 admission: the pinned bytes under a private mode
+/// are admitted and install as the 0755 venv copy, a pin whose size contradicts its digest
+/// refuses first, and a probed CPython with ABI flags, on another platform or older than the
+/// wheel minimum is refused by name.
+#[test]
+fn abi3_admission_parity_and_abi_refusals() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(python) = open_python(&fs::canonicalize("/usr/bin/python3").unwrap()) else {
+        eprintln!("/usr/bin/python3 AUSENTE");
+        return;
+    };
+    let work = env::temp_dir();
+    let host = probe_abi(&python.file, &python, &work).unwrap();
+    let pinned = || native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
+    let pinned_755 = || FileRow {
+        mode: 0o755,
+        ..pinned()
+    };
+    let abi3 = || Abi {
+        tag: format!("cp312-abi3-linux_{ARCH}"),
+        soabi: "abi3".into(),
+        ext_suffix: ".abi3.so".into(),
+        platlib: host.platlib.clone(),
+    };
+    let legacy_abi = || Abi {
+        tag: host.tag.clone(),
+        soabi: host.soabi.clone(),
+        ext_suffix: host.ext_suffix.clone(),
+        platlib: host.platlib.clone(),
+    };
+    let release = |abi: Abi, interpreter: FileRow| Release {
+        schema: "standpoint.native-release/v1".into(),
+        revision: "0".repeat(40),
+        arch: ARCH.into(),
+        files: Vec::new(),
+        abi,
+        interpreter,
+        installer: pinned(),
+        helper: pinned(),
+        wheel: Wheel {
+            filename: String::new(),
+            row: pinned(),
+        },
+        dependencies: Vec::new(),
+    };
+
+    // check_abi3 names the reason for each probed ABI.
+    let wheel = release(abi3(), pinned());
+    let probed = |tag: &str| Abi {
+        tag: tag.to_owned(),
+        ..legacy_abi()
+    };
+    let current = format!("cp314-cp314-linux_{ARCH}");
+    assert!(check_abi3(&probed(&current), 12, &python, &wheel).is_ok());
+    for (tag, code) in [
+        (format!("cp314-cp314t-linux_{ARCH}"), "wrong_python_abi"),
+        (format!("cp313-cp313d-linux_{ARCH}"), "wrong_python_abi"),
+        ("cp314-cp314-linux_riscv64".to_owned(), "wrong_python_abi"),
+        (
+            "cp314-cp314-macosx_14_0_arm64".to_owned(),
+            "wrong_python_abi",
+        ),
+        (format!("cp311-cp311-linux_{ARCH}"), "python_abi_mismatch"),
+    ] {
+        let refused = check_abi3(&probed(&tag), 12, &python, &wheel)
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, code, "{tag}");
+        assert!(refused.detail.contains("cp312-abi3"), "{}", refused.detail);
+    }
+
+    // The pinned bytes copied under owner-only mode 0700 are admitted for abi3 and install
+    // as the venv's 0755 copy of the same bytes.
+    let dir = work.join(format!("sp-abi3-parity-{}", token().unwrap()));
+    fs::create_dir(&dir).unwrap();
+    let copy = dir.join("python3");
+    fs::copy(&python.path, &copy).unwrap();
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+    let private = open_python(&copy).unwrap();
+    let mut admitted = release(abi3(), pinned_755());
+    let admission = check_python(&private, &admitted, &work);
+    // Legacy contrast: the same private copy under the host's exact ABI needs the pinned mode.
+    let legacy = check_python_for(&private, &release(legacy_abi(), pinned_755()), &work, None)
+        .err()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    // A pin with the right digest and a contradicting size refuses before any trust rule.
+    let corrupt = || FileRow {
+        bytes: pinned().bytes + 1,
+        ..pinned_755()
+    };
+    let corrupt_abi3 = check_python(&python, &release(abi3(), corrupt()), &work)
+        .err()
+        .unwrap();
+    let corrupt_legacy = check_python_for(&python, &release(legacy_abi(), corrupt()), &work, None)
+        .err()
+        .unwrap();
+
+    let admission = admission.unwrap();
+    assert_eq!(admission.row.mode, 0o700);
+    assert_eq!(
+        (&admission.row.sha256, admission.row.bytes),
+        (&pinned().sha256, pinned().bytes)
+    );
+    admitted.admit(admission).unwrap();
+    assert_eq!(admitted.interpreter, pinned_755());
+    assert_eq!(legacy.code, "python_identity_mismatch");
+    assert!(
+        legacy
+            .detail
+            .contains("its mode 0700 differs from the pinned 0755")
+    );
+    for refused in [corrupt_abi3, corrupt_legacy] {
+        assert_eq!(refused.code, "python_identity_mismatch");
+        assert!(
+            refused.detail.contains("under the same sha256"),
+            "{}",
+            refused.detail
+        );
+    }
 }

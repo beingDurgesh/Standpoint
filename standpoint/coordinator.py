@@ -1,6 +1,6 @@
 """Private stdio transport authority and serialized native session lifecycles."""
 
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, TimeoutError, wait
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -55,11 +55,13 @@ from standpoint.prepared_vm import (
 )
 from standpoint.program import (
     LaunchUnavailable, ParentDeadline, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS,
+    _PROGRAM_REFUSALS, _RESIDENT_PROGRAM_REFUSALS,
     _editor_startup_limitation, _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat,
     _save_as_enter_focus, _save_delta,
     _execute_edit, bounded_child, open_program, program_interaction,
     program_reply, program_window, program_window_key, select_program_window,
 )
+from standpoint.runtime_identity import NativeRuntimeError
 from standpoint.session import DisplayRangeExhausted, LaunchPrerequisiteError, digest, json_bytes, require
 
 
@@ -93,6 +95,23 @@ _WINDOW_KEYS = (*_DRAWABLE_KEYS, "geometry_epoch", "width", "height")
 _FRAME_KEYS = (*_WINDOW_KEYS, "frame_id", "sequence", "sha256", "control_epoch")
 _WINDOW_SHORTCUTS = ("ctrl+n", "ctrl+shift+n")
 _CONTROL_WAKE_SPANS = {"ax_control_probe", "ax_control_event", "ax_control_fallback"}
+_SUCCESSOR_RECAPTURE_S = 2.0
+# The private V1 shadow of legacy semantic clicks. The profile is off: an
+# observation never reaches a reply, the request journal or published evidence.
+_SHADOW_SCHEMA = "standpoint.legacy.shadow/v1"
+_SHADOW_FACTS = frozenset({"region", "cold_sha256", "pressed_sha256", "hover", "cold_ns", "pressed_ns", "ack_ns"})
+_SHADOW_PIXELS = 1 << 18
+_SHADOW_RUNS = 1024
+_SHADOW_LEDGER = 64
+_SHADOW_FOCUS_PAD = 8
+_SHADOW_EXTRA_SAMPLES = 8
+# AT-SPI CHECKED, EXPANDED and SELECTED. Pointer motion alone can set SELECTED on a menu item.
+_AX_CHECKED, _AX_EXPANDED, _AX_SELECTED = 1 << 4, 1 << 10, 1 << 23
+# A Lab observer may supply extra raw samples of the same action here as
+# (metadata, rgb, begin_ns) rows. A release has none and takes no extra capture.
+_LEGACY_SHADOW_SAMPLER = None
+# The observer's sample clock is CLOCK_MONOTONIC, as the native ACK clock is.
+_shadow_clock, _shadow_cost_clock = time.monotonic_ns, time.perf_counter_ns
 _NEXT_ACTION = {
     "ACCEPTED": "wait_original", "HOLD": "wait_original", "REQUEST_ID_CONFLICT": "reconcile_request",
     "STALE_FRAME": "observe", "STALE_WINDOW": "observe",
@@ -163,6 +182,9 @@ def _with_error_detail(reply, supplied=None):
         action = detail.pop("next_action", reply.get("next_action", reply["result"].get("next_action", action)))
         return reply | {"error_detail": detail, "next_action": action}
     detail.setdefault("next_action", reply["result"].get("next_action", action))
+    if (reply["op"] == SESSION_OPEN and code not in {"CANCELLED", "CLEANUP_UNPROVED", "HOLD"}
+            and detail["next_action"] == _launch_recovery(detail["reason"])):
+        return reply | {"error_detail": detail, "next_action": detail["next_action"]}
     return reply | {"error_detail": detail}
 
 
@@ -414,6 +436,141 @@ def _original_next_action(reply, action, replace_actions):
     return current
 
 
+@dataclass(frozen=True)
+class _ClickFeedback:
+    """Bounded local facts of one legacy semantic click, held until its private verdict."""
+
+    region: tuple[int, int, int, int]
+    cold: bytes
+    # Rows of (left, right) pixel runs that changed between the cold crop and the button guard.
+    hover: dict[int, tuple[tuple[int, int], ...]]
+    cold_sha256: str
+    pressed_sha256: str
+    ack_ns: int
+
+
+@dataclass(frozen=True)
+class _ShadowSample:
+    """The same crop of one raw successor, copied while its capture was joined."""
+
+    metadata: dict
+    crop: bytes
+    begin_ns: int
+    cutoff: float
+    timely: bool
+
+
+def _crop(rgb, width, box):
+    x, y, w, h = box
+    with memoryview(rgb) as view:
+        return b"".join(view[(row * width + x) * 3:(row * width + x + w) * 3] for row in range(y, y + h))
+
+
+def _focus_region(box, meta):
+    """The native focus crop of a Browser field: its box and the clipped outline margin."""
+    x, y, w, h = (box[key] for key in _REGION_KEYS)
+    left, top = max(x - _SHADOW_FOCUS_PAD, 0), max(y - _SHADOW_FOCUS_PAD, 0)
+    return (left, top, min(x + w + _SHADOW_FOCUS_PAD, meta["width"]) - left,
+            min(y + h + _SHADOW_FOCUS_PAD, meta["height"]) - top)
+
+
+def _shadow_sample(proposal, meta, rgb, begin_ns, *, cutoff):
+    """Copy the private observer's crop from one joined raw successor. This never raises."""
+    feedback = getattr(proposal, "feedback", None)
+    if not isinstance(feedback, _ClickFeedback):
+        return
+    try:
+        deadline = getattr(proposal, "deadline", None)
+        cutoff = cutoff if deadline is None else min(cutoff, deadline)
+        proposal.sample = None
+        if box_in_bounds(feedback.region, meta["width"], meta["height"]):
+            crop = _crop(rgb, meta["width"], feedback.region)
+            proposal.sample = _ShadowSample(meta, crop, begin_ns, cutoff, time.monotonic() < cutoff)
+    except Exception:
+        proposal.sample = None
+
+
+def _latched_transition(target, before, after):
+    """Whether a Program control state changed in a way pointer motion alone cannot cause."""
+    mask = _AX_CHECKED if target.get("role") == "menuitem" else _AX_CHECKED | _AX_EXPANDED | _AX_SELECTED
+    return type(before) is int and type(after) is int and bool((before ^ after) & mask)
+
+
+def _join_click_facts(facts, meta, frame, box):
+    """Join native click facts to the observation they were issued on.
+
+    Return the retained facts, or the reason this action has no usable baseline.
+    """
+    if facts is None:
+        return "native_facts_absent"
+    if not (isinstance(facts, dict) and set(facts) == _SHADOW_FACTS):
+        return "native_facts_invalid"
+    region, hover = facts["region"], facts["hover"]
+    cold_ns, pressed_ns, ack_ns = (facts[key] for key in ("cold_ns", "pressed_ns", "ack_ns"))
+    if not (box_in_bounds(region, meta["width"], meta["height"]) and region[2] * region[3] <= _SHADOW_PIXELS
+            and wire.sha256(facts["cold_sha256"]) and wire.sha256(facts["pressed_sha256"])
+            and (cold_ns is None or wire.positive(cold_ns)) and wire.positive(pressed_ns) and wire.positive(ack_ns)
+            and (cold_ns is None or cold_ns <= pressed_ns) and pressed_ns <= ack_ns
+            and (hover is None) == (facts["cold_sha256"] == facts["pressed_sha256"])):
+        return "native_facts_invalid"
+    runs, last = {}, (-1, 0)
+    if hover is not None:
+        if not (isinstance(hover, list) and 0 < len(hover) <= _SHADOW_RUNS):
+            return "native_facts_invalid"
+        for run in hover:
+            # Each run is [row, left, right) inside the crop, in row order and disjoint.
+            if not (isinstance(run, list) and len(run) == 3 and all(type(edge) is int for edge in run)
+                    and 0 <= run[0] < region[3] and 0 <= run[1] < run[2] <= region[2]
+                    and (run[0], run[1]) >= last):
+                return "native_facts_invalid"
+            runs.setdefault(run[0], []).append((run[1], run[2]))
+            last = (run[0], run[2])
+    if tuple(region) != tuple(box):
+        return "foreign_extent"
+    cold = _crop(frame, meta["width"], region)
+    if digest(cold) != facts["cold_sha256"]:
+        # The surface changed between the observation and this click's first sample.
+        return "cold_baseline_changed"
+    return _ClickFeedback(tuple(region), cold, {row: tuple(spans) for row, spans in runs.items()},
+                          facts["cold_sha256"], facts["pressed_sha256"], ack_ns)
+
+
+def _local_delta(cold, after, width, hover):
+    """Whether a later crop shows new local pixels against both click baselines.
+
+    This is the run's crop comparison: at least 6 changed pixels spanning 3 by 3.
+    A pixel that already changed before the button earns no credit, so a hover
+    highlight and its later fade stay out. A caret is too narrow to qualify.
+    `hover` maps a crop row to its (left, right) runs of such pixels.
+    """
+    if len(after) != len(cold) or after == cold:
+        return False
+    stride = width * 3
+    left, right, top, bottom, count = width, -1, None, -1, 0
+    for y in range(len(cold) // stride):
+        before, row = cold[y * stride:(y + 1) * stride], after[y * stride:(y + 1) * stride]
+        if before == row:
+            continue
+        changed = int.from_bytes(before, "big") ^ int.from_bytes(row, "big")
+        first = (stride * 8 - changed.bit_length()) // 24
+        last = (stride * 8 - (changed & -changed).bit_length()) // 24
+        spans, begin = [], first
+        for hover_left, hover_right in hover.get(y, ()):
+            spans.append((begin, min(hover_left, last + 1)))
+            begin = max(begin, hover_right)
+        spans.append((begin, last + 1))
+        for begin, end in spans:
+            for x in range(begin, end):
+                if before[3 * x:3 * x + 3] != row[3 * x:3 * x + 3]:
+                    count += 1
+                    left, right = min(left, x), max(right, x)
+                    top = y if top is None else top
+                    bottom = y
+        if top is not None and count >= 6 and right >= left + 2 and bottom >= top + 2:
+            return True
+    return False
+
+
 class Observation:
     def __init__(self, identity, session, frame, metadata, window, targets=(), document_id=None, *,
                  scale=1.0, request_id=None):
@@ -538,6 +695,12 @@ class Proposal:
     crop_sha256: str | None = None
     recovery: tuple | None = None
     scale: float | None = None
+    deadline: float | None = None
+    # Private V1 shadow state. None of it reaches a reply or a closed proposal.
+    feedback: object = None
+    sample: _ShadowSample | None = None
+    latched: bool | None = None
+    shadow: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -761,6 +924,8 @@ class Settlement:
     program_target: dict | None = None
     serial_delivery: str | None = None
     serial_proof: dict | None = None
+    # Private local facts of a legacy click, kept out of the published proof.
+    click_facts: dict | None = None
 
 
 _OPEN_REFUSALS = {
@@ -827,6 +992,60 @@ _RESIDENT_OPEN_REFUSALS = {
     "xvfb_unavailable",
 }
 
+_LAUNCH_RECOVERY = {
+    "cleanup_pending": "Finish cleanup of the prior session before submitting a new request.",
+    "display_busy": "Release the conflicting private display before submitting a new request.",
+    "display_occupied": "Release the conflicting private display before submitting a new request.",
+    "display_not_ready": "Check the private display startup and submit a new request.",
+    "display_peer_mismatch": "Check the private display ownership and submit a new request.",
+    "display_reservation_unavailable": (
+        "Check access to the private X11 sockets and reservation namespace before submitting a new request."
+    ),
+    "display_unproved": "Check the private display ownership and submit a new request.",
+    "endpoint_unavailable": "Restore the local endpoint and submit a new request.",
+    "profile_source_changed": "Repeat discovery for the authorized profile and submit a new clone request.",
+    "profile_clone_entry": "Verify the authorized source entries and submit a new clone request.",
+    "profile_clone_timeout": "Check access to the authorized source and submit a new clone request.",
+    "socket_path_too_long": "Choose a shorter private socket directory using TMPDIR or XDG_RUNTIME_DIR, then submit a new request.",
+    "tmpdir_unusable": "Choose an existing, writable and trusted TMPDIR, then submit a new request.",
+    "vm_launch_exited": "Check the prepared guest launcher and submit a new request once it stays running.",
+    "vm_launch_unavailable": "Check the prepared guest launcher and submit a new request.",
+    "vm_pin_mismatch": "Restore the registered VM pins or register a verified revision, then submit a new request.",
+    "vm_reserved": "Release the prepared guest reservation before submitting a new request.",
+    "kvm_unavailable": "Restore KVM access or select a prepared revision with a supported accelerator, then submit a new request.",
+}
+_LAUNCH_NATIVE_REASONS = (
+    _OPEN_REFUSALS.keys() | _RESIDENT_OPEN_REFUSALS | _PROGRAM_REFUSALS.keys() | _RESIDENT_PROGRAM_REFUSALS
+    | _LAUNCH_RECOVERY.keys() | {
+        "cleanup_unproved", "clone_owner_unproved", "deadline", "endpoint_handshake_failed",
+        "endpoint_owner_mismatch", "exchange_busy", "foreign_host", "geometry_unproved",
+        "invalid_bus_message", "invalid_display", "invalid_endpoint", "invalid_message", "invalid_metadata",
+        "invalid_registration", "invalid_run", "invalid_screen", "invalid_secrets_socket", "invalid_seed",
+        "launch_failed", "launcher_unavailable", "missing_endpoint", "missing_home", "not_program",
+        "profile_account_unavailable", "runtime", "secrets_bus_refused", "secrets_peer_mismatch",
+        "seed_mismatch", "session_busy", "session_limit", "staging_cleanup_unproved", "staging_parent_unproved",
+        "staging_replaced", "unknown_application",
+    }
+)
+_VM_OPEN_REASONS = {
+    "foreign_endpoint_binding", "invalid_ax_socket", "invalid_viewer_directory_mode", "invalid_viewer_runtime",
+    "stale_endpoint_revision", "unknown_endpoint", "viewer_bridge_required", "viewer_exited",
+    "viewer_generation_changed", "viewer_geometry_changed", "viewer_identity_mismatch", "viewer_missing",
+    "viewer_not_ready", "viewer_origin_pin_mismatch", "viewer_peer_mismatch", "viewer_pin_mismatch",
+    "viewer_protocol_mismatch", "viewer_unavailable", "viewer_unqualified", "viewer_widget_ambiguous",
+    "viewer_widget_bounds", "viewer_widget_missing", "viewer_widget_replaced", "viewer_window_ambiguous",
+    "viewer_window_mismatch",
+    "vm_console_in_use", "vm_console_unsafe", "vm_identity_unproved", "vm_launch_exited", "vm_launch_unavailable",
+    "vm_lock_unsafe", "vm_not_registered", "vm_path_invalid", "vm_pin_mismatch", "vm_pin_unavailable",
+    "vm_pin_unsafe", "vm_preparation_id_invalid", "vm_readiness_timeout", "vm_record_digest_mismatch",
+    "vm_record_invalid", "vm_record_unsafe", "vm_registry_unsafe", "vm_reserved", "vm_revision_mismatch",
+    "vm_viewer_origin_mismatch", "vm_viewer_runtime_unsafe", "kvm_unavailable", "serial_owner_watch_unavailable",
+    "viewer_startup_unproved",
+}
+# The legacy allocator used this cause for exhaustion before a typed exception
+# distinguished exhaustion from an unproved probe.
+_DISPLAY_OPEN_REASONS = {"display_unavailable": "display_range_exhausted"}
+
 _STALE = {"stale_frame", "rotated_document", "foreign_target", "foreign_frame", "stale_browser_target",
           "stale_focus", "focus_mismatch", "target_mismatch", "unsupported_browser_url"}
 _BROWSER_INPUT_STALE = _STALE | {"stale_target", "drawable_obscured", "drawable_clipped", "foreign_drawable",
@@ -857,6 +1076,9 @@ _VISUAL_PUBLISH_ROOM = 0.25
 _VISUAL_PENDING = (BROWSER_FIRST_PAINT_PENDING, BROWSER_VISUAL_PENDING)
 _OBSERVE_REFUSALS = {"drawable_clipped", "drawable_obscured", "window_not_viewable", "stale_geometry",
                      "ocr_invalid_lang"}
+_BROWSER_OBSERVE_RETRY = {"cdp_read_failed", "child_deadline", "deadline"}
+_BROWSER_ATTACHMENT_LOST = {"attachment_lost", "retired_session", "stale_target"}
+_BROWSER_OBSERVE_STALE = _STALE | _BROWSER_RECAPTURE
 _NATIVE_CANCEL_REASONS = {"cancelled", "disconnected"}
 # Unjournaled native proposal refusals from decode or pre-dispatch validation.
 _NATIVE_ADMISSION_REFUSALS = frozenset({
@@ -875,10 +1097,12 @@ _OS_KINDS = {"not_found", "permission_denied", "invalid_input", "unsupported",
 
 
 class BrowserActionRefused(Exception):
-    def __init__(self, code, *, reason=None, delivery_reason=None):
+    def __init__(self, code, *, reason=None, delivery_reason=None, next_action=None):
         super().__init__(code)
         self.code = code
         self.error_detail = {"stage": "browser_input", "reason": reason} if reason else None
+        if self.error_detail and next_action:
+            self.error_detail["next_action"] = next_action
         self.delivery_reason = delivery_reason
 
 
@@ -915,8 +1139,27 @@ def _native_click_prepress(error):
     return None
 
 
+def _browser_deadline_before_send(error):
+    try:
+        detail = json.loads(getattr(error, "detail", None))
+    except (TypeError, ValueError):
+        return False
+    # IPC reports where its budget expired. The resident wraps operation
+    # faults after a Browser input attempt as delivery_uncertain.
+    return (isinstance(detail, dict) and type(detail.get("version")) is int and detail["version"] == 1
+            and detail.get("exhausted_phase") in ("connect", "queue", "operation"))
+
+
 def _observe_failure(error):
     reason = getattr(error, "code", None)
+    if getattr(error, "rc", None) == 2 and isinstance(reason, str):
+        detail = {"stage": "browser_observe", "reason": reason, "next_action": "observe"}
+        if reason in _BROWSER_OBSERVE_STALE:
+            return Outcome(False, "STALE_FRAME", error_detail=detail)
+        if reason in _BROWSER_OBSERVE_RETRY:
+            return Outcome(False, "REFUSED", error_detail=detail)
+        if reason in _BROWSER_ATTACHMENT_LOST:
+            return Outcome(False, "REFUSED", error_detail=detail | {"next_action": "inspect_session"})
     if not isinstance(reason, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) is None:
         reason = type(error).__name__
     return Outcome(False, "UNCERTAIN_OUTCOME", error_detail={"stage": "browser_observe", "reason": reason})
@@ -934,7 +1177,31 @@ _SECRETS = ("secrets_grant", "session_bus", "scope", "route", "proxy_identity", 
 _SECRETS_REMOVAL = ("proxy", "proxy_lifecycle", "socket_absent", "removal_proved")
 
 
-def _browser_close_summary(native, host):
+_BROWSER_CLOSE_PHASES = (("profile_idle_after_notify", "idle"), ("profile_idle_after_owner_term", "idle"),
+                         ("group_term_grace", "exited"))
+_PROGRAM_CLOSE_PHASES = (("program_exit_after_notify", "exited"), ("group_term_grace", "exited"),
+                         ("escapee_term_grace", "exited"))
+# A process name is the kernel comm the native route already reduced to simple characters.
+_PROCESS_NAME = re.compile(r"[A-Za-z0-9 ._-]{1,15}")
+_SURVIVOR_CLASSES = ("leader", "member", "escapee")
+
+
+def _process_named(pid, name):
+    return (type(pid) is int and 1 < pid < 2**31
+            and (name is None or (isinstance(name, str) and _PROCESS_NAME.fullmatch(name) is not None)))
+
+
+def _close_survivors(rows):
+    """Keep only well-formed killed or surviving processes, named by pid, class and comm."""
+    if not isinstance(rows, list) or not rows:
+        return None
+    kept = [{"pid": row["pid"], "class": row["class"], "name": row.get("name")} for row in rows
+            if isinstance(row, dict) and row.get("class") in _SURVIVOR_CLASSES
+            and _process_named(row.get("pid"), row.get("name"))]
+    return kept if len(kept) == len(rows) else None
+
+
+def _browser_close_summary(native, host, names=_BROWSER_CLOSE_PHASES, survivors=False):
     method = native.get("close_method")
     if method not in ("graceful", "group_drain"):
         return {}
@@ -944,18 +1211,58 @@ def _browser_close_summary(native, host):
     if not isinstance(reported, dict):
         reported = {}
     for name, phase, success in (
-        ("profile_idle_after_notify", reported.get("profile_idle_after_notify"), "idle"),
-        ("profile_idle_after_owner_term", reported.get("profile_idle_after_owner_term"), "idle"),
-        ("group_term_grace", reported.get("group_term_grace"), "exited"),
+        *((name, reported.get(name), success) for name, success in names),
         ("resident_exit", host.get("exit_wait"), "exited"),
     ):
         if isinstance(phase, dict):
             elapsed, outcome = phase.get("elapsed_ns"), phase.get("outcome")
             if type(elapsed) is int and 0 <= elapsed < 2**64 and outcome in (success, "expired"):
                 phases[name] = {"elapsed_ns": elapsed, "outcome": outcome}
+                if survivors and (killed := _close_survivors(phase.get("survivors"))) is not None:
+                    phases[name]["survivors"] = killed
     if phases:
         summary["close_phases"] = phases
     return summary
+
+
+def _program_close_summary(native, host):
+    """Program close method and phases, naming each process that needed KILL."""
+    return _browser_close_summary(native, host, _PROGRAM_CLOSE_PHASES, survivors=True)
+
+
+_RESIDUAL_LABELS = {"process_group": "process group", "escaped_child": "escaped child"}
+
+
+def _program_close_residual(native):
+    """Name what a failed native Program close left, from its typed residual only."""
+    detail = native.get("detail") if isinstance(native, dict) else None
+    start = detail.find('{"cause":') if isinstance(detail, str) else -1
+    if start < 0:
+        return None
+    try:
+        report, _ = json.JSONDecoder().raw_decode(detail, start)
+    except ValueError:
+        return None
+    rows = report.get("residual")
+    if not isinstance(rows, list) or not rows:
+        return None
+    named = []
+    for row in rows:
+        kind = row.get("kind") if isinstance(row, dict) else None
+        if kind in _RESIDUAL_LABELS and _process_named(row.get("pid"), row.get("name")):
+            named.append(f"{_RESIDUAL_LABELS[kind]} {row.get('name') or 'unnamed'} (pid {row['pid']})")
+        elif kind == "private_display" and type(row.get("display")) is int:
+            named.append(f"private display :{row['display']}")
+        elif kind == "staging":
+            named.append("instance staging")
+        else:
+            return None
+    display = {"closed": "The private display is closed.",
+               "retained": "The shared private display stays with its other sessions."}.get(
+        report.get("display"), "The private display is still held.")
+    return {"stage": SESSION_CLOSE, "reason": "program_residual",
+            "next_action": ("Retry standpoint_session_close with a fresh request_id on the owning connection. "
+                            f"Still present: {', '.join(named)}. {display}")}
 
 
 def session_bus():
@@ -1107,6 +1414,13 @@ _LAUNCH_LOG_HEADER = re.compile(
     r"(?:authorization|proxy-authorization|api-key|x-api-key|x-auth-token|token|secret|pass|"
     r"password|passwd|passphrase|cookie|set-cookie|credential|credentials|jwt):",
     re.ASCII | re.IGNORECASE,
+)
+_SOCKET_LENGTH_DIAGNOSTIC = r"private socket path is [0-9]+ bytes \(limit [0-9]+ bytes\)"
+_CHROME_SOCKET_DIAGNOSTIC = re.compile(
+    rf"{_SOCKET_LENGTH_DIAGNOSTIC}|"
+    rf"Chrome TMPDIR /[^;]+: {_SOCKET_LENGTH_DIAGNOSTIC}; "
+    rf"no short private directory under XDG_RUNTIME_DIR (?:<unset>|/[^;]+) or /[^;]+"
+    rf"(?:; /[^;]+: {_SOCKET_LENGTH_DIAGNOSTIC})*"
 )
 
 
@@ -1265,7 +1579,13 @@ def _launch_reason(native, fallback):
     reason = native.get("reason")
     if reason == "not_captured":
         reason = native.get("launch_reason")
-    return _reason(reason, fallback)
+    if isinstance(reason, str) and reason in _LAUNCH_NATIVE_REASONS:
+        return reason
+    return fallback
+
+
+def _launch_recovery(reason):
+    return _LAUNCH_RECOVERY.get(reason) or (remedy(reason) or {}).get("next_action")
 
 
 def _launch_os_cause(native):
@@ -1281,14 +1601,11 @@ def _record_open_attempt(allocation, cause, public, native):
     if not isinstance(receipt, dict):
         return
     previous = receipt.get("open_attempt", {})
-    outcome = previous.get("outcome", "refused" if not receipt.get("open_started") else "UNCERTAIN_OUTCOME")
+    pending = receipt.get("open_started") or getattr(allocation, "rollback_unproved", False)
+    outcome = previous.get("outcome", "UNCERTAIN_OUTCOME" if pending else "refused")
     attempt = {**public, "code": public["reason"], "rc": getattr(cause, "rc", None), "outcome": outcome}
     if os_cause := _launch_os_cause(native):
         attempt["cause"] = os_cause
-    if ("next_action" not in public and isinstance(diagnostic := native.get("detail"), str) and diagnostic):
-        clean = _LAUNCH_LOG_CONTROL.sub("", _strip_launch_log_escapes(diagnostic.encode("utf-8", "replace"))
-                                        .decode("utf-8", "replace"))
-        attempt["detail"] = _redact_launch_environment(clean, raw_log=True)
     receipt["open_attempt"] = attempt
 
 
@@ -1333,11 +1650,17 @@ def _resident_log_fields(allocation):
 def _browser_open_failure(allocation, launch, error):
     cause = error.__cause__ if isinstance(error, LaunchUnavailable) and error.__cause__ else error
     stage = getattr(allocation, "open_stage", "allocation")
-    reason = _reason(getattr(cause, "code", None), "launch_failed")
+    raw = getattr(cause, "code", None)
+    fallback = "launch_failed"
+    if isinstance(cause, (NativeRuntimeError, LaunchUnavailable)):
+        fallback = _reason(raw.lower() if isinstance(raw, str) else None, fallback)
+    reason = _launch_reason({"reason": raw}, fallback)
     exit_status = None
-    if stage == "display_reservation" and (
-            isinstance(cause, DisplayRangeExhausted) or str(cause) == "no unused private display"):
-        reason = "display_range_exhausted"
+    if stage == "display_reservation":
+        if type(cause) is wire.WireError and str(cause) == "no unused private display":
+            raw = "display_unavailable"
+        if isinstance(raw, str):
+            reason = _DISPLAY_OPEN_REASONS.get(raw, reason)
     if stage == "resident_start":
         exit_status = getattr(allocation, "resources", {}).get("host", {}).get("returncode")
     native = _native_open_attempt(cause, *_BROWSER_OPEN_STAGES, "program_open")
@@ -1352,13 +1675,45 @@ def _browser_open_failure(allocation, launch, error):
         public.update(_resident_log_fields(allocation))
     public.update(_launch_stderr_fields(native, reason))
     diagnostic = native.get("detail")
-    if stage == "browser_launch" and reason != "invalid_message" and isinstance(diagnostic, str) and diagnostic:
-        public["next_action"] = diagnostic
+    if stage == "browser_launch" and isinstance(diagnostic, str) and diagnostic:
+        if (reason == "socket_path_too_long" and not _LAUNCH_LOG_CONTROL.search(diagnostic)
+                and _CHROME_SOCKET_DIAGNOSTIC.fullmatch(diagnostic)):
+            # The native socket-length diagnostic names the roots the caller can shorten.
+            public["next_action"] = diagnostic
+        elif reason in {"runtime", "staging_replaced", "staging_parent_unproved", "staging_cleanup_unproved"}:
+            clean = _LAUNCH_LOG_CONTROL.sub("", _strip_launch_log_escapes(diagnostic.encode("utf-8", "replace"))
+                                            .decode("utf-8", "replace"))
+            if redacted := _redact_launch_environment(clean, raw_log=True):
+                public["next_action"] = redacted
+    category = error.code if isinstance(error, LaunchUnavailable) else "LAUNCH_FAILED"
+    public.setdefault("next_action", _launch_recovery(reason) or _launch_recovery(category) or "inspect_session")
     if (stage in {"browser_launch", "cdp_attach", "profile_source", "profile_clone", "profile_prepare"}
             and (exit_status is None or "child_stderr_tail" in public) and (os_cause := _launch_os_cause(native))):
         public["cause"] = os_cause
     _record_open_attempt(allocation, cause, public, native)
     return public
+
+
+def _vm_open_failure(allocation, cause, detail, code):
+    detail = dict(detail) if detail is not None else {
+        "stage": "vm_binding", "executable": "remote-viewer", "argv_class": "prepared_vm", "exit_status": None,
+    }
+    raw = detail.get("reason", getattr(cause, "code", None))
+    reason = raw.lower() if isinstance(raw, str) else None
+    if reason not in _VM_OPEN_REASONS:
+        fallback = {"vm_registration": "vm_launch_unavailable", "vm_viewer": "viewer_startup_unproved"}
+        fallback = fallback.get(detail["stage"], "vm_identity_unproved")
+        if isinstance(cause, NativeRuntimeError) or reason in _LAUNCH_NATIVE_REASONS:
+            reason = _reason(reason, fallback)
+        else:
+            reason = fallback
+    detail["reason"] = reason
+    if action := _launch_recovery(reason):
+        detail["next_action"] = action
+    elif not detail.get("next_action"):
+        detail["next_action"] = _launch_recovery(code) or "inspect_session"
+    _record_open_attempt(allocation, cause, detail, {})
+    return detail
 
 
 class OwnedBrowser:
@@ -1480,27 +1835,37 @@ class OwnedBrowser:
             proof = json.loads(self.session.browser_input(frame_id, native_action))
         except ValueError as exc:
             code = getattr(exc, "code", None)
+            if not isinstance(code, str) or not _is_native_refusal(exc):
+                raise
             prepress = _native_click_prepress(exc) if kind == "click" else None
             if code == "custody_unavailable":
                 raise BrowserActionRefused("CANCELLED") from exc
+            if code == "deadline" and _browser_deadline_before_send(exc):
+                raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code,
+                                           next_action="observe") from exc
+            if code == "retired_session":
+                raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code,
+                                           next_action="inspect_session") from exc
             if (code in {"unproved_browser_popup", "browser_tooltip_overlap", "js_dialog_open"}
-                    and _is_native_refusal(exc)
                     and (exc.detail == f"{code}_pre_input" or
                          kind == "type" and code == exc.detail == "unproved_browser_popup")):
                 # The current resident labels these only before its input RPC.
                 # Older residents also prove the typing popup refusal by code.
-                raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code) from exc
+                # Nothing was typed. The resident parks the pointer on an inert
+                # margin when it proves one, so a fresh observation can retry.
+                retry = "observe_then_retry_action" if code == "browser_tooltip_overlap" else None
+                raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code,
+                                           next_action=retry) from exc
             if code == "cdp_read_failed" and prepress:
                 raise BrowserActionRefused("REFUSED", reason=prepress, delivery_reason=prepress) from exc
-            if native_select and _is_native_refusal(exc) and (
-                    code in _BROWSER_OPTION_REFUSALS or code == "browser_effect_already_present"):
+            if native_select and (code in _BROWSER_OPTION_REFUSALS or code == "browser_effect_already_present"):
                 option = action.get("text")
                 reason = f"{code} {json.dumps(option[:120])}" if option else code
                 raise BrowserActionRefused("REFUSED", reason=reason, delivery_reason=code) from exc
             if code in _BROWSER_INPUT_STALE:
-                reason = "stale_target" if code in {"stale_target", "stale_browser_target"} else prepress
+                reason = "stale_target" if code == "stale_browser_target" else prepress or code
                 raise BrowserActionRefused("STALE_FRAME", reason=reason,
-                                           delivery_reason=prepress or (reason if kind == "click" else None)) from exc
+                                           delivery_reason=prepress or reason) from exc
             if code in _UNSUPPORTED:
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason=code) from exc
             raise
@@ -1508,6 +1873,8 @@ class OwnedBrowser:
                 and proof["sequence"] == observation.metadata["sequence"]
                 and proof["target"] == native_action["target"],
                 "foreign Chrome settlement")
+        # The passive V1 facts are private. They leave the proof before it is published.
+        click_facts = proof.pop("feedback", None)
         # The resident samples the same CDP field before and after input. For
         # typing it checks the exact bounded edit before returning the value hash.
         effect = proof.get("effect")
@@ -1567,7 +1934,8 @@ class OwnedBrowser:
             evidence = ()
         return Settlement(proof["control_epoch"], evidence, browser_effect=browser_effect,
                           browser_documents=browser_documents, browser_tab_effect=tab_effect,
-                          browser_dialog=browser_dialog, browser_click_diagnostic=click_diagnostic)
+                          browser_dialog=browser_dialog, browser_click_diagnostic=click_diagnostic,
+                          click_facts=click_facts)
 
 
 class _SessionExecutor:
@@ -1814,6 +2182,11 @@ class SessionActor:
     def _native_evidence(self, reply):
         if reply is not None:
             try:
+                terminal = reply.get("terminal") if isinstance(reply, dict) else None
+                if isinstance(terminal, dict) and "feedback" in terminal:
+                    # The passive V1 facts are private. Publish the receipt without them.
+                    reply = dict(reply, terminal={key: value for key, value in terminal.items()
+                                                  if key != "feedback"})
                 return (self.images.publish(json_bytes(reply), "json", DESCRIPTION_LIMIT),)
             except (OSError, ValueError):
                 pass
@@ -1864,12 +2237,13 @@ class SessionActor:
                 and publication == replace(binding, generation=meta["sequence"], control_epoch=meta["control_epoch"]))
 
     def _probe_program(self, proposal, *, document=None, readback=None, deadline=None,
-                       control=False, retain=None):
+                       control=False, retain=None, sample=None):
+        begin_ns = _shadow_clock()
         with _dispatch_span("discarded_capture"):
             frame = self.session.capture()
         meta = None
         try:
-            meta, _, _ = describe_native_frame(frame)
+            meta, rgb, _ = describe_native_frame(frame)
             current = program_window(self.session, self.allocation.binding["binding"], meta,
                                      project=_program_window)
             require(proposal.window is not None and _same_drawable(proposal.window, current),
@@ -1887,6 +2261,9 @@ class SessionActor:
                     deadline = child if deadline is None else min(deadline, child)
                 controls = readback.read(current) if deadline is None else readback.read(current, deadline=deadline)
                 require(readback.window(meta) == current, "Program control readback is stale")
+                if sample is not None:
+                    # Copy the private observer's crop while this frame and readback are joined.
+                    sample(meta, rgb, begin_ns)
                 if retain is not None:
                     retain(meta["frame_id"])
                     frame = None
@@ -1958,11 +2335,13 @@ class SessionActor:
             nonlocal frame_id
             frame_id = identity
 
+        sample = partial(_shadow_sample, proposal, cutoff=deadline)
         # Keep the watch on the current successor grant until the next capture or settlement exit.
         try:
             while True:
                 after, current = self._probe_program(
-                    proposal, readback=readback, deadline=deadline, control=True, retain=retain)
+                    proposal, readback=readback, deadline=deadline, control=True, retain=retain,
+                    sample=sample)
                 if not self._follows(after, original, previous, epoch) or time.monotonic() >= deadline:
                     return None
                 if current is not None:
@@ -1979,6 +2358,8 @@ class SessionActor:
                     else:
                         issued, successor = before.control(target), current.control(target)
                         if issued and successor and issued[0] == successor[0] and issued[1] != successor[1]:
+                            # The private observer needs a transition the pointer motion cannot cause.
+                            proposal.latched = _latched_transition(target, issued[1], successor[1])
                             return _EffectProof("program-control-state", "click", target["id"],
                                                 original["frame_id"], after["frame_id"])
                 if not self._current_authority(epoch):
@@ -2059,6 +2440,127 @@ class SessionActor:
                     goal = "unverified"
         proof = _EffectProof(kind, action["kind"], target, original["frame_id"], after["frame_id"]) if kind else None
         return proof, goal
+
+    def _click_feedback(self, observed, settled, action):
+        """Join a legacy semantic click's native facts to the frame it was issued on.
+
+        Return the retained facts, the reason they are absent, or None for an
+        action the private V1 observer does not cover. This never raises.
+        """
+        try:
+            if not isinstance(settled, Settlement) or action["kind"] != "click":
+                return None
+            meta = observed.metadata
+            if self.browser is not None:
+                effect = settled.browser_effect
+                if effect is None or effect[0] != "structured-field-focus":
+                    return None
+                facts = settled.click_facts
+                row, = (row for row in observed.targets if row["id"] == effect[1])
+                box = _focus_region(row["box"], meta)
+            elif self.kind == "program" and settled.program_target is not None:
+                terminal = settled.native_reply["terminal"]
+                if terminal.get("status") != "settled" or terminal.get("dispatch_count") != 1:
+                    return None
+                facts = terminal.get("feedback")
+                box = tuple(settled.program_target["box"][key] for key in _REGION_KEYS)
+            else:
+                return None
+            return _join_click_facts(facts, meta, observed.frame, box)
+        except Exception:
+            return "native_facts_invalid"
+
+    def _shadow_vote(self, proposal, result, feedback, sample, epoch):
+        """Evaluate one joined action. Return the vote, the reason for none, and the sample used."""
+        original, delivery = proposal.metadata, result["delivery"]
+        if isinstance(feedback, str):
+            return None, feedback, None, 0
+        if result["status"] != "settled" or delivery["status"] != "delivered" or delivery["dispatch_count"] != 1:
+            return None, "native_effect_unjoined", None, 0
+        if self.kind == "program":
+            if self.allocation.program_readback.calculator:
+                # The value changes on the display, whose extent this readback does not witness.
+                return None, "extent_unwitnessed", None, 0
+            if proposal.latched is not True:
+                return None, "hover_only_transition", None, 0
+        if (sample is None or sample.metadata["frame_id"] != result["effect"].get("after_frame")
+                or not self._follows(sample.metadata, original, original, epoch)):
+            return None, "successor_sample_absent", None, 0
+        if sample.begin_ns <= feedback.ack_ns:
+            return None, "sample_before_ack", sample, 0
+        if not sample.timely:
+            return None, "sample_past_cutoff", sample, 0
+        width = feedback.region[2]
+        if _local_delta(feedback.cold, sample.crop, width, feedback.hover):
+            return True, None, sample, 0
+        extra, previous = 0, sample.metadata
+        sampler = _LEGACY_SHADOW_SAMPLER
+        if callable(sampler):
+            # Lab only: later raw samples of this same action, inside the same cutoff.
+            for meta, rgb, begin_ns in sampler(self, proposal, sample.cutoff):
+                if extra == _SHADOW_EXTRA_SAMPLES or time.monotonic() >= sample.cutoff:
+                    break
+                if not (self._follows(meta, original, previous, epoch) and begin_ns > feedback.ack_ns
+                        and box_in_bounds(feedback.region, meta["width"], meta["height"])
+                        and self._current_authority(epoch)):
+                    break
+                extra, previous = extra + 1, meta
+                later = _ShadowSample(meta, _crop(rgb, meta["width"], feedback.region), begin_ns,
+                                      sample.cutoff, True)
+                if _local_delta(feedback.cold, later.crop, width, feedback.hover):
+                    return True, None, later, extra
+        return False, None, sample, extra
+
+    def _legacy_shadow(self, proposal, result, settled):
+        """Record the private V1 observation of one legacy semantic click.
+
+        The profile is off. The default verifier already decided the reply. A
+        complete joined sample without new local pixels is an evaluated false.
+        A missing baseline, ACK, timely crop or identity leaves the vote absent.
+        One original action votes once. A failure here never changes the proposal.
+        """
+        feedback, sample = getattr(proposal, "feedback", None), getattr(proposal, "sample", None)
+        if feedback is None:
+            return
+        proposal.feedback = proposal.sample = None
+        begin = _shadow_cost_clock()
+        try:
+            original = proposal.metadata
+            key = (original["host"], original["session"], original["xid"], original["pid"],
+                   original["start_time"], proposal.identity, proposal.supplied.sha256)
+            seen = self.__dict__.setdefault("_shadow_keys", set())
+            if key in seen or proposal.shadow is not None:
+                return
+            epoch = original["control_epoch"] + 1
+            vote, reason, used, extra = self._shadow_vote(proposal, result, feedback, sample, epoch)
+            joined = isinstance(feedback, _ClickFeedback)
+            record = {
+                "schema": _SHADOW_SCHEMA, "profile": "V1", "surface": self.kind,
+                "session_id": self.identity, "proposal_id": proposal.identity,
+                "observation_id": proposal.observation_id, "decision_sha256": proposal.supplied.sha256,
+                "target": settled.browser_effect[1] if self.browser is not None else settled.program_target["id"],
+                "before_frame": original["frame_id"],
+                "after_frame": used.metadata["frame_id"] if used is not None else None,
+                "control_epoch": epoch, "would_settle": vote, "reason": reason,
+                "default_status": result["status"], "dispatch_count": result["delivery"]["dispatch_count"],
+                "region": list(feedback.region) if joined else None,
+                "cold_sha256": feedback.cold_sha256 if joined else None,
+                "pressed_sha256": feedback.pressed_sha256 if joined else None,
+                "after_sha256": digest(used.crop) if used is not None else None,
+                "ack_ns": feedback.ack_ns if joined else None,
+                "sample_ns": used.begin_ns if used is not None else None,
+                "lag_ns": used.begin_ns - feedback.ack_ns if used is not None else None,
+                "extra_samples": extra,
+            }
+            record["cost_ns"] = _shadow_cost_clock() - begin
+            if len(seen) >= 4 * _SHADOW_LEDGER:
+                seen.clear()
+            seen.add(key)
+            proposal.shadow = record
+            self.__dict__.setdefault("legacy_shadow", deque(maxlen=_SHADOW_LEDGER)).append(record)
+        except Exception:
+            # The passive observer has no say in the proposal.
+            pass
 
     def _current_authority(self, epoch):
         status = self._native_custody()
@@ -2185,14 +2687,43 @@ class SessionActor:
             try:
                 if settled.browser_effect is not None and self._current_authority(epoch):
                     expires_ns = observation_expiry(proposal.scale or _request_scale())
-                    frame = self.session.capture()
-                    after, _, description = describe_native_frame(frame)
+                    cutoff = time.monotonic() + observation_remaining_ns(expires_ns) / 1e9
                     documents = settled.browser_documents
-                    if documents is not None or settled.browser_dialog is not None:
-                        after_id, targets = self.browser.observe(after)
+                    # A live successor page can still be loading when the
+                    # resident proves the navigation. Recapture it within a
+                    # bounded window instead of losing the proved outcome.
+                    until = time.monotonic() + (_SUCCESSOR_RECAPTURE_S if documents is not None else 0)
+                    while True:
+                        try:
+                            begin_ns = _shadow_clock()
+                            frame = self.session.capture()
+                            after, rgb, description = describe_native_frame(frame)
+                            # Copy the private observer's crop from this same raw successor.
+                            _shadow_sample(proposal, after, rgb, begin_ns, cutoff=cutoff)
+                            del rgb
+                            if documents is not None or settled.browser_dialog is not None:
+                                after_id, targets = self.browser.observe(after)
+                            break
+                        except ValueError as error:
+                            # A revoked, closing or stopping session ends the
+                            # window at once. The finally block retires the frame.
+                            if (getattr(error, "code", None) != "rotated_document" or time.monotonic() >= until
+                                    or not self._current_authority(epoch)):
+                                raise
+                            if frame is not None:
+                                cancel_native_frame(self.session, frame, after)
+                            frame = after = None
+                            time.sleep(0.05)
+                            if not self._current_authority(epoch):
+                                raise
                     if documents is not None:
-                        require(documents == (proposal.document_id, after_id)
-                                and documents[0] != documents[1], "foreign Chrome successor")
+                        # The resident proved the navigation away from the
+                        # observed document. A live page can keep changing its
+                        # successor after load (a redirect rewriting its URL),
+                        # so a click or key reports the current successor page.
+                        later = settled.browser_tab_effect is None and after_id != documents[0]
+                        require(documents[0] == proposal.document_id and documents[0] != documents[1]
+                                and (after_id == documents[1] or later), "foreign Chrome successor")
                     if settled.browser_dialog is not None:
                         require(after_id == proposal.document_id and self.browser.modal and len(targets) == 1
                                 and targets[0]["name"] == settled.browser_dialog, "foreign Chrome dialog")
@@ -2200,8 +2731,10 @@ class SessionActor:
                         kind, target = settled.browser_effect
                         action = "key" if settled.browser_tab_effect else proposal.supplied.decision["action"]["kind"]
                         proof = _EffectProof(kind, action, target, original["frame_id"], after["frame_id"])
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                failure = _observe_failure(error)
+                if failure.code in {"REFUSED", "STALE_FRAME"}:
+                    delivery.setdefault("reason", failure.error_detail["reason"])
             result = self._verification(proposal, delivery, proof=proof)
             if result["status"] == "settled":
                 if settled.browser_tab_effect:
@@ -2381,15 +2914,28 @@ class SessionActor:
                     attempt["outcome"] = "refused"
             if isinstance(prerequisite, LaunchPrerequisiteError):
                 code = prerequisite.code or code
-                detail = prerequisite.error_detail
+                detail = dict(prerequisite.error_detail)
+                if not detail.get("next_action"):
+                    detail["next_action"] = _launch_recovery(detail["reason"]) or _launch_recovery(code) or "inspect_session"
+                _record_open_attempt(self.allocation, prerequisite, detail, {})
             elif exhausted:
-                detail = {"stage": "display_reservation", "reason": "display_range_exhausted"}
+                reason = _DISPLAY_OPEN_REASONS[prerequisite.code]
+                detail = {"stage": "display_reservation", "reason": reason, "next_action": _launch_recovery(reason)}
                 _record_open_attempt(self.allocation, prerequisite, detail, {})
             elif self.kind == "browser":
                 detail = _browser_open_failure(self.allocation, args["launch"], error)
             elif self.kind == "program":
-                reason = _launch_reason(native_program, _reason(getattr(prerequisite, "code", None), code.lower()))
-                detail = {"stage": "program_open", "reason": reason}
+                raw = getattr(prerequisite, "code", None)
+                fallback = code.lower()
+                if isinstance(prerequisite, NativeRuntimeError) and isinstance(raw, str):
+                    raw = raw.lower()
+                    fallback = _reason(raw, fallback)
+                reason = _launch_reason(native_program, _launch_reason({"reason": raw}, fallback))
+                stage = "program_open"
+                if not native_program and isinstance(raw, str) and raw in _DISPLAY_OPEN_REASONS:
+                    stage, reason = "display_reservation", _DISPLAY_OPEN_REASONS[raw]
+                detail = {"stage": stage, "reason": reason,
+                          "next_action": _launch_recovery(reason) or _launch_recovery(code) or "inspect_session"}
                 host = getattr(self.allocation, "resources", {}).get("host")
                 if host is not None and "incarnation" not in host:
                     detail.update(stage="resident_start", exit_status=host.get("returncode"))
@@ -2398,13 +2944,12 @@ class SessionActor:
                     exit_status = native_program.get("exit_status")
                     detail["exit_status"] = exit_status if type(exit_status) is int else None
                     detail.update(_launch_stderr_fields(native_program, reason))
-                    _record_open_attempt(self.allocation, prerequisite, detail, native_program)
+                _record_open_attempt(self.allocation, prerequisite, detail, native_program)
             else:
                 detail = getattr(error, "error_detail", None)
                 if detail is None:
                     code = "VM_IDENTITY_UNPROVED"
-                    detail = {"stage": "vm_binding", "reason": getattr(error, "code", "vm_identity_unproved"),
-                              "executable": "remote-viewer", "argv_class": "prepared_vm", "exit_status": None}
+                detail = _vm_open_failure(self.allocation, prerequisite, detail, code)
             cleaned = self.close()
             if not cleaned.ok:
                 return replace(cleaned, error_detail=detail)
@@ -2501,14 +3046,21 @@ class SessionActor:
         with _dispatch_span("successor_projection", enabled=timed):
             try:
                 observed = self.observe(view)
-            except Exception:
-                return fallback
-            if not observed.ok:
-                if observed.code != "UNCERTAIN_OUTCOME":
+            except Exception as error:
+                if self.browser is None:
                     return fallback
-                # A known lost attachment is not recovered by observing again. The
-                # transport publishes the registered fallback, so it carries the advice.
-                fallback = replace(fallback, result=outcome.result | {"next_action": "inspect_session"})
+                observed = _observe_failure(error)
+            if not observed.ok:
+                detail = observed.error_detail or {}
+                lost = (observed.code == "REFUSED" and detail.get("stage") == "browser_observe"
+                        and detail.get("reason") in _BROWSER_ATTACHMENT_LOST)
+                if observed.code != "UNCERTAIN_OUTCOME" and not lost:
+                    return fallback
+                result = fallback.result | {"next_action": "inspect_session"}
+                if lost and outcome.code == "UNPROVED":
+                    fallback = replace(fallback, result=result, error_detail=detail)
+                else:
+                    fallback = replace(fallback, result=result)
                 with self.view_lock:
                     view = self.successor_view
                     if view is not None and view.request_id == request["request_id"] and not view.abandoned:
@@ -2598,7 +3150,10 @@ class SessionActor:
             removed = False
         if not removed:
             self.state = "CLEANUP_UNPROVED"
-            return Outcome(False, "CLEANUP_UNPROVED")
+            stop = getattr(self.allocation, "receipt", {}).get("stop")
+            detail = (_program_close_residual(stop.get("native"))
+                      if getattr(self, "kind", None) == "program" and isinstance(stop, dict) else None)
+            return Outcome(False, "CLEANUP_UNPROVED", error_detail=detail)
         allocation, browser, self.browser = self.allocation, self.browser, None
         self.state = "CLOSED"
         self.session = self.allocation = None
@@ -2621,6 +3176,13 @@ class SessionActor:
                     name, keys = browser.removal
                     if isinstance(native.get(name), dict):
                         closed[name] = {key: deepcopy(native[name][key]) for key in keys if key in native[name]}
+        elif getattr(self, "kind", None) == "program":
+            receipt = getattr(allocation, "receipt", {})
+            stop = receipt.get("stop", {})
+            native = stop.get("native") if isinstance(stop, dict) else None
+            if (isinstance(native, dict) and stop.get("removed_verified") is True
+                    and native.get("outcome") == "closed"):
+                closed.update(_program_close_summary(native, receipt.get("resources", {}).get("host", {})))
         return Outcome(True, "OK", closed)
 
     def observe(self, request):
@@ -2654,7 +3216,7 @@ class SessionActor:
             if self.browser is None:
                 raise
             if getattr(error, "code", None) not in _BROWSER_RECAPTURE:
-                return self._browser_observe_failure(error)
+                return _observe_failure(error)
         else:
             return self._await_visual(request, deadline, started, observed)
         # A rotated document can justify one fresh capture. The successor must
@@ -2663,7 +3225,7 @@ class SessionActor:
             started = time.monotonic()
             observed = self._observe(request)
         except ValueError as error:
-            return _observe_refusal(error) or self._browser_observe_failure(error)
+            return _observe_refusal(error) or _observe_failure(error)
         return self._await_visual(request, deadline, started, observed)
 
     def _await_visual(self, request, deadline, started, observed):
@@ -2707,16 +3269,10 @@ class SessionActor:
                 started = time.monotonic()
                 observed = self._observe(request)
             except ValueError as error:
-                return _observe_refusal(error) or self._browser_observe_failure(error)
+                return _observe_refusal(error) or _observe_failure(error)
             finally:
                 self._visual_ocr_by = prior
         return observed
-
-    @staticmethod
-    def _browser_observe_failure(error):
-        if getattr(error, "code", None) in _STALE | _BROWSER_RECAPTURE:
-            return Outcome(False, "STALE_FRAME")
-        return _observe_failure(error)
 
     @staticmethod
     def _program_allowance(request, view_deadline):
@@ -3018,11 +3574,9 @@ class SessionActor:
                 "argv_class": action["kind"], "exit_status": None}
 
     @staticmethod
-    def _browser_raster_failure(code, result, evidence):
-        reason = result["delivery"].get("reason")
-        if code == "UNPROVED":
-            reason = reason or "independent_effect_unproved"
-        detail = {"stage": "browser_input", "reason": reason} if reason else None
+    def _browser_input_failure(code, result, evidence):
+        reason = result["delivery"].get("reason", code.lower())
+        detail = {"stage": "browser_input", "reason": reason}
         return Outcome(code in {"CANCELLED", "INPUT_UNCERTAIN"}, code, result, evidence, detail)
 
     def _delivered_unproved(self, proposal, result):
@@ -3047,8 +3601,11 @@ class SessionActor:
 
     def _unproved(self, proposal, result, evidence):
         action = proposal.supplied.decision["action"]
-        if self.kind == "browser" and proposal.native_decision is not None:
-            return self._browser_raster_failure("UNPROVED", result, evidence)
+        if self.kind == "browser":
+            reason = result["delivery"].get("reason") or "independent_effect_unproved"
+            observe = reason in _BROWSER_OBSERVE_RETRY | _BROWSER_ATTACHMENT_LOST | _BROWSER_OBSERVE_STALE
+            stage = "browser_observe" if observe and proposal.native_decision is None else "browser_input"
+            return Outcome(False, "UNPROVED", result, evidence, dict(stage=stage, reason=reason))
         detail = (self._program_detail(action, "independent_effect_unproved", stage="program_effect")
                   if self.kind == "program" else None)
         return Outcome(False, "UNPROVED", result, evidence, detail)
@@ -3190,7 +3747,8 @@ class SessionActor:
                                                     request["request_id"], supplied, observed.metadata,
                                                     window=observed.window, document_id=observed.document_id,
                                                     native_decision=native_decision, crop_sha256=crop_before,
-                                                    scale=getattr(request, "scale", None))
+                                                    scale=getattr(request, "scale", None),
+                                                    deadline=getattr(request, "deadline", None))
                 self.proposals[identity] = proposal
                 observed.persist_native = supplied.persist
                 if cancellation.is_set():
@@ -3213,6 +3771,8 @@ class SessionActor:
                 else:
                     settled = execute(observed, deepcopy(native_decision or supplied.decision),
                                       proposal.identity, cancellation)
+                # Copy the private observer's cold crop while the original frame is held.
+                proposal.feedback = self._click_feedback(observed, settled, action)
             finally:
                 observed.finish()
             if select:
@@ -3226,6 +3786,8 @@ class SessionActor:
                 result, settlement_frame = self._browser_settlement(proposal, settled, wants_view)
             else:
                 result = self._settlement(proposal, settled, exit_wake)
+            # The default verification is terminal. Record the private V1 observation.
+            self._legacy_shadow(proposal, result, settled)
             evidence = settled.evidence or self._native_evidence(settled.native_reply)
             result.update(decision_sha256=supplied.sha256, planner_calls=[])
             if result["status"] == "settled":
@@ -3246,7 +3808,7 @@ class SessionActor:
                 if browser_raster:
                     cancelled = call is not None and result["delivery"].get("reason") in _NATIVE_CANCEL_REASONS
                     code = "CANCELLED" if cancelled else "REFUSED"
-                    proposal.outcome = self._browser_raster_failure(code, result, evidence)
+                    proposal.outcome = self._browser_input_failure(code, result, evidence)
                 elif self.kind == "program" and settled.program_controls is not None:
                     detail = self._program_detail(supplied.decision["action"], result["delivery"]["reason"])
                     proposal.outcome = Outcome(False, "UNSUPPORTED_CAPABILITY", result, evidence, detail)
@@ -3296,13 +3858,16 @@ class SessionActor:
                     evidence = self._native_evidence(trace.get("reply"))
                 except (OSError, ValueError, KeyError, TypeError):
                     delivery = delivery_evidence(None, attempted=not cancellation.cancelled)
-                    if cdp and settled is None and action["kind"] == "click" and delivery["status"] == "unknown":
+                    if cdp and settled is None and delivery["status"] == "unknown":
+                        click = action["kind"] == "click"
                         reason = getattr(error, "code", None)
                         if reason == "delivery_uncertain":
                             detail = getattr(error, "detail", None)
                             if isinstance(detail, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail):
-                                reason = detail
-                        else:
+                                reason = detail if click or detail != reason else None
+                            elif not click:
+                                reason = None
+                        elif click:
                             reason = _native_click_detail(error) or reason
                         if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
                             delivery["reason"] = reason
@@ -3313,33 +3878,42 @@ class SessionActor:
                         browser_raster and call is not None
                         and result["delivery"].get("reason") in _NATIVE_CANCEL_REASONS)
                     code = "CANCELLED" if cancelled else "REFUSED"
-                    proposal.outcome = (self._browser_raster_failure(code, result, evidence) if browser_raster
+                    proposal.outcome = (self._browser_input_failure(code, result, evidence) if browser_raster
                                         else Outcome(True, code, result, evidence))
                     return proposal.outcome
         finally:
             watches.close()
             if settlement_frame is not None:
                 settlement_frame.release()
+            if proposal is not None:
+                # No path retains the private observer's crops.
+                proposal.feedback = proposal.sample = None
         if proposal is not None:
             unproved = self._delivered_unproved(proposal, result)
-            if not (unproved and self._advance_unproved(proposal, result)):
+            browser_ack = unproved and self.kind == "browser"
+            advanced = unproved and self._advance_unproved(proposal, result)
+            if not advanced:
                 self.input_fenced = True
                 if not self.authority_revoked:
-                    self.state = "INPUT_UNCERTAIN"
-                if result["status"] == "unproved":
+                    self.state = "HOLD" if browser_ack else "INPUT_UNCERTAIN"
+                if result["status"] == "unproved" and not browser_ack:
                     result["status"] = "unknown"
                     unproved = False
+            if browser_ack:
+                result["status"] = "unproved"
+                if not advanced or result["delivery"].get("reason") in _BROWSER_ATTACHMENT_LOST:
+                    result["next_action"] = "inspect_session"
             if unproved:
                 proposal.outcome = self._unproved(proposal, result, evidence)
                 successor = request["args"].get("successor_include")
-                if "next_context" in result and successor != [] and (
+                if result.get("next_action") == "observe" and "next_context" in result and successor != [] and (
                         successor is not None or isinstance(request, _FacadeRequest) or self.ready_views):
                     viewed = self._with_view(proposal.outcome, successor or (), request)
                     if "observation" not in viewed.result:
                         proposal.outcome = viewed
                     return viewed
-            elif browser_raster:
-                proposal.outcome = self._browser_raster_failure("INPUT_UNCERTAIN", result, evidence)
+            elif browser_raster or cdp:
+                proposal.outcome = self._browser_input_failure("INPUT_UNCERTAIN", result, evidence)
             else:
                 reason = result["delivery"].get("reason")
                 detail = {"stage": f"{self.kind}_input", "reason": reason} if reason else None
@@ -3437,7 +4011,12 @@ class SessionActor:
         evidence = self._native_evidence(reply)
         browser_raster = self.kind == "browser" and raster
         if code != "SETTLED" and self._delivered_unproved(proposal, result):
-            if self._advance_unproved(proposal, result) or result["status"] != "unproved":
+            advanced = self._advance_unproved(proposal, result)
+            if browser_raster:
+                result["status"] = "unproved"
+                if not advanced:
+                    result["next_action"] = "inspect_session"
+            if browser_raster or advanced or result["status"] != "unproved":
                 proposal.outcome = self._unproved(proposal, result, evidence)
                 return
             result["status"] = "unknown"
@@ -3454,7 +4033,7 @@ class SessionActor:
             self.state = "AGENT"
             self._advance_control_lease(epoch)
             result["next_context"] = _context(self.lease)
-        proposal.outcome = (self._browser_raster_failure(code, result, evidence)
+        proposal.outcome = (self._browser_input_failure(code, result, evidence)
                             if browser_raster and code != "SETTLED"
                             else Outcome(True, code, result, evidence))
 
@@ -4816,6 +5395,9 @@ class TransportCoordinator(Dispatcher):
             actor = self.sessions.get(binding["session_id"])
             if (actor is None or actor.lease is None or actor.closing.is_set()
                     or actor.authority_revoked or self.stopping.is_set() or binding != _context(actor.lease)):
+                return reply
+            if (op == PROPOSE and getattr(actor, "kind", None) == "browser"
+                    and original_reply["result"].get("next_action") == "inspect_session"):
                 return reply
             fallback = reply
             if op == PROPOSE:

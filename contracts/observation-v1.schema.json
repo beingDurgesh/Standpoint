@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Standpoint public observation",
-  "description": "Standalone observation returned by observe. It carries its raw session binding in context. Open and propose replies nest the context-free view in $defs/NestedObservation.",
+  "description": "A standalone standpoint.observation/v1 result in an observe reply carries its raw session binding in context. Open and propose replies embed the context-free $defs/NestedObservation at result.observation.",
   "$ref": "#/$defs/ObservationShape",
   "required": ["context"],
   "$defs": {

@@ -2402,6 +2402,852 @@ pub(crate) mod canvas {
     }
 }
 
+/// Isolated Lab builds only: H0 stays off in release. One bounded, ordered
+/// tracker on the authority reader follows a pointer that already rests on an
+/// owned hit after a checked press. It is armed under the grab of that press,
+/// before any baseline, and lives until the first unaccounted event. A sealed
+/// certificate lets one later click at the same point skip its motion and
+/// hover wait. It never presses, settles or stands in for F, G or J.
+#[cfg(test)]
+pub(crate) mod rest {
+    use super::*;
+    use crate::action::mono_ns;
+    use std::cell::Cell;
+
+    /// Immobility, idle input and an unchanged R before the press.
+    pub(crate) const REST: Duration = HOVER_DWELL;
+    /// No baseline older than this is credited.
+    pub(crate) const EXPIRY: Duration = Duration::from_secs(10);
+    /// Ordered events one tracker accounts for before it gives up.
+    pub(crate) const MAX_EVENTS: usize = 4096;
+    /// A motion was requested, delivered or reported inside the bracket.
+    pub(crate) const MOTION: &str = "rest_motion_observed";
+    /// The bracket did not hold exactly the checked press and release.
+    pub(crate) const REQUESTS: &str = "rest_request_count";
+
+    thread_local! {
+        /// End part of the observer's lifetime before the next coverage check.
+        pub(crate) static LOSE: Cell<Option<&'static str>> = const { Cell::new(None) };
+        /// Change what the next no-motion delivery really sends.
+        pub(crate) static MUTANT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// On every window of the hit path. The deepest reports each motion
+    /// inside it and every path window reports the pointer leaving.
+    pub(crate) fn mask() -> EventMask {
+        EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW
+            | EventMask::POINTER_MOTION
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::FOCUS_CHANGE
+    }
+
+    pub(crate) fn root_mask() -> EventMask {
+        EventMask::SUBSTRUCTURE_NOTIFY
+    }
+
+    fn raw_masks() -> [xinput::EventMask; 2] {
+        use xinput::XIEventMask as M;
+        [
+            xinput::EventMask {
+                deviceid: xinput::Device::ALL.into(),
+                mask: vec![M::HIERARCHY],
+            },
+            xinput::EventMask {
+                deviceid: xinput::Device::ALL_MASTER.into(),
+                mask: vec![
+                    M::DEVICE_CHANGED
+                        | M::RAW_KEY_PRESS
+                        | M::RAW_KEY_RELEASE
+                        | M::RAW_BUTTON_PRESS
+                        | M::RAW_BUTTON_RELEASE
+                        | M::RAW_MOTION,
+                ],
+            },
+        ]
+    }
+
+    type Region = (u16, u16, u16, u16);
+
+    /// What one sealed interval attests. The ACK of the no-motion press
+    /// carries it unchanged.
+    #[derive(Clone, Debug, Serialize)]
+    pub(crate) struct Certificate {
+        /// The DAMAGE object of this tracker, scoped to its reader.
+        pub generation: u32,
+        pub drawable: u32,
+        pub receiver: u32,
+        pub point: (i16, i16),
+        pub pixel: (u16, u16),
+        pub region: Region,
+        pub geometry_epoch: u64,
+        pub armed_ns: u64,
+        /// The later of the baseline capture and the last accounted input.
+        pub since_ns: u64,
+        pub sealed_ns: u64,
+        pub rested_ns: u64,
+        pub events: usize,
+        pub repaints: u32,
+        pub button: u8,
+    }
+
+    #[derive(Clone, Default, Debug, Serialize)]
+    pub(crate) struct Audit {
+        pub generation: u32,
+        pub drawable: u32,
+        pub armed_ns: u64,
+        pub events: usize,
+        /// Own paint of known extent that stayed outside R.
+        pub repaints: u32,
+        /// Own paint inside R that ended a baseline.
+        pub resets: u32,
+        pub anchors: u32,
+        pub presses: u32,
+        pub credits: u32,
+        pub invalid: Option<&'static str>,
+        pub invalid_ns: Option<u64>,
+        pub lost: Option<&'static str>,
+        pub note_ns: u64,
+        pub anchor_ns: u64,
+        pub check_ns: u64,
+        pub retired: Option<bool>,
+    }
+
+    struct Anchor {
+        /// A request sent before the capture. Own paint the server reports at
+        /// or after it is later than these pixels, or indistinguishable.
+        mark: SequenceNumber,
+        at: Instant,
+        at_ns: u64,
+        rgb: Vec<u8>,
+    }
+
+    pub(crate) struct Rest {
+        pub audit: Audit,
+        reader: std::sync::Weak<X>,
+        witness: Witness,
+        hit: Hit,
+        pixel: (u16, u16),
+        geometry: Vec<[i32; 5]>,
+        geometry_epoch: u64,
+        region: Region,
+        map: Vec<u8>,
+        device: (u16, u16),
+        opcode: u8,
+        event_type: u8,
+        damage: u32,
+        // The masks this reader held before, to give back what was added.
+        masks: Vec<(u32, EventMask)>,
+        raw: bool,
+        armed: Instant,
+        anchor: Option<Anchor>,
+        input: Option<Instant>,
+        // The raw edges of this reader's own checked press, in order.
+        owed: Vec<(bool, u8)>,
+        own: Vec<u16>,
+    }
+
+    fn after(sequence: u16, mark: SequenceNumber) -> bool {
+        sequence.wrapping_sub(mark as u16) < 0x8000
+    }
+
+    impl Rest {
+        /// Call under the grab that has just validated the pointer on `hit`
+        /// and is about to press. A failure leaves the reader as it was.
+        pub(crate) fn arm(
+            reader: &std::sync::Arc<X>,
+            w: &Witness,
+            hit: &Hit,
+            pixel: (u16, u16),
+            region: Region,
+            geometry_epoch: u64,
+        ) -> Result<Self> {
+            let x = reader.as_ref();
+            let (left, top, width, height) = region;
+            require(
+                pixel.0.checked_sub(left).is_some_and(|dx| dx < width)
+                    && pixel.1.checked_sub(top).is_some_and(|dy| dy < height)
+                    && hit.windows.first() == Some(&w.xid),
+                "rest_binding",
+            )?;
+            let unavailable = || Fault::refuse("rest_unavailable");
+            let extension = x.extension_information("DAMAGE")?.ok_or_else(unavailable)?;
+            let mut query = extension_request::<12>(extension.major_opcode, 0);
+            query[4..8].copy_from_slice(&1u32.to_ne_bytes());
+            let version = x
+                .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
+                .raw_reply()?;
+            require(
+                version.len() == 32 && wire_u32(&version, 8) == 1,
+                "rest_unavailable",
+            )?;
+            x.extension_information(xinput::X11_EXTENSION_NAME)?
+                .ok_or_else(unavailable)?;
+            let xi = xinput::xi_query_version(x, 2, 1)?.reply()?;
+            require(
+                (xi.major_version, xi.minor_version) >= (2, 1),
+                "rest_unavailable",
+            )?;
+            let map = x.get_pointer_mapping()?.reply()?.map;
+            require(map.first() == Some(&1), "unsupported_button")?;
+            let device = xtest_device(x, true)?;
+            let pointer = x.query_pointer(root(x))?.reply()?;
+            require(
+                pointer.same_screen
+                    && (pointer.root_x, pointer.root_y) == hit.point
+                    && u16::from(pointer.mask) == 0,
+                "input_state_changed",
+            )?;
+            let mut rest = Self {
+                audit: Audit {
+                    drawable: w.xid,
+                    armed_ns: mono_ns(),
+                    ..Audit::default()
+                },
+                reader: std::sync::Arc::downgrade(reader),
+                witness: w.clone(),
+                hit: Hit {
+                    point: hit.point,
+                    windows: hit.windows.clone(),
+                },
+                pixel,
+                geometry: hit.geometry(x)?,
+                geometry_epoch,
+                region,
+                map,
+                device,
+                opcode: extension.major_opcode,
+                event_type: extension.first_event,
+                damage: 0,
+                masks: Vec::new(),
+                raw: false,
+                armed: Instant::now(),
+                anchor: None,
+                input: None,
+                owed: Vec::new(),
+                own: Vec::new(),
+            };
+            if let Err(error) = rest.subscribe(x) {
+                rest.retire(x);
+                return Err(error);
+            }
+            rest.armed = Instant::now();
+            Ok(rest)
+        }
+
+        fn subscribe(&mut self, x: &X) -> Result<()> {
+            let windows = self.hit.windows.iter().map(|&id| (id, mask()));
+            for (id, wanted) in windows.chain([(root(x), root_mask())]).collect::<Vec<_>>() {
+                let prior = x
+                    .get_window_attributes(id)?
+                    .reply()
+                    .map_err(|e| target_error(id, e))?
+                    .your_event_mask;
+                self.masks.push((id, prior));
+                x.change_window_attributes(
+                    id,
+                    &ChangeWindowAttributesAux::new().event_mask(prior | wanted),
+                )?
+                .check()
+                .map_err(|e| target_error(id, e))?;
+            }
+            self.raw = true;
+            xinput::xi_select_events(x, root(x), &raw_masks())?.check()?;
+            // RawRectangles on the witnessed drawable: every paint to it or to
+            // an inferior, in its own coordinates.
+            let id = x.generate_id().map_err(Fault::runtime)?;
+            let mut create = extension_request::<16>(self.opcode, 1);
+            create[4..8].copy_from_slice(&id.to_ne_bytes());
+            create[8..12].copy_from_slice(&self.witness.xid.to_ne_bytes());
+            self.damage = id;
+            self.audit.generation = id;
+            x.send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
+                .check()?;
+            Ok(())
+        }
+
+        fn wanted(&self, x: &X, id: u32) -> EventMask {
+            if id == root(x) { root_mask() } else { mask() }
+        }
+
+        /// Give back the masks, the raw selection and the DAMAGE object.
+        /// Only what this tracker added is removed.
+        pub(crate) fn retire(&mut self, x: &X) -> Audit {
+            let mut clean = true;
+            if self.damage != 0 {
+                let mut destroy = extension_request::<8>(self.opcode, 2);
+                destroy[4..8].copy_from_slice(&self.damage.to_ne_bytes());
+                clean &= x
+                    .send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])
+                    .map_err(ReplyError::from)
+                    .and_then(|request| request.check())
+                    .is_ok()
+                    || self.audit.lost == Some("lost_damage");
+                self.damage = 0;
+            }
+            if std::mem::take(&mut self.raw) {
+                let none = raw_masks().map(|mut m| {
+                    m.mask = vec![xinput::XIEventMask::from(0u32)];
+                    m
+                });
+                clean &= xinput::xi_select_events(x, root(x), &none)
+                    .map_err(ReplyError::from)
+                    .and_then(|request| request.check())
+                    .is_ok();
+            }
+            for (id, prior) in std::mem::take(&mut self.masks) {
+                let added = u32::from(self.wanted(x, id)) & !u32::from(prior);
+                let restored = (|| -> Result<bool> {
+                    let current = x.get_window_attributes(id)?.reply()?.your_event_mask;
+                    let next = EventMask::from(u32::from(current) & !added);
+                    x.change_window_attributes(
+                        id,
+                        &ChangeWindowAttributesAux::new().event_mask(next),
+                    )?
+                    .check()?;
+                    Ok(x.get_window_attributes(id)?.reply()?.your_event_mask == next)
+                })();
+                // A window that is gone holds no mask.
+                clean &= match restored {
+                    Ok(same) => same,
+                    Err(error) => {
+                        error.code == "stale_target" || xres_vanished(x, id).unwrap_or(false)
+                    }
+                };
+            }
+            self.audit.invalid.get_or_insert("retired");
+            self.audit.retired = Some(clean);
+            self.audit.clone()
+        }
+
+        pub(crate) fn invalidate(&mut self, why: &'static str) {
+            if self.audit.invalid.is_none() {
+                self.audit.invalid = Some(why);
+                self.audit.invalid_ns = Some(mono_ns());
+            }
+            self.anchor = None;
+        }
+
+        fn lost(&mut self, why: &'static str) -> Fault {
+            self.audit.lost.get_or_insert(why);
+            self.invalidate(why);
+            Fault::refuse("rest_coverage")
+        }
+
+        /// This reader's own checked press and release come next.
+        pub(crate) fn pressed(&mut self, button: u8) {
+            self.owed = vec![(true, button), (false, button)];
+            self.own.clear();
+            self.anchor = None;
+            self.audit.presses += 1;
+        }
+
+        pub(crate) fn wants_anchor(&self) -> bool {
+            self.audit.invalid.is_none() && self.owed.is_empty() && self.anchor.is_none()
+        }
+
+        /// A fresh baseline of R. Paint already drained is older than it.
+        pub(crate) fn anchor(&mut self, x: &X) -> Result<()> {
+            let started = Instant::now();
+            require(
+                std::ptr::eq(self.reader.as_ptr(), x),
+                "display_peer_mismatch",
+            )?;
+            // Never a NoOperation: those mark a recorded bracket.
+            let mark = x.get_input_focus()?;
+            let (mark, _) = (mark.sequence_number(), mark.reply()?);
+            let rgb = captured_region(x, &self.witness, self.region)?;
+            self.anchor = Some(Anchor {
+                mark,
+                at: Instant::now(),
+                at_ns: mono_ns(),
+                rgb,
+            });
+            self.audit.anchors += 1;
+            self.audit.anchor_ns += started.elapsed().as_nanos() as u64;
+            Ok(())
+        }
+
+        fn button(&mut self, press: bool, e: &xinput::RawButtonPressEvent) {
+            let own = self
+                .owed
+                .first()
+                .is_some_and(|&(edge, button)| edge == press && e.detail == u32::from(button))
+                && e.sourceid == self.device.1
+                && (e.deviceid == self.device.0 || e.deviceid == self.device.1);
+            if own {
+                self.owed.remove(0);
+                self.own.push(e.sequence);
+                self.input = Some(Instant::now());
+                self.anchor = None;
+            } else {
+                self.invalidate("button");
+            }
+        }
+
+        fn paint(&mut self, raw: &[u8]) {
+            if raw.len() != 32 || wire_u32(raw, 8) != self.damage {
+                // Another subscription on this reader reports the same paint.
+                if raw.len() != 32 {
+                    self.invalidate("damage_extent");
+                }
+                return;
+            }
+            let w = &self.witness;
+            let (x, y, width, height) = (
+                wire_u16(raw, 16),
+                wire_u16(raw, 18),
+                wire_u16(raw, 20),
+                wire_u16(raw, 22),
+            );
+            if raw[1] & 0x7f != 0
+                || wire_u32(raw, 4) != w.xid
+                || (wire_u16(raw, 28), wire_u16(raw, 30)) != (w.width, w.height)
+                || width == 0
+                || height == 0
+                || x.checked_add(width).is_none_or(|right| right > w.width)
+                || y.checked_add(height).is_none_or(|bottom| bottom > w.height)
+            {
+                self.invalidate("damage_extent");
+                return;
+            }
+            let (left, top, wide, high) = self.region;
+            let inside = u32::from(x) < u32::from(left) + u32::from(wide)
+                && u32::from(left) < u32::from(x) + u32::from(width)
+                && u32::from(y) < u32::from(top) + u32::from(high)
+                && u32::from(top) < u32::from(y) + u32::from(height);
+            if !inside {
+                self.audit.repaints += 1;
+            } else if self
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| after(wire_u16(raw, 2), anchor.mark))
+            {
+                self.anchor = None;
+                self.audit.resets += 1;
+            }
+        }
+
+        /// Every event the reader drains, in its order.
+        pub(crate) fn note(&mut self, event: &Event) {
+            let started = Instant::now();
+            self.audit.events += 1;
+            if self.audit.events > MAX_EVENTS {
+                self.invalidate("overflow");
+            }
+            if event.raw_response_type() & 0x80 != 0 {
+                self.invalidate("synthetic");
+            } else {
+                match event {
+                    Event::Unknown(raw) if raw.first() == Some(&self.event_type) => self.paint(raw),
+                    Event::MotionNotify(_) => self.invalidate("motion"),
+                    Event::EnterNotify(c) | Event::LeaveNotify(c) => {
+                        // Only the implicit grab of the accounted press may
+                        // cross, and never with a normal crossing.
+                        if c.mode == NotifyMode::NORMAL || !self.own.contains(&c.sequence) {
+                            self.invalidate("crossing");
+                        }
+                    }
+                    Event::XinputRawMotion(_) => self.invalidate("raw_motion"),
+                    Event::XinputRawButtonPress(e) => self.button(true, e),
+                    Event::XinputRawButtonRelease(e) => self.button(false, e),
+                    Event::XinputRawKeyPress(_) | Event::XinputRawKeyRelease(_) => {
+                        self.invalidate("key")
+                    }
+                    Event::XinputHierarchy(_) | Event::XinputDeviceChanged(_) => {
+                        self.invalidate("device")
+                    }
+                    Event::MappingNotify(_) => self.invalidate("mapping"),
+                    Event::FocusIn(_) | Event::FocusOut(_) => self.invalidate("focus"),
+                    Event::CirculateNotify(_)
+                    | Event::ConfigureNotify(_)
+                    | Event::CreateNotify(_)
+                    | Event::DestroyNotify(_)
+                    | Event::GravityNotify(_)
+                    | Event::MapNotify(_)
+                    | Event::ReparentNotify(_)
+                    | Event::UnmapNotify(_)
+                    | Event::VisibilityNotify(_) => self.invalidate("topology"),
+                    // A property is no part of the hit, the input or the pixels.
+                    Event::PropertyNotify(_) => {}
+                    Event::Error(_) => self.invalidate("error"),
+                    _ => self.invalidate("unaccounted"),
+                }
+            }
+            self.audit.note_ns += started.elapsed().as_nanos() as u64;
+        }
+
+        /// The round trips of the final guard. Call under the grab of the
+        /// press with the hit that grab resolved, then drain the reader and
+        /// only then `seal`.
+        pub(crate) fn check(
+            &mut self,
+            x: &X,
+            w: &Witness,
+            hit: Option<&Hit>,
+            pixel: (u16, u16),
+            region: Region,
+            geometry_epoch: u64,
+        ) -> Result<()> {
+            let started = Instant::now();
+            let result = self.checked(x, w, hit, pixel, region, geometry_epoch);
+            self.audit.check_ns += started.elapsed().as_nanos() as u64;
+            result
+        }
+
+        fn checked(
+            &mut self,
+            x: &X,
+            w: &Witness,
+            hit: Option<&Hit>,
+            pixel: (u16, u16),
+            region: Region,
+            geometry_epoch: u64,
+        ) -> Result<()> {
+            require(
+                std::ptr::eq(self.reader.as_ptr(), x),
+                "display_peer_mismatch",
+            )?;
+            require(self.audit.invalid.is_none(), "rest_invalidated")?;
+            require(
+                self.witness == *w
+                    && self.region == region
+                    && self.pixel == pixel
+                    && self.geometry_epoch == geometry_epoch,
+                "rest_binding",
+            )?;
+            require(hit == Some(&self.hit), "stale_hover_receiver")?;
+            require(self.hit.geometry(x)? == self.geometry, "stale_geometry")?;
+            live_identity(x, w)?;
+            let pointer = x.query_pointer(root(x))?.reply()?;
+            require(
+                pointer.same_screen
+                    && (pointer.root_x, pointer.root_y) == self.hit.point
+                    && u16::from(pointer.mask) == 0,
+                "rest_pointer",
+            )?;
+            require(
+                x.get_pointer_mapping()?.reply()?.map == self.map,
+                "unsupported_button",
+            )?;
+            require(
+                xtest_device(x, true)? == self.device,
+                "invalid_input_device",
+            )?;
+            match LOSE.take() {
+                Some("damage") => {
+                    let mut destroy = extension_request::<8>(self.opcode, 2);
+                    destroy[4..8].copy_from_slice(&self.damage.to_ne_bytes());
+                    x.send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])?
+                        .check()?;
+                }
+                Some("mask") => {
+                    let id = *self.hit.windows.last().unwrap();
+                    let current = x.get_window_attributes(id)?.reply()?.your_event_mask;
+                    let kept = u32::from(current) & !u32::from(EventMask::POINTER_MOTION);
+                    let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::from(kept));
+                    x.change_window_attributes(id, &aux)?.check()?;
+                }
+                Some("raw") => {
+                    let none = raw_masks().map(|mut m| {
+                        m.mask = vec![xinput::XIEventMask::from(0u32)];
+                        m
+                    });
+                    xinput::xi_select_events(x, root(x), &none)?.check()?;
+                }
+                _ => {}
+            }
+            // A checked DamageSubtract proves the subscription is still live.
+            let mut fence = extension_request::<16>(self.opcode, 3);
+            fence[4..8].copy_from_slice(&self.damage.to_ne_bytes());
+            match x
+                .send_request_without_reply(&[io::IoSlice::new(&fence)], vec![])?
+                .check()
+            {
+                Ok(()) => (),
+                Err(ReplyError::X11Error(_)) => return Err(self.lost("lost_damage")),
+                Err(error) => return Err(error.into()),
+            }
+            for i in 0..self.masks.len() {
+                let id = self.masks[i].0;
+                let wanted = self.wanted(x, id);
+                let held = x
+                    .get_window_attributes(id)?
+                    .reply()
+                    .map_err(|e| target_error(id, e))?
+                    .your_event_mask;
+                if held & wanted != wanted {
+                    return Err(self.lost("lost_mask"));
+                }
+            }
+            let selected = xinput::xi_get_selected_events(x, root(x))?.reply()?.masks;
+            let covered = raw_masks().iter().all(|wanted| {
+                let bits = wanted.mask.iter().fold(0, |all, &m| all | u32::from(m));
+                selected.iter().any(|held| {
+                    held.deviceid == wanted.deviceid
+                        && held.mask.iter().fold(0, |all, &m| all | u32::from(m)) & bits == bits
+                })
+            });
+            if !covered {
+                return Err(self.lost("lost_raw"));
+            }
+            // The 16-bit order of an event against the baseline holds only
+            // while fewer than half its range of requests separates them.
+            let now = x.get_input_focus()?;
+            let (now, _) = (now.sequence_number(), now.reply()?);
+            if self
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| now.saturating_sub(anchor.mark) >= 0x8000)
+            {
+                return Err(self.lost("lost_order"));
+            }
+            Ok(())
+        }
+
+        /// No I/O. `pixels` is the whole pre-button R of this grab, captured
+        /// before `check`, with the reader drained since.
+        pub(crate) fn seal(&mut self, pixels: &[u8]) -> Result<Certificate> {
+            require(self.audit.invalid.is_none(), "rest_invalidated")?;
+            require(self.owed.is_empty(), "rest_input_pending")?;
+            let anchor = self
+                .anchor
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("rest_unanchored"))?;
+            require(anchor.rgb == pixels, "rest_pixels")?;
+            let now = Instant::now();
+            require(now.duration_since(anchor.at) <= EXPIRY, "rest_expired")?;
+            let (since, since_ns) = match self.input {
+                Some(input) if input > anchor.at => (
+                    input,
+                    anchor.at_ns + input.duration_since(anchor.at).as_nanos() as u64,
+                ),
+                _ => (anchor.at, anchor.at_ns),
+            };
+            let rested = now.duration_since(since.max(self.armed));
+            require(rested >= REST, "rest_short")?;
+            self.audit.credits += 1;
+            Ok(Certificate {
+                generation: self.damage,
+                drawable: self.witness.xid,
+                receiver: *self.hit.windows.last().unwrap(),
+                point: self.hit.point,
+                pixel: self.pixel,
+                region: self.region,
+                geometry_epoch: self.geometry_epoch,
+                armed_ns: self.audit.armed_ns,
+                since_ns,
+                sealed_ns: mono_ns(),
+                rested_ns: rested.as_nanos() as u64,
+                events: self.audit.events,
+                repaints: self.audit.repaints,
+                button: 1,
+            })
+        }
+    }
+
+    impl Drop for Rest {
+        /// A tracker dropped without `retire`, on an early exit or an unwind,
+        /// still gives its subscriptions back while its reader lives.
+        fn drop(&mut self) {
+            if (self.damage != 0 || self.raw || !self.masks.is_empty())
+                && let Some(x) = self.reader.upgrade()
+            {
+                self.retire(&x);
+            }
+        }
+    }
+
+    /// Two checked NoOperation requests around the press and the release.
+    /// The server records both with their sequence numbers.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Markers(u32, u32);
+
+    /// What this client sends between the markers: the first marker's own
+    /// round trip, then the press and the release with one round trip each.
+    const ENCLOSED: u32 = 5;
+
+    /// Exactly one checked press and one checked release of a button the
+    /// pointer already rests on, between two markers. The release follows a
+    /// failed press. Each request completes before the next is sent: this
+    /// X.Org build corrupts its heap when a recorded marker shares a batch
+    /// with XTEST input.
+    pub(crate) fn press_release(x: &X, button: u8, point: (i16, i16)) -> Result<Markers> {
+        let mutant = MUTANT.take();
+        let fake = |kind| -> Result<(SequenceNumber, Result<()>)> {
+            let request = xtest::fake_input(x, kind, button, 0, root(x), 0, 0, 0)?;
+            let sequence = request.sequence_number();
+            Ok((sequence, request.check().map_err(Fault::from)))
+        };
+        if mutant == Some("motion") {
+            // The count between the markers still holds.
+            inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
+        }
+        let first = record_marker(x)?;
+        if mutant == Some("extra") {
+            inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
+        }
+        let (press, pressed) = fake(BUTTON_PRESS_EVENT)?;
+        let (release, released) = if mutant == Some("held") {
+            (press + 2, Ok(()))
+        } else {
+            fake(BUTTON_RELEASE_EVENT)?
+        };
+        pressed.and(released)?;
+        let last = record_marker(x)?;
+        let pointer = x.query_pointer(root(x))?.reply()?;
+        require(u16::from(pointer.mask) == 0, "pointer_release_unproved")?;
+        require(
+            pointer.same_screen && (pointer.root_x, pointer.root_y) == point,
+            MOTION,
+        )?;
+        require(
+            press as u32 == first.wrapping_add(2)
+                && release == press + 2
+                && last.wrapping_sub(first) == ENCLOSED + 1,
+            REQUESTS,
+        )?;
+        Ok(Markers(first, last))
+    }
+
+    /// What the server recorded inside the bracket.
+    #[derive(Clone, Debug, Serialize)]
+    pub(crate) struct Proof {
+        /// Input requests of this client between its two inner markers: the
+        /// checked press and the checked release.
+        pub requests: u32,
+        /// Every request the server read from this client between them.
+        pub enclosed: u32,
+        /// Core or XI2 button edges delivered to the scoped receiver.
+        pub delivered: usize,
+    }
+
+    impl InputRecord {
+        pub(crate) fn start_rest(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
+            Self::open(connect, true)
+        }
+    }
+
+    // A normal crossing or any motion delivered to a client moved the pointer
+    // or the windows under it. The implicit grab of a press crosses otherwise.
+    fn motion_free(mut data: &[u8], xi: u8, headers_only: bool) -> Result<()> {
+        while !data.is_empty() {
+            require(data.len() >= 32, "invalid_input_record")?;
+            let (len, kind, mode) = if data[0] & 0x7f == GE_GENERIC_EVENT {
+                let wire = 32 + 4 * wire_u32(data, 4) as usize;
+                let len = if headers_only { 32 } else { wire };
+                let kind = if data[1] == xi { wire_u16(data, 8) } else { 0 };
+                (len, kind, data[18])
+            } else {
+                (32, u16::from(data[0] & 0x7f), data[30])
+            };
+            require(data.len() >= len, "invalid_input_record")?;
+            let moved = match kind {
+                6 | 17 => true,
+                7 | 8 => mode == 0,
+                _ => false,
+            };
+            require(!moved, MOTION)?;
+            data = &data[len..];
+        }
+        Ok(())
+    }
+
+    impl RecordedInput {
+        /// As `prove`, and more. Between the inner markers the server read
+        /// exactly this client's press and release with their round trips,
+        /// it delivered both button edges there and nowhere else, no other
+        /// client's marker fell inside the bracket, and no motion was
+        /// delivered to any client or reported raw.
+        pub(crate) fn prove_rest(self, markers: Markers) -> Result<Proof> {
+            let _deadline = XDeadline::limit();
+            let invalid = || Fault::refuse("invalid_input_record");
+            require(self.record.motionless, "invalid_input_record")?;
+            let end = self.end.ok_or_else(invalid)?;
+            let (mut started, mut ended) = (false, false);
+            // Inner markers seen so far.
+            let mut inner = 0;
+            let mut bytes = 0;
+            let mut delivered = Vec::new();
+            for _ in 0..MAX_RECORD_REPLIES {
+                let packet = self
+                    .record
+                    .observer
+                    .wait_for_reply_or_error(self.record.sequence)?;
+                bytes += packet.len();
+                require(bytes <= MAX_RECORD_BYTES, "invalid_input_record")?;
+                let data = record_payload(&packet)?;
+                let client = wire_u32(&packet, 12);
+                match packet[1] {
+                    RECORD_FROM_CLIENT if client == self.host => {
+                        let (marks, remainder) = data.as_chunks::<8>();
+                        require(
+                            packet[8] == RECORD_SEQUENCE && packet[9] == 0 && remainder.is_empty(),
+                            "invalid_input_record",
+                        )?;
+                        for mark in marks {
+                            require(
+                                mark[4] == NO_OPERATION_REQUEST && wire_u16(mark, 6) == 1,
+                                "invalid_input_record",
+                            )?;
+                            let sequence = wire_u32(mark, 0);
+                            if sequence == self.begin {
+                                require(!started, "invalid_input_record")?;
+                                started = true;
+                            } else if sequence == end {
+                                require(started && !ended && inner == 2, "invalid_input_record")?;
+                                ended = true;
+                            } else if started && !ended {
+                                // The press and release are delivered between
+                                // the two inner markers, never around them.
+                                let edges = if inner == 0 { 0 } else { self.expected.len() };
+                                require(
+                                    inner < 2
+                                        && sequence == [markers.0, markers.1][inner]
+                                        && delivered.len() == edges,
+                                    REQUESTS,
+                                )?;
+                                inner += 1;
+                            }
+                        }
+                    }
+                    RECORD_FROM_SERVER if started && !ended => {
+                        require(
+                            packet[8] == RECORD_SEQUENCE && packet[9] == 0 && client != 0,
+                            "invalid_input_record",
+                        )?;
+                        motion_free(data, self.record.xi, self.record.delivery_headers_only)?;
+                        let before = delivered.len();
+                        self.prove_events(data, client, &mut delivered)?;
+                        require(delivered.len() == before || inner == 1, REQUESTS)?;
+                    }
+                    RECORD_FROM_SERVER | RECORD_FROM_CLIENT if !started || ended => (),
+                    RECORD_END => {
+                        require(
+                            started && ended && data.is_empty() && packet[9] == 0,
+                            "invalid_input_record",
+                        )?;
+                        // Between the two recorded markers the server read
+                        // this client's two inputs and their round trips.
+                        let enclosed = markers.1.wrapping_sub(markers.0).wrapping_sub(1);
+                        require(enclosed == ENCLOSED, REQUESTS)?;
+                        self.prove_raw(&delivered)?;
+                        return Ok(Proof {
+                            requests: (enclosed - 1) / 2,
+                            enclosed,
+                            delivered: delivered.len(),
+                        });
+                    }
+                    // Another client's recorded marker inside the bracket.
+                    RECORD_FROM_CLIENT => return Err(Fault::refuse("foreign_input_request")),
+                    _ => return Err(invalid()),
+                }
+            }
+            Err(invalid())
+        }
+    }
+}
+
 fn live_identity(x: &X, witness: &Witness) -> Result<()> {
     require(
         process_identity(witness.pid)? == (witness.start_time, witness.executable.clone()),
@@ -3411,10 +4257,19 @@ pub(crate) struct InputRecord {
     delivery_headers_only: bool,
     context: u32,
     sequence: SequenceNumber,
+    // Lab only: a bracket that must also prove that no motion was
+    // requested, delivered or reported raw.
+    #[cfg(test)]
+    motionless: bool,
 }
 
 impl InputRecord {
     pub(crate) fn start(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
+        Self::open(connect, false)
+    }
+
+    /// `motionless` adds raw motion to the observer's selection.
+    fn open(connect: impl FnOnce() -> Result<X>, motionless: bool) -> Result<Self> {
         let _deadline = XDeadline::limit();
         let observer = connect()?;
         let setup = observer.setup();
@@ -3431,17 +4286,19 @@ impl InputRecord {
             "record_unavailable",
         )?;
         use xinput::XIEventMask;
+        let mut raw = XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE
+            | XIEventMask::RAW_BUTTON_PRESS
+            | XIEventMask::RAW_BUTTON_RELEASE;
+        if motionless {
+            raw |= XIEventMask::RAW_MOTION;
+        }
         xinput::xi_select_events(
             &observer,
             root(&observer),
             &[xinput::EventMask {
                 deviceid: xinput::Device::ALL_MASTER.into(),
-                mask: vec![
-                    XIEventMask::RAW_KEY_PRESS
-                        | XIEventMask::RAW_KEY_RELEASE
-                        | XIEventMask::RAW_BUTTON_PRESS
-                        | XIEventMask::RAW_BUTTON_RELEASE,
-                ],
+                mask: vec![raw],
             }],
         )?
         .check()?;
@@ -3474,6 +4331,8 @@ impl InputRecord {
             delivery_headers_only,
             context,
             sequence,
+            #[cfg(test)]
+            motionless,
         })
     }
 
@@ -3828,6 +4687,15 @@ impl RecordedInput {
                 require(notifications <= MAX_RAW_NOTIFICATIONS, "invalid_raw_input")?;
                 continue;
             }
+            #[cfg(test)]
+            require(
+                !self.record.motionless
+                    || packet.len() < 32
+                    || packet[0] != GE_GENERIC_EVENT
+                    || packet[1] != self.record.xi
+                    || wire_u16(&packet, 8) != xinput::RAW_MOTION_EVENT,
+                rest::MOTION,
+            )?;
             let (&(kind, code), &time) = events
                 .next()
                 .ok_or_else(|| Fault::refuse("invalid_raw_input"))?;
@@ -4366,7 +5234,7 @@ pub(crate) mod tests {
                         Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
                         Err(e) => panic!("Xvfb reservation on :{n}: {e}"),
                     };
-                    if !xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists() {
+                    if crate::environment::tests::display_unused(n) {
                         return (n, reservation);
                     }
                 }

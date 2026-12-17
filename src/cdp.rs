@@ -765,12 +765,211 @@ enum LifecycleWatch {
         committed: Option<String>,
         pending: bool,
         phase: u8,
+        chain: Option<ClientChain>,
     },
 }
 
 enum NavigationWake {
     ExactUrl(Option<String>),
     ReplyLoader,
+}
+
+// A tab URL navigation can continue in the same root frame through a client
+// redirect. Chrome announces each hop as a requested navigation of the
+// committed document, then starts it under a new loader. Only that ordered
+// succession joins a later document to the issued navigation.
+const CLIENT_CHAIN_FACTS: usize = 64;
+const CLIENT_REDIRECT_HOPS: usize = 4;
+const CLIENT_REDIRECT_REASONS: [&str; 3] =
+    ["metaTagRefresh", "httpHeaderRefresh", "scriptInitiated"];
+
+#[derive(Clone, Debug, PartialEq)]
+enum RootFact {
+    Started {
+        loader: String,
+        url: String,
+        document: bool,
+    },
+    Scheduled {
+        due: Instant,
+    },
+    Cleared,
+    Requested {
+        url: String,
+        redirect: bool,
+    },
+    Committed {
+        loader: String,
+        allowed: bool,
+    },
+    Loaded {
+        loader: String,
+    },
+    Lost,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ClientChain {
+    facts: Vec<RootFact>,
+    require_load: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ChainView {
+    loaders: Vec<String>,
+    head: Option<String>,
+    open: bool,
+    due: Option<Instant>,
+    loaded: bool,
+    lost: bool,
+}
+
+impl ClientChain {
+    fn new(require_load: bool) -> Self {
+        Self {
+            facts: Vec::new(),
+            require_load,
+        }
+    }
+
+    fn record(&mut self, fact: RootFact) {
+        if self.facts.len() + 1 < CLIENT_CHAIN_FACTS {
+            self.facts.push(fact);
+        } else if self.facts.last() != Some(&RootFact::Lost) {
+            // An unbounded event stream cannot be attributed. Keep the loss.
+            self.facts.push(RootFact::Lost);
+        }
+    }
+
+    fn event(&mut self, frame: &str, event: &Value) {
+        let params = &event["params"];
+        let root = |id: &Value| id == frame;
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        match event["method"].as_str() {
+            Some("Page.frameStartedNavigating") if root(&params["frameId"]) => {
+                self.record(RootFact::Started {
+                    loader: text(&params["loaderId"]),
+                    url: text(&params["url"]),
+                    document: params["navigationType"] == "differentDocument",
+                });
+            }
+            Some("Page.frameScheduledNavigation") if root(&params["frameId"]) => {
+                let delay = params["delay"].as_f64().filter(|delay| delay.is_finite());
+                match delay {
+                    Some(delay) => self.record(RootFact::Scheduled {
+                        due: Instant::now() + Duration::from_secs_f64(delay.clamp(0.0, 86_400.0)),
+                    }),
+                    None => self.record(RootFact::Lost),
+                }
+            }
+            Some("Page.frameClearedScheduledNavigation") if root(&params["frameId"]) => {
+                self.record(RootFact::Cleared);
+            }
+            Some("Page.frameRequestedNavigation") if root(&params["frameId"]) => {
+                let reason = params["reason"].as_str().unwrap_or_default();
+                self.record(RootFact::Requested {
+                    url: text(&params["url"]),
+                    redirect: CLIENT_REDIRECT_REASONS.contains(&reason)
+                        && params["disposition"] == "currentTab",
+                });
+            }
+            Some("Page.frameNavigated")
+                if params["frame"].get("parentId").is_none() && root(&params["frame"]["id"]) =>
+            {
+                let committed = &params["frame"];
+                let url = format!(
+                    "{}{}",
+                    committed["url"].as_str().unwrap_or_default(),
+                    committed["urlFragment"].as_str().unwrap_or_default()
+                );
+                self.record(RootFact::Committed {
+                    loader: text(&committed["loaderId"]),
+                    allowed: committed.get("unreachableUrl").is_none() && http_navigation_url(&url),
+                });
+            }
+            Some("Page.lifecycleEvent") if root(&params["frameId"]) && params["name"] == "load" => {
+                self.record(RootFact::Loaded {
+                    loader: text(&params["loaderId"]),
+                });
+            }
+            Some("Page.frameDetached") if root(&params["frameId"]) => self.record(RootFact::Lost),
+            _ => {}
+        }
+    }
+
+    // Replay the recorded root facts from the issued navigation. Anything the
+    // chain cannot attribute ends it: a matching final URL alone never joins.
+    fn view(&self, reply: &str) -> ChainView {
+        let mut view = ChainView {
+            loaders: vec![reply.to_owned()],
+            ..ChainView::default()
+        };
+        let mut expect = Some(reply.to_owned());
+        let mut requested: Option<String> = None;
+        for fact in &self.facts {
+            let attached = view.head.is_some() && expect.is_none();
+            match fact {
+                RootFact::Started { loader, .. } if view.head.is_none() && loader == reply => {}
+                RootFact::Started {
+                    loader,
+                    url,
+                    document,
+                } if attached
+                    && *document
+                    && !loader.is_empty()
+                    && requested.as_deref() == Some(url.as_str())
+                    && !view.loaders.contains(loader)
+                    && view.loaders.len() <= CLIENT_REDIRECT_HOPS =>
+                {
+                    view.loaders.push(loader.clone());
+                    expect = Some(loader.clone());
+                    requested = None;
+                }
+                RootFact::Scheduled { due } if attached => view.due = Some(*due),
+                RootFact::Cleared => view.due = None,
+                RootFact::Requested { url, redirect }
+                    if attached && requested.is_none() && *redirect && http_navigation_url(url) =>
+                {
+                    requested = Some(url.clone());
+                }
+                RootFact::Committed { loader, allowed }
+                    if *allowed && expect.as_deref() == Some(loader.as_str()) =>
+                {
+                    view.head = expect.take();
+                    view.due = None;
+                    view.loaded = false;
+                }
+                RootFact::Loaded { loader } => {
+                    if view.head.as_deref() == Some(loader.as_str()) && expect.is_none() {
+                        view.loaded = true;
+                    }
+                }
+                _ => {
+                    view.lost = true;
+                    break;
+                }
+            }
+        }
+        view.open = expect.is_some() || requested.is_some();
+        view
+    }
+
+    fn attributes(&self, reply: &str, loader: &str) -> bool {
+        let view = self.view(reply);
+        !view.lost && view.loaders.iter().any(|known| known == loader)
+    }
+
+    // The settled document is the attributed head once no successor is
+    // pending inside the original deadline.
+    fn settled_head(&self, reply: &str, end: Instant) -> Option<String> {
+        let view = self.view(reply);
+        (!view.lost
+            && !view.open
+            && view.due.is_none_or(|due| due >= end)
+            && (view.loaded || !self.require_load))
+            .then_some(view.head)
+            .flatten()
+    }
 }
 
 impl LifecycleWatch {
@@ -784,6 +983,7 @@ impl LifecycleWatch {
     }
 
     fn navigation(session: &str, frame: &str, old_loader: &str, wake: NavigationWake) -> Self {
+        let chain = matches!(wake, NavigationWake::ReplyLoader).then(|| ClientChain::new(false));
         Self::Navigation {
             session: session.into(),
             frame: frame.into(),
@@ -792,6 +992,27 @@ impl LifecycleWatch {
             committed: None,
             pending: false,
             phase: 0,
+            chain,
+        }
+    }
+
+    fn require_load(mut self, require: bool) -> Self {
+        if let Self::Navigation {
+            chain: Some(chain), ..
+        } = &mut self
+        {
+            chain.require_load = require;
+        }
+        self
+    }
+
+    // Without a client chain, only the reply loader can settle.
+    fn settled_head(&self, reply: &str, end: Instant) -> Option<String> {
+        match self {
+            Self::Navigation {
+                chain: Some(chain), ..
+            } => chain.settled_head(reply, end),
+            _ => Some(reply.to_owned()),
         }
     }
 
@@ -804,6 +1025,16 @@ impl LifecycleWatch {
     }
 
     fn event(&mut self, event: &Value) {
+        if let Self::Navigation {
+            session,
+            frame,
+            chain: Some(chain),
+            ..
+        } = self
+            && event["sessionId"] == session.as_str()
+        {
+            chain.event(frame, event);
+        }
         let params = &event["params"];
         match self {
             Self::Startup {
@@ -835,6 +1066,7 @@ impl LifecycleWatch {
                 committed,
                 pending,
                 phase,
+                ..
             } if event["sessionId"] == session.as_str() => match event["method"].as_str() {
                 Some("Page.frameNavigated") if params["frame"].get("parentId").is_none() => {
                     let root = &params["frame"];
@@ -853,8 +1085,10 @@ impl LifecycleWatch {
                                         // A script has no issued destination URL.
                                         // Its root commit only wakes the successor probe.
                                         NavigationWake::ExactUrl(None) => !base.is_empty(),
+                                        // An error page commits the failed URL as unreachable.
                                         NavigationWake::ReplyLoader => {
-                                            http_navigation_url(&format!("{base}{fragment}"))
+                                            root.get("unreachableUrl").is_none()
+                                                && http_navigation_url(&format!("{base}{fragment}"))
                                         }
                                     }
                                 })
@@ -891,6 +1125,7 @@ impl LifecycleWatch {
                 session,
                 committed,
                 pending,
+                chain,
                 ..
             } if event.get("sessionId").is_none()
                 && event["method"] == "Target.detachedFromTarget"
@@ -899,6 +1134,9 @@ impl LifecycleWatch {
                 session.clear();
                 *committed = None;
                 *pending = false;
+                if let Some(chain) = chain {
+                    chain.record(RootFact::Lost);
+                }
             }
             _ => {}
         }
@@ -911,13 +1149,22 @@ impl LifecycleWatch {
                 wake,
                 committed,
                 pending,
+                chain,
                 ..
             } => {
                 // A tab URL can commit at a different URL. Accept its wake
-                // only after Page.navigate supplies the matching loader.
+                // only after Page.navigate supplies the matching loader, or
+                // for a successor that the client chain joins to it.
                 (!matches!(wake, NavigationWake::ReplyLoader) || loader.is_some())
                     && std::mem::take(pending)
-                    && loader.is_none_or(|id| committed.as_deref() == Some(id))
+                    && loader.is_none_or(|id| {
+                        committed.as_deref().is_some_and(|committed| {
+                            committed == id
+                                || chain
+                                    .as_ref()
+                                    .is_some_and(|chain| chain.attributes(id, committed))
+                        })
+                    })
             }
         }
     }
@@ -2454,6 +2701,80 @@ impl BrowserField {
     fn covers(&self, x: i64, y: i64) -> bool {
         x11::covers(self.bounds(), [x, y])
     }
+
+    /// Stable identity across a page re-render: control kind, role, accessible
+    /// name, activation destination, repeated-item placement and a position
+    /// band. Live states, value length, node and container IDs may
+    /// change. Native selects carry option state and never re-resolve.
+    pub(crate) fn same_control(&self, other: &Self) -> bool {
+        let ([l, t, r, b], [ol, ot, or, ob]) = (self.bounds(), other.bounds());
+        let band = |a0: i64, a1: i64, b0: i64, b1: i64| {
+            let slack = ((a1 - a0).max(b1 - b0) / 2).max(16);
+            a0 < b1 && b0 < a1 && ((a0 + a1) / 2 - (b0 + b1) / 2).abs() <= slack
+        };
+        // A link or button keeps its destination. A focused single-line field
+        // carries the destination its Enter submits, so two focused fields
+        // must agree on it too. An unfocused field publishes none yet.
+        let submits = self.node.kind == BrowserControl::Activate
+            || self.node.kind == BrowserControl::SingleLine
+                && self.row["focused"] == true
+                && other.row["focused"] == true;
+        let activation = |field: &Self| {
+            submits.then(|| {
+                (
+                    field.node.activation["kind"].clone(),
+                    field.node.activation["url"].clone(),
+                )
+            })
+        };
+        self.node.kind == other.node.kind
+            && self.node.kind != BrowserControl::Select
+            && !self.node.name.trim().is_empty()
+            && self.node.name == other.node.name
+            && self.row["role"] == other.row["role"]
+            && self.row["name"] == other.row["name"]
+            && self.row["container"].is_null() == other.row["container"].is_null()
+            && activation(self) == activation(other)
+            && band(l, r, ol, or)
+            && band(t, b, ot, ob)
+    }
+
+    /// The same node at the same point, re-rendered in place.
+    fn same_target(&self, other: &Self) -> bool {
+        self.node.backend == other.node.backend
+            && self.point == other.point
+            && self.row["box"] == other.row["box"]
+            && self.row["focused"] == other.row["focused"]
+            && self.same_control(other)
+    }
+}
+
+/// Resolve a published control in a fresh projection of the same document.
+/// The exact row wins. Otherwise exactly one control with the same stable
+/// identity and focus must remain, either the node itself after an unrelated
+/// attribute change or the node that replaced it. Every later proof then binds that
+/// current node before dispatch; anything else stays a stale target.
+pub(crate) fn current_control<'a>(
+    published: &BrowserField,
+    current: &'a [BrowserField],
+) -> Result<(&'a BrowserField, bool)> {
+    if let Some(exact) = current.iter().find(|field| *field == published) {
+        return Ok((exact, false));
+    }
+    let mut matches = current.iter().filter(|field| {
+        field.row["focused"] == published.row["focused"] && published.same_control(field)
+    });
+    match (matches.next(), matches.next()) {
+        (Some(field), None) => Ok((field, field.node.backend != published.node.backend)),
+        _ => Err(Fault::refuse("stale_browser_target")),
+    }
+}
+
+/// After the hover proof, only the hovered node itself may remain.
+pub(crate) fn hovered_control(hovered: &BrowserField, current: &[BrowserField]) -> bool {
+    current
+        .iter()
+        .any(|field| field == hovered || hovered.same_target(field))
 }
 
 // Call under the same X server grab as browser_surface, which proves ownership
@@ -2679,6 +3000,16 @@ trait EditSurface: Copy {
     ) -> Result<(Vec<u8>, bool)> {
         Ok((self.guard(field, input, false, pixels)?, false))
     }
+    /// The same guard for a legacy click. A surface that owns the display
+    /// also samples the passive observer's crop under that grab.
+    fn guard_click(
+        self,
+        field: &BrowserField,
+        input: &BrowserInput,
+        _feedback: &mut ClickFeedback,
+    ) -> Result<()> {
+        self.guard(field, input, false, false).map(drop)
+    }
     fn clipboard_vacant(self) -> Result<()>;
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument>;
 }
@@ -2713,28 +3044,16 @@ impl EditSurface for OwnedSurface<'_> {
         clipboard: bool,
         pixels: bool,
     ) -> Result<Vec<u8>> {
-        let (_, x, w) = self;
-        x11::grabbed(x, || {
-            let popups = x11::browser_surface(x, w)?;
-            if clipboard {
-                require(popups.is_empty(), "unproved_browser_popup")?;
-                self.clipboard_vacant()?;
-            }
-            let click = matches!(input, BrowserInput::Click { .. });
-            if click {
-                require(
-                    !popups.iter().any(|&rect| x11::covers(rect, field.center())),
-                    "stale_browser_target",
-                )?;
-            }
-            if pixels {
-                return FeedbackRegion::for_field(field, w, click)?.capture(x, w, &popups);
-            }
-            if matches!(input, BrowserInput::Type { .. }) {
-                check_browser_text_surface(x, w, &popups, &[field.bounds()])?;
-            }
-            Ok(Vec::new())
-        })
+        guard_owned(self, field, input, clipboard, pixels, None)
+    }
+
+    fn guard_click(
+        self,
+        field: &BrowserField,
+        input: &BrowserInput,
+        feedback: &mut ClickFeedback,
+    ) -> Result<()> {
+        guard_owned(self, field, input, false, false, Some(feedback)).map(drop)
     }
 
     fn guard_type(
@@ -2793,6 +3112,41 @@ impl EditSurface for OwnedSurface<'_> {
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument> {
         port.navigation_successor(self.0, self.1, self.2, doc)
     }
+}
+
+fn guard_owned(
+    surface: OwnedSurface<'_>,
+    field: &BrowserField,
+    input: &BrowserInput,
+    clipboard: bool,
+    pixels: bool,
+    feedback: Option<&mut ClickFeedback>,
+) -> Result<Vec<u8>> {
+    let (_, x, w) = surface;
+    x11::grabbed(x, || {
+        let popups = x11::browser_surface(x, w)?;
+        if clipboard {
+            require(popups.is_empty(), "unproved_browser_popup")?;
+            surface.clipboard_vacant()?;
+        }
+        let click = matches!(input, BrowserInput::Click { .. });
+        if click {
+            require(
+                !popups.iter().any(|&rect| x11::covers(rect, field.center())),
+                "stale_browser_target",
+            )?;
+        }
+        if let Some(feedback) = feedback {
+            feedback.guarded(x, w, popups.is_empty());
+        }
+        if pixels {
+            return FeedbackRegion::for_field(field, w, click)?.capture(x, w, &popups);
+        }
+        if matches!(input, BrowserInput::Type { .. }) {
+            check_browser_text_surface(x, w, &popups, &[field.bounds()])?;
+        }
+        Ok(Vec::new())
+    })
 }
 
 // A run click is one handoff of two ordered records. Neither serialization
@@ -2928,6 +3282,11 @@ struct Delivery<'a, 'b> {
     acknowledged: bool,
     pressed: Vec<u8>,
     verified: Option<FieldValue>,
+    // The node that replaced the input target after dispatch, when the
+    // verified sample was read from it.
+    replaced: Option<BrowserField>,
+    // Passive facts of a legacy click. They never decide the delivery.
+    feedback: Option<&'a mut ClickFeedback>,
 }
 
 impl<'a, 'b> Delivery<'a, 'b> {
@@ -2943,6 +3302,8 @@ impl<'a, 'b> Delivery<'a, 'b> {
             acknowledged: false,
             pressed: Vec::new(),
             verified: None,
+            replaced: None,
+            feedback: None,
         }
     }
 
@@ -2963,6 +3324,9 @@ impl<'a, 'b> Delivery<'a, 'b> {
             port.dispatch_click(point, self.attempted)?;
         }
         self.acknowledged = true;
+        if let Some(feedback) = &mut self.feedback {
+            feedback.acknowledged();
+        }
         Ok(())
     }
 
@@ -3149,6 +3513,36 @@ impl FeedbackRegion {
         Self::check_paint(port, doc, &expression)
     }
 
+    /// Every run of pixels that differs between the crop before motion and
+    /// the crop at the button guard, as crop-relative `[row, left, right)`
+    /// in row order. Later feedback can only be credited outside these runs,
+    /// pixel for pixel, as the run's own comparison does. `None` marks a
+    /// crop of the wrong extent.
+    fn moved(self, cold: &[u8], pressed: &[u8]) -> Option<Vec<[u16; 3]>> {
+        let width = usize::from(self.2);
+        let size = width * usize::from(self.3) * 3;
+        if size == 0 || cold.len() != size || pressed.len() != size {
+            return None;
+        }
+        let mut runs: Vec<[u16; 3]> = Vec::new();
+        let pixels = cold
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(pressed.as_chunks::<3>().0);
+        for (i, (before, after)) in pixels.enumerate() {
+            if before == after {
+                continue;
+            }
+            let (x, y) = ((i % width) as u16, (i / width) as u16);
+            match runs.last_mut() {
+                Some(run) if run[0] == y && run[2] == x => run[2] = x + 1,
+                _ => runs.push([y, x, x + 1]),
+            }
+        }
+        Some(runs)
+    }
+
     fn verify(
         self,
         cold: &[u8],
@@ -3203,6 +3597,107 @@ impl FeedbackRegion {
             retry.wait(next);
         }
         Err(Fault::refuse("visible_effect_unproved"))
+    }
+}
+
+/// Bounded local facts of one legacy semantic click for the private V1
+/// observer: the crop before any motion of the click, the same crop under the
+/// grab that guards its button, and the clock of its checked delivery.
+/// Collection is passive. A sample that cannot be read is absent evidence and
+/// never changes the click.
+pub(crate) struct ClickFeedback {
+    region: (u16, u16, u16, u16),
+    cold: Vec<u8>,
+    cold_ns: Option<u64>,
+    pressed: Option<(Vec<u8>, u64)>,
+    ack_ns: Option<u64>,
+}
+
+impl ClickFeedback {
+    /// One crop stays small enough to sample under a grab and to compare.
+    pub(crate) const PIXELS: usize = 1 << 18;
+    /// A pre-button change in more runs than this is not reported.
+    const RUNS: usize = 1024;
+    // The wire size also depends on the number of digits in each coordinate.
+    const MAX_EVIDENCE_BYTES: usize = 4096;
+
+    /// `cold` is the crop of `region` before any motion of this click. A
+    /// live sample carries its clock. A crop of the issued publication has none.
+    pub(crate) fn new(
+        region: (u16, u16, u16, u16),
+        cold: Vec<u8>,
+        cold_ns: Option<u64>,
+    ) -> Option<Self> {
+        let pixels = usize::from(region.2) * usize::from(region.3);
+        (pixels != 0 && pixels <= Self::PIXELS && cold.len() == pixels * 3).then_some(Self {
+            region,
+            cold,
+            cold_ns,
+            pressed: None,
+            ack_ns: None,
+        })
+    }
+
+    /// Sample an editable field's focus crop before the hover of its click.
+    /// The caller holds the X grab and read `popups` under it.
+    pub(crate) fn for_field(
+        x: &x11::X,
+        w: &x11::Witness,
+        field: &BrowserField,
+        popups: &[x11::SurfaceRect],
+    ) -> Option<Self> {
+        if !field.editable() || field.node.kind == BrowserControl::Select || !popups.is_empty() {
+            return None;
+        }
+        let FeedbackRegion(left, top, width, height) =
+            FeedbackRegion::for_field(field, w, true).ok()?;
+        if usize::from(width) * usize::from(height) > Self::PIXELS {
+            return None;
+        }
+        let region = (left, top, width, height);
+        let cold = x11::captured_region(x, w, region).ok()?;
+        Self::new(region, cold, Some(mono_ns()))
+    }
+
+    /// Sample the same crop under the grab that guards the button. `clear`
+    /// says that no other surface can cover it.
+    pub(crate) fn guarded(&mut self, x: &x11::X, w: &x11::Witness, clear: bool) {
+        self.pressed = clear
+            .then(|| x11::captured_region(x, w, self.region).ok())
+            .flatten()
+            .map(|rgb| (rgb, mono_ns()));
+    }
+
+    /// The checked delivery of this click was acknowledged.
+    pub(crate) fn acknowledged(&mut self) {
+        self.ack_ns = Some(mono_ns());
+    }
+
+    /// The joined facts, or nothing when a sample, its order or the delivery
+    /// clock is missing. Pixels stay here. Only digests, the runs that
+    /// changed before the button and the clocks leave.
+    pub(crate) fn evidence(&self) -> Option<Value> {
+        let (pressed, pressed_ns) = self.pressed.as_ref()?;
+        let ack_ns = self.ack_ns?;
+        if self.cold_ns.is_some_and(|cold| cold > *pressed_ns) || *pressed_ns > ack_ns {
+            return None;
+        }
+        let (left, top, width, height) = self.region;
+        let hover = FeedbackRegion(left, top, width, height).moved(&self.cold, pressed)?;
+        if hover.len() > Self::RUNS {
+            return None;
+        }
+        let hover = (!hover.is_empty()).then_some(hover);
+        let facts = json!({
+            "region":[left, top, width, height],
+            "cold_sha256":crate::frame::digest(&self.cold),
+            "pressed_sha256":crate::frame::digest(pressed),
+            "hover":hover,
+            "cold_ns":self.cold_ns,
+            "pressed_ns":pressed_ns,
+            "ack_ns":ack_ns,
+        });
+        (serde_json::to_vec(&facts).ok()?.len() <= Self::MAX_EVIDENCE_BYTES).then_some(facts)
     }
 }
 
@@ -3558,6 +4053,7 @@ pub(crate) struct ProfilePort {
     need_path: bool,
     owned_target: Option<String>,
     owned_domains_ready: bool,
+    lifecycle_events: bool,
     pending_doc: Option<(OwnedDocument, Option<u64>)>,
     clipboard: Option<(OwnedDocument, u64, String)>,
     edit: Option<BrowserEdit>,
@@ -3837,6 +4333,7 @@ impl ProfilePort {
             need_path: false,
             owned_target: None,
             owned_domains_ready: false,
+            lifecycle_events: false,
             pending_doc: None,
             clipboard: None,
             edit: None,
@@ -4901,6 +5398,7 @@ impl ProfilePort {
         if self.owned_target.as_deref() != Some(target) || self.port.session.is_none() {
             self.owned_target = None;
             self.owned_domains_ready = false;
+            self.lifecycle_events = false;
             self.port.clear_owned_world();
             if let Some(session) = self.port.session.take() {
                 self.port.root_frame = None;
@@ -4926,8 +5424,9 @@ impl ProfilePort {
                 .call("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
             if !matches!(&lifecycle, Err(error) if self.port.valid && error.code == "foreign_or_failed_reply")
             {
-                lifecycle?;
+                lifecycle.as_ref().map_err(Clone::clone)?;
             }
+            self.lifecycle_events = lifecycle.is_ok();
             self.owned_domains_ready = true;
         }
         let (frames, root) = self.owned_root()?;
@@ -5047,9 +5546,11 @@ impl ProfilePort {
         sample: impl FnMut(&mut Self) -> Result<OwnedDocument>,
     ) -> Result<(Value, OwnedDocument)> {
         let watch = match input {
-            BrowserInput::TabUrl { .. } => {
-                self.navigation_lifecycle(doc, NavigationWake::ReplyLoader)
-            }
+            // A loading document can still schedule a refresh. Its load
+            // closes that window when the lifecycle subscription is live.
+            BrowserInput::TabUrl { .. } => self
+                .navigation_lifecycle(doc, NavigationWake::ReplyLoader)
+                .map(|watch| watch.require_load(self.lifecycle_events)),
             BrowserInput::TabKey { keysym, .. } if keysym.eq_ignore_ascii_case("alt+left") => {
                 doc.history_back.as_ref().and_then(|entry| {
                     self.navigation_lifecycle(
@@ -5197,8 +5698,17 @@ impl ProfilePort {
                         after.root.url,
                         frame["urlFragment"].as_str().unwrap_or("")
                     );
-                    let proves_navigation = navigation.as_deref().is_some_and(|loader| {
-                        ids == before && after.proves_tab_navigation(doc, loader, &actual)
+                    // Join the sampled root to the attributed head of the
+                    // issued navigation, never to a matching URL alone.
+                    let proves_navigation = navigation.as_deref().is_some_and(|reply| {
+                        let head = match &self.port.lifecycle {
+                            Some(watch) => watch.settled_head(reply, end),
+                            None => Some(reply.to_owned()),
+                        };
+                        ids == before
+                            && head.is_some_and(|head| {
+                                after.proves_tab_navigation(doc, &head, &actual)
+                            })
                     });
                     let effect = if let Some((operation, entry_id)) = history {
                         (ids == before
@@ -5263,6 +5773,37 @@ impl ProfilePort {
             .port
             .evaluate_in(doc.world, "[window.innerWidth, window.innerHeight]")?;
         viewport_with_inner(w, &metrics, &reply["result"]["value"])
+    }
+
+    /// Resolve a published control in a fresh projection, as `current_control`
+    /// does. The fused single-textbox scope proves only its own backend node at
+    /// the published point. When the page replaced that node the scope is
+    /// spent, so project the whole document once more and let the stable
+    /// identity decide. Every later proof binds the returned node.
+    pub(crate) fn current_field(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        frame_id: &str,
+        sequence: u64,
+        published: &BrowserField,
+    ) -> Result<(BrowserField, bool)> {
+        let scoped = self.scope.is_some();
+        let current = match self.owned_fields(doc, w, frame_id, sequence) {
+            Err(error) if scoped && error.code == "stale_browser_target" => {
+                self.owned_fields(doc, w, frame_id, sequence)?
+            }
+            current => current?,
+        };
+        current_control(published, &current).map(|(field, replaced)| (field.clone(), replaced))
+    }
+
+    /// A read that fails because the page detached the node: a null sample
+    /// from a disconnected element, or a valid renderer that no longer knows
+    /// the backend node at all. `replacing_field` proves the detach itself.
+    fn detach_candidate(&self, error: &Fault) -> bool {
+        error.code == "unproved_browser_field"
+            || self.port.valid && error.code == "foreign_or_failed_reply"
     }
 
     pub(crate) fn owned_fields(
@@ -5683,8 +6224,15 @@ impl ProfilePort {
                 "arguments":[{"value":x},{"value":y},{"value":timeout},{"value":window.is_some()},
                              {"value":screen[0]},{"value":screen[1]}],
                 "functionDeclaration":r#"function(x, y, timeout, run, sx, sy) {
-                    if (!this.isConnected || this.ownerDocument !== document ||
-                        !this.contains(document.elementFromPoint(x, y))) return null;
+                    if (!this.isConnected || this.ownerDocument !== document) return null;
+                    // A page overlay raised by the parked pointer, such as a
+                    // link preview card, may cover the point until the pointer
+                    // moves. Arm on the unchanged own box; the landing sample
+                    // below still requires this node as the hit-test winner.
+                    const own = this.getBoundingClientRect();
+                    if (!this.contains(document.elementFromPoint(x, y)) &&
+                        !(x >= own.left && x < own.right && y >= own.top && y < own.bottom))
+                        return null;
                     let landed = false, wrongPoint = false;
                     const sample = new Promise(resolve => {
                         let frame, previous;
@@ -6897,19 +7445,27 @@ impl ProfilePort {
             "stale_browser_target",
         )?;
         let click = matches!(input, BrowserInput::Click { .. });
-        let region = FeedbackRegion::for_field(field, w, click)?;
-        let capture = || surface.guard(field, input, false, true);
+        // Refuse an unusable published crop before any renderer read.
+        FeedbackRegion::for_field(field, w, click)?;
+        let published = field;
         self.service_deadline(Input::Browser.room());
         crate::authority::timed("cdp", || {
             self.bounded(window.deadline(), |this| {
                 if click {
                     surface.check_document(this, doc)?;
                 }
+                // A page can re-render the published node on focus, input or an
+                // unrelated mutation. Bind its current stable-identity node and
+                // prove that node, its crop and its hover before dispatch.
+                let (field, replaced) =
+                    this.current_field(doc, w, frame_id, sequence, published)?;
+                let field = &field;
                 require(
-                    this.owned_fields(doc, w, frame_id, sequence)?
-                        .contains(field),
-                    "stale_browser_target",
+                    field.editable() && field.node.kind != BrowserControl::Select,
+                    "unsupported_capability",
                 )?;
+                let region = FeedbackRegion::for_field(field, w, click)?;
+                let capture = || surface.guard(field, input, false, true);
                 let cold = if click { Some(capture()?) } else { None };
                 if click {
                     let motion = this.begin_hover(doc, w, field, Some(window), |step| {
@@ -6921,8 +7477,7 @@ impl ProfilePort {
                         "stale_browser_target",
                     )?;
                     require(
-                        this.owned_fields(doc, w, frame_id, sequence)?
-                            .contains(field),
+                        hovered_control(field, &this.owned_fields(doc, w, frame_id, sequence)?),
                         "stale_browser_target",
                     )?;
                 }
@@ -6935,6 +7490,7 @@ impl ProfilePort {
                     acknowledged,
                     pressed,
                     verified,
+                    replaced: successor,
                     ..
                 } = delivery;
                 let mut finished = false;
@@ -6943,6 +7499,9 @@ impl ProfilePort {
                     require(acknowledged, "delivery_uncertain")?;
                     if effect["kind"] == "unproved" {
                         return Ok(effect);
+                    }
+                    if replaced && effect.is_object() {
+                        effect["reresolved"] = json!(true);
                     }
                     let expected =
                         verified.ok_or_else(|| Fault::refuse("unsettled_browser_input"))?;
@@ -6957,12 +7516,15 @@ impl ProfilePort {
                             capture()
                         })?;
                     // Rejoin the independent pixels to the same focused control,
-                    // exact value and both UTF-16 offsets after the paint.
+                    // exact value and both UTF-16 offsets after the paint. When
+                    // the page replaced the input node after dispatch, that is
+                    // the node the delivery read and proved. It was never pinned.
                     window.check()?;
-                    require(
-                        this.bound_field(doc, field, FieldBinding::Recheck)? == expected,
-                        "unsettled_browser_input",
-                    )?;
+                    let after = match &successor {
+                        Some(next) => this.bound_field(doc, next, FieldBinding::Inspect)?,
+                        None => this.bound_field(doc, field, FieldBinding::Recheck)?,
+                    };
+                    require(after == expected, "unsettled_browser_input")?;
                     surface.check_document(this, doc)?;
                     window.check()?;
                     FeedbackRegion::finish(&mut this.port, doc, paint)?;
@@ -7008,6 +7570,23 @@ impl ProfilePort {
         )
     }
 
+    /// The same legacy input, collecting the passive facts of its click.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owned_click_observed(
+        &mut self,
+        surface: OwnedSurface<'_>,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        input: &BrowserInput,
+        generation: u64,
+        attempted: &mut bool,
+        feedback: &mut ClickFeedback,
+    ) -> Result<(Value, Option<OwnedDocument>)> {
+        let mut delivery = Delivery::new(attempted, None, None);
+        delivery.feedback = Some(feedback);
+        self.deliver_input(surface, doc, field, input, generation, &mut delivery)
+    }
+
     // Inspect only the page background in the bound isolated world. No
     // renderer calls under the X grab and no guessing about Chrome toolbar
     // controls, scrollbars, descendants or another frame.
@@ -7021,16 +7600,30 @@ impl ProfilePort {
         if right <= 3 || bottom <= 3 {
             return Ok(Vec::new());
         }
-        let points = [[3, bottom], [right, bottom], [3, 3], [right, 3]];
+        let (middle, center) = (bottom / 2, right / 2);
+        let points = [
+            [3, bottom],
+            [right, bottom],
+            [3, 3],
+            [right, 3],
+            [3, middle],
+            [right, middle],
+            [center, bottom],
+        ];
+        // Real pages put layout containers in the margins. Admit plain
+        // structural or landmark elements whose whole chain is free of any
+        // control, link, label, title, handler attribute or custom cursor.
         let expression = format!(
             r#"{}.map(([x,y]) => {{
+            const inert = el => !el.isContentEditable && !el.draggable && !el.shadowRoot &&
+                /^(html|body|div|main|header|footer|section|article|aside|nav|p|span|ul|ol|li|h[1-6]|figure|center)$/.test(el.localName) &&
+                (!el.hasAttribute('role') || /^(banner|main|contentinfo|navigation|region|complementary|presentation|none)$/.test(el.getAttribute('role'))) &&
+                !el.matches('[tabindex],[title],[href],[popover],[aria-haspopup],[aria-describedby]') &&
+                !el.getAttributeNames().some(name => /^on(click|mouse|pointer|wheel|focus|blur|key)/.test(name)) &&
+                ['auto','default'].includes(getComputedStyle(el).cursor);
+            const chain = el => {{ for (let n = el; n; n = n.parentElement) if (!inert(n)) return false; return true; }};
             const stack = document.elementsFromPoint(x,y);
-            return document.hasFocus() && window === top && stack.length > 0 && stack.every(el =>
-                (el === document.documentElement || el === document.body) &&
-                !el.isContentEditable && !el.draggable && !el.shadowRoot &&
-                !el.matches('[role],[tabindex],[title],[href],[popover]') &&
-                !el.getAttributeNames().some(name => /^on(click|mouse|pointer|wheel)/.test(name)) &&
-                ['auto','default'].includes(getComputedStyle(el).cursor));
+            return document.hasFocus() && window === top && stack.length > 0 && stack.every(chain);
         }})"#,
             json!(points)
         );
@@ -7245,6 +7838,12 @@ impl ProfilePort {
                     window: delivery.window.as_deref(),
                 },
             )?
+        } else if !pixels
+            && matches!(input, BrowserInput::Click { .. })
+            && let Some(feedback) = delivery.feedback.as_deref_mut()
+        {
+            surface.guard_click(field, input, feedback)?;
+            (Vec::new(), false)
         } else {
             (surface.guard(field, input, copy || paste, pixels)?, false)
         };
@@ -7355,17 +7954,24 @@ impl ProfilePort {
             .end()
             .min(Instant::now() + Duration::from_millis(450));
         let mut retry = Backoff::default();
+        let mut replacement: Option<BrowserField> = None;
         loop {
             if let Some(window) = &delivery.window {
                 window.check()?;
             }
-            let sample = if matches!(input, BrowserInput::Type { .. }) {
-                self.fused_field(
+            // A replacing node was never pinned. It is read directly below.
+            let sample = if replacement.is_none() && matches!(input, BrowserInput::Type { .. }) {
+                match self.fused_field(
                     doc,
                     field,
                     EditRead::Replacement(end, wanted.as_ref().expect("checked type")),
                     confirm,
-                )?
+                ) {
+                    // A detached input node fails this joined read. The
+                    // separate read below proves the detach or fails itself.
+                    Err(error) if self.detach_candidate(&error) => None,
+                    sample => sample?,
+                }
             } else {
                 None
             };
@@ -7384,10 +7990,37 @@ impl ProfilePort {
             let after = match sample {
                 Some(value) => value,
                 None => {
-                    let value = if matches!(input, BrowserInput::Type { .. }) {
-                        self.bound_field(doc, field, FieldBinding::Recheck)?
+                    let current = replacement.as_ref().unwrap_or(field);
+                    let read = if replacement.is_some() {
+                        self.bound_field(doc, current, FieldBinding::Inspect)
+                    } else if matches!(input, BrowserInput::Type { .. }) {
+                        self.bound_field(doc, field, FieldBinding::Recheck)
                     } else {
-                        self.field_value(doc, field)?
+                        self.field_value(doc, field)
+                    };
+                    let value = match read {
+                        Ok(value) => value,
+                        // The page re-rendered the field from its input or key
+                        // handler, possibly more than once. Follow the node that
+                        // replaced the current one under the original deadline
+                        // and read that node itself on the next pass.
+                        Err(error)
+                            if (wanted.is_some() || key_readback.is_some())
+                                && self.detach_candidate(&error) =>
+                        {
+                            match self.replacing_field(surface, doc, field, current)? {
+                                Some(next) => replacement = Some(next),
+                                // A replacing node can be briefly unreadable,
+                                // for example while its page regains focus.
+                                None if replacement.is_some() => {
+                                    require(retry.wait(end), "unsettled_browser_input")?;
+                                }
+                                None => return Err(error),
+                            }
+                            require(Instant::now() < end, "unsettled_browser_input")?;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     };
                     if wanted.is_some() {
                         require(Instant::now() < end, "unsettled_browser_input")?;
@@ -7403,10 +8036,11 @@ impl ProfilePort {
                     .map_or(after.focused, |wanted| after.proves_replacement(wanted))
             };
             if settled {
+                let current = replacement.as_ref().unwrap_or(field);
                 delivery.verified(&after);
                 if !joined {
                     if wanted.is_some() {
-                        self.check_owned_text_frame(doc, Some(field.point))?;
+                        self.check_owned_text_frame(doc, Some(current.point))?;
                     }
                     surface.check_document(self, doc)?;
                 }
@@ -7415,7 +8049,7 @@ impl ProfilePort {
                 {
                     self.edit = Some(BrowserEdit {
                         document: doc.clone(),
-                        backend: field.node.backend,
+                        backend: current.node.backend,
                         before: before.value.clone(),
                         after: after.value.clone(),
                     });
@@ -7431,6 +8065,10 @@ impl ProfilePort {
                 if parked {
                     effect["pointer_park"] = json!(true);
                 }
+                if replacement.is_some() {
+                    effect["reresolved"] = json!(true);
+                }
+                delivery.replaced = replacement;
                 return Ok((effect, None));
             }
             require(retry.wait(end), "unsettled_browser_input")?;
@@ -7510,6 +8148,60 @@ impl ProfilePort {
         }
     }
 
+    /// Whether the page detached this node, as when it re-renders a control.
+    fn detached(&mut self, doc: &OwnedDocument, backend: i64) -> Result<bool> {
+        const GROUP: &str = "standpoint-owned-replaced";
+        let obj = match self.port.resolve_node(backend, doc.world, GROUP) {
+            Ok(obj) => obj,
+            // The renderer no longer knows the node at all.
+            Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        let result = field(&obj, "/object/objectId").and_then(|id| {
+            self.port.call(
+                "Runtime.callFunctionOn",
+                json!({"objectId":id,"returnByValue":true,
+                       "functionDeclaration":"function () { return !this.isConnected; }"}),
+            )
+        });
+        let release = self.port.release_objects(GROUP);
+        let reply = result?;
+        release?;
+        Ok(reply.get("exceptionDetails").is_none() && reply["result"]["value"] == true)
+    }
+
+    /// After acknowledged input into a field, follow the node that replaced it:
+    /// the current input node is detached and exactly one focused control with
+    /// the stable identity of the issued field remains in the same document.
+    /// A page may replace it again before settling; each step needs the same
+    /// proof. The caller reads that node itself before it proves anything.
+    fn replacing_field(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        current: &BrowserField,
+    ) -> Result<Option<BrowserField>> {
+        if !field.editable() || !self.detached(doc, current.node.backend)? {
+            return Ok(None);
+        }
+        // This private projection never publishes. Keep the fused scope of
+        // the issued publication out of it.
+        let scope = self.scope.take();
+        let fields = self.owned_fields(doc, surface.witness(), "replacement", 1);
+        self.scope = scope;
+        let mut matches = fields?.into_iter().filter(|candidate| {
+            candidate.node.backend != current.node.backend
+                && candidate.node.backend != field.node.backend
+                && candidate.row["focused"] == true
+                && field.same_control(candidate)
+        });
+        Ok(match (matches.next(), matches.next()) {
+            (Some(candidate), None) => Some(candidate),
+            _ => None,
+        })
+    }
+
     fn editable_click_effect(
         &mut self,
         surface: impl EditSurface,
@@ -7526,11 +8218,23 @@ impl ProfilePort {
         // A read already in flight can finish after the evidence window without
         // invalidating the attachment. Only timely readback can settle the click.
         self.service_deadline(Duration::from_secs(3));
+        // The node that replaced the clicked field from a focus handler.
+        let mut replacement: Option<BrowserField> = None;
         loop {
             if let Some(window) = &delivery.window {
                 window.check()?;
             }
-            let (sample, joined) =
+            let current = replacement.as_ref().unwrap_or(field);
+            let (sample, joined) = if replacement.is_some() {
+                // A replacing node was never pinned. Read it directly.
+                let sample = self
+                    .bound_field(doc, current, FieldBinding::Inspect)
+                    .and_then(|sample| {
+                        require(Instant::now() < end, "unsettled_browser_input")?;
+                        Ok(sample)
+                    });
+                (sample, false)
+            } else {
                 match self.fused_field(doc, field, EditRead::Focus(end, delivery.paint), || {
                     surface.confirm()
                 }) {
@@ -7545,7 +8249,8 @@ impl ProfilePort {
                         (sample, false)
                     }
                     Err(error) => (Err(error), false),
-                };
+                }
+            };
             match sample {
                 Ok(after) if after.focused => {
                     delivery.verified(&after);
@@ -7561,15 +8266,29 @@ impl ProfilePort {
                     if before.value != after.value {
                         self.edit = Some(BrowserEdit {
                             document: doc.clone(),
-                            backend: field.node.backend,
+                            backend: current.node.backend,
                             before: before.value.clone(),
                             after: after.value,
                         });
                     }
-                    return Ok(json!({"kind":"focused_control"}));
+                    if replacement.is_none() {
+                        return Ok(json!({"kind":"focused_control"}));
+                    }
+                    delivery.replaced = replacement;
+                    return Ok(json!({"kind":"focused_control","reresolved":true}));
                 }
+                // Still connected and not yet focused: poll the same node.
                 Ok(_) => {}
-                Err(error) if error.code == "unproved_browser_field" => {}
+                // A page can replace the field from its own focus handler,
+                // possibly more than once. Only a proved detach with a unique
+                // focused successor of the same identity follows it.
+                Err(error) if self.detach_candidate(&error) => {
+                    if let Some(next) = self.replacing_field(surface, doc, field, current)? {
+                        replacement = Some(next);
+                        require(Instant::now() < end, "unsettled_browser_input")?;
+                        continue;
+                    }
+                }
                 Err(error) => return Err(error),
             }
             require(retry.wait(end), "unsettled_browser_input")?;
@@ -10430,6 +11149,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pv1_click_feedback_bounds_the_pre_button_change_and_needs_ordered_samples() {
+        let region = (4, 6, 5, 4);
+        let cold = vec![7; 5 * 4 * 3];
+        let pixel = |rgb: &mut [u8], x: usize, y: usize| rgb[(y * 5 + x) * 3] = 9;
+        // A crop of the wrong extent or beyond the bound is never held.
+        assert!(ClickFeedback::new(region, vec![7; 5 * 4 * 3 - 1], None).is_none());
+        assert!(ClickFeedback::new((0, 0, 0, 4), Vec::new(), None).is_none());
+        let side = (ClickFeedback::PIXELS as f64).sqrt() as u16 + 1;
+        let wide = usize::from(side) * usize::from(side) * 3;
+        assert!(ClickFeedback::new((0, 0, side, side), vec![0; wide], None).is_none());
+
+        let mut facts = ClickFeedback::new(region, cold.clone(), Some(10)).unwrap();
+        // No guarded sample and no acknowledged delivery: absent evidence.
+        assert!(facts.evidence().is_none());
+        facts.pressed = Some((cold.clone(), 20));
+        assert!(facts.evidence().is_none());
+        facts.ack_ns = Some(30);
+        let still = facts.evidence().unwrap();
+        assert_eq!(still["region"], json!([4, 6, 5, 4]));
+        assert_eq!(still["hover"], Value::Null);
+        assert_eq!(still["cold_sha256"], still["pressed_sha256"]);
+        assert_eq!(
+            (&still["cold_ns"], &still["pressed_ns"], &still["ack_ns"]),
+            (&json!(10), &json!(20), &json!(30))
+        );
+        assert!(still.get("cold").is_none() && still.as_object().unwrap().len() == 7);
+
+        // A hover highlight before the button is reported run by run, never credited.
+        let mut hovered = cold.clone();
+        for (x, y) in [(1, 1), (2, 1), (4, 1), (3, 2)] {
+            pixel(&mut hovered, x, y);
+        }
+        facts.pressed = Some((hovered.clone(), 20));
+        let moved = facts.evidence().unwrap();
+        assert_eq!(moved["hover"], json!([[1, 1, 3], [1, 4, 5], [2, 3, 4]]));
+        assert_ne!(moved["cold_sha256"], moved["pressed_sha256"]);
+        assert_eq!(
+            FeedbackRegion(4, 6, 5, 4).moved(&cold, &hovered),
+            Some(vec![[1, 1, 3], [1, 4, 5], [2, 3, 4]])
+        );
+        assert_eq!(FeedbackRegion(4, 6, 5, 4).moved(&cold, &cold), Some(vec![]));
+        assert_eq!(FeedbackRegion(4, 6, 5, 4).moved(&cold, &hovered[3..]), None);
+        // A change in more runs than the bound is absent evidence.
+        let (wide, tall) = (4u16, ClickFeedback::RUNS as u16 + 1);
+        let flat = vec![7; usize::from(wide) * usize::from(tall) * 3];
+        let striped: Vec<u8> = (0..flat.len())
+            .map(|i| {
+                if i % (usize::from(wide) * 3) == 0 {
+                    9
+                } else {
+                    7
+                }
+            })
+            .collect();
+        let mut busy = ClickFeedback::new((0, 0, wide, tall), flat, Some(10)).unwrap();
+        busy.pressed = Some((striped, 20));
+        busy.ack_ns = Some(30);
+        assert!(busy.evidence().is_none());
+
+        // Even below the run limit, four-digit coordinates can exhaust the wire budget.
+        let flat = vec![7; 2048 * 3];
+        let mut stripes = flat.clone();
+        for x in (1000..2048).step_by(2) {
+            stripes[x * 3] = 9;
+        }
+        let runs = FeedbackRegion(0, 0, 2048, 1)
+            .moved(&flat, &stripes)
+            .unwrap();
+        assert!(runs.len() < ClickFeedback::RUNS);
+        assert!(serde_json::to_vec(&runs).unwrap().len() > 4096);
+        let mut wide = ClickFeedback::new((0, 0, 2048, 1), flat, Some(10)).unwrap();
+        wide.pressed = Some((stripes, 20));
+        wide.ack_ns = Some(30);
+        assert!(wide.evidence().is_none());
+
+        // A sample out of order with the motion or the ACK is absent evidence.
+        facts.pressed = Some((hovered.clone(), 5));
+        assert!(facts.evidence().is_none());
+        facts.pressed = Some((hovered, 31));
+        assert!(facts.evidence().is_none());
+        // The issued publication has no live clock of its own.
+        let mut issued = ClickFeedback::new(region, cold.clone(), None).unwrap();
+        issued.pressed = Some((cold, 20));
+        issued.ack_ns = Some(20);
+        assert_eq!(issued.evidence().unwrap()["cold_ns"], Value::Null);
+    }
+
+    #[test]
     fn lifecycle_rejects_foreign_replaced_and_wrong_url_progress() {
         let url = "https://example.test/next";
         let mut watch = LifecycleWatch::navigation(
@@ -10697,6 +11504,537 @@ mod tests {
                 "{scenario}"
             );
         }
+    }
+
+    const HV018_META: &str = "https://example.test/meta";
+    const HV018_FINAL: &str = "https://example.test/final";
+
+    fn hv018_started(loader: &str, url: &str, kind: &str) -> Value {
+        json!({"method":"Page.frameStartedNavigating","sessionId":"session","params":{
+            "frameId":"frame","url":url,"loaderId":loader,"navigationType":kind}})
+    }
+
+    fn hv018_commit(loader: &str, url: &str) -> Value {
+        json!({"method":"Page.frameNavigated","sessionId":"session",
+               "params":{"frame":{"id":"frame","loaderId":loader,"url":url}}})
+    }
+
+    fn hv018_loaded(loader: &str) -> Value {
+        json!({"method":"Page.lifecycleEvent","sessionId":"session",
+               "params":{"frameId":"frame","loaderId":loader,"name":"load"}})
+    }
+
+    fn hv018_scheduled(delay: f64, url: &str) -> Value {
+        json!({"method":"Page.frameScheduledNavigation","sessionId":"session","params":{
+            "frameId":"frame","delay":delay,"reason":"metaTagRefresh","url":url}})
+    }
+
+    fn hv018_requested(reason: &str, url: &str, disposition: &str) -> Value {
+        json!({"method":"Page.frameRequestedNavigation","sessionId":"session","params":{
+            "frameId":"frame","reason":reason,"url":url,"disposition":disposition}})
+    }
+
+    fn hv018_cleared() -> Value {
+        json!({"method":"Page.frameClearedScheduledNavigation","sessionId":"session",
+               "params":{"frameId":"frame"}})
+    }
+
+    // Chrome 157 order for a zero-delay meta refresh, measured over CDP.
+    fn hv018_meta_hop(hop: &str, url: &str) -> Vec<Value> {
+        vec![
+            hv018_scheduled(0.0, url),
+            hv018_requested("metaTagRefresh", url, "currentTab"),
+            hv018_started(hop, url, "differentDocument"),
+            hv018_cleared(),
+            hv018_commit(hop, url),
+        ]
+    }
+
+    fn hv018_issued() -> Vec<Value> {
+        vec![
+            hv018_started("next", HV018_META, "differentDocument"),
+            hv018_commit("next", HV018_META),
+            hv018_loaded("next"),
+        ]
+    }
+
+    fn hv018_watch() -> LifecycleWatch {
+        LifecycleWatch::navigation("session", "frame", "old", NavigationWake::ReplyLoader)
+            .require_load(true)
+    }
+
+    #[test]
+    fn hv018_client_chain_joins_requested_successor_loaders() {
+        let end = Instant::now() + Duration::from_secs(4);
+        let mut watch = hv018_watch();
+        let noise = [
+            json!({"method":"Page.frameStartedNavigating","sessionId":"foreign","params":{
+                "frameId":"frame","url":HV018_FINAL,"loaderId":"foreign","navigationType":"differentDocument"}}),
+            json!({"method":"Page.frameRequestedNavigation","sessionId":"session","params":{
+                "frameId":"child","reason":"scriptInitiated","url":HV018_FINAL,"disposition":"currentTab"}}),
+            json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{
+                "id":"child","parentId":"frame","loaderId":"child","url":HV018_FINAL}}}),
+        ];
+        for event in [
+            hv018_started("next", HV018_META, "differentDocument"),
+            hv018_commit("next", HV018_META),
+        ] {
+            watch.event(&event);
+        }
+        assert!(watch.take(Some("next")));
+        // The issued document can still schedule a refresh until it loads.
+        assert_eq!(watch.settled_head("next", end), None);
+        watch.event(&hv018_loaded("next"));
+        assert!(watch.take(Some("next")));
+        assert_eq!(watch.settled_head("next", end).as_deref(), Some("next"));
+        for event in &noise {
+            watch.event(event);
+            assert!(!watch.take(Some("next")), "{event}");
+        }
+        assert_eq!(watch.settled_head("next", end).as_deref(), Some("next"));
+
+        let hop = hv018_meta_hop("hop", HV018_FINAL);
+        for (index, event) in hop.iter().enumerate() {
+            watch.event(event);
+            if index + 1 < hop.len() {
+                assert_eq!(watch.settled_head("next", end), None, "{event}");
+                assert!(!watch.take(Some("next")), "{event}");
+            }
+        }
+        assert!(
+            watch.take(Some("next")),
+            "the attributed successor wakes the waiter"
+        );
+        assert_eq!(
+            watch.settled_head("next", end),
+            None,
+            "successor not loaded"
+        );
+        // A late load of the predecessor does not settle its successor.
+        watch.event(&hv018_loaded("next"));
+        assert_eq!(watch.settled_head("next", end), None);
+        watch.event(&hv018_loaded("hop"));
+        assert_eq!(watch.settled_head("next", end).as_deref(), Some("hop"));
+        assert_eq!(watch.settled_head("hop", end), None, "foreign reply loader");
+
+        // An allowed cross-origin script hop follows from the new head.
+        let last = "http://localhost:8080/last";
+        for event in [
+            hv018_requested("scriptInitiated", last, "currentTab"),
+            hv018_started("cross", last, "differentDocument"),
+            hv018_commit("cross", last),
+            hv018_loaded("cross"),
+        ] {
+            watch.event(&event);
+        }
+        assert_eq!(watch.settled_head("next", end).as_deref(), Some("cross"));
+
+        // Without a lifecycle subscription the head settles once committed.
+        let mut unsubscribed =
+            LifecycleWatch::navigation("session", "frame", "old", NavigationWake::ReplyLoader);
+        unsubscribed.event(&hv018_commit("next", HV018_META));
+        assert_eq!(
+            unsubscribed.settled_head("next", end).as_deref(),
+            Some("next")
+        );
+        // Other watches keep the reply loader as their only head.
+        let exact = LifecycleWatch::navigation(
+            "session",
+            "frame",
+            "old",
+            NavigationWake::ExactUrl(Some(HV018_FINAL.into())),
+        );
+        assert_eq!(exact.settled_head("next", end).as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn hv018_cross_origin_meta_refresh_joins_only_its_announced_loader() {
+        let end = Instant::now() + Duration::from_secs(4);
+        let cross = "http://localhost:8080/final";
+        let issued = |watch: &mut LifecycleWatch| {
+            for event in hv018_issued() {
+                watch.event(&event);
+            }
+            watch.take(Some("next"));
+        };
+
+        // An allowed cross-origin meta refresh settles on the loader it announced.
+        let mut watch = hv018_watch();
+        issued(&mut watch);
+        for event in hv018_meta_hop("hop", cross) {
+            watch.event(&event);
+        }
+        assert!(watch.take(Some("next")));
+        assert_eq!(
+            watch.settled_head("next", end),
+            None,
+            "successor not loaded"
+        );
+        watch.event(&hv018_loaded("hop"));
+        assert_eq!(watch.settled_head("next", end).as_deref(), Some("hop"));
+
+        // The same cross-origin URL under an unannounced loader cannot settle.
+        let mut unrelated = hv018_watch();
+        issued(&mut unrelated);
+        for event in [
+            hv018_scheduled(0.0, cross),
+            hv018_requested("metaTagRefresh", cross, "currentTab"),
+            hv018_started("hop", cross, "differentDocument"),
+            hv018_cleared(),
+            hv018_commit("unrelated", cross),
+            hv018_loaded("unrelated"),
+        ] {
+            unrelated.event(&event);
+        }
+        assert_eq!(unrelated.settled_head("next", end), None);
+        assert!(
+            !unrelated.take(Some("next")),
+            "unrelated loader woke the waiter"
+        );
+
+        // A cross-origin refresh into a new tab is not the selected tab's successor.
+        let mut foreign = hv018_watch();
+        issued(&mut foreign);
+        for event in [
+            hv018_requested("metaTagRefresh", cross, "newTab"),
+            hv018_started("hop", cross, "differentDocument"),
+            hv018_commit("hop", cross),
+            hv018_loaded("hop"),
+        ] {
+            foreign.event(&event);
+        }
+        assert_eq!(foreign.settled_head("next", end), None);
+
+        // A cross-origin refresh scheduled beyond the deadline keeps the issued document.
+        let mut late = hv018_watch();
+        issued(&mut late);
+        late.event(&hv018_scheduled(30.0, cross));
+        assert_eq!(late.settled_head("next", end).as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn hv018_client_chain_stops_at_unattributed_or_disallowed_successors() {
+        let end = Instant::now() + Duration::from_secs(4);
+        let request = || hv018_requested("scriptInitiated", HV018_FINAL, "currentTab");
+        let started = |loader: &str| hv018_started(loader, HV018_FINAL, "differentDocument");
+        let cases: Vec<(&str, Vec<Value>, &str)> = vec![
+            // A commit at the requested URL that no started hop announced.
+            (
+                "same_url_unrelated_loader",
+                vec![
+                    request(),
+                    started("hop"),
+                    hv018_commit("unrelated", HV018_FINAL),
+                ],
+                "unrelated",
+            ),
+            (
+                "unrequested_commit",
+                vec![hv018_commit("unrelated", HV018_FINAL)],
+                "unrelated",
+            ),
+            (
+                "unrequested_start",
+                vec![started("hop"), hv018_commit("hop", HV018_FINAL)],
+                "hop",
+            ),
+            (
+                "started_elsewhere",
+                vec![
+                    request(),
+                    hv018_started("hop", "https://example.test/elsewhere", "differentDocument"),
+                    hv018_commit("hop", HV018_FINAL),
+                ],
+                "hop",
+            ),
+            (
+                "reload",
+                vec![
+                    hv018_requested("reload", HV018_META, "currentTab"),
+                    hv018_started("hop", HV018_META, "reload"),
+                    hv018_commit("hop", HV018_META),
+                ],
+                "hop",
+            ),
+            (
+                "anchor_click",
+                vec![
+                    hv018_requested("anchorClick", HV018_FINAL, "currentTab"),
+                    started("hop"),
+                    hv018_commit("hop", HV018_FINAL),
+                ],
+                "hop",
+            ),
+            (
+                "foreign_tab",
+                vec![
+                    hv018_requested("scriptInitiated", HV018_FINAL, "newTab"),
+                    started("hop"),
+                    hv018_commit("hop", HV018_FINAL),
+                ],
+                "hop",
+            ),
+            (
+                "disallowed_destination",
+                vec![
+                    hv018_requested("scriptInitiated", "about:blank", "currentTab"),
+                    hv018_started("hop", "about:blank", "differentDocument"),
+                    hv018_commit("hop", "about:blank"),
+                ],
+                "hop",
+            ),
+            (
+                "dead_destination",
+                vec![
+                    request(),
+                    started("hop"),
+                    json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{
+                    "id":"frame","loaderId":"hop","url":"chrome-error://chromewebdata/",
+                    "unreachableUrl":HV018_FINAL}}}),
+                ],
+                "hop",
+            ),
+            (
+                "unreachable_http_commit",
+                vec![
+                    request(),
+                    started("hop"),
+                    json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{
+                    "id":"frame","loaderId":"hop","url":HV018_FINAL,"unreachableUrl":HV018_FINAL}}}),
+                ],
+                "hop",
+            ),
+            (
+                "retired_frame",
+                vec![
+                    request(),
+                    started("hop"),
+                    json!({"method":"Page.frameDetached","sessionId":"session",
+                       "params":{"frameId":"frame"}}),
+                    hv018_commit("hop", HV018_FINAL),
+                ],
+                "hop",
+            ),
+            (
+                "lost_session",
+                vec![
+                    request(),
+                    started("hop"),
+                    json!({"method":"Target.detachedFromTarget","params":{"sessionId":"session"}}),
+                ],
+                "hop",
+            ),
+            (
+                "second_request",
+                vec![
+                    request(),
+                    hv018_requested(
+                        "scriptInitiated",
+                        "https://example.test/other",
+                        "currentTab",
+                    ),
+                    started("hop"),
+                    hv018_commit("hop", HV018_FINAL),
+                ],
+                "hop",
+            ),
+            ("request_before_issued_commit", vec![], "hop"),
+            ("requested_without_start", vec![request()], "next"),
+            (
+                "started_without_commit",
+                vec![request(), started("hop")],
+                "hop",
+            ),
+            (
+                "pending_schedule",
+                vec![hv018_scheduled(1.0, HV018_FINAL)],
+                "next",
+            ),
+            (
+                "repeated_loader",
+                vec![
+                    request(),
+                    hv018_started("next", HV018_FINAL, "differentDocument"),
+                    hv018_commit("next", HV018_FINAL),
+                ],
+                "next",
+            ),
+        ];
+        for (name, suffix, final_loader) in cases {
+            let mut watch = hv018_watch();
+            let prefix = if name == "request_before_issued_commit" {
+                vec![
+                    hv018_started("next", HV018_META, "differentDocument"),
+                    request(),
+                    started("hop"),
+                    hv018_commit("next", HV018_META),
+                    hv018_loaded("next"),
+                    hv018_commit("hop", HV018_FINAL),
+                ]
+            } else {
+                hv018_issued()
+            };
+            for event in &prefix {
+                watch.event(event);
+            }
+            // Consume the issued document's own wake before the successor.
+            watch.take(Some("next"));
+            for event in &suffix {
+                watch.event(event);
+            }
+            watch.event(&hv018_loaded(final_loader));
+            assert_eq!(watch.settled_head("next", end), None, "{name}");
+            if final_loader != "next" {
+                assert!(!watch.take(Some("next")), "{name} woke the waiter");
+            }
+        }
+
+        // A refresh scheduled beyond the original deadline is not followed.
+        let mut late = hv018_watch();
+        for event in hv018_issued() {
+            late.event(&event);
+        }
+        late.event(&hv018_scheduled(30.0, HV018_FINAL));
+        assert_eq!(late.settled_head("next", end).as_deref(), Some("next"));
+        // A cleared schedule leaves the loaded document settled.
+        let mut cleared = hv018_watch();
+        for event in hv018_issued() {
+            cleared.event(&event);
+        }
+        cleared.event(&hv018_scheduled(0.0, &format!("{HV018_META}#part")));
+        assert_eq!(cleared.settled_head("next", end), None);
+        cleared.event(&hv018_cleared());
+        assert_eq!(cleared.settled_head("next", end).as_deref(), Some("next"));
+
+        // The hop count and the recorded facts are bounded.
+        let mut looping = hv018_watch();
+        for event in hv018_issued() {
+            looping.event(&event);
+        }
+        let mut last = "next".to_owned();
+        for hop in 0..=CLIENT_REDIRECT_HOPS {
+            last = format!("hop{hop}");
+            let url = format!("{HV018_FINAL}/{hop}");
+            for event in hv018_meta_hop(&last, &url) {
+                looping.event(&event);
+            }
+            looping.event(&hv018_loaded(&last));
+            assert_eq!(
+                looping.settled_head("next", end).is_some(),
+                hop < CLIENT_REDIRECT_HOPS,
+                "hop {hop}"
+            );
+        }
+        assert!(!last.is_empty());
+        let mut flooded = hv018_watch();
+        for event in hv018_issued() {
+            flooded.event(&event);
+        }
+        for _ in 0..CLIENT_CHAIN_FACTS {
+            flooded.event(&hv018_loaded("next"));
+        }
+        assert_eq!(flooded.settled_head("next", end), None);
+    }
+
+    fn hv018_tab_navigation(
+        events: &[Value],
+        url_of: impl Fn(&str) -> &'static str,
+    ) -> (Result<(Value, OwnedDocument)>, usize) {
+        let before = blank_owned_tab();
+        let end = Instant::now() + Duration::from_secs(2);
+        let (mut port, mut replies, _requests) = duplex_pipe(end);
+        port.owned = true;
+        port.session = Some("session".into());
+        let mut tabs = OwnedTabs::new(&before.context, before.window, &before.target);
+        tabs.targets.push(OwnedTab {
+            id: "sibling".into(),
+            selected: false,
+        });
+        port.tabs = Some(tabs);
+        let mut profile = ProfilePort::new(port, false);
+        profile.lifecycle_events = true;
+        profile.step_end = Some(Instant::now() + Duration::from_millis(600));
+        let reply = json!({"id":1,"sessionId":"session","result":{
+            "frameId":before.root.frame,"loaderId":"next"
+        }});
+        write!(replies, "{reply}\0").unwrap();
+        for event in events {
+            write!(replies, "{event}\0").unwrap();
+        }
+        let mut attempted = false;
+        let mut probes = 0;
+        // The sampled root follows the last root commit the port consumed.
+        let result = profile.dispatch_tab_input(
+            &before,
+            &BrowserInput::TabUrl {
+                target: before.target.clone(),
+                url: HV018_META.into(),
+            },
+            &mut attempted,
+            |this| {
+                probes += 1;
+                let mut after = before.clone();
+                if let Some(LifecycleWatch::Navigation {
+                    committed: Some(loader),
+                    ..
+                }) = &this.port.lifecycle
+                {
+                    after.root.loader = loader.clone();
+                    after.root.url = url_of(loader).into();
+                }
+                Ok(after)
+            },
+        );
+        assert!(attempted);
+        assert_eq!(profile.port.seq, 1, "navigation dispatched again");
+        (result, probes)
+    }
+
+    #[test]
+    fn hv018_tab_navigation_settles_the_attributed_client_successor() {
+        let mut events = hv018_issued();
+        events.extend(hv018_meta_hop("hop", HV018_FINAL));
+        events.push(hv018_loaded("hop"));
+        let url_of = |loader: &str| {
+            if loader == "next" {
+                HV018_META
+            } else {
+                HV018_FINAL
+            }
+        };
+        let (result, _) = hv018_tab_navigation(&events, url_of);
+        let (proof, after) = result.unwrap();
+        assert_eq!(after.root.loader, "hop");
+        assert_eq!(
+            proof,
+            json!({"kind":"tab_changed","operation":"navigate","before_count":2,"after_count":2,
+                   "url_sha256":crate::frame::digest(HV018_FINAL.as_bytes())})
+        );
+
+        // The same final URL under a loader no hop started never settles,
+        // and neither does the abandoned predecessor.
+        let mut unrelated = hv018_issued();
+        unrelated.extend([
+            hv018_requested("metaTagRefresh", HV018_FINAL, "currentTab"),
+            hv018_started("hop", HV018_FINAL, "differentDocument"),
+            hv018_commit("unrelated", HV018_FINAL),
+            hv018_loaded("unrelated"),
+        ]);
+        let (result, probes) = hv018_tab_navigation(&unrelated, url_of);
+        assert_eq!(
+            result.err().map(|fault| fault.code).as_deref(),
+            Some("unsettled_browser_input")
+        );
+        assert!(probes > 1);
+
+        // A loaded document with a refresh inside the deadline is not settled.
+        let mut scheduled = hv018_issued();
+        scheduled.push(hv018_scheduled(0.0, HV018_FINAL));
+        let (result, _) = hv018_tab_navigation(&scheduled, url_of);
+        assert_eq!(
+            result.err().map(|fault| fault.code).as_deref(),
+            Some("unsettled_browser_input")
+        );
     }
 
     #[test]
@@ -12596,5 +13934,150 @@ mod tests {
         dom["documents"][0]["scrollOffsetY"] = json!(0);
         dom["documents"][0]["layout"]["styles"][3] = json!([0, 1]);
         assert_eq!(code(at(&dom)), "invalid_snapshot");
+    }
+
+    fn wb1_field(
+        backend: i64,
+        role: &str,
+        name: &str,
+        at: [i64; 4],
+        focused: bool,
+    ) -> BrowserField {
+        let kind = if role == "link" {
+            BrowserControl::Activate
+        } else {
+            BrowserControl::SingleLine
+        };
+        let activation = if role == "link" {
+            json!({"kind":"link","url":"https://example.test/article"})
+        } else {
+            Value::Null
+        };
+        let node = BrowserNode {
+            backend,
+            name: name.into(),
+            kind,
+            activation,
+        };
+        let row = json!({"id":format!("id-{backend}"),"role":role,"name":name,"box":at,
+                         "focused":focused,"container":null,"states":{"expanded":null}});
+        BrowserField::projected(node, center_in_view(at, (800.0, 600.0, 0.0, 0.0)), row)
+    }
+
+    #[test]
+    fn wb1_replaced_field_resolves_by_stable_identity_only() {
+        let published = wb1_field(7, "searchbox", "Search", [40, 40, 360, 48], true);
+        let exact = [published.clone()];
+        let (field, replaced) = current_control(&published, &exact).unwrap();
+        assert!(field == &published && !replaced);
+
+        // The page replaced the node and changed a live state: the same role,
+        // name, focus and position band resolve to the replacing node.
+        let mut next = wb1_field(9, "searchbox", "Search", [40, 42, 360, 48], true);
+        next.row["states"]["expanded"] = json!(true);
+        let other = wb1_field(10, "link", "Search", [40, 140, 120, 18], false);
+        let current = [other.clone(), next.clone()];
+        let (field, replaced) = current_control(&published, &current).unwrap();
+        assert!(field == &next && replaced);
+
+        // An unrelated attribute change on the same node keeps the node.
+        let mut same = published.clone();
+        same.row["states"]["expanded"] = json!(true);
+        let (field, replaced) = current_control(&published, std::slice::from_ref(&same)).unwrap();
+        assert!(field == &same && !replaced);
+    }
+
+    #[test]
+    fn wb1_different_or_ambiguous_replacement_stays_stale() {
+        let published = wb1_field(7, "searchbox", "Search", [40, 40, 360, 48], true);
+        let stale = |current: &[BrowserField]| {
+            let error = current_control(&published, current).err().expect("stale");
+            assert_eq!(error.code, "stale_browser_target");
+        };
+        stale(&[wb1_field(
+            9,
+            "searchbox",
+            "Other field",
+            [40, 40, 360, 48],
+            true,
+        )]);
+        stale(&[wb1_field(9, "textbox", "Search", [40, 40, 360, 48], true)]);
+        stale(&[wb1_field(9, "link", "Search", [40, 40, 360, 48], true)]);
+        stale(&[wb1_field(
+            9,
+            "searchbox",
+            "Search",
+            [40, 40, 360, 48],
+            false,
+        )]);
+        stale(&[wb1_field(
+            9,
+            "searchbox",
+            "Search",
+            [40, 140, 360, 48],
+            true,
+        )]);
+        stale(&[
+            wb1_field(9, "searchbox", "Search", [40, 40, 360, 48], true),
+            wb1_field(11, "searchbox", "Search", [44, 44, 360, 48], true),
+        ]);
+        stale(&[]);
+        // Native selects carry option state and never re-resolve.
+        let mut select = published.clone();
+        select.node.kind = BrowserControl::Select;
+        let mut next = select.clone();
+        next.node.backend = 9;
+        assert!(current_control(&select, &[next]).is_err());
+        // A link resolves only to the same destination.
+        let link = wb1_field(3, "link", "Article", [40, 140, 120, 18], false);
+        let mut moved = wb1_field(4, "link", "Article", [40, 140, 120, 18], false);
+        assert!(
+            current_control(&link, std::slice::from_ref(&moved))
+                .unwrap()
+                .1
+        );
+        moved.node.activation["url"] = json!("https://example.test/other");
+        assert!(current_control(&link, &[moved]).is_err());
+    }
+
+    #[test]
+    fn wb1_hover_proof_binds_the_hovered_node() {
+        let hovered = wb1_field(7, "link", "Article", [40, 140, 120, 18], false);
+        let mut changed = hovered.clone();
+        changed.row["states"]["expanded"] = json!(false);
+        assert!(hovered_control(&hovered, &[changed]));
+        let replaced = wb1_field(8, "link", "Article", [40, 140, 120, 18], false);
+        assert!(!hovered_control(&hovered, &[replaced]));
+        let moved = wb1_field(7, "link", "Article", [40, 150, 120, 18], false);
+        assert!(!hovered_control(&hovered, &[moved]));
+    }
+
+    #[test]
+    fn wb1_focused_field_keeps_its_submit_destination() {
+        let submit = |backend, focused, kind: &str, url: &str| {
+            let mut field = wb1_field(backend, "searchbox", "Search", [40, 40, 360, 48], focused);
+            if focused {
+                field.node.activation = json!({"kind":kind,"url":url});
+            }
+            field
+        };
+        let search = "https://example.test/search";
+        let published = submit(7, true, "form", search);
+        let same = submit(9, true, "form", search);
+        let (field, replaced) = current_control(&published, std::slice::from_ref(&same)).unwrap();
+        assert!(field == &same && replaced);
+        // Enter on the replacing field would submit elsewhere.
+        let stale = |current: BrowserField| {
+            let error = current_control(&published, &[current])
+                .err()
+                .expect("stale");
+            assert_eq!(error.code, "stale_browser_target");
+        };
+        stale(submit(9, true, "form", "https://example.test/elsewhere"));
+        stale(submit(9, true, "link", search));
+        // An unfocused field publishes no destination until focus, so the
+        // focused node that replaced it on focus keeps its identity.
+        let unfocused = submit(7, false, "form", search);
+        assert!(unfocused.same_control(&submit(9, true, "form", "https://example.test/elsewhere")));
     }
 }

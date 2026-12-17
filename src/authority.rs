@@ -1022,6 +1022,14 @@ struct WatchedWindows {
     h2_select: Option<String>,
     #[cfg(test)]
     h2: Option<h2::Slot>,
+    // Lab opt-in of one admitted plan digest for H0, the lane's record of
+    // each decision and the one ordered rest tracker on this reader.
+    #[cfg(test)]
+    h0_select: Option<String>,
+    #[cfg(test)]
+    h0: Option<h0::Lane>,
+    #[cfg(test)]
+    rest: Option<Box<x11::rest::Rest>>,
     search: Option<run_grounding::SearchDamage>,
     run_region: Option<run_executor::RegionCheck>,
 }
@@ -1353,6 +1361,8 @@ fn joined_after(before: &Frame, after: &Frame, ack: &Value, later: u64) -> bool 
 }
 struct Binding {
     raster_history: RasterHistory,
+    // Passive facts of the legacy semantic Program click being dispatched.
+    click_feedback: Option<crate::cdp::ClickFeedback>,
     program: Option<Program>,
     program_edit: Option<ProgramEdit>,
     program_readback: Option<ProgramReadbackSnapshot>,
@@ -2220,6 +2230,16 @@ fn drain_pending(
             {
                 canvas.invalidate("synthetic");
             }
+            if let Some(rest) = &mut windows.rest {
+                // One drain is a bounded, ordered read. A flood or a
+                // synthetic event is not accounted for.
+                if drained > RASTER_PENDING_LIMIT {
+                    rest.invalidate("overflow");
+                }
+                if event.raw_response_type() & 0x80 != 0 {
+                    rest.invalidate("synthetic");
+                }
+            }
         }
         if event.raw_response_type() & 0x80 != 0 || !observe(&event) {
             continue;
@@ -2227,6 +2247,10 @@ fn drain_pending(
         #[cfg(test)]
         if let Some(canvas) = &mut windows.canvas {
             canvas.note(&event);
+        }
+        #[cfg(test)]
+        if let Some(rest) = &mut windows.rest {
+            rest.note(&event);
         }
         if let Some(fence) = &mut windows.raster {
             let hit = fence.note(&event);
@@ -2473,6 +2497,7 @@ impl Binding {
     fn new(x: X, w: Witness, owned: Option<Owned>) -> Self {
         Self {
             raster_history: RasterHistory::default(),
+            click_feedback: None,
             program: None,
             program_edit: None,
             program_readback: None,
@@ -3040,6 +3065,10 @@ impl Binding {
         let mut attempted = false;
         let click = matches!(input, BrowserInput::Click { .. });
         let mut phase = "pre_doc";
+        let mut reresolved = false;
+        // Passive facts of a legacy click for the private V1 observer. The
+        // run's checked press proves its own visible effect.
+        let mut feedback = None;
         let result = timed("cdp", || -> Result<Output> {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
@@ -3083,36 +3112,54 @@ impl Binding {
                 b.port.trace_click_phase("document_ms");
                 phase = "pre_project";
                 require(at.document.tab_selected, "unsupported_capability")?;
-                let field = at.field(input.target())?;
-                require(
-                    input.kind() != "click"
-                        || !at
-                            .popups
-                            .iter()
-                            .any(|&rect| x11::covers(rect, field.center())),
-                    "stale_browser_target",
+                let (can_click, can_type, can_key) = (b.click, b.type_text, b.key);
+                let admit = |field: &BrowserField| {
+                    require(
+                        input.kind() != "click"
+                            || !at
+                                .popups
+                                .iter()
+                                .any(|&rect| x11::covers(rect, field.center())),
+                        "stale_browser_target",
+                    )?;
+                    require(
+                        browser_actions(can_click, can_type, can_key, field)
+                            .contains(&input.kind())
+                            || can_key
+                                && field.editable()
+                                && field.row["focused"] == true
+                                && matches!(input.kind(), "key" | "copy" | "paste"),
+                        "unsupported_capability",
+                    )
+                };
+                admit(at.field(input.target())?)?;
+                // A page can re-render the published node on focus, input or an
+                // unrelated mutation. Bind its current stable-identity node, then
+                // re-prove that node below before anything is sent.
+                let (field, replaced) = b.port.current_field(
+                    &at.document,
+                    &self.w,
+                    id,
+                    self.sequence,
+                    at.field(input.target())?,
                 )?;
-                require(
-                    browser_actions(b.click, b.type_text, b.key, field).contains(&input.kind())
-                        || b.key
-                            && field.editable()
-                            && field.row["focused"] == true
-                            && matches!(input.kind(), "key" | "copy" | "paste"),
-                    "unsupported_capability",
-                )?;
-                let current = b
-                    .port
-                    .owned_fields(&at.document, &self.w, id, self.sequence)?;
-                require(current.iter().any(|f| f == field), "stale_browser_target")?;
+                admit(&field)?;
+                let field = &field;
+                reresolved = replaced;
                 b.port.trace_click_phase("projection_ms");
                 if click {
                     x11::grabbed(&self.x, || {
+                        let popups = x11::browser_surface(&self.x, &self.w)?;
                         require(
-                            !x11::browser_surface(&self.x, &self.w)?
-                                .iter()
-                                .any(|&rect| x11::covers(rect, field.center())),
+                            !popups.iter().any(|&rect| x11::covers(rect, field.center())),
                             "stale_browser_target",
-                        )
+                        )?;
+                        if press.is_none() {
+                            feedback = crate::cdp::ClickFeedback::for_field(
+                                &self.x, &self.w, field, &popups,
+                            );
+                        }
+                        Ok(())
                     })?;
                     b.port.trace_click_phase("surface_ms");
                     phase = "pre_hover";
@@ -3133,16 +3180,35 @@ impl Binding {
                     let after = b
                         .port
                         .owned_fields(&at.document, &self.w, id, self.sequence)?;
-                    require(after.iter().any(|f| f == field), "stale_browser_target")?;
+                    require(
+                        crate::cdp::hovered_control(field, &after),
+                        "stale_browser_target",
+                    )?;
                 }
                 phase = "pre_input";
                 if let Some(press) = &mut press {
                     press.before_send(&self.x, &self.w)?;
                 }
-                match b
-                    .port
-                    .owned_input(surface, &at.document, field, &input, next, &mut attempted)
-                {
+                let delivered = match &mut feedback {
+                    Some(feedback) => b.port.owned_click_observed(
+                        surface,
+                        &at.document,
+                        field,
+                        &input,
+                        next,
+                        &mut attempted,
+                        feedback,
+                    ),
+                    None => b.port.owned_input(
+                        surface,
+                        &at.document,
+                        field,
+                        &input,
+                        next,
+                        &mut attempted,
+                    ),
+                };
+                match delivered {
                     Err(error) if attempted && error.code == "js_dialog_open" => {
                         phase = "post_dialog";
                         (b.port.dialog_opened(&at.document)?, None)
@@ -3151,6 +3217,9 @@ impl Binding {
                 }
             };
             phase = "post_epoch";
+            if reresolved && effect.is_object() {
+                effect["reresolved"] = json!(true);
+            }
             if let Some(successor) = successor {
                 let after_id = b.document_id(&successor)?;
                 require(after_id != at.document_id, "rotated_document")?;
@@ -3161,10 +3230,19 @@ impl Binding {
             require((self.geometry, self.control) == epoch, "stale_frame")?;
             authority_live()?;
             self.control = next;
-            Ok(json_output(
-                json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
-                       "control_epoch":next,"effect":effect}),
-            ))
+            // Only the issued node newly focused by this acknowledged click
+            // carries the local facts. They ride beside the effect and never
+            // change it.
+            let facts = (effect == json!({"kind":"focused_control"}))
+                .then(|| feedback.as_ref()?.evidence())
+                .flatten();
+            let mut reply = json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
+                       "control_epoch":next,"effect":effect});
+            if let Some(facts) = facts {
+                reply["feedback"] = facts;
+                bound_click_feedback(&mut reply);
+            }
+            Ok(json_output(reply))
         });
         if click {
             self.owned_browser
@@ -4121,6 +4199,28 @@ impl Binding {
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
         let moved = Cell::new(false);
+        // H0 (Lab only): a pure raster left click of a run whose plan opted
+        // in, on an owned Program display that can host the strict observer.
+        #[cfg(test)]
+        let h0 = self.dead.h0.is_some()
+            && stage_click
+            && unbound_raster_click
+            && matches!(g, Gesture::Click(..))
+            && run_hover.is_some()
+            && guard.is_some()
+            && self.owned_browser.is_none()
+            && d.is_some();
+        // Like the activation recorder, it round-trips before the server grab.
+        #[cfg(test)]
+        let mut rest_recording = (h0 && self.dead.rest.is_some()).then(|| {
+            x11::InputRecord::start_rest(|| d.as_ref().expect("display custody").observe_display())
+        });
+        #[cfg(test)]
+        let mut rest_pixels = None;
+        #[cfg(test)]
+        let mut rested: Option<x11::rest::Certificate> = None;
+        #[cfg(test)]
+        let mut rest_markers = None;
         let mut dispatch_grabbed = |browser: Option<&OwnedBrowser>,
                                     mut staged: Option<_>,
                                     geometry: &mut u64,
@@ -4186,7 +4286,7 @@ impl Binding {
                 }
                 let probe = x11::input_idle(&self.x, focused)?;
                 #[cfg(test)]
-                let canvas_active = dead.canvas.is_some();
+                let canvas_active = dead.canvas.is_some() || dead.rest.is_some();
                 drain_observing(&self.x, main, (geometry, control, dead), |event| {
                     #[cfg(test)]
                     if canvas_active && canvas::own_crossing(event, &probe) {
@@ -4235,6 +4335,10 @@ impl Binding {
                     guard.recheck(&self.x, &self.w, browser.is_some(), focused, owned, phase)?;
                 }
                 let pixels = x11::captured_region(&self.x, &self.w, proof.region)?;
+                #[cfg(test)]
+                if h0 && staged.is_none() {
+                    rest_pixels = Some(pixels.clone());
+                }
                 if let Some(stage) = &mut staged {
                     let stage: &mut StagedRasterClick<'_> = stage;
                     require(
@@ -4402,6 +4506,85 @@ impl Binding {
                     "unsupported_action",
                 )?;
             }
+            #[cfg(test)]
+            let mut rest_delivery = None;
+            #[cfg(test)]
+            if h0 && staged.is_none() {
+                let proof = raster.expect("staged raster proof");
+                let pixels = rest_pixels.take().expect("pre-button region");
+                let why = dead.rest.as_ref().and_then(|rest| rest.audit.invalid);
+                // The bracket opens first: the server records everything
+                // from here to the release. Then the tracker's own round
+                // trips, every event their replies buffered, and the seal.
+                let opened = (|| {
+                    require(dead.rest.is_some(), "rest_unarmed")?;
+                    let record = rest_recording
+                        .take()
+                        .ok_or_else(|| Fault::refuse("record_unavailable"))??;
+                    let delivery =
+                        record.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned)?;
+                    require(pixels == proof.before_rgb, "rest_pixels")?;
+                    dead.rest.as_mut().expect("armed rest").check(
+                        &self.x,
+                        &self.w,
+                        owned_hit.as_ref(),
+                        click_point.ok_or_else(|| Fault::refuse("rest_binding"))?,
+                        proof.region,
+                        *geometry,
+                    )?;
+                    Ok(delivery)
+                })();
+                let sealed = match opened {
+                    Ok(delivery) => {
+                        drain(&self.x, main, geometry, control, dead)?;
+                        require(*geometry == issued.0, "stale_geometry")?;
+                        require(*control == issued.1, "stale_focus")?;
+                        let rest = dead.rest.as_mut().expect("armed rest");
+                        rest.seal(&pixels)
+                            .map(|certificate| (delivery, certificate))
+                    }
+                    Err(error) => Err(error),
+                };
+                match sealed {
+                    Ok((delivery, certificate)) => {
+                        // The whole pre-button R of this grab is the observed
+                        // frame and the tracker's baseline at once.
+                        proof.pre_input_rgb.replace(Some(pixels));
+                        proof.positioned_program_click.set(program_click);
+                        // No motion armed the settle wake. Arm it under this
+                        // grab, before the press, as a staged click does: the
+                        // F-to-G dwell and the last G readback keep their
+                        // DAMAGE fence and wake on this reader.
+                        if let Some(hit) = owned_hit.as_ref() {
+                            wake.as_deref_mut().expect("staged raster wake").arm(hit);
+                        }
+                        rest_delivery = Some(delivery);
+                        rested = Some(certificate);
+                    }
+                    Err(error) => {
+                        // Withheld. The tracker ends here and the click takes
+                        // the ordinary full staged hover below, if admissible.
+                        let why = dead
+                            .rest
+                            .as_ref()
+                            .and_then(|rest| rest.audit.invalid)
+                            .or(why);
+                        let audit = dead.rest.take().map(|mut rest| rest.retire(&self.x));
+                        if let Some(lane) = dead.h0.as_mut() {
+                            lane.record(json!({"credited":false,"withheld":error.code,
+                                "why":why,"audit":audit}));
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            let positioned_button = if rested.is_some() {
+                Some(1)
+            } else {
+                positioned_button
+            };
+            #[cfg(test)]
+            let stage_click = stage_click && rested.is_none();
             if stage_click && staged.is_none() {
                 let proof = raster.expect("staged raster proof");
                 let (left, top, width, height) = proof.region;
@@ -4541,6 +4724,8 @@ impl Binding {
                 .take()
                 .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
+            #[cfg(test)]
+            let delivery = rest_delivery.or(delivery);
             if let Some(press) = &mut press {
                 require(self.credits.contains(frame), "stale_frame")?;
                 press.check(&self.x, &self.w)?;
@@ -4557,6 +4742,32 @@ impl Binding {
                 require(positioned_button == Some(1), "unsupported_button")?;
                 canvas.press(stage.early)?;
             }
+            #[cfg(test)]
+            if h0
+                && staged.is_some()
+                && dead.rest.is_none()
+                && positioned_button == Some(1)
+                && let (Some(hit), Some(pixel), Some(proof)) =
+                    (owned_hit.as_ref(), click_point, raster)
+            {
+                // Arm under the grab of this staged press, before the press
+                // and before any baseline: the guard above has just validated
+                // the pointer on this hit.
+                let armed =
+                    x11::rest::Rest::arm(&self.x, &self.w, hit, pixel, proof.region, *geometry);
+                let entry = match armed {
+                    Ok(mut rest) => {
+                        rest.pressed(1);
+                        let generation = rest.audit.generation;
+                        dead.rest = Some(Box::new(rest));
+                        json!({"armed":true,"generation":generation})
+                    }
+                    Err(error) => json!({"armed":false,"reason":error.code}),
+                };
+                if let Some(lane) = dead.h0.as_mut() {
+                    lane.record(entry);
+                }
+            }
             if guard.is_some() {
                 // The private writer owns this credit. Leave room for proof
                 // probes even when another caller still owns a frame.
@@ -4566,9 +4777,24 @@ impl Binding {
                 self.grant.take();
                 return Ok((None, None));
             }
+            if let Some(feedback) = self.click_feedback.as_mut() {
+                // The passive crop of a legacy semantic click, under the grab
+                // of its motion and press.
+                feedback.guarded(&self.x, &self.w, true);
+            }
             crate::ipc::proposal_input(|| {
                 self.grant.take();
                 attempted = true;
+                #[cfg(test)]
+                if rested.is_some() {
+                    // H0: the pointer already rests on the hit. One checked
+                    // press, one checked release and no motion.
+                    dead.rest.as_mut().expect("armed rest").pressed(1);
+                    pointer_events = Some(2);
+                    let point = hit.expect("witnessed raster click");
+                    rest_markers = Some(x11::rest::press_release(&self.x, 1, point)?);
+                    return Ok(());
+                }
                 if let Some(pointer) = pointer_input {
                     pointer_events = Some(pointer.event_count());
                     pointer.deliver(&self.x)?;
@@ -4592,6 +4818,15 @@ impl Binding {
                 tests::interpose(&tests::BEFORE_XTEST_ACK);
                 require(!tests::FAIL_XTEST_ACK.replace(false), "delivery_uncertain")?;
             }
+            #[cfg(test)]
+            let delivery = if rested.is_some() {
+                // A bracket that cannot close leaves this press unproved.
+                let delivery = delivery.ok_or_else(|| Fault::refuse("invalid_input_record"))?;
+                Some(delivery.end(&self.x)?)
+            } else {
+                delivery.and_then(|delivery| delivery.end(&self.x).ok())
+            };
+            #[cfg(not(test))]
             let delivery = delivery.and_then(|delivery| delivery.end(&self.x).ok());
             if d.is_none() {
                 x11::focus(&self.x, target)?;
@@ -4683,10 +4918,14 @@ impl Binding {
             Ok(delivery)
         });
         if run_hover.is_some()
-            && let Some(wake) = wake
+            && let Some(wake) = &mut wake
         {
-            wake.run_motion =
-                moved.get() || attempted && matches!(g, Gesture::Click(..) | Gesture::Pointer(_));
+            let sent = attempted && matches!(g, Gesture::Click(..) | Gesture::Pointer(_));
+            // H0 requests no motion with its press. An uncertain delivery
+            // reports one only when its own bracket saw or cannot exclude it.
+            #[cfg(test)]
+            let sent = sent && (rested.is_none() || outcome.as_ref().is_err_and(h0::moved));
+            wake.run_motion = moved.get() || sent;
         }
         if moved.get() && outcome.is_err() {
             // A failed hover may have consumed authority events or changed the
@@ -4734,13 +4973,61 @@ impl Binding {
             }
             Ok(delivery)
         });
+        #[cfg(test)]
+        if let (Some(certificate), Err(error)) = (&rested, &result) {
+            // The sealed credit was not turned into a known click.
+            if attempted && let Some(rest) = self.dead.rest.as_mut() {
+                rest.invalidate("delivery");
+            }
+            if let Some(lane) = self.dead.h0.as_mut() {
+                let outcome = if attempted { "uncertain" } else { "unsent" };
+                lane.record(json!({"credited":false,outcome:error.code,"certificate":certificate}));
+            }
+        }
         if attempted && result.is_err() {
             self.uncertain = true;
             self.revoke();
             return Err(Fault::refuse("delivery_uncertain"));
         }
         let delivery = result?;
+        // H0: prove the bracket after ungrabbing X. Exactly this client's
+        // checked press and release, the scoped receiver and source, and no
+        // motion requested, delivered or raw. Anything less is not a known
+        // click.
+        #[cfg(test)]
+        let (delivery, rest_proof) = match rested.take() {
+            Some(certificate) => {
+                let proved = delivery
+                    .zip(rest_markers)
+                    .ok_or_else(|| Fault::refuse("invalid_input_record"))
+                    .and_then(|(delivery, markers)| delivery.prove_rest(markers));
+                match proved {
+                    Ok(record) => (None, Some((certificate, record))),
+                    Err(error) => {
+                        self.uncertain = true;
+                        self.revoke();
+                        if let Some(rest) = self.dead.rest.as_mut() {
+                            rest.invalidate("delivery");
+                        }
+                        if h0::moved(&error)
+                            && let Some(wake) = &mut wake
+                        {
+                            wake.run_motion = true;
+                        }
+                        if let Some(lane) = self.dead.h0.as_mut() {
+                            lane.record(json!({"credited":false,"uncertain":error.code,
+                                "certificate":certificate}));
+                        }
+                        return Err(Fault::refuse("delivery_uncertain"));
+                    }
+                }
+            }
+            None => (delivery, None),
+        };
         self.control = issued.1 + 1;
+        if let Some(feedback) = self.click_feedback.as_mut() {
+            feedback.acknowledged();
+        }
         let mut ack = json!({"frame_id":frame,"control_epoch":self.control,"native":"checked_xtest","strokes":strokes.len()});
         if browser_insert.is_some() {
             ack["native"] = json!("checked_cdp");
@@ -4770,6 +5057,20 @@ impl Binding {
             });
             if matches!(g, Gesture::Pointer(_)) {
                 ack["buttons_released"] = json!(true);
+            }
+            #[cfg(test)]
+            if let Some((certificate, record)) = &rest_proof {
+                // The actual native events of this path, as the server
+                // recorded them, and the rest witness that licensed it.
+                ack["events"] = json!(record.requests);
+                ack["rest"] = json!({"certificate":certificate,"record":record,"motion":false,
+                    "released":true,"frame_id":frame,"issued":[issued.0, issued.1]});
+                if let Some(wake) = &mut wake {
+                    wake.run_motion = false;
+                }
+                if let Some(lane) = self.dead.h0.as_mut() {
+                    lane.record(json!({"credited":true,"certificate":certificate,"record":record}));
+                }
             }
         }
         if let Some(a) = self.activation.as_mut() {
@@ -6879,6 +7180,27 @@ pub(crate) struct Job {
     deadline: AuthorityDeadline,
 }
 
+fn bound_click_feedback(reply: &mut Value) {
+    // IPC attaches Browser timing after the CDP stage finishes. Reserve space
+    // for the aggregated stages. Program timing is already in the terminal.
+    const BROWSER_TIMING_ROOM: usize = 4096;
+    let browser = reply.get("feedback").is_some();
+    if !browser && reply["terminal"].get("feedback").is_none() {
+        return;
+    }
+    let reserve = if browser { BROWSER_TIMING_ROOM } else { 0 };
+    let room = crate::ipc::result_room().saturating_sub(reserve);
+    if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= room) {
+        return;
+    }
+    let record = if browser {
+        reply
+    } else {
+        &mut reply["terminal"]
+    };
+    record.as_object_mut().unwrap().remove("feedback");
+}
+
 fn bound_editable_reply(reply: &mut Value) -> Result<()> {
     if reply["terminal"]["effect"].get("editable").is_some()
         && serde_json::to_vec(reply)?.len() > crate::ipc::result_room()
@@ -7111,12 +7433,15 @@ impl Job {
         let mut reply = answer(observation)?;
         if let Some(timing) = native_timing() {
             reply["terminal"]["_native_timing"] = timing;
-            if serde_json::to_vec(&reply)?.len() > crate::ipc::result_room() {
-                reply["terminal"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("_native_timing");
-            }
+        }
+        bound_click_feedback(&mut reply);
+        if reply["terminal"].get("_native_timing").is_some()
+            && serde_json::to_vec(&reply)?.len() > crate::ipc::result_room()
+        {
+            reply["terminal"]
+                .as_object_mut()
+                .unwrap()
+                .remove("_native_timing");
         }
         let terminal = &reply["terminal"];
         if terminal["status"] == "unknown" {
@@ -7591,6 +7916,38 @@ fn crop(rgb: &[u8], width: u16, (x, y, w, h): (u16, u16, u16, u16)) -> impl Iter
         let start = row * stride + usize::from(x) * 3;
         &rgb[start..start + usize::from(w) * 3]
     })
+}
+/// The issued publication's crop of one semantic click target's exact extent.
+/// An extent that is clipped, unbounded or no longer issued yields no facts.
+fn program_click_feedback(
+    b: &Binding,
+    target: ProgramTarget<'_>,
+    before: &Frame,
+    pixels: &[u8],
+) -> Option<crate::cdp::ClickFeedback> {
+    let publication = b
+        .program_edit
+        .as_ref()?
+        .publication
+        .as_ref()
+        .filter(|view| view.frame == before.frame_id && view.drawable == b.w)?;
+    let (x, y, w, h) = RasterTargetView::from(target, publication.snapshot().ok()?)
+        .ok()?
+        .bounds;
+    let edge = |value: i32| u16::try_from(value).ok();
+    let region = (edge(x)?, edge(y)?, edge(w)?, edge(h)?);
+    let (width, height) = (usize::from(region.2), usize::from(region.3));
+    let inside = region.0.checked_add(region.2)? <= before.width
+        && region.1.checked_add(region.3)? <= before.height
+        && pixels.len() == usize::from(before.width) * usize::from(before.height) * 3;
+    if !inside || width * height == 0 || width * height > crate::cdp::ClickFeedback::PIXELS {
+        return None;
+    }
+    let cold = crop(pixels, before.width, region)
+        .flatten()
+        .copied()
+        .collect();
+    crate::cdp::ClickFeedback::new(region, cold, None)
 }
 #[derive(Clone, PartialEq, Eq)]
 struct RasterTargetView {
@@ -8259,6 +8616,9 @@ impl RasterFence {
                 // decides whether to restart. Replay every structural event
                 // and latch any further paint (including a fast reversion).
                 if self.dirty && matches!(event, Event::Unknown(_)) {
+                    // H0's tracker still owes this paint its place in order.
+                    #[cfg(test)]
+                    h0::WOKE.with_borrow_mut(|woke| woke.push(event));
                     return Ok(true);
                 }
                 pending.push(event);
@@ -8382,7 +8742,14 @@ impl RasterWake<'_> {
                         }
                     },
                     |pending| self.replay(b, pending),
-                )?;
+                );
+                #[cfg(test)]
+                for event in h0::WOKE.take() {
+                    if let Some(rest) = &mut b.dead.rest {
+                        rest.note(&event);
+                    }
+                }
+                let signal = signal?;
                 if !covered || signal == RasterSignal::Lost {
                     b.dead.lose_raster_coverage();
                 }
@@ -8734,6 +9101,44 @@ mod canvas {
             record["motion"] = json!(true);
         }
         result
+    }
+}
+
+/// Isolated Lab builds only: H0 stays off in release. A pure raster left
+/// click whose pointer already rests on the same owned hit, with a sealed
+/// rest certificate, sends one checked press and one checked release and no
+/// motion. The ordinary final guard, grant, intent, ACK, F, G, J and journal
+/// stay as they are. A withheld credit takes the ordinary full staged hover.
+#[cfg(test)]
+mod h0 {
+    use super::*;
+
+    thread_local! {
+        /// Paint a region wait consumed as its wake, for the rest tracker.
+        pub(super) static WOKE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[derive(Default)]
+    pub(super) struct Lane {
+        /// The ordinal the executor is attempting.
+        pub(super) step: Option<u8>,
+        /// Every decision: armed, credited, withheld, unsent or uncertain.
+        pub(super) log: Vec<Value>,
+    }
+
+    impl Lane {
+        pub(super) fn record(&mut self, mut entry: Value) {
+            entry["index"] = json!(self.step);
+            entry["at_ns"] = json!(crate::action::mono_ns());
+            self.log.push(entry);
+        }
+    }
+
+    /// Whether a failed no-motion delivery leaves a motion on record: the
+    /// bracket reported one, or held more than the checked press and release.
+    /// A lost ACK, a held button or an unclosed bracket sent none.
+    pub(super) fn moved(error: &Fault) -> bool {
+        matches!(error.code.as_str(), x11::rest::MOTION | x11::rest::REQUESTS)
     }
 }
 
@@ -11373,6 +11778,15 @@ impl Visual {
             damage: None,
             moved: false,
         };
+        // Passive facts of a legacy semantic click for the private V1
+        // observer: the issued publication's crop of the exact control. A run
+        // step proves its own visible effect.
+        b.click_feedback = match (&click, &raster, hover, guard, program_target) {
+            (Some(_), None, None, None, Some(target)) => {
+                program_click_feedback(b, target, before, pixels)
+            }
+            _ => None,
+        };
         let ack = timed("dispatch_input", || {
             b.dispatch(
                 &p.frame,
@@ -11387,6 +11801,7 @@ impl Visual {
                 }),
             )
         });
+        let feedback = b.click_feedback.take();
         if hover.is_some() {
             record["motion"] = json!(wake.run_motion);
         }
@@ -11413,6 +11828,12 @@ impl Visual {
             return Ok(());
         }
         if click.is_some() && raster.is_none() {
+            if let Some(facts) = feedback
+                .as_ref()
+                .and_then(crate::cdp::ClickFeedback::evidence)
+            {
+                record["feedback"] = facts;
+            }
             return Ok(());
         }
         if raster.is_none()
@@ -11745,6 +12166,16 @@ impl Visual {
                         && dwell.first.is_some()
                     {
                         canvas.anchored = true;
+                    }
+                    // H0: once this reader's own press is accounted for, give
+                    // the tracker a baseline of R. Later paint in R ends it
+                    // and the next pass takes another.
+                    #[cfg(test)]
+                    if let Some(rest) = b.dead.rest.as_mut()
+                        && rest.wants_anchor()
+                        && rest.anchor(&b.x).is_err()
+                    {
+                        rest.invalidate("capture");
                     }
                     #[cfg(test)]
                     tests::RASTER_PROBE.with_borrow_mut(|observer| {
@@ -12202,6 +12633,46 @@ mod tests {
             "decision":{"schema":"cu.action/v1","observation":"o","action":action,
                 "expectation":{"kind":"state_change","region":null},"confidence":0.5,"need_reasoning":null}});
         Proposal::decode(&body.to_string()).unwrap().decision.action
+    }
+
+    #[test]
+    fn pv1_click_feedback_yields_to_timing_and_terminal_identity() {
+        let room = crate::ipc::result_room();
+        let timing = json!({"stages":[["cdp", 10, 20]], "begin_ns":10, "end_ns":30});
+        for program in [false, true] {
+            let mut reply = if program {
+                json!({"terminal":{"status":"settled","dispatch_count":1}})
+            } else {
+                json!({"effect":{"kind":"focused_control"},"control_epoch":2})
+            };
+            let path = if program { "/terminal" } else { "" };
+            reply.pointer_mut(path).unwrap()["feedback"] = json!({"ack_ns":30});
+            let small = reply.clone();
+            bound_click_feedback(&mut reply);
+            assert_eq!(reply, small);
+
+            // With timing the reply is one byte over budget. Only feedback may go.
+            reply.pointer_mut(path).unwrap()["_native_timing"] = timing.clone();
+            reply["padding"] = json!("");
+            reply["padding"] =
+                json!("x".repeat(room + 1 - serde_json::to_vec(&reply).unwrap().len()));
+            let mut expected = reply.clone();
+            expected
+                .pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("feedback");
+            if !program {
+                reply.as_object_mut().unwrap().remove("_native_timing");
+            }
+            bound_click_feedback(&mut reply);
+            if !program {
+                reply["_native_timing"] = timing.clone();
+            }
+            assert_eq!(reply, expected);
+            assert!(serde_json::to_vec(&reply).unwrap().len() <= room);
+        }
     }
 
     #[test]

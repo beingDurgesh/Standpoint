@@ -156,6 +156,16 @@ def _display_blocker(lock, path):
 class DisplayRangeExhausted(wire.WireError):
     """All private display numbers in the requested range are occupied."""
 
+    code = "display_unavailable"
+
+
+def _display_probe_error():
+    return LaunchPrerequisiteError(
+        "could not verify a private display reservation", "display_reservation_unavailable",
+        "Check access to the private X11 sockets and reservation namespace before submitting a new request.",
+        stage="display_reservation",
+    )
+
 
 @contextmanager
 def _reserve_display(numbers=None):
@@ -167,26 +177,33 @@ def _reserve_display(numbers=None):
         range_label = f" in display range {first}-{last}"
         configured = os.environ.get("STANDPOINT_DISPLAY_RANGE")
         if configured is not None:
-            message = "invalid STANDPOINT_DISPLAY_RANGE: expected FIRST-LAST with 1 <= FIRST <= LAST <= 32767"
             match = re.fullmatch(r"0*([0-9]{1,5})-0*([0-9]{1,5})", configured)
-            require(match is not None, message)
-            first, last = map(int, match.groups())
-            require(1 <= first <= last <= 32767, message)
+            if match is not None:
+                first, last = map(int, match.groups())
+            if match is None or not 1 <= first <= last <= 32767:
+                message = "invalid STANDPOINT_DISPLAY_RANGE: expected FIRST-LAST with 1 <= FIRST <= LAST <= 32767"
+                raise LaunchPrerequisiteError(message, "invalid_display_range", message, stage="display_reservation")
             range_label = f" in STANDPOINT_DISPLAY_RANGE={first}-{last}"
         end = last + 1
         start = first + int.from_bytes(os.urandom(2), "big") % (end - first)
         numbers = chain(range(start, end), range(first, start))
     stale = []
     stale_count = 0
+    unproved = False
     for number in numbers:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reservation:
+        try:
+            reservation = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as error:
+            raise _display_probe_error() from error
+        with reservation:
             try:
                 reservation.bind(_display_address(number))
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE:
-                    raise
+                    raise _display_probe_error() from exc
                 continue
             blocker = _display_blocker(*_display_paths(number))
+            unproved |= blocker == "unavailable"
             if blocker == "stale_lock":
                 stale_count += 1
                 if len(stale) < 8:
@@ -195,6 +212,8 @@ def _reserve_display(numbers=None):
                 continue
             yield f":{number}", reservation
             return
+    if unproved:
+        raise _display_probe_error()
     message = f"no unused private display{range_label} (stale X11 locks: {stale_count}"
     if stale:
         message += f" at {', '.join(stale)}"

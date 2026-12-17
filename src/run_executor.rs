@@ -288,6 +288,11 @@ impl RunJob {
             Some(digest) => (Some((digest, H2_DEPTH)), true),
             None => (selected, false),
         };
+        // H0 is a one-shot opt-in on the ordinary serial schedule, never
+        // beside the overlap or H2 lane. Its lane and rest tracker end with
+        // this call on every exit.
+        #[cfg(test)]
+        let mut b = H0Scope::enter(&mut b, selected.is_none(), &claim.plan_digest);
         let mut scheduler = SerialScheduler {
             claim: &claim,
             observation_end: live.observation_end,
@@ -397,6 +402,8 @@ impl RunJob {
             })
             .collect();
         drop(executor);
+        #[cfg(test)]
+        b.end();
         #[cfg(test)]
         if let Some(mut report) = lab {
             // Read back what a later rejoin will read: the durable facts.
@@ -2631,6 +2638,13 @@ impl Attempt<'_, '_> {
                     training.and_then(|m| RasterTrial::arm(*m, run.binding, &proposal));
                 trace.input_ns = Some(mono_ns());
                 #[cfg(test)]
+                if let Some(lane) = run.binding.dead.h0.as_mut() {
+                    lane.step = Some(r.index);
+                }
+                // What the grant of this proposal was issued for, before input.
+                #[cfg(test)]
+                let issued = (run.binding.geometry, r.epoch[0], run.binding.w.xid);
+                #[cfg(test)]
                 let result = if run
                     .binding
                     .dead
@@ -2655,6 +2669,26 @@ impl Attempt<'_, '_> {
                 #[cfg(test)]
                 if let Some(rewrite) = REWRITE_VISUAL_ACK.take() {
                     rewrite(&mut record["ack"]);
+                }
+                // H0: a click with two native events, or any ACK that names
+                // a rest witness, is a known delivery only when that witness
+                // joins this proposal on a plan that opted in. The count
+                // alone never proves the absence of a motion.
+                #[cfg(test)]
+                if !run.binding.uncertain && record["dispatch_count"] == 1 {
+                    let ack = &record["ack"];
+                    let two = matches!(step.action, Command::ClickAt {})
+                        && ack["events"].as_u64() == Some(2);
+                    if (two || !ack["rest"].is_null())
+                        && !(run.binding.dead.h0.is_some()
+                            && matches!(step.action, Command::ClickAt {})
+                            && record["motion"] == false
+                            && rest_ack(&proposal, ack, issued))
+                    {
+                        run.binding.uncertain = true;
+                        r.dispatch_count = None;
+                        return Err(Fault::refuse("delivery_uncertain"));
+                    }
                 }
                 if run.binding.uncertain {
                     r.dispatch_count = None;
@@ -3209,6 +3243,9 @@ thread_local! {
     // The Lab lane's ordered boundaries, measurements and durable facts for
     // the latest fresh overlapped run on this thread.
     pub(super) static OVERLAP_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
+    // The H0 lane's decisions and tracker audit for the latest fresh run
+    // on this thread that opted in.
+    pub(super) static H0_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
     // Named cuts of the lane, for the Lab to interrupt: "intent" after both
     // intents and before any motion, "terminal" before an ordinal's own
     // terminal and "publish" between it and the public record. H2 adds
@@ -3240,6 +3277,109 @@ fn overlap_cut(point: &str, index: u8) {
 }
 #[cfg(test)]
 type StepHook = Box<dyn FnOnce(&mut Step)>;
+
+/// H0 (Lab only): one run's lane and rest tracker on the binding. Leaving
+/// the run by any path, a refusal or an unwind included, takes the lane,
+/// retires the tracker on its reader and publishes the lane's report.
+#[cfg(test)]
+struct H0Scope<'a>(&'a mut Binding);
+
+#[cfg(test)]
+impl<'a> H0Scope<'a> {
+    /// `exclusive` is false when the overlap or H2 lane was selected: the
+    /// one-shot opt-in is spent and no H0 lane opens beside it.
+    fn enter(b: &'a mut Binding, exclusive: bool, plan_digest: &str) -> Self {
+        let chosen = b.dead.h0_select.take().as_deref() == Some(plan_digest);
+        let mut scope = Self(b);
+        // Nothing an earlier run left behind is credited to this one.
+        scope.0.dead.h0 = None;
+        scope.end();
+        scope.0.dead.h0 = (chosen && exclusive).then(Default::default);
+        scope
+    }
+
+    /// Every decision of the lane and what its last tracker saw.
+    fn end(&mut self) {
+        let b = &mut *self.0;
+        let audit = b.dead.rest.take().map(|mut rest| rest.retire(&b.x));
+        if let Some(lane) = b.dead.h0.take() {
+            H0_REPORT.set(Some(json!({"decisions":lane.log,"audit":audit})));
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for H0Scope<'_> {
+    type Target = Binding;
+
+    fn deref(&self) -> &Binding {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for H0Scope<'_> {
+    fn deref_mut(&mut self) -> &mut Binding {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for H0Scope<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// H0 (Lab only): whether a visual ACK attests the no-motion path for this
+/// proposal. It needs a `click_at`, the frame, both epochs of the grant and
+/// the drawable they were issued for, the action's own point and region, a
+/// live tracker generation and receiver, the full rest interval in order, a
+/// released button and the server's record of exactly one press and one
+/// release between its markers.
+#[cfg(test)]
+pub(super) fn rest_ack(
+    proposal: &Proposal,
+    ack: &Value,
+    (geometry, control, drawable): (u64, u64, u32),
+) -> bool {
+    let rest = &ack["rest"];
+    let certificate = &rest["certificate"];
+    let action = &proposal.decision.action;
+    let (Some(point), Ok(region)) = (action.point(), proposal.raster_region()) else {
+        return false;
+    };
+    let rested = x11::rest::REST.as_nanos() as u64;
+    let nonzero = |value: &Value| value.as_u64().is_some_and(|id| id != 0);
+    let ns = |name: &str| certificate[name].as_u64();
+    action.kind == "click_at"
+        && ack["native"] == "checked_xtest"
+        && ack["events"].as_u64() == Some(2)
+        && ack["frame_id"] == proposal.frame
+        && ack["control_epoch"].as_u64() == control.checked_add(1)
+        && rest["frame_id"] == proposal.frame
+        && rest["issued"][0].as_u64() == Some(geometry)
+        && rest["issued"][1].as_u64() == Some(control)
+        && rest["motion"] == false
+        && rest["released"] == true
+        && rest["record"]["requests"].as_u64() == Some(2)
+        && rest["record"]["enclosed"].as_u64() == Some(5)
+        && rest["record"]["delivered"].as_u64() == Some(2)
+        && certificate["button"] == 1
+        && certificate["geometry_epoch"].as_u64() == Some(geometry)
+        && certificate["drawable"].as_u64() == Some(u64::from(drawable))
+        && nonzero(&certificate["generation"])
+        && nonzero(&certificate["receiver"])
+        && certificate["pixel"] == json!(point)
+        && certificate["region"] == json!(region)
+        && ns("rested_ns").is_some_and(|ns| ns >= rested)
+        && ns("armed_ns")
+            .zip(ns("since_ns"))
+            .is_some_and(|(armed, since)| armed <= since)
+        && ns("since_ns")
+            .zip(ns("sealed_ns"))
+            .is_some_and(|(since, sealed)| since < sealed)
+}
 
 fn sample(
     b: &mut Binding,

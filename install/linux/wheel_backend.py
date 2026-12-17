@@ -201,16 +201,54 @@ def committed_payload():
 
 DIST = "standpoint-" + PROJECT["version"]
 INFO = DIST + ".dist-info"
-EXTENSION = "standpoint/_native" + sysconfig.get_config_var("EXT_SUFFIX")
+# The bindings build against CPython's stable ABI (pyo3 ``abi3-py312``): one
+# ``cp312-abi3`` wheel and its ``_native.abi3.so`` serve every CPython from 3.12 on.
+ABI3_MINIMUM = (3, 12)
+ABI3 = "abi3"
+ABI3_SUFFIX = ".abi3.so"
+EXTENSION = "standpoint/_native" + ABI3_SUFFIX
 RESIDENT = DIST + ".data/scripts/standpoint-host"
 
 
-def wheel_tag():
+def interpreter_tag():
+    """The building CPython's own ``cpXY-cpXY<abiflags>-<platform>`` tag."""
     if sys.implementation.name != "cpython" or sys.platform != "linux":
         raise ValueError("the resident wheel requires Linux CPython")
     interpreter = f"cp{sys.version_info.major}{sys.version_info.minor}"
     platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
     return f"{interpreter}-{interpreter}{sys.abiflags}-{platform}"
+
+
+def wheel_tag():
+    found = interpreter_tag()
+    if sys.version_info[:2] < ABI3_MINIMUM or sys.abiflags:
+        raise ValueError(f"the abi3 wheel needs a CPython >= {'.'.join(map(str, ABI3_MINIMUM))} "
+                         f"build without ABI flags, found {found.split('-')[1]}")
+    return "cp%d%d-%s-%s" % (*ABI3_MINIMUM, ABI3, found.split("-", 2)[2])
+
+
+def abi3_release(abi):
+    """``(major, minor, platform)`` for a stable-ABI release ``abi`` row, else ``None``."""
+    match = re.fullmatch(r"cp3([0-9]+)-abi3-(linux_[A-Za-z0-9_]+)", str(abi.get("tag", "")))
+    if (match is None or abi.get("soabi") != ABI3 or abi.get("ext_suffix") != ABI3_SUFFIX
+            or (3, int(match.group(1))) < ABI3_MINIMUM):
+        return None
+    return 3, int(match.group(1)), match.group(2)
+
+
+def abi3_refusal(abi, interpreter):
+    """Name why an interpreter ABI row cannot load the stable-ABI release ``abi``, else ``None``."""
+    major, minor, platform = abi3_release(abi)
+    match = re.fullmatch(r"cp3([0-9]+)-cp3([0-9]+)([a-z]*)-(linux_[A-Za-z0-9_]+)", str(interpreter.get("tag", "")))
+    if match is None or match.group(1) != match.group(2):
+        return "python_abi_mismatch", f"unrecognised interpreter tag {interpreter.get('tag')!r}"
+    found = f"cp3{match.group(1)}{match.group(3)}"
+    if (3, int(match.group(1))) < (major, minor):
+        return "python_abi_mismatch", f"wheel cp{major}{minor}-abi3 needs CPython >= {major}.{minor}, found {found}"
+    if match.group(3) or match.group(4) != platform:
+        return "wrong_python_abi", (f"wheel cp{major}{minor}-abi3-{platform} needs a {platform} CPython without ABI "
+                                    f"flags, found {interpreter['tag']}")
+    return None
 
 
 def workspace_artifacts(revision: str) -> dict[str, Path]:

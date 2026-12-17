@@ -1754,6 +1754,38 @@ struct BrowserClosePhases {
     profile_idle_after_owner_term: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group_term_grace: Option<GroupTermGrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program_exit_after_notify: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escapee_term_grace: Option<GroupTermGrace>,
+}
+
+/// A Program's WM_DELETE_WINDOW allowance before its group drains.
+const PROGRAM_NOTIFY_GRACE: Duration = Duration::from_secs(1);
+/// An instance escapee's TERM allowance before KILL.
+const ESCAPEE_TERM_GRACE: Duration = Duration::from_secs(1);
+
+/// comm is mutable: publish only a simple name.
+fn simple_name(name: &str) -> Option<String> {
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_')))
+    .then(|| name.to_owned())
+}
+
+fn process_name(pid: impl std::fmt::Display) -> Option<String> {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    simple_name(comm.trim_end_matches('\n'))
+}
+
+/// Whether a host adoptee names this instance's private HOME. Only a process the
+/// instance started inherits it; an unreadable environment proves nothing.
+fn instance_escapee(pid: i32, home: &Path) -> bool {
+    let mut entry = b"HOME=".to_vec();
+    entry.extend_from_slice(home.as_os_str().as_bytes());
+    fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environ| environ.split(|&b| b == 0).any(|e| e == entry))
 }
 
 #[derive(Serialize)]
@@ -1784,6 +1816,48 @@ fn wait_idle(profile: &Candidate, timeout: Duration) -> ClosePhase {
         thread::sleep(remaining.min(Duration::from_millis(25)));
     }
     ClosePhase::waited(started, true, "idle")
+}
+
+/// Send WM_DELETE_WINDOW to the sealed window while it still advertises the protocol.
+fn delete_window(x: &X, w: &Witness, check: impl FnOnce(&Witness) -> Result<()>) -> Result<bool> {
+    let stamp = server_time(x)?;
+    // Reacquire the sealed XID under the grab so a replacement never gets the close.
+    x11::grabbed(x, || {
+        let now = match x11::witness(x, w.xid, w.pid, w.start_time) {
+            Err(e) if e.code == "stale_target" => return Ok(false),
+            result => result?,
+        };
+        // The subscription survives reparenting but not XID destruction or reuse.
+        if !x
+            .get_window_attributes(w.xid)?
+            .reply()?
+            .your_event_mask
+            .contains(EventMask::STRUCTURE_NOTIFY)
+        {
+            return Ok(false);
+        }
+        require(
+            now.executable == w.executable && now.class == w.class,
+            "target_mismatch",
+        )?;
+        check(&now)?;
+        let protocols = x.intern_atom(true, b"WM_PROTOCOLS")?.reply()?.atom;
+        let delete = x.intern_atom(true, b"WM_DELETE_WINDOW")?.reply()?.atom;
+        if protocols == 0
+            || delete == 0
+            || !x
+                .get_property(false, w.xid, protocols, AtomEnum::ATOM, 0, 64)?
+                .reply()?
+                .value32()
+                .is_some_and(|mut atoms| atoms.any(|a| a == delete))
+        {
+            return Ok(false);
+        }
+        let event = ClientMessageEvent::new(32, w.xid, protocols, [delete, stamp, 0, 0, 0]);
+        x.send_event(false, w.xid, EventMask::NO_EVENT, event)?
+            .check()?;
+        Ok(true)
+    })
 }
 
 fn server_time(x: &X) -> Result<u32> {
@@ -2449,12 +2523,7 @@ impl Group {
             if self.pgid.as_raw_pid() != group || (matches!(state, "Z" | "X") && threads <= 1) {
                 continue;
             }
-            // comm is mutable: publish only a simple name.
-            let name = (!name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_')))
-            .then(|| name.to_owned());
+            let name = simple_name(name);
             members.push(TermSurvivor {
                 pid,
                 class: if pid == self.pgid.as_raw_pid() {
@@ -3264,6 +3333,10 @@ struct Program {
     baseline: BTreeSet<(i32, u64)>,
     escaped: Vec<(i32, u64)>,
     audited_launcher: bool,
+    /// The launched app group, which receives the close notification and TERM grace.
+    app: Option<Pid>,
+    /// The display release receipt, kept until every other custody is proved gone.
+    released: Option<Value>,
 }
 
 impl Program {
@@ -3274,6 +3347,8 @@ impl Program {
             baseline,
             escaped: vec![],
             audited_launcher: false,
+            app: None,
+            released: None,
         }
     }
 }
@@ -4764,6 +4839,7 @@ impl Owned {
         c.members.insert(self.dir.clone(), Some(group));
         c.advance();
         drop(c);
+        self.program.as_mut().unwrap().app = Some(group);
         #[cfg(test)]
         if let Some(started) = AUDISS39_PROGRAM_SPAWNED.take() {
             started(pid, server.0);
@@ -5084,68 +5160,178 @@ impl Owned {
         json!({"pid":g.child.id(),"start_time":g.since,"pgid":g.pgid.as_raw_pid()})
     }
 
-    /// Drain groups, census escapes, remove staging, then leave the display (the last
-    /// member closes the server). A failure keeps the outstanding custody.
+    /// Drain groups, census and drain escapes, remove staging, then leave the display
+    /// (the last member closes the server). The display goes even when other custody
+    /// stays, so no private X server outlives a failed close; the failure names what
+    /// remains and keeps it for a retry.
     fn close_instance(&mut self) -> Result<Value> {
-        let mut receipt = self.close_owned()?;
         let p = self.program.as_mut().unwrap();
         p.exchange.take();
-        // Staging stays while an escapee may still use it.
-        let deadline = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
-        loop {
-            match census(&p.baseline, &mut p.escaped) {
-                Ok(()) => break,
-                // A terminal's PTY child may exit on hangup after its server.
-                Err(_) if p.audited_launcher && Instant::now() < deadline => {
-                    let handles: Vec<_> = p
-                        .escaped
-                        .iter()
-                        .filter_map(|&(pid, birth)| recorded_pidfd(Pid::from_raw(pid)?, birth))
-                        .collect();
-                    // Rerun the census when adoption or membership changes.
-                    let interval = Duration::from_millis(25);
-                    wait_for_exit_wake(&handles, deadline.min(Instant::now() + interval), interval);
-                }
-                Err(error) => return Err(error),
+        let result = self.close_owned().and_then(|mut receipt| {
+            // Staging stays while an escapee may still use it.
+            let drained = self.census_escapes();
+            if self.close_phases.escapee_term_grace.is_some() {
+                receipt["close_method"] = json!("group_drain");
+                receipt["close_phases"] = json!(self.close_phases);
             }
-        }
-        self.remove_staging()?;
-        let p = self.program.as_mut().unwrap();
-        if let Some(d) = p.display.clone() {
-            // An expired rollback can still release an uncontended display; waiting
-            // for a sibling respects the request cutoff.
-            let mut c = match d.try_lock() {
-                Ok(c) => c,
-                Err(TryLockError::WouldBlock) => {
-                    deadline_display_lock(&d).map_err(Fault::cleanup)?
-                }
-                Err(TryLockError::Poisoned(error)) => return Err(Fault::cleanup(error)),
-            };
-            c.members.remove(&self.dir);
-            c.advance();
-            if c.members.is_empty() {
-                match c.server.rollback() {
-                    Ok(server) => {
-                        (receipt["outcome"], receipt["server"]) = (json!("closed"), server);
-                    }
-                    Err(e) => {
-                        c.members.insert(self.dir.clone(), None);
-                        c.advance();
-                        return Err(e);
-                    }
-                }
-            } else {
-                let live = x11::start(c.pid.0).ok() == Some(c.pid.1);
-                receipt["outcome"] = json!("retained");
-                receipt["display_clean"] = json!(false);
-                receipt["members"] = json!(c.members.keys().collect::<Vec<_>>());
-                receipt["server"] = json!({"pid":c.pid.0,"start_time":c.pid.1,"live":live});
+            drained?;
+            self.remove_staging()?;
+            Ok(receipt)
+        });
+        let left = self.leave_display();
+        let mut receipt = match (result, left) {
+            (Ok(receipt), Ok(())) => receipt,
+            (Err(error), _) | (_, Err(error)) => return Err(self.residual_fault(error)),
+        };
+        if let Some(Value::Object(released)) = &self.program.as_ref().unwrap().released {
+            for (key, value) in released {
+                receipt[key] = value.clone();
             }
-            drop(c);
-            p.display = None;
         }
         self.finish_cleanup(receipt)
     }
+
+    /// Census host adoptees. TERM, then KILL after a grace, each escapee proved to be
+    /// this instance's; an unproved one is only named.
+    fn census_escapes(&mut self) -> Result<()> {
+        let home = self.dir.clone();
+        let p = self.program.as_mut().unwrap();
+        let started = Instant::now();
+        let deadline = open_cleanup_deadline(started + Duration::from_secs(2));
+        let term_until = open_cleanup_grace(started + ESCAPEE_TERM_GRACE).min(deadline);
+        let (mut termed, mut killed) = (BTreeMap::new(), BTreeSet::new());
+        let result = loop {
+            let before = p.escaped.clone();
+            let error = match census(&p.baseline, &mut p.escaped) {
+                Ok(()) => break Ok(()),
+                Err(error) => error,
+            };
+            // Only a recorded escapee is reaped: a new one earns one more census.
+            let fresh = p.escaped.iter().any(|id| !before.contains(id));
+            let now = Instant::now();
+            let mut handles = vec![];
+            for &(pid, birth) in &p.escaped {
+                let Some(handle) = Pid::from_raw(pid).and_then(|q| recorded_pidfd(q, birth)) else {
+                    continue;
+                };
+                // Ownership, once proved, survives an exit or a rewritten environment.
+                if termed.contains_key(&(pid, birth)) || instance_escapee(pid, &home) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        termed.entry((pid, birth))
+                    {
+                        entry.insert(process_name(pid));
+                        let _ = pidfd_send_signal(&handle, Signal::TERM);
+                    }
+                    if now >= term_until && killed.insert((pid, birth)) {
+                        let _ = pidfd_send_signal(&handle, Signal::KILL);
+                    }
+                } else if !p.audited_launcher {
+                    // A terminal's PTY child may exit on hangup after its server.
+                    continue;
+                }
+                handles.push(handle);
+            }
+            if (handles.is_empty() && !fresh) || now >= deadline {
+                break Err(error);
+            }
+            let interval = Duration::from_millis(25);
+            let wake = deadline.min(now + interval);
+            let wake = if killed.len() < termed.len() {
+                wake.min(term_until.max(now))
+            } else {
+                wake
+            };
+            wait_for_exit_wake(&handles, wake, interval);
+        };
+        if !termed.is_empty() {
+            let live = |id: &(i32, u64)| p.escaped.contains(id);
+            let survivors: Vec<_> = termed
+                .iter()
+                .filter(|(id, _)| killed.contains(*id) || live(id))
+                .map(|(&(pid, _), name)| TermSurvivor {
+                    pid,
+                    class: "escapee",
+                    name: name.clone(),
+                })
+                .collect();
+            let exited = result.is_ok() && survivors.is_empty();
+            self.close_phases.escapee_term_grace = Some(GroupTermGrace {
+                timing: ClosePhase::waited(started, exited, "exited"),
+                escalated: !exited,
+                survivors: (!survivors.is_empty()).then_some(survivors),
+            });
+        }
+        result
+    }
+
+    /// Leave the shared display once; the last member closes the server. The release
+    /// receipt stays with the instance until its close is proved.
+    fn leave_display(&mut self) -> Result<()> {
+        let p = self.program.as_mut().unwrap();
+        let Some(d) = p.display.clone() else {
+            return Ok(());
+        };
+        // An expired rollback can still release an uncontended display; waiting
+        // for a sibling respects the request cutoff.
+        let mut c = match d.try_lock() {
+            Ok(c) => c,
+            Err(TryLockError::WouldBlock) => deadline_display_lock(&d).map_err(Fault::cleanup)?,
+            Err(TryLockError::Poisoned(error)) => return Err(Fault::cleanup(error)),
+        };
+        c.members.remove(&self.dir);
+        c.advance();
+        let released = if c.members.is_empty() {
+            match c.server.rollback() {
+                Ok(server) => json!({"outcome":"closed","server":server}),
+                Err(e) => {
+                    c.members.insert(self.dir.clone(), None);
+                    c.advance();
+                    return Err(e);
+                }
+            }
+        } else {
+            let live = x11::start(c.pid.0).ok() == Some(c.pid.1);
+            json!({"outcome":"retained","display_clean":false,
+                "members":c.members.keys().collect::<Vec<_>>(),
+                "server":{"pid":c.pid.0,"start_time":c.pid.1,"live":live}})
+        };
+        drop(c);
+        p.display = None;
+        p.released = Some(released);
+        Ok(())
+    }
+
+    /// Name what a failed close left: live groups, escapees, the display and staging.
+    fn residual_fault(&self, error: Fault) -> Fault {
+        let mut residual: Vec<Value> = self
+            .children
+            .iter()
+            .map(|g| json!({"kind":"process_group","pid":g.child.id(),"name":process_name(g.child.id())}))
+            .collect();
+        let p = self.program.as_ref().unwrap();
+        residual.extend(
+            p.escaped.iter().map(
+                |&(pid, _)| json!({"kind":"escaped_child","pid":pid,"name":process_name(pid)}),
+            ),
+        );
+        if p.display.is_some() {
+            residual.push(json!({"kind":"private_display","display":self.display}));
+        }
+        if !self.staging_removed {
+            residual.push(json!({"kind":"staging"}));
+        }
+        let display = p
+            .released
+            .as_ref()
+            .map_or(json!("held"), |released| released["outcome"].clone());
+        Fault {
+            code: error.code.clone(),
+            detail: json!({"cause":error.to_string(),"residual":residual,"display":display})
+                .to_string(),
+            rc: error.rc,
+        }
+    }
+
     pub(crate) fn open_profile(
         &mut self,
         p: &mut Candidate,
@@ -5661,7 +5847,8 @@ impl Owned {
     /// Release the group and record its receipt only after proving disappearance.
     fn reap_group(&mut self, index: usize) -> Result<()> {
         let group = &mut self.children[index];
-        if self.profile_child == Some(group.pgid) {
+        let app = self.program.as_ref().and_then(|p| p.app);
+        if self.profile_child == Some(group.pgid) || app == Some(group.pgid) {
             group.close_with_term_grace(Some(&mut self.close_phases.group_term_grace))?;
         } else {
             group.close()?;
@@ -5849,44 +6036,42 @@ impl Owned {
         if group.exited()? {
             return Ok(false);
         }
-        let stamp = server_time(x)?;
-        // Reacquire the sealed XID under the grab so a replacement never gets the close.
-        x11::grabbed(x, || {
-            let now = match x11::witness(x, w.xid, w.pid, w.start_time) {
-                Err(e) if e.code == "stale_target" => return Ok(false),
-                result => result?,
-            };
-            // The subscription survives reparenting but not XID destruction or reuse.
-            if !x
-                .get_window_attributes(w.xid)?
-                .reply()?
-                .your_event_mask
-                .contains(EventMask::STRUCTURE_NOTIFY)
-            {
-                return Ok(false);
-            }
-            require(
-                now.executable == w.executable && now.class == w.class,
-                "target_mismatch",
-            )?;
-            p.witness(x, &now, false)?;
-            let protocols = x.intern_atom(true, b"WM_PROTOCOLS")?.reply()?.atom;
-            let delete = x.intern_atom(true, b"WM_DELETE_WINDOW")?.reply()?.atom;
-            if protocols == 0
-                || delete == 0
-                || !x
-                    .get_property(false, w.xid, protocols, AtomEnum::ATOM, 0, 64)?
-                    .reply()?
-                    .value32()
-                    .is_some_and(|mut atoms| atoms.any(|a| a == delete))
-            {
-                return Ok(false);
-            }
-            let event = ClientMessageEvent::new(32, w.xid, protocols, [delete, stamp, 0, 0, 0]);
-            x.send_event(false, w.xid, EventMask::NO_EVENT, event)?
-                .check()?;
+        delete_window(x, w, |now| p.witness(x, now, false))
+    }
+
+    /// Ask a live Program's main window to close and give its app group a bounded exit.
+    /// A refusal, an unsupported protocol or a late exit leaves the group to drain.
+    fn notify_program(&mut self, x: &X, w: &Witness) {
+        self.notified = false;
+        let app = self.program.as_ref().and_then(|p| p.app);
+        let Some(group) = self
+            .children
+            .iter()
+            .find(|g| !g.reaped && Some(g.pgid) == app)
+        else {
+            return;
+        };
+        let owner = i32::try_from(w.pid).ok().and_then(Pid::from_raw);
+        if !owner.is_some_and(|pid| in_profile_group(pid, group.pgid))
+            || group.exited().unwrap_or(true)
+        {
+            return;
+        }
+        let handle = pidfd_open(group.pgid, PidfdFlags::empty()).ok();
+        if !matches!(
+            with_open_cleanup_grace(|| delete_window(x, w, |_| Ok(()))),
             Ok(true)
-        })
+        ) {
+            return;
+        }
+        let started = Instant::now();
+        let until = open_cleanup_grace(started + PROGRAM_NOTIFY_GRACE);
+        let exited = group
+            .wait_exit(handle.as_ref(), until, Duration::from_millis(10))
+            .unwrap_or(false);
+        self.notified = exited;
+        self.close_phases.program_exit_after_notify =
+            Some(ClosePhase::waited(started, exited, "exited"));
     }
 
     pub(crate) fn finish_with(
@@ -5895,6 +6080,9 @@ impl Owned {
         w: &Witness,
         after_notify: impl FnOnce(),
     ) -> Result<Value> {
+        if self.profile.is_none() && self.program.is_some() {
+            self.notify_program(x, w);
+        }
         self.finish_with_notification(|owned, profile| owned.notify(x, w, profile), after_notify)
     }
 
@@ -6135,7 +6323,7 @@ impl Owned {
             "group_drain"
         };
         let mut receipt = json!({"reaped":self.reaped,"display_clean":true,"close_method":method});
-        if self.owned_browser || forced {
+        if self.owned_browser || forced || self.program.is_some() {
             receipt["close_phases"] = json!(self.close_phases);
         }
         if self.owned_browser {
@@ -6747,6 +6935,16 @@ pub(crate) mod tests {
         assert!(empty);
     }
 
+    /// A display is unused only when neither its files nor its abstract X socket exist:
+    /// a server whose files were removed, or that lives in another mount namespace,
+    /// still holds `@/tmp/.X11-unix/X{n}` and makes a fresh Xvfb exit with status 1.
+    pub(crate) fn display_unused(n: u16) -> bool {
+        let address = SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{n}")).unwrap();
+        !x11::xsocket(n).exists()
+            && !display_lock_path(n).exists()
+            && UnixListener::bind_addr(&address).is_ok()
+    }
+
     pub(super) fn natp_display() -> (u16, UnixListener) {
         let until = Instant::now() + FIXTURE_READY;
         loop {
@@ -6758,7 +6956,7 @@ pub(crate) mod tests {
                     Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
                     Err(error) => panic!("display reservation on :{n}: {error}"),
                 };
-                if !x11::xsocket(n).exists() && !display_lock_path(n).exists() {
+                if display_unused(n) {
                     return (n, reservation);
                 }
             }
@@ -6767,6 +6965,20 @@ pub(crate) mod tests {
                 "no free private display"
             );
         }
+    }
+
+    #[test]
+    fn cl1_abstract_only_x_server_keeps_its_display_occupied() {
+        let (display, _reservation) = natp_display();
+        let address = SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{display}")).unwrap();
+        let foreign = UnixListener::bind_addr(&address).unwrap();
+        assert!(!x11::xsocket(display).exists() && !display_lock_path(display).exists());
+        assert!(
+            !display_unused(display),
+            ":{display} offered over a live abstract X socket"
+        );
+        drop(foreign);
+        assert!(display_unused(display));
     }
 
     #[test]

@@ -767,6 +767,15 @@
           "then": {"properties": {"result": {"$ref": "#/$defs/AccessibilityResult"}}}
         },
         {
+          "description": "A direct observe result that declares standpoint.observation/v1 uses the standalone observation contract.",
+          "if": {"properties": {
+            "ok": {"const": true},
+            "op": {"const": "standpoint.observe"},
+            "result": {"required": ["schema"], "properties": {"schema": {"const": "standpoint.observation/v1"}}}
+          }},
+          "then": {"properties": {"result": {"$ref": "observation-v1.schema.json"}}}
+        },
+        {
           "description": "A nested open view is bound by the raw session context in the same result.",
           "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
           "then": {"properties": {"result": {"dependentSchemas": {"observation": {
