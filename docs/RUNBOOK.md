@@ -61,6 +61,8 @@ For `ACCEPTED`, `HOLD` and replayed replies, `total_ms` measures that individual
 
 Read `error_detail.stage` and `error_detail.reason` for launch and action failures. Fix invalid queries or cursors on the owning connection. For executable or window identity failures, refresh discovery and select an eligible owned process. Profile refusals require an authorized source root and separate runtime storage. A failed initialization calls for the installed identity and doctor checks. [Install checks](AGENT_INSTALL.md#check-the-wheel-installation-identity)
 
+A private display probe that cannot establish availability returns `LAUNCH_FAILED` with `display_reservation_unavailable`. Use the launch remedy and sanitized `open_attempt`. If cleanup is unproved, preserve custody and follow the cleanup remedy. On an owned Browser, attachment loss, `stale_target` or `retired_session` can return `REFUSED` with `inspect_session`. Inspect the reported `browser_observe` or `browser_input` stage and read the delivery status before choosing another action. [Launch and Browser evidence](../MAP.md#promises)
+
 A terminal refusal can still report delivery. Check the effect and application readback before retrying. Reuse the original proposal for recovery, and keep the session fenced while delivery remains uncertain. Preserve request and proposal IDs, terminal status and redacted evidence in an issue report. [Report a problem](../README.md#report-a-problem)
 
 The [tool map](../contracts/tool-map.v1.json) owns the following projection. Verify it and the inventory with `python3 -IB tools/tool_map.py --check`. The installed smoke checks transport profiles, native gesture disposition, clone removal and redacted artifact scans.

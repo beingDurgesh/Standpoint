@@ -8,48 +8,241 @@ use crate::{
     native::digest_form,
     require,
 };
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, de, de::IntoDeserializer};
 use serde_json::{Value, value::RawValue};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
+
+#[path = "run_skills.rs"]
+pub mod skills;
 
 pub const MAX_REQUEST_BYTES: usize = 8192;
 pub const MAX_RECEIPT_BYTES: usize = 1024;
 pub const MAX_REPLY_BYTES: usize = 32768;
 pub const MAX_STEPS: usize = 16;
+// Match the normal JSON decoder's nesting limit during diagnostic replay.
+const JSON_DEPTH_LIMIT: usize = 128;
 
-fn wire_error(error: serde_json::Error) -> Fault {
-    // Never echo caller text (which may include a context or action payload).
-    let message = error.to_string();
-    let code = if message.starts_with("duplicate field") {
-        "duplicate_key"
-    } else if message.starts_with("unknown field") {
-        "unknown_field"
-    } else if message.starts_with("unknown variant") {
-        "unsupported_tag"
-    } else if message.starts_with("number out of range")
-        || message.starts_with("invalid value: integer")
-        || message.starts_with("invalid type: floating point")
-    {
-        "invalid_integer"
-    } else if message.starts_with("receipt_too_large") {
-        "receipt_too_large"
-    } else {
-        "invalid_request"
-    };
-    Fault::refuse(code)
+#[derive(Debug)]
+enum WireCondition {
+    DuplicateKey,
+    UnknownField,
+    UnsupportedTag,
+    InvalidInteger,
+    InvalidRequest,
+}
+
+impl WireCondition {
+    fn diagnostic(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::DuplicateKey => ("duplicate_key", "unique object keys"),
+            Self::UnknownField => ("unknown_field", "schema-defined fields"),
+            Self::UnsupportedTag => ("unsupported_tag", "supported tag"),
+            Self::InvalidInteger => ("invalid_integer", "integer in range"),
+            Self::InvalidRequest => ("invalid_request", "valid Run JSON"),
+        }
+    }
+}
+
+impl fmt::Display for WireCondition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.diagnostic().0)
+    }
+}
+
+impl std::error::Error for WireCondition {}
+
+impl de::Error for WireCondition {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        Self::InvalidRequest
+    }
+    fn duplicate_field(_: &'static str) -> Self {
+        Self::DuplicateKey
+    }
+    fn unknown_field(_: &str, _: &'static [&'static str]) -> Self {
+        Self::UnknownField
+    }
+    fn unknown_variant(_: &str, _: &'static [&'static str]) -> Self {
+        Self::UnsupportedTag
+    }
+    fn invalid_type(value: de::Unexpected<'_>, _: &dyn de::Expected) -> Self {
+        match value {
+            de::Unexpected::Float(_) => Self::InvalidInteger,
+            _ => Self::InvalidRequest,
+        }
+    }
+    fn invalid_value(value: de::Unexpected<'_>, _: &dyn de::Expected) -> Self {
+        match value {
+            de::Unexpected::Signed(_) | de::Unexpected::Unsigned(_) => Self::InvalidInteger,
+            _ => Self::InvalidRequest,
+        }
+    }
+}
+
+// Replay only a failed decode with an error type that receives Serde's typed
+// conditions. Raw members preserve duplicate keys and numeric tokens while
+// the same derived wire types still own field and variant admission.
+fn wire_error<T: de::DeserializeOwned>(bytes: &[u8]) -> Fault {
+    let condition = serde_json::from_slice::<&RawValue>(bytes)
+        .ok()
+        .and_then(|raw| T::deserialize(WireValue { raw, depth: 0 }).err())
+        .unwrap_or(WireCondition::InvalidRequest);
+    let (code, expected) = condition.diagnostic();
+    Fault::wire(code, "/", expected)
+}
+
+struct ObjectEntries<'de>(Vec<(String, &'de RawValue)>);
+
+impl<'de> Deserialize<'de> for ObjectEntries<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Object;
+        impl<'de> de::Visitor<'de> for Object {
+            type Value = ObjectEntries<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(ObjectEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
+type WireResult<T> = std::result::Result<T, WireCondition>;
+
+#[derive(Clone, Copy)]
+struct WireValue<'de> {
+    raw: &'de RawValue,
+    depth: usize,
+}
+
+impl<'de> WireValue<'de> {
+    fn child(self, raw: &'de RawValue) -> Self {
+        Self {
+            raw,
+            depth: self.depth + 1,
+        }
+    }
+
+    fn object(self) -> WireResult<impl de::MapAccess<'de, Error = WireCondition>> {
+        let ObjectEntries(entries) =
+            serde_json::from_str(self.raw.get()).map_err(|_| WireCondition::InvalidRequest)?;
+        Ok(de::value::MapDeserializer::new(
+            entries
+                .into_iter()
+                .map(move |(key, raw)| (key, self.child(raw))),
+        ))
+    }
+}
+
+impl<'de> IntoDeserializer<'de, WireCondition> for WireValue<'de> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> Deserializer<'de> for WireValue<'de> {
+    type Error = WireCondition;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> WireResult<V::Value> {
+        let raw = self.raw.get();
+        if self.depth >= JSON_DEPTH_LIMIT {
+            return Err(WireCondition::InvalidRequest);
+        }
+        match raw.as_bytes()[0] {
+            b'{' => visitor.visit_map(self.object()?),
+            b'[' => {
+                let items: Vec<&RawValue> =
+                    serde_json::from_str(raw).map_err(|_| WireCondition::InvalidRequest)?;
+                visitor.visit_seq(de::value::SeqDeserializer::new(
+                    items.into_iter().map(|item| self.child(item)),
+                ))
+            }
+            b'-' | b'0'..=b'9' => {
+                // RawValue already checked the token's syntax. An unrepresentable
+                // number (including exponents beyond f64) is an integer refusal.
+                let number: serde_json::Number =
+                    serde_json::from_str(raw).map_err(|_| WireCondition::InvalidInteger)?;
+                if let Some(value) = number.as_u64() {
+                    visitor.visit_u64(value)
+                } else if let Some(value) = number.as_i64() {
+                    visitor.visit_i64(value)
+                } else {
+                    visitor.visit_f64(number.as_f64().ok_or(WireCondition::InvalidInteger)?)
+                }
+            }
+            b'"' => visitor.visit_string(
+                serde_json::from_str(raw).map_err(|_| WireCondition::InvalidRequest)?,
+            ),
+            b't' => visitor.visit_bool(true),
+            b'f' => visitor.visit_bool(false),
+            _ => visitor.visit_unit(),
+        }
+    }
+
+    fn deserialize_option<V: de::Visitor<'de>>(self, visitor: V) -> WireResult<V::Value> {
+        if self.raw.get() == "null" {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_enum<V: de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> WireResult<V::Value> {
+        match self.raw.get().as_bytes()[0] {
+            b'"' => {
+                let tag: String = serde_json::from_str(self.raw.get())
+                    .map_err(|_| WireCondition::InvalidRequest)?;
+                visitor.visit_enum(tag.into_deserializer())
+            }
+            b'{' if self.depth < JSON_DEPTH_LIMIT => {
+                visitor.visit_enum(de::value::MapAccessDeserializer::new(self.object()?))
+            }
+            _ => Err(WireCondition::InvalidRequest),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct identifier ignored_any
+    }
 }
 
 fn bounded(bytes: &[u8], limit: usize, code: &str) -> Result<()> {
     require(bytes.len() <= limit, code)?;
-    require(std::str::from_utf8(bytes).is_ok(), "invalid_utf8")
+    std::str::from_utf8(bytes).map_err(|_| Fault::wire("invalid_utf8", "/", "UTF-8 JSON"))?;
+    Ok(())
+}
+
+fn shape<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes).map_err(|_| wire_error::<T>(bytes))
 }
 
 // Serde also accepts positional arrays for structs and singleton maps for
 // unit variants. Require the exact JSON shapes, independent of key order.
 // Always decode the original bytes into closed types to catch duplicate keys.
 fn closed<T: de::DeserializeOwned + Serialize>(bytes: &[u8], shape: Value) -> Result<T> {
-    let typed: T = serde_json::from_slice(bytes).map_err(wire_error)?;
-    require(serde_json::to_value(&typed)? == shape, "invalid_request")?;
+    let typed: T = serde_json::from_slice(bytes).map_err(|_| wire_error::<T>(bytes))?;
+    if serde_json::to_value(&typed)? != shape {
+        let (code, expected) = WireCondition::InvalidRequest.diagnostic();
+        return Err(Fault::wire(code, "/", expected));
+    }
     Ok(typed)
 }
 
@@ -507,6 +700,15 @@ impl Return {
     }
 }
 
+/// A condition on a fresh execute. Both fields belong to the plan digest.
+/// Only the owning writer can verify them against its scoped journal.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chain {
+    pub run_id: String,
+    pub verified_prefix: u8,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
@@ -517,6 +719,12 @@ pub struct Plan {
     pub timeout_ms: u32,
     #[serde(rename = "return", default, skip_serializing_if = "Return::token")]
     pub projection: Return,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chain: Option<Chain>,
     pub steps: Vec<Step>,
 }
 
@@ -533,12 +741,18 @@ pub enum Request {
 impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         bounded(bytes, MAX_REQUEST_BYTES, "request_too_large")?;
-        let mut shape: Value = serde_json::from_slice(bytes).map_err(wire_error)?;
+        let mut shape = shape::<Self>(bytes)?;
         if shape.get("skill").is_some() && shape.get("steps").is_some() {
             return Err(Fault::refuse("skill_with_steps"));
         }
+        // The ordinary codec has no trusted reviewer. Only the authenticated
+        // native holder path can turn a closed invocation into an inline plan.
+        if shape.get("skill").is_some_and(|s| s.get("id").is_some()) {
+            skills::Invocation::decode(bytes)?;
+            return Err(Fault::refuse("skill_unqualified"));
+        }
         require(
-            ["skill", "settlement", "max_in_flight", "chain"]
+            ["skill", "settlement", "max_in_flight"]
                 .iter()
                 .all(|k| shape.get(k).is_none()),
             "unsupported",
@@ -552,6 +766,14 @@ impl Request {
         match &mut request {
             Self::Execute(plan) => {
                 require(valid_id(&plan.run_id), "invalid_identifier")?;
+                if let Some(chain) = &plan.chain {
+                    require(valid_id(&chain.run_id), "invalid_identifier")?;
+                    require(chain.run_id != plan.run_id, "invalid_chain")?;
+                    require(
+                        usize::from(chain.verified_prefix) <= MAX_STEPS,
+                        "invalid_prefix",
+                    )?;
+                }
                 require(!plan.context.is_empty(), "invalid_context")?;
                 require(!plan.evidence_policy.is_empty(), "invalid_policy")?;
                 require((1..=30000).contains(&plan.timeout_ms), "invalid_timeout")?;
@@ -607,7 +829,8 @@ pub enum Admission {
 /// The owner must serialize lookup and durable insertion by (binding, run_id),
 /// or insert atomically and re-admit a losing candidate against the winner.
 /// `Execute` alone never authorizes input. Only the successful claimant may
-/// spend the observation. Rejoin needs no unspent observation.
+/// spend the observation. Before claiming a chained plan, the writer must
+/// verify its predecessor. Rejoin needs no unspent observation or predecessor.
 pub fn admit(
     bytes: &[u8],
     binding: &str,
@@ -638,6 +861,11 @@ pub fn admit(
     };
     let frame = live.ok_or_else(|| Fault::refuse("invalid_context"))?;
     require(plan.context == frame.context, "invalid_context")?;
+    // The serial console has a separate writer without GUI predecessor admission.
+    require(
+        plan.chain.is_none() || frame.route != Route::Serial,
+        "unsupported",
+    )?;
     require(
         plan.evidence_policy == frame.capabilities.evidence_policy,
         "invalid_policy",
@@ -795,7 +1023,7 @@ impl Receipt {
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         bounded(bytes, MAX_RECEIPT_BYTES, "receipt_too_large")?;
-        let receipt: Self = closed(bytes, serde_json::from_slice(bytes).map_err(wire_error)?)?;
+        let receipt: Self = closed(bytes, shape::<Self>(bytes)?)?;
         receipt.check()?;
         Ok(receipt)
     }
@@ -832,16 +1060,26 @@ pub struct Timing {
 }
 
 // Measure embedded objects before whitespace or escaping is normalized.
-fn receipts<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Receipt>, D::Error> {
-    let raw = Vec::<&RawValue>::deserialize(d)?;
-    raw.into_iter()
-        .map(|value| {
-            if value.get().len() > MAX_RECEIPT_BYTES {
-                return Err(de::Error::custom("receipt_too_large"));
-            }
-            serde_json::from_str(value.get()).map_err(de::Error::custom)
-        })
-        .collect()
+fn check_receipt_sizes(bytes: &[u8]) -> Result<()> {
+    #[derive(Deserialize)]
+    struct EmbeddedReceipts<'a> {
+        #[serde(borrow)]
+        receipts: Vec<&'a RawValue>,
+    }
+
+    if let Ok(embedded) = serde_json::from_slice::<EmbeddedReceipts<'_>>(bytes)
+        && let Some(index) = embedded
+            .receipts
+            .iter()
+            .position(|raw| raw.get().len() > MAX_RECEIPT_BYTES)
+    {
+        return Err(Fault::wire(
+            "receipt_too_large",
+            &format!("/receipts/{index}"),
+            "bounded receipt",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -856,7 +1094,6 @@ pub struct Reply {
     #[serde(deserialize_with = "nullable")]
     pub stop_index: Option<u8>,
     pub reason: String,
-    #[serde(deserialize_with = "receipts")]
     pub receipts: Vec<Receipt>,
     pub timing: Timing,
     #[serde(
@@ -945,7 +1182,9 @@ impl Reply {
     /// Validate against the original admission before exposing a continuation.
     pub fn decode(bytes: &[u8], claim: &Claim) -> Result<Self> {
         bounded(bytes, MAX_REPLY_BYTES, "reply_too_large")?;
-        let reply: Self = closed(bytes, serde_json::from_slice(bytes).map_err(wire_error)?)?;
+        let shape = shape::<Self>(bytes)?;
+        check_receipt_sizes(bytes)?;
+        let reply: Self = closed(bytes, shape)?;
         reply.check(claim)?;
         Ok(reply)
     }

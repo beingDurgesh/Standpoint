@@ -1,5 +1,6 @@
 """Live wire contracts for the isolated Linux surface."""
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 from typing import Literal
@@ -7,6 +8,52 @@ from typing import Literal
 
 class WireError(ValueError):
     """The evidence cannot be used for dispatch or settlement."""
+
+
+_OS_KINDS = {"not_found", "permission_denied", "invalid_input", "unsupported", "timed_out",
+             "already_exists", "storage_full", "other"}
+_WIRE_EXPECTED = {
+    "duplicate_key": ("unique object keys",),
+    "unknown_field": ("schema-defined fields",),
+    "unsupported_tag": ("supported tag",),
+    "invalid_integer": ("integer in range",),
+    "invalid_utf8": ("UTF-8 JSON",),
+    "invalid_request": ("valid Run JSON",),
+    "invalid_message": ("valid JSON message", "complete JSON message", "valid JSON syntax (expected value or delimiter)"),
+}
+
+
+def os_cause(value):
+    if not isinstance(value, dict) or value.keys() != {"kind", "errno"}:
+        return None
+    kind, errno = value["kind"], value["errno"]
+    if (isinstance(kind, str) and kind in _OS_KINDS
+            and (errno is None or type(errno) is int and -(2 ** 31) <= errno < 2 ** 31)):
+        return {"kind": kind, "errno": errno}
+    return None
+
+
+def _fault_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise WireError("duplicate fault detail key")
+    return fields
+
+
+def native_fault_fields(code, rc, encoded):
+    """Read the bounded diagnostics carried in the native scalar detail."""
+    if type(rc) is not int or not isinstance(encoded, str) or len(encoded) > 256:
+        return {}
+    try:
+        fields = json.loads(encoded, object_pairs_hook=_fault_fields)
+    except ValueError:
+        return {}
+    if (rc, code) in {(1, "runtime"), (3, "cleanup_unproved")} and (cause := os_cause(fields)) is not None:
+        return {"cause": cause}
+    if (rc == 2 and isinstance(fields, dict) and fields.keys() == {"path", "expected"}
+            and fields["path"] == "/" and fields["expected"] in _WIRE_EXPECTED.get(code, ())):
+        return fields
+    return {}
 
 
 def positive(value: int) -> bool:

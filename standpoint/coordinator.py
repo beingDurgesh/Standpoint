@@ -3,7 +3,7 @@
 from collections import Counter, deque
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, TimeoutError, wait
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -15,12 +15,13 @@ from pathlib import Path
 from queue import SimpleQueue
 import re
 from select import POLLIN, poll
+import shutil
 import sqlite3
 import stat
 from threading import Event, Lock, RLock, Thread, Timer, get_ident
 import time
 from types import SimpleNamespace
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from uuid import uuid4
 
 from contracts import wire
@@ -73,6 +74,11 @@ MAX_OPEN_SESSIONS = 16
 _REPLAY_REQUESTS = 256
 _JOURNAL_BATCH = 32
 _EVIDENCE_NAME = re.compile(r"[a-f0-9]{64}\.(?:json|png)")
+_TRANSPORT_NAME = re.compile(r"transport-[a-f0-9]{32}")
+_TRANSPORT_OWNER = "transport-owner.json"
+_TRANSPORT_SHUTDOWN = "transport-shutdown.json"
+_TRANSPORT_DATABASE = "requests.sqlite"
+_TRANSPORT_DB_FILES = frozenset({_TRANSPORT_DATABASE, _TRANSPORT_DATABASE + "-wal", _TRANSPORT_DATABASE + "-shm"})
 _REVALIDATION_RESERVE = 1.0
 _ORIGINAL_OPERATIONS = {SESSION_OPEN, OBSERVE, PROPOSE, SESSION_RESUME, SESSION_CLOSE}
 _TIMEOUT = {"type": "integer", "minimum": 0, "maximum": 30000}
@@ -760,6 +766,8 @@ class _TransportJournal(RequestStore):
     def __init__(self, path, *, namespace):
         self.admissions = 0
         super().__init__(path, namespace=namespace)
+        with self._transaction() as db:
+            db.execute("CREATE TABLE transport_sessions (id TEXT PRIMARY KEY, input_uncertain INTEGER NOT NULL)")
 
     def _enable_wal(self, db):
         # This store is created in a new private directory. Release freed pages
@@ -767,23 +775,86 @@ class _TransportJournal(RequestStore):
         db.execute("PRAGMA auto_vacuum=FULL")
         super()._enable_wal(db)
 
-    def claim(self, request_id, sha, *, opaque=None):
-        saved = super().claim(request_id, sha, opaque=opaque)
+    def claim(self, request_id, sha, *, opaque=None, opening=False):
+        with self._transaction() as db:
+            saved = self._claim(db, request_id, sha, opaque)
+            if saved is None and opening:
+                # The durable open claim precedes allocation, including opens whose reply is lost.
+                db.execute("INSERT INTO transport_sessions VALUES (?, 0)", (request_id,))
         if saved is None:
             self.admissions += 1
         return saved
 
+    def retire_session(self, request_id, input_uncertain):
+        if request_id is None:
+            return
+        try:
+            with self._transaction() as db:
+                if input_uncertain:
+                    db.execute("UPDATE transport_sessions SET input_uncertain=1 WHERE id=?", (request_id,))
+                else:
+                    db.execute("DELETE FROM transport_sessions WHERE id=?", (request_id,))
+        except sqlite3.Error:
+            # The original claim still prevents reclamation if the teardown write fails.
+            pass
+
+    def release_observations(self, session_id):
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT c.request_id, r.reply FROM observation_claims c LEFT JOIN requests r "
+                "ON r.namespace=c.namespace AND r.id=c.request_id WHERE c.namespace=? AND c.session=?",
+                (self.namespace, session_id))
+            retired = [(self.namespace, key) for key, body in rows
+                       if body is not None and not self._uncertain(json.loads(body), claimed=True)]
+            db.executemany("DELETE FROM observation_claims WHERE namespace=? AND request_id=?", retired)
+
+    @staticmethod
+    def _uncertain(reply, *, claimed=False):
+        code, result, op = reply["code"], reply["result"], reply["op"]
+        if code == "UNCERTAIN_OUTCOME":
+            return op in {PROPOSE, SESSION_OPEN, SESSION_CLOSE, SESSION_RESUME}
+        if result.get("status") == "pending":
+            return claimed
+        return (op in {PROPOSE, WAIT_VERIFY, RUN} and (code in {"INPUT_UNCERTAIN", "RUN_REPLY_UNCERTAIN"}
+                or result.get("delivery", {}).get("status") == "unknown"))
+
+    @classmethod
+    def retention(cls, directory_fd, *, wal_present):
+        path = Path(f"/proc/self/fd/{directory_fd}/{_TRANSPORT_DATABASE}")
+        # Without a WAL, an immutable read avoids creating SQLite sidecars.
+        options = "?mode=ro" if wal_present else "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(path.as_uri() + options, uri=True, timeout=0)) as db:
+            db.execute("BEGIN")
+            sessions = {uncertain for (uncertain,) in db.execute("SELECT DISTINCT input_uncertain FROM transport_sessions")}
+            if sessions - {1}:
+                return "teardown_unproved"
+            if sessions:
+                return "input_uncertain"
+            for (body,) in db.execute("SELECT reply FROM requests"):
+                if body is None or cls._uncertain(json.loads(body)):
+                    return "input_uncertain"
+            if db.execute("SELECT 1 FROM observation_claims LIMIT 1").fetchone() is not None:
+                return "input_uncertain"
+        return None
+
     def trim(self, pinned):
         with self._transaction() as db:
-            expired = {key for (key,) in db.execute(
-                "SELECT id FROM requests WHERE namespace=? ORDER BY rowid DESC LIMIT -1 OFFSET ?",
-                (self.namespace, _REPLAY_REQUESTS))} - pinned
+            expired, replies = set(), []
+            claimed = {key for (key,) in db.execute(
+                "SELECT request_id FROM observation_claims WHERE namespace=?", (self.namespace,))}
+            rows = db.execute("SELECT id, reply FROM requests WHERE namespace=? ORDER BY rowid DESC", (self.namespace,))
+            for ordinal, (key, body) in enumerate(rows):
+                if body is None:
+                    continue
+                reply = json.loads(body)
+                if ordinal >= _REPLAY_REQUESTS and key not in pinned and not self._uncertain(reply, claimed=key in claimed):
+                    expired.add(key)
+                else:
+                    replies.append(reply)
             keys = [(self.namespace, key) for key in expired]
             db.executemany("DELETE FROM action_contexts WHERE namespace=? AND request_id=?", keys)
             db.executemany("DELETE FROM observation_claims WHERE namespace=? AND request_id=?", keys)
             db.executemany("DELETE FROM requests WHERE namespace=? AND id=?", keys)
-            replies = [json.loads(body) for (body,) in db.execute(
-                "SELECT reply FROM requests WHERE namespace=? AND reply IS NOT NULL", (self.namespace,))]
         self.admissions = 0
         return expired, replies
 
@@ -813,25 +884,23 @@ class _TransportEvidence(ObservationEvidence):
             return ref
 
     def sweep(self, retained, *, shutdown=False):
-        from standpoint.cli import _directory_fd, _require_same_directory
+        from standpoint.cli import _directory_fd, _reclaim_transport, _require_same_directory
 
         with self.lock, _directory_fd(self.directory) as fd:
             self._check_directory(fd)
             for refs in self.active.values():
                 retained.update(refs)
+            if shutdown:
+                require(not self.active and not retained, "transport evidence still in use")
+                reason = _reclaim_transport(self.directory, owner=self.directory_identity)
+                require(reason in {None, "input_uncertain", "evidence_in_use", "owner_unproved",
+                                   "reclamation_unavailable"}, reason)
+                return reason
             names = set(os.listdir(fd))
             artifacts = {name for name in names if _EVIDENCE_NAME.fullmatch(name)}
-            if shutdown:
-                # Check that the directory can be retired before unlinking any receipts.
-                artifacts.update({"requests.sqlite", "requests.sqlite-shm", "requests.sqlite-wal"} & names)
-                require(not self.active and not retained and names == artifacts, "transport evidence still in use")
-                require(all(stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
-                            for name in names), "unexpected transport evidence entry")
             for name in artifacts - retained:
                 os.unlink(name, dir_fd=fd)
             _require_same_directory(self.directory, fd)
-            if shutdown:
-                self.directory.rmdir()
 
 
 def _evidence_names(result, evidence):
@@ -1092,8 +1161,6 @@ _NATIVE_ADMISSION_REFUSALS = frozenset({
 _TAB_KEYS = {"ctrl+t": "open", "ctrl+w": "close", "ctrl+tab": "switch",
              "alt+left": "back", "alt+right": "forward"}
 _DIALOG_KINDS = {"alert", "confirm", "prompt", "beforeunload"}
-_OS_KINDS = {"not_found", "permission_denied", "invalid_input", "unsupported",
-             "timed_out", "already_exists", "storage_full", "other"}
 
 
 class BrowserActionRefused(Exception):
@@ -1588,14 +1655,6 @@ def _launch_recovery(reason):
     return _LAUNCH_RECOVERY.get(reason) or (remedy(reason) or {}).get("next_action")
 
 
-def _launch_os_cause(native):
-    cause = native.get("cause")
-    if isinstance(cause, dict) and isinstance(kind := cause.get("kind"), str) and kind in _OS_KINDS:
-        errno = cause.get("errno")
-        if errno is None or type(errno) is int and -(2 ** 31) <= errno < 2 ** 31:
-            return {"kind": kind, "errno": errno}
-
-
 def _record_open_attempt(allocation, cause, public, native):
     receipt = getattr(allocation, "receipt", None)
     if not isinstance(receipt, dict):
@@ -1604,7 +1663,7 @@ def _record_open_attempt(allocation, cause, public, native):
     pending = receipt.get("open_started") or getattr(allocation, "rollback_unproved", False)
     outcome = previous.get("outcome", "UNCERTAIN_OUTCOME" if pending else "refused")
     attempt = {**public, "code": public["reason"], "rc": getattr(cause, "rc", None), "outcome": outcome}
-    if os_cause := _launch_os_cause(native):
+    if os_cause := wire.os_cause(native.get("cause")):
         attempt["cause"] = os_cause
     receipt["open_attempt"] = attempt
 
@@ -1688,7 +1747,7 @@ def _browser_open_failure(allocation, launch, error):
     category = error.code if isinstance(error, LaunchUnavailable) else "LAUNCH_FAILED"
     public.setdefault("next_action", _launch_recovery(reason) or _launch_recovery(category) or "inspect_session")
     if (stage in {"browser_launch", "cdp_attach", "profile_source", "profile_clone", "profile_prepare"}
-            and (exit_status is None or "child_stderr_tail" in public) and (os_cause := _launch_os_cause(native))):
+            and (exit_status is None or "child_stderr_tail" in public) and (os_cause := wire.os_cause(native.get("cause")))):
         public["cause"] = os_cause
     _record_open_attempt(allocation, cause, public, native)
     return public
@@ -2013,6 +2072,7 @@ class SessionActor:
         self.cleanup_timed_out = False
         self._defer_disposal = False
         self.input_fenced = False
+        self.input_uncertain = False
         self.authority_revoked = False
 
     def _retire_observation(self):
@@ -2148,7 +2208,10 @@ class SessionActor:
         current_lease = holder_is_ai and status["control_epoch"] == self.lease.control_epoch
         fenced_read = read_only and self.input_fenced and (holder_is_ai or self._browser_input_fence(status))
         if not self.authority_revoked and (current_lease or fenced_read):
-            self.state = "INPUT_UNCERTAIN" if self.input_fenced else "AGENT"
+            if not self.input_fenced:
+                self.state = "AGENT"
+            elif self.input_uncertain:
+                self.state = "INPUT_UNCERTAIN"
             return True
         self._retire_observation()
         if holder_is_ai:
@@ -2172,7 +2235,7 @@ class SessionActor:
         self.prior_close_lease = None
         self.lease = replace(self.lease, control_epoch=status["control_epoch"],
                              authority_epoch=self.lease.authority_epoch + 1)
-        self.authority_revoked = self.input_fenced = False
+        self.authority_revoked = self.input_fenced = self.input_uncertain = False
         self.state = "AGENT"
         return Outcome(True, "OK", {**self.snapshot(), "state": self.state, "context": _context(self.lease)})
 
@@ -2884,6 +2947,8 @@ class SessionActor:
         self.ready_views = "ready_include" in args
         if self.stopping.is_set():
             self.state = "CLOSED"
+            if isinstance(self.requests, _TransportJournal):
+                self.requests.retire_session(self.open_request_id, input_uncertain=False)
             return Outcome(False, "CANCELLED")
         try:
             self.allocation = self.allocate(args["launch"])
@@ -3139,12 +3204,16 @@ class SessionActor:
     def close(self):
         if self.state == "CLOSED":
             return Outcome(True, "OK", self.snapshot())
+        input_uncertain = self.input_uncertain or self.state == "INPUT_UNCERTAIN"
+        self.input_uncertain = input_uncertain
         self.closing.set()
         self.state = "CLOSING"
         self._retire_observation()
         try:
+            if input_uncertain and isinstance(receipt := getattr(self.allocation, "receipt", None), dict):
+                receipt["input_uncertain"] = True
             removed = self.allocation is None or self.allocation.close() is True
-            if removed and self.lease is not None:
+            if removed and self.lease is not None and not input_uncertain:
                 self.requests.release_observations(self.identity)
         except Exception:
             removed = False
@@ -3183,6 +3252,8 @@ class SessionActor:
             if (isinstance(native, dict) and stop.get("removed_verified") is True
                     and native.get("outcome") == "closed"):
                 closed.update(_program_close_summary(native, receipt.get("resources", {}).get("host", {})))
+        if isinstance(self.requests, _TransportJournal):
+            self.requests.retire_session(self.open_request_id, input_uncertain)
         return Outcome(True, "OK", closed)
 
     def observe(self, request):
@@ -3594,7 +3665,7 @@ class SessionActor:
             return False
         self._retire_observation()
         self._advance_control_lease(epoch + 1)
-        self.input_fenced = False
+        self.input_fenced = self.input_uncertain = False
         self.state = "AGENT"
         result.update(next_context=_context(self.lease), next_action="observe")
         return True
@@ -3896,9 +3967,11 @@ class SessionActor:
                 self.input_fenced = True
                 if not self.authority_revoked:
                     self.state = "HOLD" if browser_ack else "INPUT_UNCERTAIN"
-                if result["status"] == "unproved" and not browser_ack:
-                    result["status"] = "unknown"
-                    unproved = False
+                if not browser_ack:
+                    self.input_uncertain = True
+                    if result["status"] == "unproved":
+                        result["status"] = "unknown"
+                        unproved = False
             if browser_ack:
                 result["status"] = "unproved"
                 if not advanced or result["delivery"].get("reason") in _BROWSER_ATTACHMENT_LOST:
@@ -4026,10 +4099,10 @@ class SessionActor:
             if (self.input_fenced and self.proposal is proposal and self.lease.control_epoch == original_epoch
                     and self._current_authority(original_epoch)):
                 self._retire_observation()
-                self.input_fenced = False
+                self.input_fenced = self.input_uncertain = False
                 self.state = "AGENT"
         if code == "SETTLED" and self.lease.control_epoch == original_epoch and self._current_authority(epoch):
-            self.input_fenced = False
+            self.input_fenced = self.input_uncertain = False
             self.state = "AGENT"
             self._advance_control_lease(epoch)
             result["next_context"] = _context(self.lease)
@@ -4075,7 +4148,7 @@ class SessionActor:
             return (proposal is not None and result.get("proposal_id") == proposal.identity
                     and request["context"] == proposal.context and result.get("next_context") == _context(lease))
         if self.input_fenced:
-            if (self.state != "INPUT_UNCERTAIN" or op != OBSERVE
+            if (self.state not in {"HOLD", "INPUT_UNCERTAIN"} or op != OBSERVE
                     or result.get("capabilities", {}).get("input") is not False):
                 return False
         elif self.state != "AGENT":
@@ -4090,7 +4163,8 @@ class SessionActor:
 
     def replay_status(self, state, *, observation=False):
         if state == "HOLD":
-            return not self._live(read_only=True) and self.state == "HOLD"
+            self._live(read_only=True)
+            return self.state == "HOLD"
         if state in {"AGENT", "INPUT_UNCERTAIN"}:
             fenced = state == "INPUT_UNCERTAIN"
             if self.input_fenced != fenced or not self._live(read_only=fenced):
@@ -4181,7 +4255,7 @@ class SerialVmActor(SessionActor):
         self._retire_observation()
         sequence, text, ready = serial.snapshot()
         if serial.fenced:
-            self.input_fenced = True
+            self.input_fenced = self.input_uncertain = True
             self.state = "INPUT_UNCERTAIN"
         if not self._live(read_only=True):
             return self.lease_refusal(request, check_guest=True)
@@ -4284,7 +4358,7 @@ class SerialVmActor(SessionActor):
         if receipt["dispatch_count"] == 0:
             # Known non-delivery does not restore a lost guest or asset pin.
             if receipt.get("custody") == "fenced":
-                self.input_fenced = serial.fenced = True
+                self.input_fenced = self.input_uncertain = serial.fenced = True
                 self.state = "INPUT_UNCERTAIN"
             reason = {"stale_probe": "STALE_FRAME", "serial_line": "UNSUPPORTED_CAPABILITY",
                       "cancelled": "CANCELLED", "disconnected": "CANCELLED"}.get(receipt["reason"], "REFUSED")
@@ -4407,6 +4481,8 @@ class TransportCoordinator(Dispatcher):
     """One random principal, private actor table and durable journal per transport."""
 
     def __init__(self, state, *, allocate, vm_actor=None, vm_registry=None):
+        from standpoint.cli import _record_transport_owner
+
         self.identity = LaneIdentity("agent", f"transport-{uuid4().hex}")
         self.state = Path(state) / self.identity.agent_instance
         self.state.mkdir(mode=0o700)
@@ -4438,13 +4514,15 @@ class TransportCoordinator(Dispatcher):
         self.proposal_ready = {}
         self.listing = set()
         self.closed = None
+        self.retained_state = None
         # Dispatcher provides the common raw/MCP registry and normalization. The coordinator
         # handles journal replay and asynchronous completion across its actor boundaries.
         handlers = {CAPABILITIES: self._capabilities, LAUNCH_LIST: self._launch_list,
                     SESSION_LIST: self._list, SESSION_OPEN: SessionActor.open,
                     SESSION_CLOSE: SessionActor.close, SESSION_RESUME: SessionActor.resume, OBSERVE: SessionActor.observe,
                     PROPOSE: SessionActor.propose, WAIT_VERIFY: SessionActor.verify}
-        requests = _TransportJournal(self.state / "requests.sqlite", namespace=self.identity.agent_instance)
+        requests = _TransportJournal(self.state / _TRANSPORT_DATABASE, namespace=self.identity.agent_instance)
+        _record_transport_owner(self.state, self.images.directory_identity)
         super().__init__(requests, authority=None, handlers=handlers, observation_image=self.images.read_image)
         # Publish the context and check raster revocation in the same critical section.
         self._contexts_lock = RLock()
@@ -4483,7 +4561,7 @@ class TransportCoordinator(Dispatcher):
                 self.serial_factory = serial
 
     def _probe_mcp_run(self):
-        from standpoint.cli import ROOT, _host_binary, _owned_host
+        from standpoint.cli import ROOT, _host_binary, _owned_host, _process_identity, _process_start
         from standpoint.runtime_identity import NativeRuntimeError, _readable_field, _release_row, admit_native_runtime
         from tools.check_pins import contained_file, file_digest, read_json
 
@@ -4505,8 +4583,21 @@ class TransportCoordinator(Dispatcher):
                 return None
             with ExitStack() as stack:
                 try:
-                    probe = stack.enter_context(TemporaryDirectory(prefix="run-probe-", dir=self.state))
-                    client, _, incarnation = stack.enter_context(_owned_host(Path(probe), runtime=runtime))
+                    probe = Path(mkdtemp(prefix="run-probe-", dir=self.state))
+                    host_exit = {}
+
+                    def retire_probe():
+                        pid, birth = host_exit.get("pid"), host_exit.get("start_time")
+                        returncode = host_exit.get("returncode")
+                        if ("pid" not in host_exit or returncode == 0
+                                or (type(returncode) is int and "incarnation" not in host_exit
+                                    and host_exit.get("exit_wait", {}).get("outcome") != "expired"
+                                    and _process_identity(pid, birth) and _process_start(pid, include_zombie=True) != birth
+                                    and not os.path.lexists(host_exit["socket_path"]))):
+                            shutil.rmtree(probe)
+
+                    stack.callback(retire_probe)
+                    client, _, incarnation = stack.enter_context(_owned_host(probe, runtime=runtime, evidence=host_exit))
                 except NativeRuntimeError:
                     # A replaced or foreign host is an identity mismatch, never a named unavailability.
                     return None
@@ -4519,9 +4610,9 @@ class TransportCoordinator(Dispatcher):
             return None
 
     @staticmethod
-    def _run_refusal(reason, *, uncertain=False):
+    def _run_refusal(reason, *, uncertain=False, detail=None):
         return {"op": RUN, "ok": False, "code": "RUN_REPLY_UNCERTAIN" if uncertain else "REFUSED",
-                "result": {"reason": reason}, "evidence": []}
+                "result": {"reason": reason, **(detail or {})}, "evidence": []}
 
     def _dispatch_run(self, params, identity, call):
         run_id = params["run_id"]
@@ -4627,13 +4718,15 @@ class TransportCoordinator(Dispatcher):
         except InvalidRequest:
             raise
         except (OSError, ValueError) as error:
-            reason = getattr(error, "code", None)
+            from standpoint.outcome import native_fault
+
+            reason, detail = native_fault(error)
             uncertain = started and (reason is None or reason == "run_reply_uncertain")
             if uncertain and context is not None:
                 retained = True
                 self._retain_run(actor, binding, context, reserved[1])
             return self._run_refusal("run_reply_uncertain" if uncertain else reason or "run_negotiation_failed",
-                                     uncertain=uncertain)
+                                     uncertain=uncertain, detail=detail if not started else None)
         else:
             pending = result["status"] == "PENDING"
             fenced = pending or any(row["status"] == "INPUT_UNCERTAIN" or row.get("custody") == "fenced"
@@ -4645,7 +4738,7 @@ class TransportCoordinator(Dispatcher):
             with self.lock:
                 binding.confirmed = True
                 if binding.uncertain:
-                    binding.uncertain = actor.input_fenced = fenced
+                    binding.uncertain = actor.input_fenced = actor.input_uncertain = fenced
                     if not fenced and actor.state == "INPUT_UNCERTAIN":
                         actor.state = "AGENT"
                     if (not fenced and isinstance(actor.session, _NativeSerial) and result["receipts"]
@@ -4669,7 +4762,7 @@ class TransportCoordinator(Dispatcher):
         # coordinates needed for an authenticated read of the original journal.
         with self._contexts_lock, self.lock:
             context.spent = True
-            binding.uncertain = actor.input_fenced = True
+            binding.uncertain = actor.input_fenced = actor.input_uncertain = True
             actor.state = "INPUT_UNCERTAIN"
             # A prior proposal's delivery says nothing about this run. Keep its
             # journal and wait_verify entry, but retire it as the latest input.
@@ -5030,7 +5123,8 @@ class TransportCoordinator(Dispatcher):
                 outcome = proposal.outcome
                 if outcome is not None:
                     retained.update(_evidence_names(outcome.result, outcome.evidence))
-        self.images.sweep(retained)
+        if not incomplete and not any(self.requests._uncertain(reply) for reply in replies):
+            self.images.sweep(retained)
 
     @staticmethod
     def _prune_proposals(actor):
@@ -5764,8 +5858,9 @@ class TransportCoordinator(Dispatcher):
                                                                  expectation.get("region"),
                                                                  expectation_kind=expectation.get("kind")))):
                         return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
-                claim = (self.requests.claim(request_id, sha, opaque=opaque)
-                         if opaque is not None else self.requests.claim(request_id, sha))
+                opening = (op == SESSION_OPEN and not request["dry_run"]
+                           and len(set(self.flights.values()) | set(self.sessions.values())) < self.max_open_sessions)
+                claim = self.requests.claim(request_id, sha, opaque=opaque, opening=opening)
                 if claim is not None:
                     return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
                 if opaque is not None and op == PROPOSE:
@@ -5789,8 +5884,7 @@ class TransportCoordinator(Dispatcher):
                     self.listing.add(request_id)
                 else:
                     if op == SESSION_OPEN:
-                        active = set(self.flights.values()) | set(self.sessions.values())
-                        if len(active) >= self.max_open_sessions:
+                        if not opening:
                             return self._record(request, sha, _capacity_hold("session_open", "active_session_limit"))
                         actor_type = (self.vm_actor if request["args"]["launch"]["kind"] == "vm" and self.vm_actor
                                       else SessionActor)
@@ -5890,7 +5984,10 @@ class TransportCoordinator(Dispatcher):
         return proved
 
     def _shutdown(self, deadline):
+        from standpoint.cli import _record_transport_shutdown
+
         self.stopping.set()
+        _record_transport_shutdown(self.state, self.images.directory_identity)
         jobs = self._shutdown_jobs
         # Leave time for resident termination and reaping when removal stays unproved.
         retry_deadline = deadline - _SHUTDOWN_SECONDS / 2
@@ -5944,7 +6041,7 @@ class TransportCoordinator(Dispatcher):
             if not self.requests.lock.acquire(timeout=max(0, deadline - time.monotonic())):
                 return False
             try:
-                self.images.sweep(set(), shutdown=True)
+                self.retained_state = self.images.sweep(set(), shutdown=True)
             except (OSError, ValueError):
                 return False
             finally:

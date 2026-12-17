@@ -1,0 +1,459 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standpoint reviewed Run template",
+  "description": "The reviewer signs compact UTF-8 JSON with sorted keys. Instruction operands reference explicit holder slots. Native admission validates domain, use, authority and expanded byte bounds.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "scope",
+    "slots",
+    "steps"
+  ],
+  "properties": {
+    "schema": {
+      "const": "standpoint.run.skill/v1"
+    },
+    "id": {
+      "$ref": "#/$defs/Id"
+    },
+    "scope": {
+      "$ref": "#/$defs/Scope"
+    },
+    "slots": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/Id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/Slot"
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Instruction"
+      },
+      "minItems": 1,
+      "maxItems": 16
+    }
+  },
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"
+    },
+    "Digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "Box": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h"
+      ],
+      "properties": {
+        "x": {
+          "$ref": "#/$defs/U32"
+        },
+        "y": {
+          "$ref": "#/$defs/U32"
+        },
+        "w": {
+          "$ref": "#/$defs/U32",
+          "minimum": 1
+        },
+        "h": {
+          "$ref": "#/$defs/U32",
+          "minimum": 1
+        }
+      }
+    },
+    "U32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "StepTimeout": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 15000,
+      "description": "Native admission rejects steps longer than the run timeout and inputs below the selected route's advertised min_room_ms."
+    },
+    "Slot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "target"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "max_bytes"
+          ],
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "min",
+            "max"
+          ],
+          "properties": {
+            "kind": {
+              "const": "integer"
+            },
+            "min": {
+              "$ref": "#/$defs/U32"
+            },
+            "max": {
+              "$ref": "#/$defs/U32"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "values"
+          ],
+          "properties": {
+            "kind": {
+              "const": "choice"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true
+            }
+          }
+        }
+      ]
+    },
+    "Instruction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "click"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "text",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "type"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "text": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "keysym",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "key"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "keysym": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "equals",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "focused"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "equals": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "exact",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "exact": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "x",
+            "y",
+            "area",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "point"
+            },
+            "x": {
+              "$ref": "#/$defs/Id"
+            },
+            "y": {
+              "$ref": "#/$defs/Id"
+            },
+            "area": {
+              "$ref": "#/$defs/Box"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "source",
+            "search",
+            "offset",
+            "area",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "match"
+            },
+            "source": {
+              "$ref": "#/$defs/Box"
+            },
+            "search": {
+              "$ref": "#/$defs/Box"
+            },
+            "offset": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "x",
+                "y"
+              ],
+              "properties": {
+                "x": {
+                  "$ref": "#/$defs/U32"
+                },
+                "y": {
+                  "$ref": "#/$defs/U32"
+                }
+              }
+            },
+            "area": {
+              "$ref": "#/$defs/Box"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "focus_click"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "target",
+            "keysym",
+            "value",
+            "timeout_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "choose"
+            },
+            "target": {
+              "$ref": "#/$defs/Id"
+            },
+            "keysym": {
+              "$ref": "#/$defs/Id"
+            },
+            "value": {
+              "$ref": "#/$defs/Id"
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/StepTimeout"
+            }
+          }
+        }
+      ]
+    },
+    "Scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "application",
+        "fixture",
+        "profile",
+        "verifier",
+        "evidence_policy",
+        "permissions",
+        "generation"
+      ],
+      "properties": {
+        "application": {
+          "$ref": "#/$defs/Digest"
+        },
+        "fixture": {
+          "$ref": "#/$defs/Digest"
+        },
+        "profile": {
+          "$ref": "#/$defs/Id"
+        },
+        "verifier": {
+          "$ref": "#/$defs/Digest"
+        },
+        "evidence_policy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permissions": {
+          "$ref": "#/$defs/Digest"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        }
+      }
+    }
+  }
+}

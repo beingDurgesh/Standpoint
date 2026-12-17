@@ -190,7 +190,7 @@ def _edit_witness(edit, reason, meta):
                      and all(type(n) is int for n in selection) and 0 <= selection[0] < selection[1] <= len(text)),
                 "invalid editable text")
         # Keep the existing editable snapshot independent of the click inventory.
-        click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count"}
+        click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count", "ax_tree_cut"}
         return {key: value for key, value in edit.items() if key not in click_fields}, None
     except (OSError, ValueError, KeyError, TypeError):
         return None, "ax_witness_unavailable"
@@ -246,6 +246,33 @@ def _program_click_targets(witness, meta, input_available, click_filter):
         return targets, omitted, count if known_count else None
     except (ValueError, KeyError, TypeError):
         return [], False, None
+
+
+_AX_CUT_REASONS = ("ax_node_budget", "ax_child_limit", "ax_depth_limit", "ax_walk_deadline")
+
+
+def _program_tree_cut(witness, meta):
+    """Name the subtrees a bounded AT-SPI window walk left out, as limitations."""
+    cut = None if witness is None else witness.get("ax_tree_cut")
+    if cut is None:
+        return []
+    try:
+        count, rows, request = cut["count"], cut["subtrees"], cut["request"]
+        require(type(count) is int and count > 0 and isinstance(rows, list) and len(rows) <= min(count, 8)
+                and request in ("focus_then_observe", "unavailable"), "invalid AX tree cut")
+        names = ["ax_tree_cut", f"ax_tree_cut_count:{count}", f"ax_tree_cut_request:{request}"]
+        for reason, role, name, bounds in rows:
+            require(reason in _AX_CUT_REASONS and isinstance(role, str) and re.fullmatch(r"[a-z][a-z _-]{0,47}", role)
+                    and isinstance(name, str) and len(name) <= 64
+                    and (bounds is None or isinstance(bounds, list) and len(bounds) == 4
+                         and all(type(value) is int for value in bounds)), "invalid AX tree cut")
+            label = f"ax_tree_cut:{reason}:{role}:{name}"
+            if bounds is not None and _frame_box(bounds, meta):
+                label += "@" + ",".join(map(str, bounds))
+            names.append(label)
+        return names
+    except (KeyError, TypeError, ValueError):
+        return ["ax_tree_cut"]
 
 
 def _image(frame, evidence):
@@ -407,6 +434,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             semantic_witness, meta, input_available, click_filter)
         if click_budget_omitted:
             limitations.append("ax_click_budget_omitted")
+        limitations.extend(_program_tree_cut(semantic_witness, meta))
         if edit is None:
             limitations.append(reason)
         else:

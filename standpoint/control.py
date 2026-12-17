@@ -291,14 +291,17 @@ class RequestStore:
 
     def claim(self, request_id, sha, *, opaque=None):
         with self._transaction() as db:
-            saved = self._lookup(db, request_id, sha, opaque)
-            if saved is not None:
-                return saved
-            # Commit the request and its original opaque binding together before dispatch.
-            db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (self.namespace, request_id, sha))
-            if opaque is not None:
-                self._remember_context(db, opaque.scope, request_id, opaque.context, sha, opaque.proposal_digest)
-            return None
+            return self._claim(db, request_id, sha, opaque)
+
+    def _claim(self, db, request_id, sha, opaque):
+        saved = self._lookup(db, request_id, sha, opaque)
+        if saved is not None:
+            return saved
+        # Commit the request and its original opaque binding together before dispatch.
+        db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (self.namespace, request_id, sha))
+        if opaque is not None:
+            self._remember_context(db, opaque.scope, request_id, opaque.context, sha, opaque.proposal_digest)
+        return None
 
     def _find(self, db, request_id):
         return db.execute("SELECT digest, reply FROM requests WHERE namespace=? AND id=?",

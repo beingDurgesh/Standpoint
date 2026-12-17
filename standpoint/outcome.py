@@ -1,7 +1,17 @@
-"""Bind fixture, viewer and resident editor evidence."""
+"""Project native fault diagnostics and bind fixture, viewer and editor evidence."""
 
+import re
+
+from contracts import wire
 from standpoint import measurement
 from standpoint.session import json_bytes
+
+
+def native_fault(error):
+    code = getattr(error, "code", None)
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+        return None, {}
+    return code, wire.native_fault_fields(code, getattr(error, "rc", None), getattr(error, "detail", None))
 
 
 def fixture_identity(profiles, task, files):

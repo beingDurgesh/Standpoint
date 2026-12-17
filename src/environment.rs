@@ -1,5 +1,5 @@
 use crate::{
-    Fault, Result,
+    Fault, OsCause, Result,
     atspi::ProgramAccess,
     authority::{
         authority_live, child_deadline, deadline_display_lock, open_cleanup_end,
@@ -208,42 +208,8 @@ fn refusal_detail(code: &str, detail: impl Into<String>) -> Fault {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum OsKind {
-    NotFound,
-    PermissionDenied,
-    InvalidInput,
-    Unsupported,
-    TimedOut,
-    AlreadyExists,
-    StorageFull,
-    Other,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct OsCause {
-    kind: OsKind,
-    errno: Option<i32>,
-}
-
 pub(crate) fn startup_io(error: impl Into<io::Error>) -> Fault {
-    let error = error.into();
-    let kind = match error.kind() {
-        io::ErrorKind::NotFound => OsKind::NotFound,
-        io::ErrorKind::PermissionDenied => OsKind::PermissionDenied,
-        io::ErrorKind::InvalidInput => OsKind::InvalidInput,
-        io::ErrorKind::Unsupported => OsKind::Unsupported,
-        io::ErrorKind::TimedOut => OsKind::TimedOut,
-        io::ErrorKind::AlreadyExists => OsKind::AlreadyExists,
-        io::ErrorKind::StorageFull => OsKind::StorageFull,
-        _ => OsKind::Other,
-    };
-    Fault::runtime(json!(OsCause {
-        kind,
-        errno: error.raw_os_error()
-    }))
+    error.into().into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +228,7 @@ fn system_io(error: io::Error, reason: &str) -> Fault {
     use io::ErrorKind::*;
     match error.kind() {
         NotFound | NotADirectory | PermissionDenied => Fault::refuse(reason),
-        _ => Fault::runtime(error),
+        _ => error.into(),
     }
 }
 
@@ -2392,7 +2358,7 @@ fn peek_exit(pid: Pid) -> Result<Option<WaitIdStatus>> {
         WaitId::Pid(pid),
         WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
     )
-    .map_err(Fault::cleanup)
+    .map_err(Fault::cleanup_io)
 }
 
 impl Group {
@@ -2547,7 +2513,7 @@ impl Group {
             require(
                 self.pgid.as_raw_pid() > 1
                     && Pid::from_child(&self.child) == self.pgid
-                    && getpgid(Some(self.pgid)).map_err(Fault::cleanup)? == self.pgid,
+                    && getpgid(Some(self.pgid)).map_err(Fault::cleanup_io)? == self.pgid,
                 "invalid_child_group",
             )?;
             if let Some(birth) = self.since {
@@ -2560,7 +2526,7 @@ impl Group {
             let handle = pidfd_open(self.pgid, PidfdFlags::empty()).ok();
             let signal = |sig| match kill_process_group(self.pgid, sig) {
                 Ok(()) | Err(Errno::SRCH) => Ok(()),
-                Err(e) => Err(Fault::cleanup(e)),
+                Err(e) => Err(Fault::cleanup_io(e)),
             };
             signal(Signal::TERM)?;
             let started = Instant::now();
@@ -2598,7 +2564,7 @@ impl Group {
             )? {
                 return Err(Fault::cleanup("child termination unproved"));
             }
-            self.child.wait().map_err(Fault::cleanup)?;
+            self.child.wait().map_err(Fault::cleanup_io)?;
             self.reaped = true;
         }
         let until = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
@@ -2609,7 +2575,7 @@ impl Group {
                     return Err(Fault::cleanup("child group reap timed out"));
                 }
                 Ok(None) | Err(Errno::CHILD) => (),
-                Err(e) => return Err(Fault::cleanup(e)),
+                Err(e) => return Err(Fault::cleanup_io(e)),
             }
             match test_kill_process_group(self.pgid) {
                 Err(Errno::SRCH) => return Ok(()),

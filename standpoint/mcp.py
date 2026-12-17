@@ -15,6 +15,7 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic_ns
 import tomllib
 
+from contracts import wire
 from standpoint.control import (
     OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, OpaqueClaim, Outcome,
     _hold, _opaque_proposal_refusal, _past_result, _reply as control_reply, _with_hold_detail, canonical,
@@ -1033,4 +1034,8 @@ class EndpointControl:
                 == (self.session, self.identity, self.run)
             )):
                 self.frame = None
-            return {"ok": False, "rc": error.rc, "code": error.code, "detail": error.detail}
+            detail = error.detail
+            if (error.rc, error.code) == (2, "invalid_message"):
+                fields = wire.native_fault_fields(error.code, error.rc, detail)
+                detail = json_bytes(fields or {"path": "/", "expected": "valid JSON message"}).decode()
+            return {"ok": False, "rc": error.rc, "code": error.code, "detail": detail}

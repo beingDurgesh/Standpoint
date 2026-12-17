@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import errno
 from base64 import b64encode
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
@@ -17,6 +18,7 @@ import re
 import select
 import shutil
 import signal
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -34,7 +36,10 @@ from standpoint.computer_use import (
     validate_proposal_reply,
 )
 from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
-from standpoint.coordinator import SerialVmActor, Settlement
+from standpoint.coordinator import (
+    SerialVmActor, Settlement, _EVIDENCE_NAME, _TRANSPORT_DATABASE, _TRANSPORT_DB_FILES, _TRANSPORT_NAME,
+    _TRANSPORT_OWNER, _TRANSPORT_SHUTDOWN, _TransportJournal,
+)
 from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable
 from standpoint.observation import public_target
@@ -1492,7 +1497,7 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
     try:
         if evidence is not None:
             evidence["pid"] = proc.pid
-            evidence["start_time"] = _process_start(proc.pid)
+            evidence["start_time"] = _process_start(proc.pid, include_zombie=True)
         deadline = time.monotonic() + TIMEOUT
         while True:
             require(proc.poll() is None, f"standpoint-host exited {proc.returncode}")
@@ -2201,6 +2206,7 @@ def _closed_run_proof(run, run_fd):
     require(isinstance(receipt, dict) and receipt.get("run_id") == run.name
             and receipt.get("status") == "closed" and receipt.get("owned_objects_absent") is True,
             "run closure unproved")
+    require(receipt.get("input_uncertain") is not True, "run retains unresolved input")
     resources = receipt.get("resources")
     require(isinstance(resources, dict) and resources.get("run") == _resource_path(run, directory),
             "run receipt belongs to a different directory")
@@ -2268,6 +2274,245 @@ def _prune_closed_runs(runs, runs_identity):
     except OPERATION_ERRORS:
         # Retention is opportunistic and cannot change an already successful close.
         return
+
+
+_TRANSPORT_STAGE = ".standpoint-reclaim-"
+
+
+class _RetainTransport(ValueError):
+    pass
+
+
+def _transport_domain():
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    require(re.fullmatch(r"[a-f0-9-]{36}", boot) is not None
+            and os.readlink("/proc/self") == str(os.getpid()), "transport owner domain unproved")
+    namespace = os.stat("/proc/self/ns/pid")
+    return {"boot_id": boot, "pid_namespace": [namespace.st_dev, namespace.st_ino]}
+
+
+def _record_transport_owner(directory, identity):
+    try:
+        with _directory_fd(directory) as fd:
+            require(os.path.samestat(identity, os.fstat(fd)), "transport directory changed")
+            lifetime = _transport_domain() | {"pid": os.getpid(),
+                                              "start_time": _process_start(os.getpid(), include_zombie=True)}
+            journal = os.stat(_TRANSPORT_DATABASE, dir_fd=fd, follow_symlinks=False)
+            _publish(directory / _TRANSPORT_OWNER, {
+                "version": 1, "directory": _resource_path(directory, identity),
+                "journal": [journal.st_dev, journal.st_ino], "owner": lifetime,
+            }, directory_fd=fd)
+    except OPERATION_ERRORS:
+        # An unrecorded owner can serve normally. Its state cannot be reclaimed.
+        return
+
+
+def _record_transport_shutdown(directory, identity):
+    try:
+        with _directory_fd(directory) as fd:
+            require(os.path.samestat(identity, os.fstat(fd)), "transport directory changed")
+            _publish(directory / _TRANSPORT_SHUTDOWN, {"status": "closing"}, directory_fd=fd)
+    except OPERATION_ERRORS:
+        return
+
+
+def _transport_file(fd, name):
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600):
+        raise _RetainTransport("unsafe_transport_contents")
+    return (*_retention_stamp(info), info.st_size)
+
+
+def _transport_files(fd):
+    names = os.listdir(fd)
+    if any(name not in _TRANSPORT_DB_FILES and name not in {_TRANSPORT_OWNER, _TRANSPORT_SHUTDOWN}
+           and not _EVIDENCE_NAME.fullmatch(name) for name in names):
+        raise _RetainTransport("unsafe_transport_contents")
+    return {name: _transport_file(fd, name) for name in names}
+
+
+def _transport_owner_proof(directory, fd):
+    try:
+        stamp = _transport_file(fd, _TRANSPORT_OWNER)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(_TRANSPORT_OWNER, flags, dir_fd=fd), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require((*_retention_stamp(info), info.st_size) == stamp and 0 < info.st_size <= 4096,
+                    "transport owner record changed")
+            receipt = json.loads(stream.read(4097))
+        require(_transport_file(fd, _TRANSPORT_OWNER) == stamp and isinstance(receipt, dict)
+                and receipt.get("version") == 1 and isinstance(receipt.get("owner"), dict),
+                "invalid transport owner record")
+    except (*OPERATION_ERRORS, RecursionError) as error:
+        raise _RetainTransport("owner_unproved") from error
+    if receipt.get("directory") != _resource_path(directory, os.fstat(fd)):
+        raise _RetainTransport("directory_changed")
+    return receipt, stamp
+
+
+def _check_transport_owner(owner, *, local):
+    try:
+        pid, birth = owner.get("pid"), owner.get("start_time")
+        require(positive(pid) and positive(birth)
+                and all(owner.get(key) == value for key, value in _transport_domain().items()),
+                "transport owner domain changed")
+        live = _process_start(pid, include_zombie=True) == birth
+    except OPERATION_ERRORS as error:
+        raise _RetainTransport("owner_unproved") from error
+    if local and (not live or pid != os.getpid()):
+        raise _RetainTransport("owner_unproved")
+    if not local and live:
+        raise _RetainTransport("owner_live")
+
+
+def _transport_journal_reason(fd, receipt, files):
+    journal = files.get(_TRANSPORT_DATABASE)
+    if journal is None or list(journal[:2]) != receipt.get("journal"):
+        raise _RetainTransport("journal_unproved")
+    # Pin existing SQLite files before SQLite opens them. Only shared-memory
+    # bookkeeping may change during the read.
+    wal = _TRANSPORT_DATABASE + "-wal"
+    shm = _TRANSPORT_DATABASE + "-shm"
+    try:
+        with ExitStack() as pins:
+            for name in _TRANSPORT_DB_FILES & files.keys():
+                pin = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                pins.callback(os.close, pin)
+            reason = _TransportJournal.retention(fd, wal_present=wal in files)
+    except sqlite3.Error as error:
+        code = getattr(error, "sqlite_errorcode", 0) & 255
+        raise _RetainTransport("evidence_in_use" if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                               else "journal_unproved") from error
+    except (AttributeError, KeyError, TypeError, RecursionError, ValueError) as error:
+        raise _RetainTransport("journal_unproved") from error
+    current = _transport_files(fd)
+    if any(current.get(name) != files.get(name) for name in (current.keys() | files.keys()) - {shm}):
+        raise _RetainTransport("directory_changed")
+    return reason, current
+
+
+def _lease_transport_files(fd, files, stack):
+    # Kernel write leases also detect SQLite handles, raw file opens and mmaps
+    # held by readers outside Standpoint. A new opener requests a lease break.
+    leased = {}
+    for name, stamp in files.items():
+        file_fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        stack.callback(os.close, file_fd)
+        info = os.fstat(file_fd)
+        if (*_retention_stamp(info), info.st_size) != stamp:
+            raise _RetainTransport("directory_changed")
+        try:
+            # Use an ignored default signal while installing the lease, then clear the signal owner.
+            fcntl.fcntl(file_fd, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(file_fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            fcntl.fcntl(file_fd, fcntl.F_SETOWN, 0)
+        except BlockingIOError as error:
+            raise _RetainTransport("evidence_in_use") from error
+        except (AttributeError, OSError) as error:
+            raise _RetainTransport("reclamation_unavailable") from error
+        leased[name] = file_fd
+    return leased
+
+
+def _remove_transport(directory, parent_fd, fd, files, owner, *, local):
+    parent = directory.parent
+    staged = directory.name.startswith(_TRANSPORT_STAGE)
+    target = directory if staged else parent / (_TRANSPORT_STAGE + directory.name)
+    _require_same_directory(parent, parent_fd)
+    _require_same_exchange(directory, parent_fd, fd)
+    with ExitStack() as leases:
+        leased = _lease_transport_files(fd, files, leases)
+        if not staged:
+            _rename_run_noreplace(parent_fd, directory.name, target.name)
+        removing = False
+        try:
+            _require_same_directory(parent, parent_fd)
+            _require_same_exchange(target, parent_fd, fd)
+            if _transport_files(fd) != files:
+                raise _RetainTransport("directory_changed")
+            _check_transport_owner(owner, local=local)
+            if any(fcntl.fcntl(file_fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for file_fd in leased.values()):
+                raise _RetainTransport("evidence_in_use")
+            # Keep the owner record and the journal until the last unlinks so
+            # an interrupted sweep can recheck the same directory on retry.
+            for name in sorted(files, key=lambda name: (name == _TRANSPORT_OWNER, name == _TRANSPORT_DATABASE)):
+                _require_same_exchange(target, parent_fd, fd)
+                if _transport_file(fd, name) != files[name]:
+                    raise _RetainTransport("directory_changed")
+                if fcntl.fcntl(leased[name], fcntl.F_GETLEASE) != fcntl.F_WRLCK:
+                    raise _RetainTransport("evidence_in_use")
+                os.unlink(name, dir_fd=fd)
+                removing = True
+            _require_same_exchange(target, parent_fd, fd)
+            os.rmdir(target.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        except (*OPERATION_ERRORS, RecursionError):
+            if not staged and not removing:
+                try:
+                    _rename_run_noreplace(parent_fd, target.name, directory.name)
+                except OSError:
+                    # Preserve both entries if the original name has been occupied.
+                    pass
+            raise
+
+
+def _try_reclaim_transport(directory, parent_fd, *, owner=None):
+    if directory.name.startswith(_TRANSPORT_STAGE):
+        original = directory.with_name(directory.name.removeprefix(_TRANSPORT_STAGE))
+    else:
+        original = directory
+    try:
+        with _exchange_fd(directory, parent_fd) as fd:
+            info = os.fstat(fd)
+            _require_private_mode(directory, info)
+            _require_same_exchange(directory, parent_fd, fd)
+            if owner is not None and not os.path.samestat(owner, info):
+                return "directory_changed"
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            receipt, stamp = _transport_owner_proof(original, fd)
+            _check_transport_owner(receipt["owner"], local=owner is not None)
+            files = _transport_files(fd)
+            if files.get(_TRANSPORT_OWNER) != stamp:
+                return "directory_changed"
+            if owner is None and _TRANSPORT_SHUTDOWN in files:
+                return "teardown_unproved"
+            reason, files = _transport_journal_reason(fd, receipt, files)
+            if owner is not None and reason in {None, "input_uncertain"} and _TRANSPORT_SHUTDOWN in files:
+                _require_same_directory(directory.parent, parent_fd)
+                _require_same_exchange(directory, parent_fd, fd)
+                os.unlink(_TRANSPORT_SHUTDOWN, dir_fd=fd)
+                os.fsync(fd)
+                del files[_TRANSPORT_SHUTDOWN]
+            if reason is None:
+                _remove_transport(directory, parent_fd, fd, files, receipt["owner"], local=owner is not None)
+            return reason
+    except _RetainTransport as error:
+        return str(error)
+    except BlockingIOError:
+        return "evidence_in_use"
+    except (FileNotFoundError, NotADirectoryError, WireError):
+        return "directory_changed"
+    except OSError as error:
+        return "directory_changed" if error.errno in {errno.ELOOP, errno.EEXIST} else "reclamation_unavailable"
+
+
+def _reclaim_transport(directory, *, owner):
+    with _directory_fd(directory.parent) as fd:
+        return _try_reclaim_transport(directory, fd, owner=owner)
+
+
+def _reclaim_transports(runs):
+    retained = {}
+    try:
+        with _directory_fd(runs) as fd:
+            for name in sorted(os.listdir(fd)):
+                if _TRANSPORT_NAME.fullmatch(name.removeprefix(_TRANSPORT_STAGE)):
+                    if reason := _try_reclaim_transport(runs / name, fd):
+                        retained[name] = reason
+    except OPERATION_ERRORS:
+        retained["inventory"] = "reclamation_unavailable"
+    return retained
 
 
 class _DynamicAllocation:
@@ -3013,6 +3258,8 @@ def _serve_control(args, runs, *, selected_release=None):
         return _DynamicAllocation(runs, launch, selected_release=selected_release)
 
     with cancel.signals():
+        for name, reason in _reclaim_transports(runs).items():
+            print(f"standpoint: retained transport {name} ({reason})", file=sys.stderr)
         coordinator = TransportCoordinator(
             runs, allocate=allocate, vm_actor=_PreparedVmActor, vm_registry=PreparedVmRegistry)
         _vm_control_contract(coordinator)
@@ -3026,6 +3273,9 @@ def _serve_control(args, runs, *, selected_release=None):
             if not coordinator.shutdown():
                 print("standpoint: control teardown failed", file=sys.stderr)
                 status = REFUSED
+            elif coordinator.retained_state:
+                print(f"standpoint: retained transport {coordinator.state.name} ({coordinator.retained_state})",
+                      file=sys.stderr)
     if status == OK and cancel.signum is not None:
         return SIGNAL_EXIT[cancel.signum]
     return status

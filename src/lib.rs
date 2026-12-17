@@ -15,7 +15,47 @@ pub mod vm;
 pub mod x11;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{fmt, fs::File, io, io::Read};
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OsKind {
+    NotFound,
+    PermissionDenied,
+    InvalidInput,
+    Unsupported,
+    TimedOut,
+    AlreadyExists,
+    StorageFull,
+    Other,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OsCause {
+    kind: OsKind,
+    pub(crate) errno: Option<i32>,
+}
+
+impl From<&io::Error> for OsCause {
+    fn from(error: &io::Error) -> Self {
+        let kind = match error.kind() {
+            io::ErrorKind::NotFound => OsKind::NotFound,
+            io::ErrorKind::PermissionDenied => OsKind::PermissionDenied,
+            io::ErrorKind::InvalidInput => OsKind::InvalidInput,
+            io::ErrorKind::Unsupported => OsKind::Unsupported,
+            io::ErrorKind::TimedOut => OsKind::TimedOut,
+            io::ErrorKind::AlreadyExists => OsKind::AlreadyExists,
+            io::ErrorKind::StorageFull => OsKind::StorageFull,
+            _ => OsKind::Other,
+        };
+        Self {
+            kind,
+            errno: error.raw_os_error(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +86,15 @@ impl Fault {
             rc: 3,
         }
     }
+    pub(crate) fn cleanup_io(error: impl Into<io::Error>) -> Self {
+        Self::cleanup(json!(OsCause::from(&error.into())))
+    }
+    pub(crate) fn wire(code: &str, path: &str, expected: &str) -> Self {
+        Self {
+            detail: json!({"path": path, "expected": expected}).to_string(),
+            ..Self::refuse(code)
+        }
+    }
 }
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,19 +104,22 @@ impl fmt::Display for Fault {
 impl std::error::Error for Fault {}
 impl From<io::Error> for Fault {
     fn from(e: io::Error) -> Self {
-        Self::runtime(e)
+        Self::runtime(json!(OsCause::from(&e)))
     }
 }
 impl From<rustix::io::Errno> for Fault {
     fn from(e: rustix::io::Errno) -> Self {
-        Self::runtime(e)
+        Self::from(io::Error::from(e))
     }
 }
 impl From<serde_json::Error> for Fault {
-    fn from(e: serde_json::Error) -> Self {
-        let mut fault = Self::refuse("invalid_message");
-        fault.detail = e.to_string();
-        fault
+    fn from(error: serde_json::Error) -> Self {
+        // Legacy native callers receive the scalar diagnostic. The Run codec
+        // classifies its own decode errors through Fault::wire.
+        Self {
+            detail: error.to_string(),
+            ..Self::refuse("invalid_message")
+        }
     }
 }
 pub type Result<T> = std::result::Result<T, Fault>;

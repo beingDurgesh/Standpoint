@@ -10,8 +10,8 @@ use super::{
     ACC, APP, APP_UNREGISTERED, AX_DEADLINE, COMPONENT, CONTROL_SUBSCRIBE_BUDGET, ClickTarget,
     ControlEvents, ControlRegistration, DB, DB_PATH, PROGRAM_POLL_INTERVAL, PROGRAM_TREE_DEPTH,
     ProgramAccess, REGISTRY, REGISTRY_PATH, ROOT, TEXT, TREE_INCOMPLETE, WINDOW_MISMATCH,
-    ax_socket_identity, check_program_bus, program_bus_connect_error, program_reader_init,
-    wait_for_control,
+    ax_socket_identity, check_program_bus, contains, embedded_pane, program_bus_connect_error,
+    program_reader_init, wait_for_control,
 };
 use crate::{
     Fault, Result,
@@ -91,6 +91,8 @@ const VALUE_UNAVAILABLE: &str = "ax_value_unavailable";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const CHILD_LIMIT: usize = 128;
 const NODE_LIMIT: usize = 384;
+/// The click receiver recheck's descent bound, shared by the cut readback.
+const HIT_DEPTH: usize = 32;
 const TEXT_LIMIT: usize = 4096;
 /// Sibling queries in flight at once.
 const PIPELINE: usize = 32;
@@ -395,7 +397,13 @@ struct Row {
     role: u32,
     children: Vec<String>,
     listed: Option<(String, Bounds)>,
+    /// Bounds of this embedded pane's forward parent and of the pane itself.
+    pane: Option<(Bounds, Bounds)>,
+    pointer_clip: Option<Bounds>,
+    geometry_withheld: bool,
     text: Option<String>,
+    /// A bounded Controls readback left this node's children out.
+    cut: bool,
 }
 
 type Tree = HashMap<String, (String, Row)>;
@@ -407,7 +415,7 @@ struct Session<'a> {
     program_readback: bool,
 }
 
-async fn pipelined<T, F: Future<Output = Result<T>>>(
+pub(super) async fn pipelined<T, F: Future<Output = Result<T>>>(
     work: impl IntoIterator<Item = F>,
 ) -> Result<Vec<T>> {
     let mut work = work.into_iter();
@@ -816,9 +824,10 @@ impl Session<'_> {
     async fn node(
         self,
         app: &str,
-        path: &str,
+        (path, parent): (&str, &str),
         calculator: bool,
         readback: Option<ReadbackKind>,
+        (surface, parent_row): (Bounds, Option<&Row>),
     ) -> Result<Row> {
         let states = self.states(app, path).await?;
         if has(states, &[State::Defunct]) || !has(states, &[State::Showing, State::Visible]) {
@@ -830,6 +839,32 @@ impl Session<'_> {
             } else {
                 self.call(app, path, ACC, "GetRole", &()).await?
             };
+        let mut geometry_withheld = parent_row.is_some_and(|row| row.geometry_withheld);
+        let mut pointer_clip = parent_row.and_then(|row| row.pointer_clip);
+        let mut pane = None;
+        if !geometry_withheld && role == Role::RootPane as u32 {
+            pane = self
+                .pane_bounds(app, parent, path)
+                .await
+                .filter(|(parent, pane)| {
+                    embedded_pane(pointer_clip.unwrap_or(surface), *parent, *pane)
+                });
+            if let Some((_, bounds)) = pane {
+                pointer_clip = Some(bounds);
+            } else {
+                geometry_withheld = true;
+            }
+        } else if !geometry_withheld
+            && let Some(clip) = pointer_clip
+            && matches!(Role::try_from(role), Ok(Role::ScrollPane | Role::Viewport))
+        {
+            pointer_clip = self
+                .extents(app, path, CoordType::Window)
+                .await
+                .ok()
+                .filter(|bounds| contains(clip, *bounds));
+            geometry_withheld = pointer_clip.is_none();
+        }
         let mut text = None;
         if calculator && has(states, &[State::Editable]) {
             let interfaces: Vec<String> = self.call(app, path, ACC, "GetInterfaces", &()).await?;
@@ -837,25 +872,172 @@ impl Session<'_> {
                 text = Some(self.text(app, path).await?);
             }
         }
-        let listed = if has(states, &[State::Sensitive])
+        let listed = if !geometry_withheld
+            && has(states, &[State::Sensitive])
             && match readback {
                 None => listed(role),
                 Some(ReadbackKind::Controls) => stateful(role),
                 _ => false,
             } {
             let name = self.name(app, path).await?;
-            Some((name, self.extents(app, path, CoordType::Window).await?))
+            let bounds = self.extents(app, path, CoordType::Window).await?;
+            if pointer_clip.is_none_or(|clip| contains(clip, bounds)) {
+                Some((name, bounds))
+            } else {
+                geometry_withheld = true;
+                None
+            }
         } else {
             None
+        };
+        // AXP1: the Controls readback of a large window reads a long child
+        // list's count before the list and cuts it instead of failing. A node
+        // without a readable count is listed under the ordinary limits.
+        let (children, cut) = if readback == Some(ReadbackKind::Controls) && !calculator {
+            let count: Option<OwnedValue> = self
+                .call(app, path, PROPERTIES, "Get", &(ACC, "ChildCount"))
+                .await
+                .ok();
+            match count.map(|count| i32::try_from(count).map(usize::try_from)) {
+                None => (self.children(app, path).await?, false),
+                Some(Ok(Ok(0))) => (Vec::new(), false),
+                Some(Ok(Ok(count))) if count <= CHILD_LIMIT => {
+                    (self.children(app, path).await?, false)
+                }
+                Some(_) => (Vec::new(), true),
+            }
+        } else {
+            (self.children(app, path).await?, false)
         };
         Ok(Row {
             shown: true,
             states,
             role,
-            children: self.children(app, path).await?,
+            children,
             listed,
+            pane,
+            pointer_clip,
+            geometry_withheld,
             text,
+            cut,
         })
+    }
+
+    async fn pane_bounds(self, app: &str, parent: &str, pane: &str) -> Option<(Bounds, Bounds)> {
+        let parent = self.extents(app, parent, CoordType::Window).await.ok()?;
+        let pane = self.extents(app, pane, CoordType::Window).await.ok()?;
+        Some((parent, pane))
+    }
+
+    /// Follow the recorded forward edges, including any ancestors skipped by
+    /// a hit reply. Rejoin each embedded pane to its live edge and geometry.
+    async fn pointer_path(self, walk: &Walk, tree: &Tree, start: &str) -> Result<Vec<String>> {
+        let app = walk.application.as_str();
+        let mut path = start.to_owned();
+        let mut chain = Vec::new();
+        for _ in 0..=HIT_DEPTH {
+            require(!chain.contains(&path), TARGET_CHANGED)?;
+            chain.push(path.clone());
+            if path == walk.window {
+                chain.reverse();
+                return Ok(chain);
+            }
+            if let Some((parent, row)) = tree.get(&path) {
+                require(!row.geometry_withheld, TARGET_CHANGED)?;
+                if let Some(bounds) = row.pane {
+                    let count: OwnedValue = self
+                        .call(app, parent, PROPERTIES, "Get", &(ACC, "ChildCount"))
+                        .await?;
+                    let count = i32::try_from(count).map_err(Fault::runtime)?;
+                    require(
+                        (1..=NODE_LIMIT as i32).contains(&count)
+                            && self.children(app, parent).await?.contains(&path)
+                            && self.call::<u32, _>(app, &path, ACC, "GetRole", &()).await?
+                                == Role::RootPane as u32
+                            && self.pane_bounds(app, parent, &path).await == Some(bounds),
+                        TARGET_CHANGED,
+                    )?;
+                } else if row.pointer_clip.is_some() {
+                    require(self.parent(app, &path).await? == *parent, TARGET_CHANGED)?;
+                    if matches!(
+                        Role::try_from(row.role),
+                        Ok(Role::ScrollPane | Role::Viewport)
+                    ) {
+                        require(
+                            self.extents(app, &path, CoordType::Window).await.ok()
+                                == row.pointer_clip,
+                            TARGET_CHANGED,
+                        )?;
+                    }
+                }
+                path = parent.clone();
+            } else {
+                let role: u32 = self.call(app, &path, ACC, "GetRole", &()).await?;
+                require(role != Role::RootPane as u32, TARGET_CHANGED)?;
+                path = self.parent(app, &path).await?;
+            }
+        }
+        Err(Fault::refuse(TARGET_CHANGED))
+    }
+
+    /// Whether a click at a control's center lands on it, as the click
+    /// receiver recheck resolves a point: the descent stops at an object
+    /// without a Component interface, and the first interactive object at or
+    /// above the deepest hit must be the control itself.
+    async fn lands_on(self, walk: &Walk, tree: &Tree, control: &Control) -> Result<bool> {
+        let app = walk.application.as_str();
+        let (x, y, width, height) = control.bounds;
+        let (Some(x), Some(y)) = (x.checked_add(width / 2), y.checked_add(height / 2)) else {
+            return Ok(false);
+        };
+        if width <= 0 || height <= 0 {
+            return Ok(false);
+        }
+        let point = (x, y, CoordType::Window as u32);
+        let mut path = walk.window.clone();
+        let mut hits = vec![path.clone()];
+        for _ in 0..=HIT_DEPTH {
+            let interfaces: Vec<String> = self.call(app, &path, ACC, "GetInterfaces", &()).await?;
+            if !interfaces.iter().any(|name| name == COMPONENT) {
+                break;
+            }
+            let hit: ObjectRefOwned = self
+                .call(app, &path, COMPONENT, "GetAccessibleAtPoint", &point)
+                .await?;
+            if hit.is_null() {
+                break;
+            }
+            if hit.name_as_str() != Some(app) {
+                return Ok(false);
+            }
+            if hit.path_as_str() == path {
+                break;
+            }
+            if hits.len() > HIT_DEPTH {
+                return Ok(false);
+            }
+            path = hit.path_as_str().into();
+            hits.push(path.clone());
+        }
+        for _ in 0..HIT_DEPTH {
+            if path == walk.window {
+                return Ok(false);
+            }
+            let role: u32 = self.call(app, &path, ACC, "GetRole", &()).await?;
+            if listed(role) {
+                if path != control.object || role != control.role {
+                    return Ok(false);
+                }
+                let chain = self.pointer_path(walk, tree, hits.last().unwrap()).await?;
+                let mut ancestors = chain.iter();
+                return Ok(hits.iter().all(|hit| ancestors.any(|path| path == hit))
+                    && chain.contains(&control.object)
+                    && (tree[&path].1.pointer_clip.is_none()
+                        || self.extents(app, &path, CoordType::Window).await? == control.bounds));
+            }
+            path = self.parent(app, &path).await?;
+        }
+        Ok(false)
     }
 
     async fn ancestry(self, walk: &Walk, tree: &Tree, object: &str) -> Result<()> {
@@ -889,6 +1071,9 @@ impl Session<'_> {
         let control = walk.control(target)?;
         let object = control.object.as_str();
         self.ancestry(walk, tree, object).await?;
+        if tree[object].1.pointer_clip.is_some() {
+            self.pointer_path(walk, tree, object).await?;
+        }
         let states = self.states(app, object).await?;
         let role: u32 = self.call(app, object, ACC, "GetRole", &()).await?;
         let name = self.name(app, object).await?;
@@ -938,6 +1123,13 @@ impl Session<'_> {
         let (registry, app) = self.identify(service, pinned, &scope.witness).await?;
         let window = self.window(&app, scope, readback.is_some()).await?;
         let calculator = scope.calculator();
+        let bounded = readback == Some(ReadbackKind::Controls) && !calculator;
+        let surface = (
+            0,
+            0,
+            i32::from(scope.witness.width),
+            i32::from(scope.witness.height),
+        );
         let top = self.children(&app, &window).await?;
         let mut tree = Tree::new();
         let mut seen = HashSet::from([window.clone()]);
@@ -947,7 +1139,27 @@ impl Session<'_> {
             .collect();
         let mut found = level.len();
         let mut depth = 1;
-        while !level.is_empty() {
+        // AXP1 r2: a bounded Controls walk lists a menu's children only after
+        // every other level, so the hidden items of closed menus cannot crowd
+        // visible tool bars out of the node limit. Each deferred list is read
+        // in tree order while it fits and named as cut once it does not.
+        let mut menus: Vec<(String, Vec<String>)> = Vec::new();
+        loop {
+            if level.is_empty() {
+                for (path, children) in std::mem::take(&mut menus) {
+                    let row = &mut tree.get_mut(&path).unwrap().1;
+                    if found + children.len() > NODE_LIMIT {
+                        row.cut = true;
+                        continue;
+                    }
+                    found += children.len();
+                    level.extend(children.iter().map(|child| (child.clone(), path.clone())));
+                    row.children = children;
+                }
+                if level.is_empty() {
+                    break;
+                }
+            }
             require(
                 (readback.is_some() || depth <= PROGRAM_TREE_DEPTH)
                     && found <= NODE_LIMIT
@@ -955,13 +1167,26 @@ impl Session<'_> {
                 TREE_INCOMPLETE,
             )?;
             let mut next = Vec::new();
-            let rows = pipelined(
-                level
-                    .iter()
-                    .map(|(path, _)| self.node(&app, path, calculator, readback)),
-            )
+            let rows = pipelined(level.iter().map(|(path, parent)| {
+                self.node(
+                    &app,
+                    (path, parent),
+                    calculator,
+                    readback,
+                    (surface, tree.get(parent).map(|(_, row)| row)),
+                )
+            }))
             .await?;
-            for ((path, parent), row) in level.into_iter().zip(rows) {
+            for ((path, parent), mut row) in level.into_iter().zip(rows) {
+                if bounded && row.role == Role::Menu as u32 && !row.children.is_empty() {
+                    menus.push((path.clone(), std::mem::take(&mut row.children)));
+                }
+                if bounded && found + row.children.len() > NODE_LIMIT {
+                    // The walk keeps its breadth-first prefix and names the rest
+                    // as cut. The same tree is always cut at the same node.
+                    row.children.clear();
+                    row.cut = true;
+                }
                 found += row.children.len();
                 require(found <= NODE_LIMIT, TREE_INCOMPLETE)?;
                 next.extend(
@@ -1250,11 +1475,17 @@ impl Reader {
                 ..session
             };
             let (walk, tree) = session.walk(service, pinned, scope, Some(kind)).await?;
+            let cut = tree.values().any(|(_, row)| row.cut);
+            let geometry_withheld = tree.values().any(|(_, row)| row.geometry_withheld);
             let mut focused = walk
                 .focus
                 .iter()
                 .filter(|path| has(tree[*path].1.states, &[State::Sensitive]));
-            let focus = focused.next().filter(|_| focused.next().is_none()).cloned();
+            // A cut walk cannot prove the focus unique, so no key effect rests on it.
+            let focus = focused
+                .next()
+                .filter(|_| focused.next().is_none() && !cut)
+                .cloned();
             let chooser = if kind == ReadbackKind::SaveAs {
                 session.chooser(&walk, &tree).await?
             } else {
@@ -1265,10 +1496,34 @@ impl Reader {
                     .call::<u32, _>(&walk.application, &walk.window, ACC, "GetRole", &())
                     .await?
                     == Role::Dialog as u32;
+            // Over a cut walk a control is published only where a click at its
+            // center lands on it, so no duplicate in a cut subtree can receive it.
+            let (walk_ref, tree_ref) = (&walk, &tree);
+            let landed = pipelined(walk.controls.iter().map(|control| async move {
+                let needs_hit =
+                    cut || geometry_withheld || tree_ref[&control.object].1.pointer_clip.is_some();
+                Ok(!needs_hit
+                    || session
+                        .lands_on(walk_ref, tree_ref, control)
+                        .await
+                        .unwrap_or(false))
+            }))
+            .await?;
+            let landed: HashSet<_> = walk
+                .controls
+                .iter()
+                .zip(landed)
+                .filter_map(|(control, landed)| landed.then_some(control.object.as_str()))
+                .collect();
             session
                 .check_walk(service, pinned, scope, &walk, true)
                 .await?;
-            let controls = walk.legacy();
+            let controls: Vec<_> = walk
+                .legacy()
+                .into_iter()
+                .filter(|(node, ..)| landed.contains(node.as_str()))
+                .collect();
+            drop(landed);
             Ok(Readback {
                 application: walk.application,
                 window: walk.window,

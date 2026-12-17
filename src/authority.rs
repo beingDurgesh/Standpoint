@@ -1662,30 +1662,10 @@ impl ProgramEdit {
 
     fn join(
         before: ProgramSample,
-        mut after: ProgramSample,
+        after: ProgramSample,
         expects_editor: bool,
     ) -> Result<ProgramSample> {
-        require(before.receiver == after.receiver, "ax_receiver_changed")?;
-        require(
-            before.snapshot.editable == after.snapshot.editable,
-            "ax_editable_changed",
-        )?;
-        if let Err(reason) = &after.snapshot.editable
-            && expects_editor
-            && matches!(reason.as_str(), EDITABLE_MISSING | EDITABLE_UNAVAILABLE)
-        {
-            return Err(Fault::refuse(reason));
-        }
-        let before_omitted = before.snapshot.click_budget_omitted_count;
-        let after_omitted = after.snapshot.click_budget_omitted_count;
-        if before.snapshot.targets != after.snapshot.targets
-            || (before_omitted > 0) != (after_omitted > 0)
-        {
-            after.snapshot.targets.clear();
-        }
-        // The samples can omit the same controls. Their maximum is a lower bound.
-        after.snapshot.click_budget_omitted_count = before_omitted.max(after_omitted);
-        Ok(after)
+        ProgramSample::join(before, after, expects_editor)
     }
 
     fn published(&self, frame: &str) -> Option<&EditSnapshot> {
@@ -1726,6 +1706,9 @@ impl ProgramEdit {
             if snapshot.click_budget_omitted_count > 0 {
                 reply["click_budget_omitted"] = json!(true);
                 reply["click_budget_omitted_count"] = json!(snapshot.click_budget_omitted_count);
+            }
+            if !snapshot.cut.is_empty() {
+                reply["ax_tree_cut"] = snapshot.cut.view();
             }
         }
         if let ProgramAx::Joined(sample) = &view.ax {
@@ -4146,8 +4129,14 @@ impl Binding {
                             _ if spreadsheet => proof
                                 .ax_fallback
                                 .set(Some("ax_spreadsheet_editor_unavailable")),
+                            // A bounded walk holds no AX witness for a cut subtree.
+                            _ if !current.cut.is_empty() => {
+                                proof.ax_fallback.set(Some("ax_tree_incomplete"))
+                            }
                             _ => {}
                         }
+                    } else if !current.cut.is_empty() {
+                        proof.ax_fallback.set(Some("ax_tree_incomplete"));
                     }
                 }
                 authority_live()
@@ -8016,7 +8005,10 @@ mod raster_ax {
         ipc,
     };
     use atspi_common::{CoordType, ObjectRefOwned, Role, State, StateSet};
-    use std::path::PathBuf;
+    use std::{
+        collections::{HashMap, VecDeque},
+        path::PathBuf,
+    };
     use tokio::{
         net::UnixStream,
         runtime::{Builder, Runtime},
@@ -8030,6 +8022,7 @@ mod raster_ax {
     const ACC: &str = "org.a11y.atspi.Accessible";
     const COMPONENT: &str = "org.a11y.atspi.Component";
     const CHANGED: &str = "ax_target_changed";
+    const NULL: &str = "/org/a11y/atspi/null";
 
     pub(super) struct Access {
         runtime: Runtime,
@@ -8126,55 +8119,155 @@ mod raster_ax {
         app: &str,
         window: &str,
         point: (i32, i32),
+        surface: (i32, i32, i32, i32),
     ) -> Result<(String, Role, StateSet, &'static str)> {
         let coords = (point.0, point.1, CoordType::Window as u32);
-        let mut path = window.to_owned();
-        let mut descended = false;
-        for _ in 0..24 {
-            let interfaces: Vec<String> = call(bus, app, &path, ACC, "GetInterfaces", &()).await?;
+        let mut hits = vec![window.to_owned()];
+        loop {
+            let path = hits.last().unwrap();
+            let interfaces: Vec<String> = call(bus, app, path, ACC, "GetInterfaces", &()).await?;
             if !interfaces.iter().any(|name| name == COMPONENT) {
-                descended = true;
                 break;
             }
             let node: ObjectRefOwned =
-                call(bus, app, &path, COMPONENT, "GetAccessibleAtPoint", &coords).await?;
-            if node.is_null() || node.path_as_str() == path {
-                descended = true;
+                call(bus, app, path, COMPONENT, "GetAccessibleAtPoint", &coords).await?;
+            if node.is_null() || node.path_as_str() == NULL {
                 break;
             }
             require(node.name_as_str() == Some(app), CHANGED)?;
-            path = node.path_as_str().into();
-        }
-        require(descended, CHANGED)?;
-        let mut receiver = None;
-        for _ in 0..24 {
-            if path == window {
-                return receiver.ok_or_else(|| Fault::refuse(CHANGED));
+            if node.path_as_str() == path {
+                break;
             }
-            if receiver.is_none() {
-                let raw: u32 = call(bus, app, &path, ACC, "GetRole", &()).await?;
-                let role = Role::try_from(raw).map_err(Fault::runtime)?;
-                let states: StateSet = call(bus, app, &path, ACC, "GetState", &()).await?;
-                require(visible(states), CHANGED)?;
-                let kind = if states.contains(State::Editable) {
-                    Some("editable")
-                } else {
-                    control_role(role)
-                };
-                if let Some(kind) = kind {
-                    require(states.contains(State::Sensitive), CHANGED)?;
-                    receiver = Some((path.clone(), role, states, kind));
-                }
-            }
-            let parent = ObjectRefOwned::try_from(property(bus, app, &path, "Parent").await?)
-                .map_err(Fault::runtime)?;
             require(
-                !parent.is_null() && parent.name_as_str() == Some(app),
+                hits.len() <= atspi::PROGRAM_WALK_DEPTH
+                    && !hits.iter().any(|path| path == node.path_as_str()),
                 CHANGED,
             )?;
-            path = parent.path_as_str().into();
+            hits.push(node.path_as_str().into());
+        }
+        let route = in_window(bus, app, window, hits.last().unwrap())
+            .await
+            .ok_or_else(|| Fault::refuse(CHANGED))?;
+        // A provider can skip ancestors in a hit reply. The whole owned
+        // route must still contain the observed hits in order.
+        let mut ancestors = route.iter();
+        require(
+            hits.iter().all(|hit| ancestors.any(|path| path == hit)),
+            CHANGED,
+        )?;
+        let mut clip = surface;
+        let mut roles = Vec::new();
+        for pair in route.windows(2) {
+            let (parent, path) = (&pair[0], &pair[1]);
+            let raw: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
+            if raw == Role::RootPane as u32 {
+                require(
+                    atspi::bounded_children(bus, app, parent)
+                        .await
+                        .iter()
+                        .any(|child| child.path_as_str() == path),
+                    CHANGED,
+                )?;
+                let parent = atspi::component_extents(bus, app, parent, CoordType::Window)
+                    .await
+                    .map_err(|_| Fault::refuse(CHANGED))?;
+                let pane = atspi::component_extents(bus, app, path, CoordType::Window)
+                    .await
+                    .map_err(|_| Fault::refuse(CHANGED))?;
+                require(atspi::embedded_pane(clip, parent, pane), CHANGED)?;
+                require(atspi::contains(pane, (point.0, point.1, 1, 1)), CHANGED)?;
+                clip = pane;
+            }
+            roles.push((path, raw));
+        }
+        for (path, raw) in roles.into_iter().rev() {
+            let role = Role::try_from(raw).map_err(Fault::runtime)?;
+            let states: StateSet = call(bus, app, path, ACC, "GetState", &()).await?;
+            require(visible(states), CHANGED)?;
+            let kind = if states.contains(State::Editable) {
+                Some("editable")
+            } else {
+                control_role(role)
+            };
+            if let Some(kind) = kind {
+                // AXP1 r2: an editable follows the observation's rule; a
+                // control still needs Sensitive.
+                let sensitive = if kind == "editable" {
+                    atspi::editable_sensitive(states, raw)
+                } else {
+                    states.contains(State::Sensitive)
+                };
+                require(sensitive, CHANGED)?;
+                return Ok((path.clone(), role, states, kind));
+            }
         }
         Err(Fault::refuse(CHANGED))
+    }
+
+    /// The Parent of `path` in the same application, if it names a live object.
+    async fn parent_of(bus: &Connection, app: &str, path: &str) -> Option<String> {
+        let parent =
+            ObjectRefOwned::try_from(property(bus, app, path, "Parent").await.ok()?).ok()?;
+        (!parent.is_null() && parent.path_as_str() != NULL && parent.name_as_str() == Some(app))
+            .then(|| parent.path_as_str().to_owned())
+    }
+
+    /// The bounded route to `start`, even when a toolkit reports an orphaned
+    /// duplicate of an ancestor and only its forward edge joins the window.
+    async fn in_window(
+        bus: &Connection,
+        app: &str,
+        window: &str,
+        start: &str,
+    ) -> Option<Vec<String>> {
+        const LEVELS: usize = 4;
+        const LISTS: usize = 64;
+        let mut chain = vec![start.to_owned()];
+        for distance in 0..=atspi::PROGRAM_WALK_DEPTH {
+            let cursor = chain.last().unwrap();
+            if cursor == window {
+                chain.reverse();
+                return Some(chain);
+            }
+            if distance == atspi::PROGRAM_WALK_DEPTH {
+                break;
+            }
+            match parent_of(bus, app, cursor).await {
+                Some(parent) if !chain.contains(&parent) => chain.push(parent),
+                _ => break,
+            }
+        }
+        let mut queue = VecDeque::from([(window.to_owned(), 0)]);
+        let mut parents = HashMap::from([(window.to_owned(), None)]);
+        for _ in 0..LISTS {
+            let (node, depth) = queue.pop_front()?;
+            for child in atspi::bounded_children(bus, app, &node).await {
+                let child = child.path_as_str();
+                if child == NULL || parents.contains_key(child) {
+                    continue;
+                }
+                parents.insert(child.to_owned(), Some(node.clone()));
+                if let Some(up) = chain.iter().position(|ancestor| ancestor == child)
+                    && depth + 1 + up <= atspi::PROGRAM_WALK_DEPTH
+                {
+                    let mut route = vec![child.to_owned()];
+                    let mut current = child;
+                    while let Some(parent) = parents[current].as_deref() {
+                        route.push(parent.to_owned());
+                        current = parent;
+                    }
+                    if route.iter().all(|prefix| !chain[..up].contains(prefix)) {
+                        route.reverse();
+                        route.extend(chain[..up].iter().rev().cloned());
+                        return Some(route);
+                    }
+                }
+                if depth + 1 < LEVELS {
+                    queue.push_back((child.to_owned(), depth + 1));
+                }
+            }
+        }
+        None
     }
 
     async fn verify_editable(
@@ -8190,23 +8283,11 @@ mod raster_ax {
         require(
             visible(states)
                 && states.contains(State::Editable)
-                && states.contains(State::Sensitive),
+                && atspi::editable_sensitive(states, raw),
             CHANGED,
         )?;
-        let mut cursor = path.to_owned();
-        for _ in 0..24 {
-            if cursor == window {
-                return Ok((path.to_owned(), role, states, "editable"));
-            }
-            let parent = ObjectRefOwned::try_from(property(bus, app, &cursor, "Parent").await?)
-                .map_err(Fault::runtime)?;
-            require(
-                !parent.is_null() && parent.name_as_str() == Some(app),
-                CHANGED,
-            )?;
-            cursor = parent.path_as_str().into();
-        }
-        Err(Fault::refuse(CHANGED))
+        require(in_window(bus, app, window, path).await.is_some(), CHANGED)?;
+        Ok((path.to_owned(), role, states, "editable"))
     }
 
     impl Access {
@@ -8412,7 +8493,8 @@ mod raster_ax {
                             }
                             (None, None) => return Err(Fault::refuse(CHANGED)),
                         };
-                        hit(&bus, app, &window, point).await?
+                        let surface = (0, 0, i32::from(w.width), i32::from(w.height));
+                        hit(&bus, app, &window, point, surface).await?
                     }
                 };
                 let coord_type = if kind == "editable" {
@@ -10907,7 +10989,7 @@ impl SuccessorBasis {
             complete: observed,
         };
         for snapshot in snapshots {
-            basis.complete &= snapshot.click_budget_omitted_count == 0;
+            basis.complete &= snapshot.inventory_complete();
             basis.objects.extend(
                 snapshot
                     .targets
@@ -11452,7 +11534,7 @@ fn receiver_successor(
     let (rx, ry, rw, rh) = proof.region;
     if issued.view.name.as_deref().is_none_or(str::is_empty)
         || !basis.complete
-        || snapshot.click_budget_omitted_count != 0
+        || !snapshot.inventory_complete()
         || rows.len() != snapshot.targets.len()
         || !holds((rx.into(), ry.into(), rw.into(), rh.into()))
     {
@@ -13188,6 +13270,8 @@ mod tests {
                 editable: Err(reason.into()),
                 targets: Vec::new(),
                 click_budget_omitted_count: 0,
+                geometry_withheld: false,
+                cut: Default::default(),
             };
             assert_eq!(
                 ProgramEdit::joined_raster_input(&snapshot, &drawable, drawable.xid),
@@ -13484,17 +13568,36 @@ Gtk.main()
 
             fs::write(expand, b"").unwrap();
             for (witness, text) in [(&gedit, false), (&drawable, true)] {
+                // AXP1: 400 children exceed the child list bound. The walk cuts the
+                // panel by name instead of refusing the window, keeps the focused
+                // control it pages in, and names why no editable is offered.
                 let sample = probe(|sample| {
                     sample
                         .snapshot
                         .editable
                         .as_ref()
-                        .is_err_and(|reason| reason == "ax_tree_incomplete")
+                        .is_err_and(|reason| reason == crate::atspi::EDITABLE_OUTSIDE_WALK)
                 });
+                let cut = view(sample, witness);
+                assert_eq!(cut["reason"], "ax_editable_outside_walk", "{cut}");
+                assert_eq!(cut["ax_readiness"], "ready", "{cut}");
+                assert!(cut.get("ax_scope").is_none(), "{cut}");
+                assert_eq!(
+                    cut["ax_tree_cut"]["subtrees"][0][0], "ax_child_limit",
+                    "{cut}"
+                );
+                assert_eq!(
+                    cut["raster_input"],
+                    json!({"pointer":true,"key":true,"text":text})
+                );
+                // A malformed tree (a repeated or cyclic child edge) still refuses
+                // the window: no focus proof, no editable and the window scope.
+                let sample = probe(|sample| sample.receiver.tree_complete()).refused_tree();
                 let incomplete = view(sample, witness);
                 assert_eq!(incomplete["reason"], "ax_tree_incomplete");
                 assert_eq!(incomplete["ax_readiness"], "unavailable");
                 assert_eq!(incomplete["ax_scope"], "window");
+                assert!(incomplete.get("ax_tree_cut").is_none());
                 assert_eq!(
                     incomplete["raster_input"],
                     json!({"pointer":true,"key":true,"text":text})

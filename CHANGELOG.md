@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.0.27 — 2026-12-17
+
+The delta starts at REL26 Product integration `1527c68710fead6fc2bb70a308be5ca5a93cb09c` (accepted writer `6cc4ea3a590d0c206bc1a3363d9d3e27bfd43110`) and Lab receipt `3224283d558040fd4e16067d6490a8318a0fe10c` [CITED]. For issue #84, `lab.lock` moves from `93eb6291fed349eec6e51685186616aa08c6a524` to Lab integration HEAD `67e60c8b53ec88fe60efa35aadca12baa32aa2d0` [MEASURED]. The pin equals Lab HEAD as required by the [RUNBOOK exact-pair rule](docs/RUNBOOK.md#release-qualification). Full installed exact-pair qualification is AUSENTE.
+
+### Internal Run groundwork
+
+- **R20** [Native Run fixtures] The native decoder previously refused `chain`. A native GUI Run can now bind a predecessor and its exact verified prefix. Admission requires a scoped `COMPLETED` predecessor and released custody before grounding or claiming a new plan. Fixtures cover fresh grants, replay and interrupted delivery. The public MCP validator still refuses `chain`, and the native serial route also refuses it. Matched before/after timing is AUSENTE (Product `033b340`, Lab `ea1e864`).
+- **R19** [Native Run and Lab fixtures] Native Run previously refused skill bodies and Browser select and handled-submit steps. The reviewed native path can now expand signed `standpoint.run.skill/v1` templates, enforce live-holder, scope and revocation checks, and use witnessed select and handled-submit steps with an explicit wait and pixel or DOM proof. Changed parameters or scope on rejoin return `run_body_changed`. Ordinary select requests still refuse with `unsupported_capability`. MCP still reserves `skill`. Installed MCP skill wiring, production signer provisioning and matched before/after throughput are AUSENTE (Product `0ece46c`, Lab `67e60c8`).
+
+### MCP behavior and audit fixes
+
+- **HV021** [Native fault and MCP fixtures] Run decoding now uses typed diagnostic categories in place of error-string matching. Native I/O and cleanup failures carry bounded OS causes, and malformed `endpoint_propose` and `endpoint_rejoin` replies carry `invalid_message` without reflecting raw input. Legacy native decoding retains its scalar fault detail. Negative fixtures cover malformed wire requests, redaction and a valid submission after an invalid one [CITED]. Matched before/after measurements are AUSENTE (Product `9920a82`, Lab `b26626c`).
+
+### Lab, documentation and inherited packaging
+
+- **MAP26** [Truth maps and projection fixtures] Refreshes implementation links and evidence for the preceding release. From MAP25 to MAP26, the Product map decreased by 21 to 7,294 o200k_base tokens and the Lab map increased by 110 to 4,037 [CITED]. The receipt records 16 MCP tools with zero projection drift, 23/23 projection tests and 18/18 tool-map tests [CITED] (Product `8765952`, Lab `44a7cb1`).
+- **WHL1** [Inherited wheel inventory] Synced the source inventory after planner retirement. The accepted receipt records the move from a wheel build failure to an offline build with all 85 tracked paths accounted for (38 wheel-source and 47 source-only) [CITED]. This cut has 93 tracked paths (38 wheel-source and 55 source-only) [MEASURED]. The earlier Product compaction census fell from 860,048 to about 766,000 o200k tokens at `6f7b390` [CITED]. A new compaction census and matched before/after build timing are AUSENTE (Product `ecba49f`, Lab `6363d63`).
+
+**Known issue (#56).** ISS56 can return `UNPROVED` for a genuine canvas effect when proof tied to the click is unavailable. An external rerun of the original reproduction is AUSENTE. P9R fixed PERF9's early hover release for multi-frame fades. On the historical X86C cut, paint starting roughly 325–450 ms after motion could still let an inert visual click report `SETTLED` [CITED]. AUDP9R addressed that delayed-paint case in `0.0.16` and is in this cut's ancestry (Product `ad4330b`, Lab `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
+**Linux x86_64 assets.** Published `v0.0.26` includes the x86_64 wheel, installer and checksums [CITED]. Hosted qualification for this cut is AUSENTE. [v0.0.26 assets](https://github.com/oguirado/Standpoint/releases/tag/v0.0.26)
+
 ## 0.0.26 — 2026-12-17
 
 The delta starts at REL25 Product integration `186c75df49533f4035ee999f27964f7458ce24ac` (accepted writer `ee398b008f8af0394f901af90dc9a2b296cc6520`) and Lab receipt `1d29894b0c89f9809f19b2b4581c804ddb631a38` [CITED]. For issue #84, `lab.lock` moves from `fd6ca0873dc26a989e852f75f64849c909fa883c` to Lab integration HEAD `93eb6291fed349eec6e51685186616aa08c6a524` [MEASURED], satisfying the [RUNBOOK exact-pair pin rule](docs/RUNBOOK.md#release-qualification). Full installed exact-pair qualification is AUSENTE.

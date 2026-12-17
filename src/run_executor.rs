@@ -24,6 +24,7 @@ use StepStatus::{
     CancelledBeforeInput, Deviated, InputUncertain, Passed, Refused, Settled, Unproved,
 };
 use run_grounding::{Grounding, SemanticGuard, VisualGuard};
+use run_protocol::skills::{Invocation, Review, Scope as SkillScope};
 
 /// All fields come from the resident's retained observation and lease, never
 /// from the request. The context names this exact frame on this binding.
@@ -186,6 +187,30 @@ impl RunJob {
         }
     }
 
+    // ID-only replay validates the sealed step identities in this job's
+    // principal, incarnation and session. A pending snapshot may contain
+    // only successful receipts, so matching its prefix alone is insufficient.
+    fn check_predecessor(&self, chain: &run_protocol::Chain) -> Result<()> {
+        let query = Request::Rejoin {
+            schema: run_protocol::RequestSchema::V1,
+            run_id: chain.run_id.clone(),
+        };
+        let predecessor = self.lookup(&query.encode()?)?;
+        require(
+            predecessor.status == run_protocol::RunStatus::Completed
+                && predecessor.stop_index.is_none()
+                && predecessor.receipts.len() == usize::from(predecessor.verified_prefix)
+                && predecessor.receipts.iter().all(|r| {
+                    matches!(r.status, Settled | Passed) && r.custody == Custody::Released
+                }),
+            "incomplete_predecessor",
+        )?;
+        require(
+            predecessor.verified_prefix == chain.verified_prefix,
+            "invalid_prefix",
+        )
+    }
+
     /// The control reader retains this handle independently of the writer.
     pub fn owner(&self) -> Result<Owner> {
         self.live
@@ -199,6 +224,55 @@ impl RunJob {
         bytes: &[u8],
         published: Option<Published<'_>>,
         queued: impl FnOnce(Control),
+    ) -> Result<Report> {
+        self.execute_inner(bytes, published, queued, None)
+    }
+
+    /// The resident supplies the review and authenticated current scope.
+    /// No trigger, page, or untrusted wire field can provide either one.
+    pub fn execute_skill(
+        &self,
+        bytes: &[u8],
+        published: Option<Published<'_>>,
+        review: &Review,
+        scope: &SkillScope,
+        queued: impl FnOnce(Control),
+    ) -> Result<Report> {
+        let call = Invocation::decode(bytes)?;
+        let prior = match self.lookup(&call.rejoin()?) {
+            Ok(reply) => Some(reply),
+            Err(e) if e.code == "unknown_run" => None,
+            Err(e) => return Err(e),
+        };
+        let original = call.context().to_owned();
+        let (body, context) = review.expand(call).map_err(|e| {
+            if prior.is_some() {
+                Fault::refuse("run_body_changed")
+            } else {
+                e
+            }
+        })?;
+        if prior.is_some() {
+            // The journal compares the full normalized expansion, even after
+            // withdrawal. Neither a grant nor renewed trust is needed to read.
+            return self.lookup(&body).map(Report::replay);
+        }
+        let mut live = published.ok_or_else(|| Fault::refuse("holder_required"))?;
+        require(
+            original == live.observed.context && original == live.frame_id,
+            "invalid_context",
+        )?;
+        review.qualification(scope)?;
+        live.observed.context = &context;
+        self.execute_inner(&body, Some(live), queued, Some((review, scope)))
+    }
+
+    fn execute_inner(
+        &self,
+        bytes: &[u8],
+        published: Option<Published<'_>>,
+        queued: impl FnOnce(Control),
+        skill: Option<(&Review, &SkillScope)>,
     ) -> Result<Report> {
         // A retry never needs an unspent frame, queue slot, or a live writer.
         match self.lookup(bytes) {
@@ -233,6 +307,7 @@ impl RunJob {
             self.budget.scaled(0.05),
         )?;
         let ticket = owner.queue(clock)?;
+        let skill_control = skill.map(|_| ticket.control());
         queued(ticket.control());
         let mut writer = ticket.acquire()?;
         // Never replace an earlier caller deadline with a new per-call budget.
@@ -247,6 +322,16 @@ impl RunJob {
             Ok(reply) => return Ok(Report::replay(reply)),
             Err(e) if e.code == "invalid_context" => (),
             Err(e) => return Err(e),
+        }
+        let _registration = skill
+            .zip(skill_control)
+            .map(|((review, scope), control)| review.attach(scope, control))
+            .transpose()?;
+        let review = skill.map(|(review, _)| review);
+        // Only a new claim depends on the predecessor. Its terminal is
+        // immutable and conveys no grant or observation to this writer.
+        if let Some(chain) = &plan.chain {
+            self.check_predecessor(chain)?;
         }
         let initial = b
             .visual
@@ -313,6 +398,7 @@ impl RunJob {
         #[cfg(test)]
         RUN_EVIDENCE.with_borrow_mut(|evidence| evidence.clear());
         let mut executor = GuiExecutor {
+            review,
             owner,
             grounding,
             journal,
@@ -389,6 +475,9 @@ impl RunJob {
         #[cfg(test)]
         let lab = executor.lab_report(lane.map(|lane| lane.decisions));
         let failed = executor.failed_barrier;
+        if failed && let Some(review) = review {
+            review.quarantine();
+        }
         let trace = std::mem::take(&mut executor.trace);
         let raster = std::mem::take(&mut executor.raster);
         let journal = executor
@@ -508,6 +597,7 @@ impl SettlementScheduler for SerialScheduler<'_> {
 }
 
 struct GuiExecutor<'a, 'b> {
+    review: Option<&'a Review>,
     owner: &'a Owner,
     grounding: Grounding<'b>,
     journal: Run<'a>,
@@ -803,6 +893,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         let run = &mut self.grounding;
         let (epoch, seq) = (run.binding.control, run.binding.sequence);
         trace.frame_id = run.binding.grant.as_ref().map(|g| g.0.clone());
+        let review = self.review;
         let committed = self
             .journal
             .step(index, proposal.as_deref(), epoch, seq, |_, r| {
@@ -819,6 +910,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 let result = with_child_deadline(action.window.deadline(), || {
                     reserve(action.r)?;
                     action.window.check()?;
+                    let _send = review.map(Review::handoff).transpose()?;
                     action.perform(run, step, ready?, keep_value)
                 });
                 if let Some(id) = action.document_frame.take() {
@@ -851,11 +943,29 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                         );
                     }
                 }
+                if let Some(review) = review
+                    && (matches!(r.status, Unproved | Deviated | InputUncertain)
+                        || matches!(
+                            r.reason.as_str(),
+                            "ambiguous_target"
+                                | "stale_target"
+                                | "stale_browser_target"
+                                | "rotated_document"
+                                | "stale_region"
+                        ))
+                {
+                    review.quarantine();
+                }
                 if r.dispatch_count == Some(0) && !r.motion {
                     trace.input_ns = None;
                 }
                 Ok(())
             });
+        if committed.is_err()
+            && let Some(review) = review
+        {
+            review.quarantine();
+        }
         if committed.is_ok() {
             trace.commit_ns = Some(mono_ns());
         }
@@ -3479,6 +3589,9 @@ fn sample(
                 .check_owned_document(&browser.profile, &b.x, &b.w, &at.document)?;
             match property {
                 "name" | "role" | "focused" | "editable" | "enabled" => field.row[property].clone(),
+                "value" if field.row["select"]["text_omitted"] == false => {
+                    field.row["select"]["value"].clone()
+                }
                 "text" if !field.editable() => field.row["name"].clone(),
                 "text" | "value" if field.editable() => {
                     let proof = value
@@ -3725,6 +3838,13 @@ enum Witnessed {
     },
     Editor(Box<Editable>),
     Browser(Box<BrowserRasterReadback>),
+    Form {
+        document: String,
+        frame: String,
+        target: String,
+        original: Box<Value>,
+        selection: Option<String>,
+    },
 }
 
 enum Feedback {
@@ -3863,6 +3983,48 @@ impl Visible {
                 )?;
             }
             Witnessed::Editor(after) => require(editable(b, w)? == **after, "ax_editable_changed")?,
+            Witnessed::Form {
+                document,
+                frame,
+                target,
+                original,
+                selection,
+            } => {
+                let browser = b
+                    .owned_browser
+                    .as_mut()
+                    .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+                let at = browser
+                    .publication
+                    .as_ref()
+                    .filter(|at| at.document_id == *document)
+                    .ok_or_else(|| Fault::refuse("rotated_document"))?;
+                browser
+                    .port
+                    .check_owned_document(&browser.profile, &b.x, &b.w, &at.document)?;
+                let rows = browser
+                    .port
+                    .owned_fields(&at.document, &b.w, frame, b.sequence)?;
+                let row = &rows
+                    .iter()
+                    .find(|f| f.row["id"] == *target)
+                    .ok_or_else(|| Fault::refuse("stale_browser_target"))?
+                    .row;
+                require(
+                    row["focused"] == true
+                        && ["name", "role", "editable", "box"]
+                            .iter()
+                            .all(|k| row[*k] == original[*k])
+                        && selection.as_ref().is_none_or(|value| {
+                            row["select"]["value"] == *value
+                                && row["select"]["text_omitted"] == false
+                        }),
+                    "unjoined_effect",
+                )?;
+                browser
+                    .port
+                    .check_owned_document(&browser.profile, &b.x, &b.w, &at.document)?;
+            }
             Witnessed::Browser(readback) => {
                 let id = f.frame_id.clone();
                 let browser = b
@@ -3942,7 +4104,14 @@ impl Delivery<'_, '_> {
             && (self.b.owned_browser.as_ref())
                 .and_then(|browser| browser.publication.as_ref()?.field(id).ok())
                 .is_some_and(|field| !field.editable());
+        let select = self
+            .b
+            .owned_browser
+            .as_ref()
+            .and_then(|b| b.publication.as_ref()?.field(id).ok())
+            .is_some_and(|field| field.row.get("select").is_some());
         if activation
+            || select
             || matches!(input, BrowserInput::Key { .. })
             || matches!(step.expect, Some(Expect::Document {}))
         {
@@ -4355,19 +4524,63 @@ impl Delivery<'_, '_> {
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
         let before_doc = at.document_id.clone();
         let field = at.field(input.target())?;
-        // The same order as `cdp_steps` in the run capabilities: the offer,
-        // then the select refusal, then the expectation.
+        // A form step requires an explicit postcondition on the same
+        // receiver. Plain selects still refuse before dispatch. A handled
+        // submit can prove state only via the native trusted submit witness.
+        let select = field.row.get("select").is_some();
+        let same_target = matches!(&step.wait_until,Some(Predicate::Node{target:Locator::Id{id},..}) if matches!(&step.target,Some(Locator::Id{id:t}) if t==id));
+        let form = same_target
+            && matches!(step.expect, Some(Expect::State {}))
+            && match (&input, &step.wait_until) {
+                (
+                    BrowserInput::Click { .. },
+                    Some(Predicate::Node {
+                        property,
+                        equals: PropertyValue::Flag(true),
+                        ..
+                    }),
+                ) => {
+                    property == "focused"
+                        && (select
+                            || (!field.editable()
+                                && field.navigates()
+                                && field.row["role"] == "button"))
+                }
+                (
+                    BrowserInput::Key { keysym, .. },
+                    Some(Predicate::Node {
+                        property,
+                        equals: PropertyValue::Text(value),
+                        ..
+                    }),
+                ) => {
+                    select
+                        && property == "value"
+                        && matches!(keysym.as_str(), "Down" | "Up" | "Home" | "End")
+                        && field.row["select"]["text_omitted"] == false
+                        && field.row["select"]["value"] != *value
+                        && field.row["select"]["options"]
+                            .as_array()
+                            .is_some_and(|rows| {
+                                rows.iter()
+                                    .filter(|r| r["value"] == *value && r["disabled"] == false)
+                                    .count()
+                                    == 1
+                            })
+                }
+                _ => false,
+            };
         require(
             browser_actions(browser.click, browser.type_text, browser.key, field)
                 .contains(&input.kind())
-                && field.row.get("select").is_none(),
+                && (!select || form),
             "unsupported_capability",
         )?;
         let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
         let document = matches!(step.expect, Some(Expect::Document {}));
         require(navigation || !document, "unsupported_expectation")?;
         // An activation is sent once. Only a link or form activation can prove
-        // `document`. The run has no state proof for any activation.
+        // `document`. Only a witnessed handled submit can prove form state.
         let unproved = navigation && !(document && field.navigates());
         let kind = if navigation {
             Input::Navigation
@@ -4393,25 +4606,58 @@ impl Delivery<'_, '_> {
             }
             _ => return Err(Fault::refuse("unsupported_action")),
         };
-        let area = field_area(field)?;
-        let fields = at
-            .fields
-            .as_deref()
-            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
-        owned_cdp_deadline(&mut browser.port)?;
-        let readback = browser.port.prepare_raster_readback(
-            &at.document,
-            &b.w,
-            fields,
-            Some(fields),
-            &gesture,
-            rect(area)?,
-        )?;
-        // A link or form readback is its hit-tested activation.
-        if readback.is_none() {
-            require(navigation, "unsupported_expectation")?;
-            require(!field.navigates(), "stale_browser_target")?;
-        }
+        let mut area = field_area(field)?;
+        let form_witness = if form {
+            // Editable focus uses the same eight-pixel perimeter as
+            // Grounding::join_edit. Include nearby submit feedback as well.
+            let pad = if select { 8 } else { 64 };
+            let x = area.x.saturating_sub(pad);
+            let y = area.y.saturating_sub(pad);
+            area = Rect {
+                x,
+                y,
+                w: (area.x + area.w + pad).min(u32::from(b.w.width)) - x,
+                h: (area.y + area.h + pad).min(u32::from(b.w.height)) - y,
+            };
+            Some(Witnessed::Form {
+                document: before_doc.clone(),
+                frame: id.clone(),
+                target: input.target().to_owned(),
+                original: Box::new(field.row.clone()),
+                selection: match &step.wait_until {
+                    Some(Predicate::Node {
+                        equals: PropertyValue::Text(s),
+                        ..
+                    }) => Some(s.clone()),
+                    _ => None,
+                },
+            })
+        } else {
+            None
+        };
+        let readback = if form {
+            None
+        } else {
+            let fields = at
+                .fields
+                .as_deref()
+                .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+            owned_cdp_deadline(&mut browser.port)?;
+            let readback = browser.port.prepare_raster_readback(
+                &at.document,
+                &b.w,
+                fields,
+                Some(fields),
+                &gesture,
+                rect(area)?,
+            )?;
+            // A link or form readback is its hit-tested activation.
+            if readback.is_none() {
+                require(navigation, "unsupported_expectation")?;
+                require(!field.navigates(), "stale_browser_target")?;
+            }
+            readback
+        };
         let cold = capture(b, area)?;
         let mut pressed = Vec::new();
         let press = BrowserPress {
@@ -4450,6 +4696,27 @@ impl Delivery<'_, '_> {
             return Err(Fault::refuse(
                 effect["reason"].as_str().unwrap_or("unjoined_effect"),
             ));
+        }
+        if let Some(witness) = form_witness {
+            let verified = match &step.action {
+                Command::Click {} if select => effect["kind"] == "focused_control",
+                Command::Key { .. } => {
+                    effect["kind"] == "select_value"
+                        && effect["selected"]["events"] == json!(["input", "change"])
+                        && matches!(&step.wait_until,Some(Predicate::Node{equals:PropertyValue::Text(v),..}) if effect["selected"]["value"]==*v)
+                }
+                Command::Click {} => {
+                    effect["kind"] == "form_submitted"
+                        && effect["trusted"] == true
+                        && effect["default_prevented"] == true
+                }
+                _ => false,
+            };
+            require(verified && effect["reresolved"] != true, "unjoined_effect")?;
+            let proof = Visible::verify(b, area, &cold, &pressed, witness, self.window)?;
+            let mut effect = effect;
+            effect["visible_sha256"] = json!(proof.digest);
+            return Ok((effect, Feedback::Stable(proof)));
         }
         require(!unproved, "unjoined_effect")?;
         let readback = readback.ok_or_else(|| Fault::refuse("unjoined_effect"))?;
