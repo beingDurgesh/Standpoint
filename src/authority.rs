@@ -1016,6 +1016,12 @@ struct WatchedWindows {
     overlap: Option<Box<overlap::Detach>>,
     #[cfg(test)]
     overlap_damage: Option<run_grounding::SearchDamage>,
+    // Lab opt-in of one admitted plan digest for the H2 schedule, and the
+    // single-use staged move of the next ordinal between its two calls.
+    #[cfg(test)]
+    h2_select: Option<String>,
+    #[cfg(test)]
+    h2: Option<h2::Slot>,
     search: Option<run_grounding::SearchDamage>,
     run_region: Option<run_executor::RegionCheck>,
 }
@@ -4036,6 +4042,21 @@ impl Binding {
                         if !matches!(g, Gesture::Chord(keys)
                             if !RasterEditable::has_key_readback(target, keys))
                         {
+                            // Bind a named click receiver to the inventory it was
+                            // issued from. Only a control new to this inventory
+                            // can later stand in for a receiver that disappears.
+                            let named = matches!(target, ProgramTarget::Click(_))
+                                && matches!(g, Gesture::Click(..))
+                                && receiver.view.name.as_deref().is_some_and(|n| !n.is_empty());
+                            // The observed and the rechecked inventories both count:
+                            // a control either already held is never a successor.
+                            proof.successor_basis.replace(named.then(|| {
+                                let observed = issued.ax.sample().ok().map(|s| &s.snapshot);
+                                SuccessorBasis::new(
+                                    observed.into_iter().chain(std::iter::once(current)),
+                                    observed.is_some(),
+                                )
+                            }));
                             proof.receiver.replace(Some(receiver));
                         }
                     } else if ProgramEdit::ambiguous_editable(current) {
@@ -4266,6 +4287,16 @@ impl Binding {
                             return Err(Fault::refuse(overlap::UNQUALIFIED));
                         }
                     }
+                    #[cfg(test)]
+                    if let Some(h2::Slot::Resume(held)) = &dead.h2
+                        && pixels != held.baseline
+                    {
+                        // Erratum 2 on the staged successor: its real
+                        // pre-button R against the baseline bound under the
+                        // grab that authorized its own early motion.
+                        self.grant.take();
+                        return Err(Fault::refuse(overlap::UNQUALIFIED));
+                    }
                     proof.pre_input_rgb.replace(Some(pixels));
                     proof.positioned_program_click.set(program_click);
                 } else if !bound_text_region && frame::digest(&pixels) != proof.before_sha256 {
@@ -4363,6 +4394,14 @@ impl Binding {
             {
                 condition.check(&self.x, &self.w)?;
             }
+            #[cfg(test)]
+            if dead.h2.is_some() && staged.is_none() {
+                // Only a staged left click can stop at its motion or adopt one.
+                require(
+                    stage_click && !staged_right && run_hover.is_some(),
+                    "unsupported_action",
+                )?;
+            }
             if stage_click && staged.is_none() {
                 let proof = raster.expect("staged raster proof");
                 let (left, top, width, height) = proof.region;
@@ -4370,6 +4409,51 @@ impl Binding {
                     px.checked_sub(left).is_some_and(|x| x < width)
                         && py.checked_sub(top).is_some_and(|y| y < height)
                 });
+                #[cfg(test)]
+                if let Some(h2::Slot::Resume(held)) = dead.h2.as_mut() {
+                    // H2: adopt the one recorded move instead of moving. It
+                    // stays bound to its receiver, point, geometry, region,
+                    // grant generation and motion stamp, and is spent here
+                    // whatever this guard finds.
+                    let used = std::mem::replace(&mut held.used, true);
+                    require(!used, "already_dispatched")?;
+                    let run = run_hover.ok_or_else(|| Fault::refuse("stale_probe"))?;
+                    run.window.check()?;
+                    require(
+                        run.motion == held.motion && issued == held.issued,
+                        "stale_frame",
+                    )?;
+                    require(proof.region == held.region, "stale_target")?;
+                    let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
+                    require(
+                        hit == Some(held.point) && (pointer.root_x, pointer.root_y) == held.point,
+                        "input_state_changed",
+                    )?;
+                    require(owned_hit == held.receiver, "stale_hover_receiver")?;
+                    let geometry = owned_hit
+                        .as_ref()
+                        .map(|hit| hit.geometry(&self.x))
+                        .transpose()?;
+                    require(geometry == held.geometry, "stale_geometry")?;
+                    if pixel.is_some()
+                        && let Some(hit) = owned_hit.as_ref()
+                    {
+                        wake.as_deref_mut().expect("staged raster wake").arm(hit);
+                    }
+                    // The hover window still starts at the real motion.
+                    return Ok((
+                        None,
+                        Some(StagedRasterClick {
+                            point: held.point,
+                            receiver: owned_hit,
+                            geometry,
+                            probe: None,
+                            until: Some(held.at + RASTER_STABILITY),
+                            pending: Vec::new(),
+                            early: false,
+                        }),
+                    ));
+                }
                 let probe = if let (Some(run), Some(pixel)) =
                     (run_hover, pixel.filter(|_| unbound_raster_click))
                 {
@@ -4418,6 +4502,38 @@ impl Binding {
                 #[cfg(test)]
                 if let (Some(canvas), Some(probe)) = (&mut dead.canvas, &stage.probe) {
                     canvas.actual(probe);
+                }
+                #[cfg(test)]
+                if matches!(dead.h2, Some(h2::Slot::Stage)) {
+                    // H2: stop at the checked motion. Hand back what the
+                    // hover witness had read and record the single-use move
+                    // with the pre-hover R this grab just compared.
+                    let mut stage = stage;
+                    let run = run_hover.ok_or_else(|| Fault::refuse("stale_probe"))?;
+                    let mut events = std::mem::take(&mut stage.pending);
+                    if let Some(mut probe) = stage.probe.take() {
+                        events.append(&mut probe.take_pending());
+                    }
+                    drain_pending(
+                        &self.x,
+                        main,
+                        (&mut *geometry, &mut *control, &mut *dead),
+                        events,
+                        |_| true,
+                    )?;
+                    dead.h2 = Some(h2::Slot::Staged(Box::new(h2::Move {
+                        point: stage.point,
+                        receiver: stage.receiver.take(),
+                        geometry: stage.geometry.take(),
+                        issued,
+                        region: proof.region,
+                        baseline: proof.before_rgb.clone(),
+                        motion: run.motion,
+                        at: Instant::now(),
+                        at_ns: crate::action::mono_ns(),
+                        used: false,
+                    })));
+                    return Err(Fault::refuse(h2::STAGED));
                 }
                 return Ok((None, Some(stage)));
             }
@@ -4576,6 +4692,11 @@ impl Binding {
             // A failed hover may have consumed authority events or changed the
             // visible receiver. Require a new publication before another action.
             self.grant.take();
+        }
+        #[cfg(test)]
+        if let Some(h2::Slot::Staged(held)) = &mut self.dead.h2 {
+            // As the ordinary dwell does: count from after UngrabServer.
+            held.at = Instant::now();
         }
         let outcome = outcome.and_then(|outcome| {
             if let Some(text) = browser_insert {
@@ -7584,6 +7705,18 @@ mod raster_ax {
             self.identity == after.identity && self.view.same_widget(&after.view)
         }
 
+        /// A different live object in the same application window and bus.
+        pub(super) fn succeeds(&self, issued: &Self) -> bool {
+            let (a, b) = (&self.identity, &issued.identity);
+            (&a.bus, &a.registry, &a.app, &a.window) == (&b.bus, &b.registry, &b.app, &b.window)
+                && a.path != b.path
+                && !issued.view.same_widget(&self.view)
+        }
+
+        pub(super) fn path(&self) -> &str {
+            &self.identity.path
+        }
+
         pub(super) fn proves_activation(&self, after: &Self) -> bool {
             (!self.view.focused && after.view.focused)
                 || [
@@ -7854,6 +7987,28 @@ mod raster_ax {
             editable_path: Option<&str>,
             gesture: &super::Gesture,
         ) -> Result<Receiver> {
+            self.resolve(w, window_title, Some(target), editable_path, gesture)
+        }
+
+        /// Read whichever owned control now receives the gesture's point.
+        pub(super) fn successor(
+            &self,
+            w: &Witness,
+            window_title: &str,
+            gesture: &super::Gesture,
+        ) -> Result<Receiver> {
+            require(matches!(gesture, super::Gesture::Click(..)), CHANGED)?;
+            self.resolve(w, window_title, None, None, gesture)
+        }
+
+        fn resolve(
+            &self,
+            w: &Witness,
+            window_title: &str,
+            target: Option<&RasterTargetView>,
+            editable_path: Option<&str>,
+            gesture: &super::Gesture,
+        ) -> Result<Receiver> {
             let point = match *gesture {
                 super::Gesture::Click(x, y)
                 | super::Gesture::Pointer(
@@ -7892,8 +8047,14 @@ mod raster_ax {
                 let (path, role, states, kind) = match (point, editable_path) {
                     (None, Some(path)) => verify_editable(&bus, app, &window, path).await?,
                     (point, _) => {
-                        let (left, top, width, height) = target.bounds;
-                        let point = point.unwrap_or((left + width / 2, top + height / 2));
+                        let point = match (point, target) {
+                            (Some(point), _) => point,
+                            (None, Some(target)) => {
+                                let (left, top, width, height) = target.bounds;
+                                (left + width / 2, top + height / 2)
+                            }
+                            (None, None) => return Err(Fault::refuse(CHANGED)),
+                        };
                         hit(&bus, app, &window, point).await?
                     }
                 };
@@ -7933,7 +8094,7 @@ mod raster_ax {
                     bounds,
                     focused: states.contains(State::Focused),
                 };
-                require(view == *target, CHANGED)?;
+                require(target.is_none_or(|target| view == *target), CHANGED)?;
                 atspi::identity(&bus, &id, app, w.pid).await?;
                 require(x11::start(w.pid)? == w.start_time, CHANGED)?;
                 let current_registry: String =
@@ -8576,6 +8737,46 @@ mod canvas {
     }
 }
 
+/// Isolated Lab builds only: H2 stays off in release. After the checked ACK
+/// and validated F of one ordinal, the next may take its single checked
+/// motion while that proof is still open. Its press waits for the earlier
+/// terminal and then re-enters the ordinary wait and final guard with this
+/// recorded move. Nothing here presses, settles or shortens a window.
+#[cfg(test)]
+mod h2 {
+    use super::*;
+
+    /// The motion-only half answers with this once the move is recorded.
+    pub(super) const STAGED: &str = "h2_staged";
+    /// Beyond the hover window itself, inside the step's own deadline.
+    pub(super) const ROOM: Duration = Duration::from_millis(150);
+
+    /// One real checked motion and what it stays bound to.
+    pub(super) struct Move {
+        pub(super) point: (i16, i16),
+        pub(super) receiver: Option<x11::Hit>,
+        pub(super) geometry: Option<Vec<[i32; 5]>>,
+        /// Geometry and control epochs of the grant that authorized it.
+        pub(super) issued: (u64, u64),
+        pub(super) region: RasterBox,
+        /// The whole R before the motion, as compared under that grab.
+        pub(super) baseline: Vec<u8>,
+        pub(super) motion: Stamp,
+        /// Taken after UngrabServer: the hover window starts here.
+        pub(super) at: Instant,
+        pub(super) at_ns: u64,
+        pub(super) used: bool,
+    }
+
+    pub(super) enum Slot {
+        /// Stop after the checked motion and record it.
+        Stage,
+        Staged(Box<Move>),
+        /// Resume at the wait and final guard without another motion.
+        Resume(Box<Move>),
+    }
+}
+
 /// Isolated Lab builds only: S1 stays off in release. A later press may cross
 /// once every open predecessor has a validated F, while their proofs are
 /// still open. Each ordinal keeps its own ACK, both baselines, F, G and J.
@@ -8684,6 +8885,9 @@ mod overlap {
         closed: Option<&'static str>,
         // The press frontier a joined application reply answered, and when.
         live: Option<(u64, Instant)>,
+        // H2: the staged moves of later ordinals, and the latest of them.
+        moves: u64,
+        last_move: Option<Instant>,
         due: Instant,
         pub(super) log: Vec<Value>,
         pub(super) measure: Measure,
@@ -8777,6 +8981,8 @@ mod overlap {
                 base: None,
                 closed: None,
                 live: None,
+                moves: 0,
+                last_move: None,
                 due: Instant::now(),
                 log: Vec::new(),
                 measure: Measure::default(),
@@ -8788,6 +8994,8 @@ mod overlap {
                 b.dead.raster = None;
             }
             b.dead.overlap = None;
+            // A staged move never outlives the run that made it.
+            b.dead.h2 = None;
         }
 
         pub(super) fn mark(&mut self, event: &str, index: u8, detail: Value) {
@@ -8840,6 +9048,15 @@ mod overlap {
         /// this point can no longer be attributed to the earlier input alone.
         pub(super) fn input(&mut self) {
             self.inputs += 1;
+        }
+
+        /// H2: a later ordinal's staged move happened at this instant. No
+        /// application reply from before it may close an open proof: the
+        /// next one is asked after both the latest press and this move.
+        pub(super) fn moved(&mut self, at: Instant) {
+            self.moves += 1;
+            self.last_move = Some(at);
+            self.live = None;
         }
 
         /// With no proof open there is no union to defend: whatever the
@@ -9220,7 +9437,8 @@ mod overlap {
                     // The frontier is the latest outstanding press. A reply
                     // for an older frontier no longer counts.
                     let asked = Instant::now();
-                    let reply = liveness.round_trip(pressed, window);
+                    let frontier = self.last_move.map_or(pressed, |moved| moved.max(pressed));
+                    let reply = liveness.round_trip(frontier, window);
                     let spent = ns(asked);
                     self.measure.pings += 1;
                     self.measure.ping_ns += spent;
@@ -9228,7 +9446,11 @@ mod overlap {
                     match reply {
                         Ok(()) => {
                             self.live = Some((presses, Instant::now()));
-                            self.mark("reply", u8::MAX, json!({"frontier":presses,"ns":spent}));
+                            self.mark(
+                                "reply",
+                                u8::MAX,
+                                json!({"frontier":presses,"moves":self.moves,"ns":spent}),
+                            );
                             again = true;
                         }
                         Err(error) => {
@@ -10082,6 +10304,9 @@ struct RasterAnchor {
     image: RasterCandidate,
     sequence: u64,
     document: Option<String>,
+    /// HV016: the successor F read for a disappearing receiver. G must read
+    /// the same one; a surviving receiver anchors `None`.
+    successor: Option<ReceiverSuccessor>,
 }
 
 /// A wake never creates a sample. Keep the ordinary cadence even with
@@ -10160,6 +10385,7 @@ impl RasterDwell {
 
     /// Validate before dating F. Even a long capture that finishes after
     /// maturity is ineligible as G if it started before the cut.
+    #[cfg(test)]
     fn observe(
         &mut self,
         proof: &RasterProof,
@@ -10168,11 +10394,29 @@ impl RasterDwell {
         probe: RasterProbe<'_>,
         validate: impl FnOnce() -> Option<Instant>,
     ) -> Result<Option<RasterCandidate>> {
+        Ok(self
+            .observe_joined(proof, gesture, allow_caret, probe, || {
+                validate().map(|at| (at, None))
+            })?
+            .map(|(image, _)| image))
+    }
+
+    /// As `observe`, with the readback's successor witness bound to the
+    /// anchor. A change of regime (surviving receiver, one successor, another)
+    /// re-anchors, so each successor must itself dwell the full period.
+    fn observe_joined(
+        &mut self,
+        proof: &RasterProof,
+        gesture: &Gesture,
+        allow_caret: bool,
+        probe: RasterProbe<'_>,
+        validate: impl FnOnce() -> Option<(Instant, Option<ReceiverSuccessor>)>,
+    ) -> Result<Option<(RasterCandidate, Option<ReceiverSuccessor>)>> {
         if !proof.changed(probe.rgb, gesture, None) {
             self.reset();
             return Ok(None);
         }
-        let matches = if let Some(first) = &mut self.first {
+        let pixels = if let Some(first) = &mut self.first {
             let image = &mut first.image;
             require(
                 probe.frame_id != image.frame_id && probe.sequence > first.sequence,
@@ -10189,13 +10433,18 @@ impl RasterDwell {
         } else {
             false
         };
-        let Some(validated) = validate() else {
+        let Some((validated, successor)) = validate() else {
             self.reset();
             return Ok(None);
         };
+        let matches = pixels
+            && self
+                .first
+                .as_ref()
+                .is_some_and(|first| first.successor == successor);
         if matches {
             if self.maturity().is_some_and(|due| probe.started >= due) {
-                return Ok(self.first.take().map(|f| f.image));
+                return Ok(self.first.take().map(|f| (f.image, f.successor)));
             }
             return Ok(None);
         }
@@ -10209,6 +10458,7 @@ impl RasterDwell {
             },
             sequence: probe.sequence,
             document: probe.document.map(str::to_owned),
+            successor,
         });
         Ok(None)
     }
@@ -10230,8 +10480,56 @@ struct RasterProof {
     pre_input_rgb: std::cell::RefCell<Option<Vec<u8>>>,
     hover_tail: std::cell::RefCell<RasterHoverTail>,
     receiver: std::cell::RefCell<Option<raster_ax::Receiver>>,
+    successor_basis: std::cell::RefCell<Option<SuccessorBasis>>,
     ax_fallback: std::cell::Cell<Option<&'static str>>,
     browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
+}
+
+/// The pre-click inventories (observed and rechecked before dispatch) a named
+/// click receiver was issued from. A successor must be an AT-SPI object, and
+/// a control view, that neither inventory already contained.
+struct SuccessorBasis {
+    objects: std::collections::HashSet<String>,
+    views: Vec<RasterTargetView>,
+    complete: bool,
+}
+
+impl SuccessorBasis {
+    fn new<'a>(snapshots: impl Iterator<Item = &'a ProgramSnapshot>, observed: bool) -> Self {
+        let mut basis = Self {
+            objects: Default::default(),
+            views: Vec::new(),
+            complete: observed,
+        };
+        for snapshot in snapshots {
+            basis.complete &= snapshot.click_budget_omitted_count == 0;
+            basis.objects.extend(
+                snapshot
+                    .targets
+                    .iter()
+                    .map(|target| run_ax::Target::from(target).object),
+            );
+            basis.views.extend(
+                snapshot
+                    .click_views()
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| RasterTargetView::control(row).ok()),
+            );
+        }
+        basis
+    }
+}
+
+/// The owned control that replaced a disappearing named receiver at the click
+/// point, with the full published inventory it was read from. A dwell anchor
+/// carries it, so first and maturing samples must read the same successor.
+#[derive(Clone, PartialEq)]
+struct ReceiverSuccessor {
+    path: String,
+    view: RasterTargetView,
+    inventory: Vec<Value>,
 }
 
 impl RasterProof {
@@ -10274,6 +10572,7 @@ impl RasterProof {
             pre_input_rgb: std::cell::RefCell::new(None),
             hover_tail: std::cell::RefCell::new(RasterHoverTail::NotRequired),
             receiver: std::cell::RefCell::new(None),
+            successor_basis: std::cell::RefCell::new(None),
             ax_fallback: std::cell::Cell::new(None),
             browser_readback: std::cell::RefCell::new(None),
         })
@@ -10548,12 +10847,27 @@ impl RasterEditable {
     }
 }
 
+/// `None` when the sample fails readback. `Some(None)` when the issued
+/// receiver (if any) proved its own effect, `Some(Some(successor))` when a
+/// disappearing named receiver joined its owned successor (HV016).
 fn raster_readback(
     b: &Binding,
     frame: &Frame,
     proof: &RasterProof,
     gesture: &Gesture,
     before: Option<&Editable>,
+) -> Option<Option<ReceiverSuccessor>> {
+    let mut successor = None;
+    raster_readback_into(b, frame, proof, gesture, before, &mut successor).then_some(successor)
+}
+
+fn raster_readback_into(
+    b: &Binding,
+    frame: &Frame,
+    proof: &RasterProof,
+    gesture: &Gesture,
+    before: Option<&Editable>,
+    joined: &mut Option<ReceiverSuccessor>,
 ) -> bool {
     if proof.positioned_program_click.get().is_some() {
         return true;
@@ -10599,7 +10913,8 @@ fn raster_readback(
             .filter_map(|row| RasterTargetView::control(row).ok())
             .filter(|view| issued.view.same_widget(view));
         let Some(view) = matching.next() else {
-            return false;
+            *joined = receiver_successor(b, proof, issued, access, &title, snapshot, rows, gesture);
+            return joined.is_some();
         };
         if matching.next().is_some() {
             return false;
@@ -10698,6 +11013,85 @@ fn raster_readback(
         }
         _ => false,
     }
+}
+
+/// HV016: a named click receiver left the published inventory. Join it only
+/// to an owned control that is new since dispatch and now receives the same
+/// point in the same application window. Disappearance alone proves nothing.
+/// The dwell anchor carries the result, so the join must also be stable.
+#[allow(clippy::too_many_arguments)]
+fn receiver_successor(
+    b: &Binding,
+    proof: &RasterProof,
+    issued: &raster_ax::Receiver,
+    access: &raster_ax::Access,
+    title: &str,
+    snapshot: &ProgramSnapshot,
+    rows: &[Value],
+    gesture: &Gesture,
+) -> Option<ReceiverSuccessor> {
+    let basis = proof.successor_basis.borrow();
+    let basis = basis.as_ref()?;
+    let Gesture::Click(x, y) = *gesture else {
+        return None;
+    };
+    let holds = |(left, top, width, height): (i64, i64, i64, i64)| {
+        left <= i64::from(x)
+            && i64::from(x) < left + width
+            && top <= i64::from(y)
+            && i64::from(y) < top + height
+    };
+    let widen = |(left, top, width, height): (i32, i32, i32, i32)| {
+        (left.into(), top.into(), width.into(), height.into())
+    };
+    let (rx, ry, rw, rh) = proof.region;
+    if issued.view.name.as_deref().is_none_or(str::is_empty)
+        || !basis.complete
+        || snapshot.click_budget_omitted_count != 0
+        || rows.len() != snapshot.targets.len()
+        || !holds((rx.into(), ry.into(), rw.into(), rh.into()))
+    {
+        return None;
+    }
+    let published = snapshot
+        .targets
+        .iter()
+        .zip(rows)
+        .map(|(target, row)| {
+            RasterTargetView::control(row)
+                .ok()
+                .map(|view| (run_ax::Target::from(target).object, view))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // A receiver that moved, or merely changed state, did not disappear.
+    if published.iter().any(|(object, view)| {
+        object == issued.path() || (view.role == issued.view.role && view.name == issued.view.name)
+    }) {
+        return None;
+    }
+    let successor = access.successor(&b.w, title, gesture).ok()?;
+    let mut same = published
+        .iter()
+        .filter(|(_, view)| successor.view.same_widget(view));
+    let published_once = same
+        .next()
+        .is_some_and(|(object, _)| object == successor.path())
+        && same.next().is_none();
+    // Uncovering, or reflowing, a control either pre-click inventory already
+    // held is not a successor: its object or its view was there before.
+    (successor.succeeds(issued)
+        && holds(widen(successor.view.bounds))
+        && published_once
+        && !basis.objects.contains(successor.path())
+        && !basis
+            .views
+            .iter()
+            .any(|view| successor.view.same_widget(view)))
+    .then(|| ReceiverSuccessor {
+        path: successor.path().to_owned(),
+        view: successor.view.clone(),
+        inventory: rows.to_vec(),
+    })
 }
 
 /// The one input a visual click, key or type delivers; typing lands at the caret.
@@ -11314,15 +11708,16 @@ impl Visual {
                         && after_document == before_document
                         && proof.browser_readback.borrow().is_some();
                     let mut validated = None;
-                    let mature = dwell.observe(
+                    let mature = dwell.observe_joined(
                         proof,
                         &gesture,
                         program_caret || browser_caret,
                         probe,
                         || {
-                            validated = raster_readback(b, &f, proof, &gesture, editable.as_ref())
-                                .then(Instant::now);
-                            validated
+                            let successor =
+                                raster_readback(b, &f, proof, &gesture, editable.as_ref())?;
+                            validated = Some(Instant::now());
+                            validated.map(|at| (at, successor))
                         },
                     )?;
                     if let Some(mut trial) = b.dead.raster_trial.take() {
@@ -11362,7 +11757,7 @@ impl Visual {
                             observer(&f.frame_id, capture_started, anchor);
                         }
                     });
-                    if let Some(sample) = mature {
+                    if let Some((sample, successor)) = mature {
                         let readback = proof.browser_readback.borrow();
                         let proved = readback.as_ref().map_or(Ok(true), |readback| {
                             b.owned_browser
@@ -11390,8 +11785,11 @@ impl Visual {
                                 break;
                             }
                             // Stable paint can follow a click without being caused by it.
-                            if hover.is_none()
-                                && a.kind == "click_at"
+                            // This holds for Run steps too: a step that opened, or
+                            // shares, a page with timers, fades or late first paint
+                            // keeps its ACK and single dispatch, but never settles
+                            // on paint that no click-bound readback attributes.
+                            if a.kind == "click_at"
                                 && b.owned_browser.is_some()
                                 && readback.is_none()
                             {
@@ -11429,6 +11827,16 @@ impl Visual {
                             }
                             if !visual_program_click && proof.receiver.borrow().is_some() {
                                 record["effect"]["semantic_readback"] = json!("atspi");
+                                // Only the successor the matured anchor and G both read.
+                                if let (Some(issued), Some(successor)) =
+                                    (proof.receiver.borrow().as_ref(), successor.as_ref())
+                                {
+                                    let view = |v: &RasterTargetView| json!({"role":v.role,"name":v.name,"bounds":v.bounds});
+                                    record["effect"]["receiver_successor"] = json!({
+                                        "issued": view(&issued.view),
+                                        "successor": view(&successor.view),
+                                    });
+                                }
                             }
                             let undo_redo = matches!(&gesture, Gesture::Chord(keys)
                                         if matches!(keys.as_slice(), [0xffe3, 0x79 | 0x7a]));
@@ -11750,6 +12158,7 @@ mod tests {
             pre_input_rgb: RefCell::new(None),
             hover_tail: RefCell::new(RasterHoverTail::NotRequired),
             receiver: RefCell::new(None),
+            successor_basis: RefCell::new(None),
             ax_fallback: Cell::new(None),
             browser_readback: RefCell::new(None),
         };

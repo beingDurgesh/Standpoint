@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D advertises `standpoint_run` and capabilities `result.run` together when the installed build, tool map and authenticated native branch agree. CDP, AT-SPI, visual and eligible prepared serial plans report a durable verified prefix for rejoin. Check `result.run.serial_sessions` after opening a prepared serial guest to see whether it supports bounded runs. Lab owns independent effect and custody witnesses. [Architecture and evidence](MAP.md) · [Prepared serial operations](docs/RUNBOOK.md#provisioned-vm-console)
+Python owns session custody and publishes observations, proposals and verification. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D advertises `standpoint_run` and `result.run` together when the installed build, tool map and authenticated native branch agree. Read `result.run.cdp_steps` for the Browser proof matrix and `result.run.serial_sessions` for eligible prepared guests. Runs retain a verified prefix for rejoin. Lab provides independent effect and custody witnesses. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
 
 ## Support
 
-Version 0.0.24 improves Browser click proof and bounded CDP runs, validates nested MCP observations, and makes Program raster offers follow native accessibility readiness. Source-build and fixture tests cover these changes. Full installed qualification for this release is pending. [Release notes](CHANGELOG.md#0024--2026-12-17)
+Version 0.0.25 tightens Browser Run click proof, restores Program visual actions in target-bearing observations, and improves invalid-request diagnostics and gedit Save As. Source-build and fixture tests cover these changes. Full installed qualification is pending. [Release notes](CHANGELOG.md#0025--2026-12-17)
 
 | Surface | Evidence |
 |---|---|

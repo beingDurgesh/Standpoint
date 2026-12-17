@@ -1,416 +1,103 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Standpoint run v1",
-  "description": "Closed wire shapes. Native admission checks UTF-8 bytes, duplicate names, integer syntax, frame bounds, issued region digests, route support and authenticated replay. A claim binds the normalized execute body including context and evidence policy. A changed body under the same scoped ID yields run_body_changed.",
-  "oneOf": [
-    {"$ref": "#/$defs/Request"},
-    {"$ref": "#/$defs/Reply"},
-    {"$ref": "#/$defs/Receipt"}
-  ],
-  "$defs": {
-    "Id": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
-    "Digest": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
-    "Token": {"type": "string", "minLength": 1},
-    "U32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-    "Index": {"type": "integer", "minimum": 0, "maximum": 15},
-    "Prefix": {"type": "integer", "minimum": 0, "maximum": 16},
-    "StepTimeout": {"type": "integer", "minimum": 1, "maximum": 15000, "description": "Native admission rejects steps longer than the run timeout and inputs below the selected route's advertised min_room_ms."},
-    "Request": {
-      "description": "At most 8192 UTF-8 bytes. The server computes plan_digest and atomically claims the scoped run ID before spending the observation. Foreign and missing rejoin keys both yield unknown_run. Each input must have room for the selected route under both run and step deadlines.",
-      "oneOf": [{"$ref": "#/$defs/Execute"}, {"$ref": "#/$defs/Rejoin"}]
-    },
-    "Execute": {
-      "type": "object", "additionalProperties": false,
-      "required": ["schema", "mode", "context", "run_id", "evidence_policy", "timeout_ms"],
-      "oneOf": [{"required": ["steps"]}, {"required": ["skill"]}],
-      "properties": {
-        "schema": {"const": "standpoint.run.req/v1"},
-        "mode": {"const": "execute"},
-        "context": {"$ref": "#/$defs/Token"},
-        "run_id": {"$ref": "#/$defs/Id"},
-        "evidence_policy": {"$ref": "#/$defs/Token"},
-        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
-        "return": {"enum": ["token", "compact"], "default": "token"},
-        "steps": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/Step"}},
-        "skill": {"$ref": "#/$defs/Skill"},
-        "chain": {"$ref": "#/$defs/Chain"},
-        "settlement": {"description": "Reserved. Admission returns unsupported.", "const": "overlapped"},
-        "max_in_flight": {"description": "Reserved. Admission returns unsupported.", "type": "integer", "minimum": 2, "maximum": 4}
-      }
-    },
-    "Skill": {
-      "description": "Reserved for signed templates. Admission returns unsupported.",
-      "type": "object", "additionalProperties": false, "required": ["id", "sha256", "params"],
-      "properties": {
-        "id": {"$ref": "#/$defs/Id"}, "sha256": {"$ref": "#/$defs/Digest"},
-        "params": {
-          "type": "object", "additionalProperties": false,
-          "patternProperties": {"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])": {"type": ["boolean", "integer", "string"]}}
-        }
-      }
-    },
-    "Chain": {
-      "description": "Reserved for the predecessor run and expected prefix. Admission returns unsupported.",
-      "type": "object", "additionalProperties": false, "required": ["run_id", "verified_prefix"],
-      "properties": {"run_id": {"$ref": "#/$defs/Id"}, "verified_prefix": {"$ref": "#/$defs/Prefix"}}
-    },
-    "Rejoin": {
-      "description": "Read the committed prefix under the original authenticated binding. No replay or new authority.",
-      "type": "object", "additionalProperties": false, "required": ["schema", "mode", "run_id"],
-      "properties": {
-        "schema": {"const": "standpoint.run.req/v1"},
-        "mode": {"const": "rejoin"},
-        "run_id": {"$ref": "#/$defs/Id"}
-      }
-    },
-    "Step": {
-      "oneOf": [{"$ref": "#/$defs/Input"}, {"$ref": "#/$defs/Read"}]
-    },
-    "Read": {
-      "description": "Assert samples once. A successful wait or assert yields PASSED.",
-      "type": "object", "additionalProperties": false,
-      "required": ["action", "wait_until", "timeout_ms"],
-      "properties": {
-        "action": {
-          "type": "object", "additionalProperties": false, "required": ["kind"],
-          "properties": {"kind": {"enum": ["wait", "assert"]}}
-        },
-        "wait_until": {"$ref": "#/$defs/WaitUntil"},
-        "timeout_ms": {"$ref": "#/$defs/StepTimeout"}
-      }
-    },
-    "Input": {
-      "type": "object", "additionalProperties": false,
-      "required": ["action", "target", "expect", "timeout_ms"],
-      "properties": {
-        "action": {"$ref": "#/$defs/Action"},
-        "target": {"$ref": "#/$defs/Locator"},
-        "expect": {"$ref": "#/$defs/Expect"},
-        "precondition": {"$ref": "#/$defs/Predicate"},
-        "wait_until": {"$ref": "#/$defs/WaitUntil"},
-        "timeout_ms": {"$ref": "#/$defs/StepTimeout"},
-        "independent": {"type": "boolean", "default": false}
-      },
-      "oneOf": [
-        {
-          "properties": {
-            "action": {"properties": {"kind": {"enum": ["click_at", "right_click", "scroll", "type", "key"]}}},
-            "target": {"properties": {"kind": {"enum": ["point", "match"]}}},
-            "expect": {"properties": {"kind": {"const": "region"}}}
-          }
-        },
-        {
-          "properties": {
-            "action": {"properties": {"kind": {"enum": ["click", "key"]}}},
-            "target": {"properties": {"kind": {"enum": ["id", "relation"]}}},
-            "expect": {"properties": {"kind": {"enum": ["state", "document"]}}}
-          }
-        },
-        {
-          "properties": {
-            "action": {"properties": {"kind": {"const": "type"}}},
-            "target": {"properties": {"kind": {"enum": ["id", "relation", "session"]}}},
-            "expect": {"properties": {"kind": {"const": "value"}}}
-          }
-        },
-        {
-          "properties": {
-            "action": {"properties": {"kind": {"const": "key"}}},
-            "target": {"properties": {"kind": {"const": "session"}}},
-            "expect": {"properties": {"kind": {"const": "state"}}}
-          }
-        }
-      ]
-    },
-    "Action": {
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind"],
-          "properties": {"kind": {"enum": ["click", "click_at", "right_click"]}}
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "text"],
-          "properties": {
-            "kind": {"const": "type"},
-            "text": {
-              "description": "maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.",
-              "type": "string", "minLength": 1, "maxLength": 1024,
-              "pattern": "^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"
-            }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "keysym"],
-          "properties": {
-            "kind": {"const": "key"},
-            "keysym": {"type": "string", "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}
-          }
-        },
-        {
-          "description": "The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.",
-          "type": "object", "additionalProperties": false, "required": ["kind", "dx", "dy"],
-          "properties": {
-            "kind": {"const": "scroll"},
-            "dx": {"type": "integer", "minimum": -16, "maximum": 16},
-            "dy": {"type": "integer", "minimum": -16, "maximum": 16}
-          },
-          "not": {"properties": {"dx": {"const": 0}, "dy": {"const": 0}}}
-        }
-      ]
-    },
-    "Expect": {
-      "description": "Select the proof route. The server derives value and region evidence. Unsupported combinations fail with unsupported_expectation.",
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind"],
-          "properties": {"kind": {"enum": ["state", "value", "document"]}}
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "box"],
-          "properties": {"kind": {"const": "region"}, "box": {"$ref": "#/$defs/Box"}}
-        }
-      ]
-    },
-    "Box": {
-      "type": "object", "additionalProperties": false, "required": ["x", "y", "w", "h"],
-      "properties": {
-        "x": {"$ref": "#/$defs/U32"}, "y": {"$ref": "#/$defs/U32"},
-        "w": {"$ref": "#/$defs/U32", "minimum": 1}, "h": {"$ref": "#/$defs/U32", "minimum": 1}
-      }
-    },
-    "Locator": {
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "id"],
-          "properties": {"kind": {"const": "id"}, "id": {"$ref": "#/$defs/Id"}}
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "x", "y"],
-          "properties": {"kind": {"const": "point"}, "x": {"$ref": "#/$defs/U32"}, "y": {"$ref": "#/$defs/U32"}}
-        },
-        {
-          "description": "Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.",
-          "type": "object", "additionalProperties": false,
-          "required": ["kind", "ref", "search", "offset", "await_ms"],
-          "properties": {
-            "kind": {"const": "match"},
-            "ref": {
-              "type": "object", "additionalProperties": false, "required": ["box"],
-              "properties": {"box": {"$ref": "#/$defs/Box"}}
-            },
-            "search": {"$ref": "#/$defs/Box"},
-            "offset": {
-              "type": "object", "additionalProperties": false, "required": ["x", "y"],
-              "properties": {"x": {"$ref": "#/$defs/U32"}, "y": {"$ref": "#/$defs/U32"}}
-            },
-            "await_ms": {"$ref": "#/$defs/StepTimeout"}
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "relation"],
-          "properties": {"kind": {"const": "relation"}, "relation": {"$ref": "#/$defs/Relation"}}
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind"],
-          "properties": {"kind": {"const": "session"}}
-        }
-      ]
-    },
-    "Anchor": {
-      "description": "An issued context ID or the index of an earlier successful step.",
-      "oneOf": [
-        {"type": "object", "additionalProperties": false, "required": ["id"], "properties": {"id": {"$ref": "#/$defs/Id"}}},
-        {"type": "object", "additionalProperties": false, "required": ["step"], "properties": {"step": {"$ref": "#/$defs/Index"}}}
-      ]
-    },
-    "Relation": {
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "anchor", "role", "name"],
-          "properties": {
-            "kind": {"const": "child"}, "anchor": {"$ref": "#/$defs/Anchor"},
-            "role": {"$ref": "#/$defs/Token"}, "name": {"type": "string"}
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "anchor"],
-          "properties": {
-            "kind": {"enum": ["controlled_by", "labelled_by", "focus_successor"]},
-            "anchor": {"$ref": "#/$defs/Anchor"}
-          }
-        }
-      ]
-    },
-    "Predicate": {
-      "oneOf": [
-        {
-          "description": "Digest must have been issued for this box in the bound observation.",
-          "type": "object", "additionalProperties": false, "required": ["kind", "box", "sha256"],
-          "properties": {"kind": {"const": "region"}, "box": {"$ref": "#/$defs/Box"}, "sha256": {"$ref": "#/$defs/Digest"}}
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "target", "property", "equals"],
-          "properties": {
-            "kind": {"const": "node"}, "target": {"$ref": "#/$defs/Locator"},
-            "property": {"$ref": "#/$defs/Token"}, "equals": {"type": ["string", "boolean"]}
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["kind", "target", "exact"],
-          "properties": {"kind": {"const": "text"}, "target": {"$ref": "#/$defs/Locator"}, "exact": {"type": "string"}}
-        }
-      ]
-    },
-    "WaitUntil": {
-      "oneOf": [
-        {"$ref": "#/$defs/Predicate"},
-        {
-          "description": "Require an event after the watermark and a live non-event predicate.",
-          "type": "object", "additionalProperties": false, "required": ["kind", "source", "type", "scope", "state"],
-          "properties": {
-            "kind": {"const": "event"}, "source": {"$ref": "#/$defs/Token"},
-            "type": {"$ref": "#/$defs/Token"}, "scope": {"$ref": "#/$defs/Token"},
-            "state": {"$ref": "#/$defs/Predicate"}
-          }
-        }
-      ]
-    },
-    "RunStatus": {
-      "oneOf": [
-        {"const": "COMPLETED", "description": "Use the fresh continuation if present or observe again."},
-        {"const": "STOPPED", "description": "Inspect the first failed receipt and follow its recovery rule."},
-        {"const": "CANCELLED", "description": "Reconcile delivery and custody before planning further input."},
-        {"const": "PENDING", "description": "Rejoin under the original binding. Only the committed prefix is available."}
-      ]
-    },
-    "StepStatus": {
-      "oneOf": [
-        {"const": "SETTLED", "description": "Count the input in the prefix. Never repeat it."},
-        {"const": "PASSED", "description": "Count a successful read in the prefix."},
-        {"const": "REFUSED", "description": "Reconcile any motion before fresh admission."},
-        {"const": "UNPROVED", "description": "Delivery known. Inspect live state before replanning."},
-        {"const": "DEVIATED", "description": "Read or extra wait failed. Inspect live state before replanning."},
-        {"const": "INPUT_UNCERTAIN", "description": "Fence input until delivery is reconciled."},
-        {"const": "CANCELLED_BEFORE_INPUT", "description": "Reconcile motion before fresh admission."},
-        {"const": "NOT_ATTEMPTED", "description": "Untouched suffix. Replan from a fresh observation without automatic replay."}
-      ]
-    },
-    "Pair": {
-      "description": "Before and after values.",
-      "type": "array", "minItems": 2, "maxItems": 2,
-      "items": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
-    },
-    "Receipt": {
-      "description": "At most 1024 UTF-8 bytes per receipt. Unknown dispatch is null. For successful steps Rust checks that epoch and sequence never decrease. SETTLED requires at least one advance and a stability duration within elapsed_ms. A requested extra wait must also be verified.",
-      "type": "object", "additionalProperties": false,
-      "required": [
-        "index", "proposal_id", "plan_digest", "action_digest", "expectation_digest", "status",
-        "reason", "epoch", "sequence", "motion", "dispatch_count", "ack", "evidence_digest",
-        "stability_policy", "stability_ms", "native_outcome", "wait_outcome", "custody", "elapsed_ms", "evidence_policy"
-      ],
-      "properties": {
-        "index": {"$ref": "#/$defs/Index"},
-        "proposal_id": {"oneOf": [{"$ref": "#/$defs/Id"}, {"type": "null"}]},
-        "plan_digest": {"$ref": "#/$defs/Digest"},
-        "action_digest": {"$ref": "#/$defs/Digest", "description": "Server SHA-256 of [action,target,precondition] as compact UTF-8 JSON in declared field order, with null for missing entries."},
-        "expectation_digest": {"$ref": "#/$defs/Digest", "description": "Server SHA-256 of [expect,wait_until] in the same encoding, including the predicate for read steps."},
-        "status": {"$ref": "#/$defs/StepStatus"},
-        "reason": {"type": "string"},
-        "epoch": {"$ref": "#/$defs/Pair"},
-        "sequence": {"$ref": "#/$defs/Pair"},
-        "motion": {"type": "boolean"},
-        "dispatch_count": {"enum": [null, 0, 1]},
-        "ack": {"type": ["boolean", "null"]},
-        "evidence_digest": {"oneOf": [{"$ref": "#/$defs/Digest"}, {"type": "null"}]},
-        "stability_policy": {"type": ["string", "null"]},
-        "stability_ms": {"oneOf": [{"$ref": "#/$defs/U32"}, {"type": "null"}]},
-        "native_outcome": {"type": ["string", "null"]},
-        "wait_outcome": {"type": ["string", "null"]},
-        "custody": {"enum": ["released", "fenced"], "description": "An untouched tail preserves the stopping step's custody. Fenced bindings cannot accept new input until reconciled."},
-        "elapsed_ms": {"$ref": "#/$defs/U32"},
-        "evidence_policy": {"$ref": "#/$defs/Token"}
-      },
-      "oneOf": [
-        {
-          "properties": {
-            "status": {"const": "SETTLED"}, "custody": {"const": "released"},
-            "dispatch_count": {"const": 1}, "ack": {"const": true},
-            "proposal_id": {"type": "string"}, "evidence_digest": {"type": "string"},
-            "stability_policy": {"type": "string", "pattern": "\\S"}, "stability_ms": {"type": "integer"},
-            "native_outcome": {"const": "verified"}, "wait_outcome": {"enum": [null, "verified"]}
-          },
-          "anyOf": [
-            {"properties": {"epoch": {"uniqueItems": true}}},
-            {"properties": {"sequence": {"uniqueItems": true}}}
-          ]
-        },
-        {
-          "properties": {
-            "status": {"const": "PASSED"}, "custody": {"const": "released"}, "dispatch_count": {"const": 0},
-            "motion": {"const": false}, "ack": {"type": "null"}, "proposal_id": {"type": "null"},
-            "wait_outcome": {"enum": [null, "verified"]}
-          },
-          "anyOf": [
-            {"properties": {"evidence_digest": {"type": "string"}}},
-            {"properties": {"wait_outcome": {"const": "verified"}}}
-          ]
-        },
-        {
-          "properties": {
-            "status": {"const": "NOT_ATTEMPTED"}, "dispatch_count": {"const": 0},
-            "motion": {"const": false}, "ack": {"type": "null"}
-          }
-        },
-        {"properties": {"status": {"enum": ["REFUSED", "CANCELLED_BEFORE_INPUT"]}, "dispatch_count": {"const": 0}}},
-        {"properties": {"status": {"const": "UNPROVED"}, "dispatch_count": {"const": 1}}},
-        {"properties": {"status": {"const": "DEVIATED"}, "dispatch_count": {"enum": [0, 1]}}},
-        {"properties": {"status": {"const": "INPUT_UNCERTAIN"}, "custody": {"const": "fenced"}, "dispatch_count": {"enum": [null, 1]}}}
-      ]
-    },
-    "VerifiedReceipts": {
-      "items": {"properties": {"status": {"enum": ["SETTLED", "PASSED"]}}}
-    },
-    "Reply": {
-      "description": "At most 32768 UTF-8 bytes. Rust checks the admitted run, plan and policy, each ordinal, step kind and both step digests. Terminal replies cover every step, including the NOT_ATTEMPTED tail after a stop. Only PENDING may return just the committed prefix.",
-      "type": "object", "additionalProperties": false,
-      "required": ["schema", "run_id", "plan_digest", "evidence_policy", "status", "verified_prefix", "stop_index", "reason", "receipts", "timing"],
-      "properties": {
-        "schema": {"const": "standpoint.run.reply/v1"},
-        "run_id": {"$ref": "#/$defs/Id"},
-        "plan_digest": {"$ref": "#/$defs/Digest"},
-        "evidence_policy": {"$ref": "#/$defs/Token"},
-        "status": {"$ref": "#/$defs/RunStatus"},
-        "verified_prefix": {"$ref": "#/$defs/Prefix"},
-        "stop_index": {"oneOf": [{"$ref": "#/$defs/Index"}, {"type": "null"}]},
-        "reason": {"type": "string"},
-        "receipts": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/Receipt"}},
-        "timing": {
-          "type": "object", "additionalProperties": false, "required": ["elapsed_ms", "queue_ms"],
-          "properties": {"elapsed_ms": {"$ref": "#/$defs/U32"}, "queue_ms": {"$ref": "#/$defs/U32"}}
-        },
-        "next_context": {"$ref": "#/$defs/Token"}
-      },
-      "if": {"properties": {"status": {"const": "COMPLETED"}}},
-      "then": {
-        "properties": {
-          "verified_prefix": {"minimum": 1}, "stop_index": {"type": "null"},
-          "receipts": {"$ref": "#/$defs/VerifiedReceipts", "minItems": 1}
-        }
-      },
-      "else": {
-        "not": {"required": ["next_context"]},
-        "if": {"properties": {"status": {"const": "PENDING"}}},
-        "then": {"properties": {"stop_index": {"type": "null"}, "receipts": {"$ref": "#/$defs/VerifiedReceipts"}}},
-        "else": {
-          "properties": {
-            "stop_index": {"$ref": "#/$defs/Index"},
-            "receipts": {
-              "contains": {"properties": {"status": {"not": {"enum": ["SETTLED", "PASSED", "NOT_ATTEMPTED"]}}}},
-              "minContains": 1, "maxContains": 1
-            }
-          }
-        }
-      }
-    }
-  }
+"$schema":"https://json-schema.org/draft/2020-12/schema",
+"title":"Standpoint run v1",
+"description":"Closed wire shapes. Native admission checks UTF-8 bytes, duplicate names, integer syntax, frame bounds, issued region digests, route support and authenticated replay. A claim binds the normalized execute body including context and evidence policy. A changed body under the same scoped ID yields run_body_changed.",
+"oneOf":[{"$ref":"#/$defs/Request"},{"$ref":"#/$defs/Reply"},{"$ref":"#/$defs/Receipt"}],
+"$defs":{
+"Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
+"Digest":{"type":"string","pattern":"^[0-9a-f]{64}(?![\\s\\S])"},
+"Token":{"type":"string","minLength":1},
+"U32":{"type":"integer","minimum":0,"maximum":4294967295},
+"Index":{"type":"integer","minimum":0,"maximum":15},
+"Prefix":{"type":"integer","minimum":0,"maximum":16},
+"StepTimeout":{"type":"integer","minimum":1,"maximum":15000,"description":"Native admission rejects steps longer than the run timeout and inputs below the selected route's advertised min_room_ms."},
+"Request":{"description":"At most 8192 UTF-8 bytes. The server computes plan_digest and atomically claims the scoped run ID before spending the observation. Foreign and missing rejoin keys both yield unknown_run. Each input must have room for the selected route under both run and step deadlines.","oneOf":[{"$ref":"#/$defs/Execute"},{"$ref":"#/$defs/Rejoin"}]},
+"Execute":{"type":"object","additionalProperties":false,"required":["schema","mode","context","run_id","evidence_policy","timeout_ms"],"oneOf":[{"required":["steps"]},{"required":["skill"]}],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"execute"},"context":{"$ref":"#/$defs/Token"},"run_id":{"$ref":"#/$defs/Id"},"evidence_policy":{"$ref":"#/$defs/Token"},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000},"return":{"enum":["token","compact"],"default":"token"},"steps":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/Step"}},"skill":{"$ref":"#/$defs/Skill"},"chain":{"$ref":"#/$defs/Chain"},"settlement":{"description":"Reserved. Admission returns unsupported.","const":"overlapped"},"max_in_flight":{"description":"Reserved. Admission returns unsupported.","type":"integer","minimum":2,"maximum":4}}},
+"Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
+"Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
+"Rejoin":{"description":"Read the committed prefix under the original authenticated binding. No replay or new authority.","type":"object","additionalProperties":false,"required":["schema","mode","run_id"],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"rejoin"},"run_id":{"$ref":"#/$defs/Id"}}},
+"Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"}]},
+"Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"$ref":"#/$defs/WaitUntil"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},
+"Input":{
+"type":"object",
+"additionalProperties":false,
+"required":["action","target","expect","timeout_ms"],
+"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"$ref":"#/$defs/WaitUntil"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},
+"oneOf":[{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]
+},
+"Action":{
+"oneOf":[
+{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},
+{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},
+{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},
+{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}}
+]
+},
+"Expect":{"description":"Select the proof route. The server derives value and region evidence. Unsupported combinations fail with unsupported_expectation.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["state","value","document"]}}},{"type":"object","additionalProperties":false,"required":["kind","box"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"}}}]},
+"Box":{"type":"object","additionalProperties":false,"required":["x","y","w","h"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"},"w":{"$ref":"#/$defs/U32","minimum":1},"h":{"$ref":"#/$defs/U32","minimum":1}}},
+"Locator":{
+"oneOf":[
+{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
+{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"point"},"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},
+{"description":"Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.","type":"object","additionalProperties":false,"required":["kind","ref","search","offset","await_ms"],"properties":{"kind":{"const":"match"},"ref":{"type":"object","additionalProperties":false,"required":["box"],"properties":{"box":{"$ref":"#/$defs/Box"}}},"search":{"$ref":"#/$defs/Box"},"offset":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},"await_ms":{"$ref":"#/$defs/StepTimeout"}}},
+{"type":"object","additionalProperties":false,"required":["kind","relation"],"properties":{"kind":{"const":"relation"},"relation":{"$ref":"#/$defs/Relation"}}},
+{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"session"}}}
+]
+},
+"Anchor":{"description":"An issued context ID or the index of an earlier successful step.","oneOf":[{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["step"],"properties":{"step":{"$ref":"#/$defs/Index"}}}]},
+"Relation":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","anchor","role","name"],"properties":{"kind":{"const":"child"},"anchor":{"$ref":"#/$defs/Anchor"},"role":{"$ref":"#/$defs/Token"},"name":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","anchor"],"properties":{"kind":{"enum":["controlled_by","labelled_by","focus_successor"]},"anchor":{"$ref":"#/$defs/Anchor"}}}]},
+"Predicate":{"oneOf":[{"description":"Digest must have been issued for this box in the bound observation.","type":"object","additionalProperties":false,"required":["kind","box","sha256"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"},"sha256":{"$ref":"#/$defs/Digest"}}},{"type":"object","additionalProperties":false,"required":["kind","target","property","equals"],"properties":{"kind":{"const":"node"},"target":{"$ref":"#/$defs/Locator"},"property":{"$ref":"#/$defs/Token"},"equals":{"type":["string","boolean"]}}},{"type":"object","additionalProperties":false,"required":["kind","target","exact"],"properties":{"kind":{"const":"text"},"target":{"$ref":"#/$defs/Locator"},"exact":{"type":"string"}}}]},
+"WaitUntil":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"description":"Require an event after the watermark and a live non-event predicate.","type":"object","additionalProperties":false,"required":["kind","source","type","scope","state"],"properties":{"kind":{"const":"event"},"source":{"$ref":"#/$defs/Token"},"type":{"$ref":"#/$defs/Token"},"scope":{"$ref":"#/$defs/Token"},"state":{"$ref":"#/$defs/Predicate"}}}]},
+"RunStatus":{"oneOf":[{"const":"COMPLETED","description":"Use the fresh continuation if present or observe again."},{"const":"STOPPED","description":"Inspect the first failed receipt and follow its recovery rule."},{"const":"CANCELLED","description":"Reconcile delivery and custody before planning further input."},{"const":"PENDING","description":"Rejoin under the original binding. Only the committed prefix is available."}]},
+"StepStatus":{"oneOf":[{"const":"SETTLED","description":"Count the input in the prefix. Never repeat it."},{"const":"PASSED","description":"Count a successful read in the prefix."},{"const":"REFUSED","description":"Reconcile any motion before fresh admission."},{"const":"UNPROVED","description":"Delivery known. Inspect live state before replanning."},{"const":"DEVIATED","description":"Read or extra wait failed. Inspect live state before replanning."},{"const":"INPUT_UNCERTAIN","description":"Fence input until delivery is reconciled."},{"const":"CANCELLED_BEFORE_INPUT","description":"Reconcile motion before fresh admission."},{"const":"NOT_ATTEMPTED","description":"Untouched suffix. Replan from a fresh observation without automatic replay."}]},
+"Pair":{"description":"Before and after values.","type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0,"maximum":18446744073709551615}},
+"Receipt":{
+"description":"At most 1024 UTF-8 bytes per receipt. Unknown dispatch is null. For successful steps Rust checks that epoch and sequence never decrease. SETTLED requires at least one advance and a stability duration within elapsed_ms. A requested extra wait must also be verified.",
+"type":"object",
+"additionalProperties":false,
+"required":["index","proposal_id","plan_digest","action_digest","expectation_digest","status","reason","epoch","sequence","motion","dispatch_count","ack","evidence_digest","stability_policy","stability_ms","native_outcome","wait_outcome","custody","elapsed_ms","evidence_policy"],
+"properties":{
+"index":{"$ref":"#/$defs/Index"},
+"proposal_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},
+"plan_digest":{"$ref":"#/$defs/Digest"},
+"action_digest":{"$ref":"#/$defs/Digest","description":"Server SHA-256 of [action,target,precondition] as compact UTF-8 JSON in declared field order, with null for missing entries."},
+"expectation_digest":{"$ref":"#/$defs/Digest","description":"Server SHA-256 of [expect,wait_until] in the same encoding, including the predicate for read steps."},
+"status":{"$ref":"#/$defs/StepStatus"},
+"reason":{"type":"string"},
+"epoch":{"$ref":"#/$defs/Pair"},
+"sequence":{"$ref":"#/$defs/Pair"},
+"motion":{"type":"boolean"},
+"dispatch_count":{"enum":[null,0,1]},
+"ack":{"type":["boolean","null"]},
+"evidence_digest":{"oneOf":[{"$ref":"#/$defs/Digest"},{"type":"null"}]},
+"stability_policy":{"type":["string","null"]},
+"stability_ms":{"oneOf":[{"$ref":"#/$defs/U32"},{"type":"null"}]},
+"native_outcome":{"type":["string","null"]},
+"wait_outcome":{"type":["string","null"]},
+"custody":{"enum":["released","fenced"],"description":"An untouched tail preserves the stopping step's custody. Fenced bindings cannot accept new input until reconciled."},
+"elapsed_ms":{"$ref":"#/$defs/U32"},
+"evidence_policy":{"$ref":"#/$defs/Token"}
+},
+"oneOf":[
+{"properties":{"status":{"const":"SETTLED"},"custody":{"const":"released"},"dispatch_count":{"const":1},"ack":{"const":true},"proposal_id":{"type":"string"},"evidence_digest":{"type":"string"},"stability_policy":{"type":"string","pattern":"\\S"},"stability_ms":{"type":"integer"},"native_outcome":{"const":"verified"},"wait_outcome":{"enum":[null,"verified"]}},"anyOf":[{"properties":{"epoch":{"uniqueItems":true}}},{"properties":{"sequence":{"uniqueItems":true}}}]},
+{"properties":{"status":{"const":"PASSED"},"custody":{"const":"released"},"dispatch_count":{"const":0},"motion":{"const":false},"ack":{"type":"null"},"proposal_id":{"type":"null"},"wait_outcome":{"enum":[null,"verified"]}},"anyOf":[{"properties":{"evidence_digest":{"type":"string"}}},{"properties":{"wait_outcome":{"const":"verified"}}}]},
+{"properties":{"status":{"const":"NOT_ATTEMPTED"},"dispatch_count":{"const":0},"motion":{"const":false},"ack":{"type":"null"}}},
+{"properties":{"status":{"enum":["REFUSED","CANCELLED_BEFORE_INPUT"]},"dispatch_count":{"const":0}}},
+{"properties":{"status":{"const":"UNPROVED"},"dispatch_count":{"const":1}}},
+{"properties":{"status":{"const":"DEVIATED"},"dispatch_count":{"enum":[0,1]}}},
+{"properties":{"status":{"const":"INPUT_UNCERTAIN"},"custody":{"const":"fenced"},"dispatch_count":{"enum":[null,1]}}}
+]
+},
+"VerifiedReceipts":{"items":{"properties":{"status":{"enum":["SETTLED","PASSED"]}}}},
+"Reply":{
+"description":"At most 32768 UTF-8 bytes. Rust checks the admitted run, plan and policy, each ordinal, step kind and both step digests. Terminal replies cover every step, including the NOT_ATTEMPTED tail after a stop. Only PENDING may return just the committed prefix.",
+"type":"object",
+"additionalProperties":false,
+"required":["schema","run_id","plan_digest","evidence_policy","status","verified_prefix","stop_index","reason","receipts","timing"],
+"properties":{"schema":{"const":"standpoint.run.reply/v1"},"run_id":{"$ref":"#/$defs/Id"},"plan_digest":{"$ref":"#/$defs/Digest"},"evidence_policy":{"$ref":"#/$defs/Token"},"status":{"$ref":"#/$defs/RunStatus"},"verified_prefix":{"$ref":"#/$defs/Prefix"},"stop_index":{"oneOf":[{"$ref":"#/$defs/Index"},{"type":"null"}]},"reason":{"type":"string"},"receipts":{"type":"array","maxItems":16,"items":{"$ref":"#/$defs/Receipt"}},"timing":{"type":"object","additionalProperties":false,"required":["elapsed_ms","queue_ms"],"properties":{"elapsed_ms":{"$ref":"#/$defs/U32"},"queue_ms":{"$ref":"#/$defs/U32"}}},"next_context":{"$ref":"#/$defs/Token"}},
+"if":{"properties":{"status":{"const":"COMPLETED"}}},
+"then":{"properties":{"verified_prefix":{"minimum":1},"stop_index":{"type":"null"},"receipts":{"$ref":"#/$defs/VerifiedReceipts","minItems":1}}},
+"else":{"not":{"required":["next_context"]},"if":{"properties":{"status":{"const":"PENDING"}}},"then":{"properties":{"stop_index":{"type":"null"},"receipts":{"$ref":"#/$defs/VerifiedReceipts"}}},"else":{"properties":{"stop_index":{"$ref":"#/$defs/Index"},"receipts":{"contains":{"properties":{"status":{"not":{"enum":["SETTLED","PASSED","NOT_ATTEMPTED"]}}}},"minContains":1,"maxContains":1}}}}
+}
+}
 }

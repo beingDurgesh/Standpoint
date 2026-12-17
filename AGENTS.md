@@ -6,7 +6,7 @@ Use the [standalone guide](docs/AGENT_INSTALL.md) to install Standpoint, connect
 
 Start with [MAP.md](MAP.md). Trace the public entry point to the code that owns the effect. Keep the CLI and MCP on their shared Rust-backed control path. Declare the files you own before editing, and check `SOURCE_FILES` and `SOURCE_ONLY` in `install/linux/wheel_backend.py` when adding or moving a tracked file.
 
-Use live `tools/list` and `standpoint_capabilities` for client workflows. On dynamic MCP Profile D, use `standpoint_run` when discovery also reports `result.run`. Check `result.run.serial_sessions` for the prepared guest's eligibility. Use the advertised route budgets and inspect the terminal and verified prefix before issuing more input. Use the current Browser select offer and check successor authority independently of a terminal reply. Lab's `LAB_MAP.md` locates fixture, private canary and installed evidence for each route. [Bounded runs over MCP](MAP.md#bounded-runs-over-mcp) · [Public route ownership](MAP.md#promises)
+Use live `tools/list` and `standpoint_capabilities` for client workflows. On dynamic MCP Profile D, use `standpoint_run` when discovery also reports `result.run`. Use the advertised route budgets, `result.run.cdp_steps` and `result.run.serial_sessions`. Inspect the terminal, verified prefix and successor authority before sending more input. Lab's `LAB_MAP.md` locates source fixtures, private canaries and installed receipts. [Bounded runs over MCP](MAP.md#bounded-runs-over-mcp) · [Public route ownership](MAP.md#promises)
 
 ## Prove the effect
 

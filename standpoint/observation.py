@@ -381,7 +381,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
-                       first_paint_pending=False, visual_pending=False, program_editor=False):
+                       first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     # Only the positive native witness on an owned, unmodal CDP document counts.
     # Painted-empty and unknown documents keep the ordinary visual path.
@@ -391,13 +391,16 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     ax = {}
     click_omission_count = None
     raster_actions = set(RASTER_ACTIONS) if raster and compact and kind != "program" else set()
-    if kind == "program" and (source == "none" or raster and compact):
+    # Include shapes the reply. With visual_lane, the Program raster grant is offered on every
+    # target-bearing form. A partial view without targets stays reviewer-side.
+    program_raster = kind == "program" and raster and (compact or visual_lane and "targets" in include)
+    if kind == "program" and (source == "none" or program_raster):
         witness, semantic_witness, reason, ax = _read_program_witness(frame, meta)
         edit, reason = _edit_witness(semantic_witness, reason, meta)
         if reason == "ax_witness_unavailable":
             ax = {"ax_readiness": "unavailable", "reason": reason}
             semantic_witness = None
-        elif witness is not None and raster and compact:
+        elif witness is not None and program_raster:
             raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
         clicks, click_budget_omitted, click_omission_count = _program_click_targets(
@@ -423,7 +426,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
     window_shortcuts = bool(raster_actions)
-    scan_marks = "click_at" in raster_actions
+    # Visual marks belong to the compact inventory. The full form keeps its AX rows.
+    scan_marks = compact and "click_at" in raster_actions
     labels_on_request = source in {"cdp", "atspi"} and bool(targets) and not {"labels", "ocr"} & include
     # Labels and OCR read the frame. Neither spawns on a frame proved blank.
     label_marks = scan_marks and not labels_on_request and not visual_pending

@@ -697,6 +697,14 @@ def _wait_for_save(probe, session, epoch):
                 raise SaveAsUnproved("save_as_custody_unproved")
 
 
+def _save_as_enter_focus(window, decision):
+    action = decision["action"]
+    return (window is not None and window.dialog and window.title == "Save As"
+            and action["kind"] == "key" and (action["keysym"] or "").lower() == "enter"
+            and action["element_id"] is None
+            and decision["expectation"] == {"kind": "state_change", "region": None})
+
+
 class _GeditSaveAs:
     def __init__(self, allocation, readback):
         self.allocation, self.readback = allocation, readback
@@ -733,7 +741,7 @@ class _GeditSaveAs:
         entry = controls.entry
         if entry is None or controls.focus != (controls.application, entry[0]):
             raise ProgramActionRefused("UNPROVED", "save_as_filename_focus_unproved")
-        if kind == "key" and key == "return":
+        if kind == "key" and key in {"return", "enter"}:
             try:
                 return "save", self.documents.destination(controls.folder, entry[1]), controls
             except SaveAsUnproved as error:
@@ -877,6 +885,9 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     body = {"run": run, "proposal_id": identity, "host": meta["host"], "session": meta["session"],
             "frame": frame_id, "target": frame_id,
             "decision": dict(decision, observation=frame_id, action=native_action)}
+    if command == "save" and _save_as_enter_focus(observed.window, decision):
+        # The resident arms its unmap witness implicitly for Return.
+        body["focus_program"] = "main"
     expected = cu._proposal_digest(json_bytes(body).decode(), "visual")
     trace = {}
 

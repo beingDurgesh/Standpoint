@@ -188,13 +188,22 @@ def _violation(value, schema, path):
     """Report a schema-owned path and constraints without quoting submitted values."""
     if "oneOf" in schema:
         branches = schema["oneOf"]
-        kinds = [branch.get("properties", {}).get("kind", {}).get("const") for branch in branches]
-        if isinstance(value, dict) and None not in kinds and len(set(kinds)) == len(branches):
+        # A kind discriminator may name each branch by const or by enum; the literals must be disjoint strings.
+        groups = [_literal_values(branch.get("properties", {}).get("kind", {})) for branch in branches]
+        kinds = [kind for group in groups for kind in group]
+        if (isinstance(value, dict) and all(groups) and all(isinstance(kind, str) for kind in kinds)
+                and len(set(kinds)) == len(kinds)):
             kind = value.get("kind")
-            if kind in kinds:
-                return _violation(value, branches[kinds.index(kind)], path)
-            return InvalidRequest(-32602, path + "/kind", "required" if "kind" not in value else "invalid",
-                                  " | ".join(kinds))
+            match = next((branch for branch, group in zip(branches, groups)
+                          if isinstance(kind, str) and kind in group), None)
+            if match is None:
+                return InvalidRequest(-32602, path + "/kind", "required" if "kind" not in value else "invalid",
+                                      " | ".join(kinds))
+            error = _violation(value, match, path)
+            if error is not None and path and error.data["path"] == path and any(len(group) > 1 for group in groups):
+                # An enum-named branch is one projection of a wider object: report the object, not the branch.
+                return InvalidRequest(-32602, path, "invalid", _expected(schema))
+            return error
         errors = [_violation(value, branch, path) for branch in branches]
         matches = errors.count(None)
         if matches == 1:

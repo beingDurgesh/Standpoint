@@ -1342,20 +1342,47 @@ def _viewer_binary():
         raise WireError("viewer requires standpoint-viewer") from exc
 
 
+def _socket_roots(temp_root):
+    """Parents for a relocated socket: TMPDIR, then a private XDG_RUNTIME_DIR, then a trusted /tmp."""
+    roots = [temp_root]
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isabs(runtime):
+        try:
+            path = Path(runtime)
+            info = os.lstat(path)
+            if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o700 and path.resolve(strict=True) == path):
+                with _directory_fd(path, temporary=True):
+                    roots.append(path)
+        except (OSError, ValueError, RuntimeError):
+            pass
+    try:
+        fallback = Path("/tmp").resolve(strict=True)
+        with _directory_fd(fallback, temporary=True):
+            roots.append(fallback)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return list(dict.fromkeys(roots))
+
+
 @contextmanager
 def _private_socket_path(path, *, retain_directory=None, temp_root=None):
     if len(os.fsencode(path)) <= UNIX_SOCKET_PATH_LIMIT:
         yield path
         return
-    root = _temporary_root() if temp_root is None else temp_root
-    directory = root / f"sp-{uuid4().hex[:8]}"
-    socket = directory / path.name
-    length = len(os.fsencode(socket))
-    if length > UNIX_SOCKET_PATH_LIMIT:
+    # A deep runs directory or TMPDIR must not make the socket unbindable.
+    name = f"sp-{uuid4().hex[:8]}"
+    candidates = [root / name / path.name for root in
+                  _socket_roots(_temporary_root() if temp_root is None else temp_root)]
+    socket = next((item for item in candidates if len(os.fsencode(item)) <= UNIX_SOCKET_PATH_LIMIT), None)
+    if socket is None:
+        length = min(len(os.fsencode(item)) for item in candidates)
         raise LaunchPrerequisiteError(
             f"private socket path is {length} bytes (limit {UNIX_SOCKET_PATH_LIMIT} bytes)",
-            "socket_path_too_long", "Choose a shorter socket name.",
+            "socket_path_too_long",
+            "Choose a shorter socket name, or set TMPDIR or XDG_RUNTIME_DIR to a shorter private directory.",
             length_bytes=length, limit_bytes=UNIX_SOCKET_PATH_LIMIT)
+    directory = socket.parent
     directory.mkdir(mode=0o700)
     with _directory_fd(directory) as fd:
         try:
@@ -1370,8 +1397,8 @@ def _private_socket_path(path, *, retain_directory=None, temp_root=None):
 def _socket_at(socket, local, temp_root=None):
     if socket == local:
         return True
-    root = _temporary_root() if temp_root is None else temp_root
-    return (socket.name == local.name and socket.parent.parent == root
+    roots = _socket_roots(_temporary_root() if temp_root is None else temp_root)
+    return (socket.name == local.name and socket.parent.parent in roots
             and re.fullmatch(r"sp-[0-9a-f]{8}", socket.parent.name))
 
 

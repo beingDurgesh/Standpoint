@@ -39,8 +39,9 @@ from standpoint.effects import (
     _EffectProof, TextSample, box_in_bounds, crop_sha256, delivery_evidence, exact_edit, text_effect, verification_result,
 )
 from standpoint.protocol import (
-    REQUEST, RUN, RUN_TOOL, InvalidRequest, OperationRegistry, _CONTRACTS, _ENVELOPE, _canonical_op,
-    _minimal_decision, negotiated_run, program_ax_state, remedy, validate, validate_run, visual_text,
+    REQUEST, RUN, RUN_INPUT, RUN_TOOL, InvalidRequest, OperationRegistry, RunOperation, _CONTRACTS, _ENVELOPE,
+    _canonical_op, _minimal_decision, _schema_key, negotiated_run, program_ax_state, remedy, validate, validate_run,
+    visual_text,
 )
 from standpoint.observation import (
     BROWSER_FIRST_PAINT_PENDING, BROWSER_VISUAL_PENDING, DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS,
@@ -54,7 +55,8 @@ from standpoint.prepared_vm import (
 )
 from standpoint.program import (
     LaunchUnavailable, ParentDeadline, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS,
-    _editor_startup_limitation, _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat, _save_delta,
+    _editor_startup_limitation, _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat,
+    _save_as_enter_focus, _save_delta,
     _execute_edit, bounded_child, open_program, program_interaction,
     program_reply, program_window, program_window_key, select_program_window,
 )
@@ -78,6 +80,8 @@ _OCR_LANGUAGES = {
     "items": {"type": "string", "pattern": r"^(?!(?:osd|equ)(?![\s\S]))[a-z]{3}(?:_[a-z]{2,5}){0,2}(?![\s\S])"},
 }
 _REGION_KEYS = ("x", "y", "w", "h")
+# Click roles the native Program inventory publishes (atspi.rs click_role).
+_SUCCESSOR_CLICK_ROLES = frozenset({"button", "togglebutton", "menuitem", "row"})
 _REGION = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Region"})
 _POINT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Point"})
 _SCROLL_DELTA = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/ScrollDelta"})
@@ -1831,6 +1835,9 @@ class SessionActor:
         expected = {"run": self.allocation.run_id, "proposal_id": proposal.identity,
                     "host": original["host"], "session": original["session"], "frame": frame, "target": frame,
                     "decision": dict(decision, observation=frame, action=action)}
+        if (self.kind == "program" and getattr(self.allocation, "program_documents", None) is not None
+                and _save_as_enter_focus(proposal.window, decision)):
+            expected["focus_program"] = "main"
         require(body == expected, "foreign native proposal")
         reply = settled.native_reply
         visual = self.kind == "program" or action["kind"] in RASTER_ACTIONS
@@ -2058,6 +2065,36 @@ class SessionActor:
         return (not self.closing.is_set() and not self.stopping.is_set()
                 and not self.authority_revoked and status.get("holder") == "ai" and status["control_epoch"] == epoch)
 
+    def _receiver_successor(self, action, region, original, joined):
+        """Check a native join of a disappearing named receiver against the click.
+
+        The resident read both controls at the dispatched point. Both are click
+        controls, the issued receiver is named, the successor is a different
+        (role, name) control, and both hold the point inside the caller's
+        region and the issued frame.
+        """
+        if not (self.kind == "program" and action["kind"] == "click_at" and isinstance(joined, dict)
+                and set(joined) == {"issued", "successor"}):
+            return False
+        x, y = action.get("x"), action.get("y")
+        if not (type(x) is int and type(y) is int):
+            return False
+        views = []
+        for key in ("issued", "successor"):
+            view = joined[key]
+            if not (isinstance(view, dict) and set(view) == {"role", "name", "bounds"}
+                    and view["role"] in _SUCCESSOR_CLICK_ROLES and isinstance(view["name"], str)
+                    and box_in_bounds(view["bounds"], original["width"], original["height"])):
+                return False
+            left, top, width, height = view["bounds"]
+            if not (left <= x < left + width and top <= y < top + height):
+                return False
+            views.append((view["role"], view["name"], tuple(view["bounds"])))
+        left, top, width, height = region
+        # A moved or restyled receiver keeps its (role, name): it did not disappear.
+        return (bool(views[0][1]) and views[0][:2] != views[1][:2]
+                and left <= x < left + width and top <= y < top + height)
+
     def _raster_effect(self, proposal, effect, epoch):
         original = proposal.metadata
         native_after = effect["after"]
@@ -2079,6 +2116,14 @@ class SessionActor:
                 and (after == recapture or caret is not None and wire.sha256(recapture))
                 and isinstance(first, str) and first and first not in {original["frame_id"], native_after["frame_id"]}):
             return None
+        joined = effect.get("receiver_successor")
+        if joined is not None:
+            # The native join reads the point actually dispatched (a mark_id resolves
+            # into native_decision) and exists only on the AT-SPI readback route.
+            dispatched = (getattr(proposal, "native_decision", None) or proposal.supplied.decision)["action"]
+            if not (effect.get("semantic_readback") == "atspi" and effect.get("ax_fallback") is None
+                    and self._receiver_successor(dispatched, box, original, joined)):
+                return None
         if caret is not None:
             if not isinstance(caret, dict):
                 return None
@@ -2760,7 +2805,10 @@ class SessionActor:
                     windows = status["program_windows"]["windows"]
             elif binding is not None and browser_raster and self.browser is None:
                 window = _program_window(self.session, binding["binding"], metadata)
-            raster = compact and window is not None and (can_execute or browser_raster)
+            # A Program's raster grant follows its frame witness on every target-bearing include.
+            program_input = compact or include is None or "targets" in include
+            raster = ((compact or self.kind == "program" and program_input) and window is not None
+                      and (can_execute or browser_raster))
             targets = ()
             document_id = None
             source = "none"
@@ -2861,7 +2909,8 @@ class SessionActor:
                                         click_filter=click_filter, windows=windows,
                                         window_input=can_execute and window is not None,
                                         ocr_languages=request["args"].get("ocr_languages"),
-                                        ocr_expires_ns=None if ocr_deadline is None else int(ocr_deadline * 1e9))
+                                        ocr_expires_ns=None if ocr_deadline is None else int(ocr_deadline * 1e9),
+                                        visual_lane=True)
             if browser_modal and "key" in result["capabilities"]["actions"]:
                 result["capabilities"]["effects"] = ["structured-modal-closed"]
             if browser_tabs is not None:
@@ -3715,6 +3764,66 @@ class _RunBinding:
                 and (actor.allocation.incarnation, actor.session.id) == (self.host, self.session))
 
 
+_RUN_UNAVAILABLE_REMEDIES = {
+    "run_socket_path_too_long": "Set TMPDIR or XDG_RUNTIME_DIR to a shorter private directory, or choose a "
+                                "shorter --runs directory, then restart standpoint mcp.",
+    "run_socket_unavailable": "Make TMPDIR, XDG_RUNTIME_DIR or /tmp an existing, writable and trusted directory, "
+                              "then restart standpoint mcp.",
+    "run_host_unavailable": "Run standpoint doctor with the same --runs directory, resolve the reported "
+                            "prerequisite, then restart standpoint mcp.",
+}
+
+
+@dataclass(frozen=True)
+class _RunUnavailable:
+    """A matching installed run branch whose probe resident could not start."""
+
+    reason: str
+    build_revision: str
+    tool_map_sha256: str
+
+    @classmethod
+    def from_error(cls, error, build_revision, tool_map_sha256):
+        detail = getattr(error, "error_detail", None)
+        cause = detail.get("reason") if isinstance(detail, dict) else None
+        if cause == "socket_path_too_long":
+            reason = "run_socket_path_too_long"
+        elif cause == "tmpdir_unusable" or (isinstance(error, OSError) and cause is None):
+            reason = "run_socket_unavailable"
+        else:
+            reason = "run_host_unavailable"
+        return cls(reason, build_revision, tool_map_sha256)
+
+
+def _unavailable_run(unavailable, revision):
+    """Keep the listed D tool for the installed build and map, with no native capabilities."""
+    from tools.check_pins import digest
+
+    # The same build identity predicate as negotiated_run; anything else withdraws the tool.
+    if (not isinstance(unavailable, _RunUnavailable) or not digest(revision, 40)
+            or unavailable.build_revision != revision or unavailable.tool_map_sha256 != _CONTRACTS.tool_map_sha256
+            or unavailable.reason not in _RUN_UNAVAILABLE_REMEDIES):
+        return None
+    row = _CONTRACTS.tool_map["operations"].get(RUN)
+    variants = row.get("variants") if isinstance(row, dict) else None
+    if (not isinstance(row, dict) or row.get("mcp_name") != RUN_TOOL or row.get("lane_profiles") != ["D"]
+            or not isinstance(variants, list) or len(variants) != 1 or not isinstance(variants[0], dict)):
+        return None
+    variant = variants[0]
+    if (variant.get("profiles") != ["D"] or not isinstance(variant.get("description"), str)
+            or not variant["description"]
+            or sha256(_schema_key(RUN_INPUT).encode()).hexdigest() != variant.get("input_sha256")):
+        return None
+    return RunOperation(variant["description"], RUN_INPUT, {
+        "available": False, "reason": unavailable.reason, "remedy": _RUN_UNAVAILABLE_REMEDIES[unavailable.reason]})
+
+
+def _refuse_unavailable_run(capabilities, _params, _identity, _call):
+    # Nothing is admitted or dispatched while the run route is unavailable.
+    return {"op": RUN, "ok": False, "code": "REFUSED",
+            "result": {"reason": capabilities["reason"], "remedy": capabilities["remedy"]}, "evidence": []}
+
+
 class TransportCoordinator(Dispatcher):
     """One random principal, private actor table and durable journal per transport."""
 
@@ -3769,8 +3878,19 @@ class TransportCoordinator(Dispatcher):
         from standpoint.mcp import build_identity
 
         witness = self._probe_mcp_run()
-        operation = negotiated_run(witness, build_identity()["build_revision"])
+        revision = build_identity()["build_revision"]
         self.serial_factory = None
+        if isinstance(witness, _RunUnavailable):
+            # A matching build whose run probe could not start keeps the tool and names the cause.
+            operation = _unavailable_run(witness, revision)
+            if operation is None:
+                self.handlers.pop(RUN, None)
+                self.registry.set_run(None)
+            else:
+                self.handlers[RUN] = partial(_refuse_unavailable_run, operation.capabilities)
+                self.registry.set_run(operation)
+            return
+        operation = negotiated_run(witness, revision)
         if operation is None or not callable(self._dispatch_run):
             self.handlers.pop(RUN, None)
             self.registry.set_run(None)
@@ -3785,7 +3905,7 @@ class TransportCoordinator(Dispatcher):
 
     def _probe_mcp_run(self):
         from standpoint.cli import ROOT, _host_binary, _owned_host
-        from standpoint.runtime_identity import _readable_field, _release_row, admit_native_runtime
+        from standpoint.runtime_identity import NativeRuntimeError, _readable_field, _release_row, admit_native_runtime
         from tools.check_pins import contained_file, file_digest, read_json
 
         try:
@@ -3804,9 +3924,16 @@ class TransportCoordinator(Dispatcher):
             selected_map = _release_row(release, path.relative_to(app).as_posix())
             if selected_map["sha256"] != _CONTRACTS.tool_map_sha256 or file_digest(path) != selected_map["sha256"]:
                 return None
-            with TemporaryDirectory(prefix="run-probe-", dir=self.state) as probe:
-                with _owned_host(Path(probe), runtime=runtime) as (client, _, incarnation):
-                    capabilities = json.loads(client.run_capabilities(incarnation))
+            with ExitStack() as stack:
+                try:
+                    probe = stack.enter_context(TemporaryDirectory(prefix="run-probe-", dir=self.state))
+                    client, _, incarnation = stack.enter_context(_owned_host(Path(probe), runtime=runtime))
+                except NativeRuntimeError:
+                    # A replaced or foreign host is an identity mismatch, never a named unavailability.
+                    return None
+                except (OSError, ValueError, RuntimeError) as error:
+                    return _RunUnavailable.from_error(error, runtime.extension["revision"], selected_map["sha256"])
+                capabilities = json.loads(client.run_capabilities(incarnation))
             return dict(build_revision=runtime.extension["revision"], tool_map_sha256=selected_map["sha256"],
                         capabilities=capabilities, serial=getattr(module, "SerialSession", None))
         except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError):
@@ -4045,7 +4172,11 @@ class TransportCoordinator(Dispatcher):
             with self.lock:
                 actor = self.sessions.get(observed["session_id"])
                 compact = actor is not None and actor.ready_views
-            if not compact:
+            # A full-form Program view with raster offers keeps the image revocation below.
+            # The effect survives in the journaled reply after the live grant is revoked.
+            program_raster = (observed.get("surface", {}).get("kind") == "program"
+                              and "program-region-change" in observed["capabilities"]["effects"])
+            if not compact and not program_raster:
                 return super()._finish_context(request, reply, identity, publish=publish)
         image = None
         if observed.get("image", {}).get("evidence") is not None:
@@ -4147,7 +4278,9 @@ class TransportCoordinator(Dispatcher):
         with self.lock:
             result = dict(result)
             result.pop("run", None)
-            if self.registry.run_capabilities is not None:
+            if self.registry.run_capabilities is not None and self.registry.run_capabilities.get("available") is False:
+                result["run"] = deepcopy(self.registry.run_capabilities)
+            elif self.registry.run_capabilities is not None:
                 run = result["run"] = deepcopy(self.registry.run_capabilities)
                 run.pop("serial_sessions", None)
                 sessions = {a.identity: serial.room for a, serial, lease in verified
