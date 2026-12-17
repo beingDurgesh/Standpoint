@@ -4588,7 +4588,8 @@ impl Owned {
     }
 
     pub fn open(&mut self, seed: &str) -> Result<(X, Witness, Value)> {
-        let deadline = RequestBudget::current(Kind::Ordinary).operation_deadline();
+        let deadline = open_deadline()
+            .unwrap_or_else(|| RequestBudget::current(Kind::Ordinary).operation_deadline());
         let binary = editor()?;
         let (x, auth, server_pid, server_start, _) =
             self.private_display("1024x768x24", deadline)?;
@@ -6881,15 +6882,25 @@ pub(crate) mod tests {
     }
 
     pub(super) fn natp_display() -> (u16, UnixListener) {
-        (140..150)
-            .find_map(|n| {
+        let until = Instant::now() + FIXTURE_READY;
+        loop {
+            for n in 140..160 {
                 let address =
                     SocketAddr::from_abstract_name(format!("standpoint-display-{n}")).unwrap();
-                let reservation = UnixListener::bind_addr(&address).ok()?;
-                (!x11::xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
-                    .then_some((n, reservation))
-            })
-            .expect("free private display")
+                let reservation = match UnixListener::bind_addr(&address) {
+                    Ok(reservation) => reservation,
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                    Err(error) => panic!("display reservation on :{n}: {error}"),
+                };
+                if !x11::xsocket(n).exists() && !display_lock_path(n).exists() {
+                    return (n, reservation);
+                }
+            }
+            assert!(
+                crate::authority::retry_poll(until),
+                "no free private display"
+            );
+        }
     }
 
     #[test]

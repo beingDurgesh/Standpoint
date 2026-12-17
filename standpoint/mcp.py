@@ -16,8 +16,9 @@ from time import monotonic_ns
 import tomllib
 
 from standpoint.control import (
-    OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, Outcome,
-    _reply as control_reply, _with_hold_detail, canonical, decode_message, project_reply_remedy, stdio_lines,
+    OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, OpaqueClaim, Outcome,
+    _hold, _past_result, _reply as control_reply, _with_hold_detail, canonical, decode_message, project_reply_remedy,
+    stdio_lines,
 )
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA, observation_remaining_ns
 from standpoint.program import _dispatch_trace
@@ -511,9 +512,7 @@ def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
                     and actor is not None and actor.admits(request)):
                 return record()
     else:
-        serialization = (dispatcher.serialize_request(request, identity) if dispatcher.serialize_request is not None
-                         else dispatcher.serialize() if dispatcher.serialize is not None else nullcontext())
-        with serialization as available:
+        with dispatcher._serialization(request, identity) as available:
             if isinstance(available, Outcome):
                 return control_reply(request, sha, available)
             if dispatcher._has_lease(request, identity):
@@ -521,14 +520,73 @@ def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
     return control_reply(request, sha, Outcome(False, "NO_LEASE"))
 
 
+def _bound_proposal(dispatcher, request, identity, sha, opaque, action, call):
+    """Provisioned lanes can return a receipt after their own input advanced the lease."""
+    key, entry = request["request_id"], opaque.context
+
+    def replay(saved):
+        if isinstance(saved, dict):
+            if dispatcher.replay_verification is not None:
+                return _with_hold_detail(dispatcher.replay_verification(saved))
+            return _with_hold_detail(dict(saved, result=_past_result(saved["result"])))
+        if saved == "UNCERTAIN_OUTCOME" and key in dispatcher._pending_proposals:
+            return control_reply(request, sha, _hold("replay", "original_request_pending", "retry_original",
+                                                     retry_after_ms=50, result={"status": "pending"}))
+        return control_reply(request, sha, Outcome(False, saved))
+
+    def lookup():
+        if opaque.scope != dispatcher._context_scope or entry.identity != identity:
+            raise dispatcher._invalid_context()
+        saved = dispatcher.requests.lookup(key, sha, opaque=opaque)
+        if saved is not None:
+            return replay(saved)
+        if (dispatcher._facade_live is None or dispatcher._contexts.get(entry.token) is not entry or entry.spent
+                or observation_remaining_ns(entry.expires_ns) <= 0):
+            raise dispatcher._invalid_context()
+
+    with dispatcher._contexts_lock:
+        if (reply := lookup()) is not None:
+            return reply
+    status = dispatcher._facade_live(entry, True)
+    with dispatcher._serialization(request, identity) as available:
+        if isinstance(available, Outcome):
+            return control_reply(request, sha, available)
+        admitted = status is True and dispatcher._has_lease(request, identity)
+        with dispatcher._contexts_lock:
+            # Native validation ran unlocked. A competing call may now own this ID.
+            if (reply := lookup()) is not None:
+                return reply
+            current = dispatcher._facade_live(entry, False)
+            if status is not True or current is not True:
+                raise dispatcher._invalid_context(retry=status is not False and current is not False)
+            if dispatcher._check_action(entry, action) is False:
+                return control_reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
+            if not admitted:
+                return control_reply(request, sha, Outcome(False, "NO_LEASE"))
+            saved = dispatcher.requests.claim(key, sha, opaque=opaque)
+            if saved is not None:
+                return replay(saved)
+            spend = None if request["dry_run"] else entry
+            if call is not None:
+                reason = call.admit(spend)
+                if reason is not None:
+                    reply = _interrupted_reply(request, sha, reason)
+                    dispatcher.requests.complete(key, sha, reply)
+                    return reply
+            elif spend is not None:
+                spend.spent = True
+            dispatcher._pending_proposals.add(key)
+        try:
+            reply = dispatcher._execute_claim(request, identity, sha)
+        finally:
+            with dispatcher._contexts_lock:
+                dispatcher._pending_proposals.remove(key)
+    return dispatcher._finish_context(request, reply, identity, publish=True)
+
+
 def _dispatch_bound_call(dispatcher, tool, params, identity, call):
     """Authenticate opaque bindings for normalization before checking fresh input authority."""
     resolved = action_arg = scope = None
-
-    def check_context(entry, principal):
-        if (entry is None or dispatcher._contexts.get(entry.token) is not entry or entry.spent
-                or entry.identity != principal or observation_remaining_ns(entry.expires_ns) <= 0):
-            raise dispatcher._invalid_context()
 
     def resolve(token, action, principal):
         nonlocal resolved, action_arg, scope
@@ -555,14 +613,18 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
         request.started = call.ingress_ns / 1e9
     saved = None
     op = request["op"]
+    opaque = None
     if resolved is not None or (call is not None and op == PROPOSE):
         sha = digest(canonical(request))
-        saved = dispatcher.requests.lookup(request["request_id"], sha)
+        if resolved is not None:
+            opaque = OpaqueClaim(scope, resolved, digest(canonical(params)) if op == PROPOSE else None)
+            if op == PROPOSE and dispatcher.authority is not None:
+                return _bound_proposal(dispatcher, request, identity, sha, opaque, action_arg, call)
+        saved = dispatcher.requests.lookup(request["request_id"], sha, opaque=opaque)
     reason = None
     dynamic_opaque = resolved is not None and dispatcher.authority is None
     if dynamic_opaque:
-        request.opaque_context = resolved
-        request.opaque_scope = scope
+        request.opaque_claim = opaque
         request.opaque_action = action_arg
         if saved is None:
             if op == PROPOSE:
@@ -571,35 +633,11 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
             elif op == SESSION_CLOSE and call is not None:
                 reason = call.admit()
     elif resolved is not None and saved is None:
-        if op == PROPOSE:
-            with dispatcher._contexts_lock:
-                check_context(resolved, identity)
-            if dispatcher._facade_live is None:
-                raise dispatcher._invalid_context()
-            status = dispatcher._facade_live(resolved, True)
-            if status is not True:
-                with dispatcher._contexts_lock:
-                    check_context(resolved, identity)
-                    raise dispatcher._invalid_context(retry=status is None
-                                                      and dispatcher._facade_live(resolved, False) is not False)
-            denied = dispatcher._check_action(resolved, action_arg) is False
         with dispatcher._contexts_lock:
             if dispatcher._contexts.get(resolved.token) is not resolved:
                 raise dispatcher._invalid_context()
-            spend = None
-            if op == PROPOSE:
-                check_context(resolved, identity)
-                status = dispatcher._facade_live(resolved, False)
-                if status is not True:
-                    raise dispatcher._invalid_context(retry=status is None)
-                if denied:
-                    request.capability_denied = True
-                elif not request["dry_run"]:
-                    spend = resolved
             if call is not None:
-                reason = call.admit(spend)
-            elif spend is not None:
-                spend.spent = True
+                reason = call.admit()
     elif call is not None:
         reason = call.admit()
     if call is not None and op == PROPOSE and not dynamic_opaque:

@@ -1884,6 +1884,13 @@ impl Visible {
         let end = window
             .deadline()
             .min(Instant::now() + Duration::from_millis(450));
+        // Calculator can paint an intermediate button shade for a full
+        // poll interval after the value has changed. Require the same
+        // changed patch across three intervals before taking the successor.
+        let dwell = match &witnessed {
+            Witnessed::Control { walk, .. } if walk.calculator => Duration::from_millis(75),
+            _ => Duration::from_millis(17),
+        };
         let mut candidate = None;
         loop {
             window.check()?;
@@ -1903,7 +1910,7 @@ impl Visible {
                 match &candidate {
                     Some((previous, since)) if *previous == digest => {
                         let stability = start.saturating_duration_since(*since);
-                        if stability >= Duration::from_millis(17) {
+                        if stability >= dwell {
                             return Ok(Self {
                                 area,
                                 digest,

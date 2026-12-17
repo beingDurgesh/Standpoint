@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Mapping
-from concurrent.futures import Future, TimeoutError, wait
+from concurrent.futures import FIRST_COMPLETED, Future, TimeoutError, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
@@ -31,8 +31,8 @@ from standpoint.computer_use import (
 from standpoint.control import (
     BOUND, CAPABILITIES, LAUNCH_LIST, OBSERVE, PROPOSE, SESSION, SESSION_CLOSE,
     SESSION_LIST, SESSION_OPEN, SESSION_RESUME, WAIT_VERIFY, ControlLease, Dispatcher, LaneIdentity, Outcome,
-    RequestStore, _OBSERVATION_EXPIRY, _hold, _reply as _control_reply, _request_scale, _transient_context_read,
-    _unbound, canonical,
+    RequestStore, _OBSERVATION_EXPIRY, _hold, _past_result, _reply as _control_reply, _request_scale,
+    _transient_context_read, _unbound, canonical,
 )
 from standpoint.decision_source import SuppliedDecision
 from standpoint.effects import (
@@ -50,7 +50,7 @@ from standpoint.observation import (
 )
 from standpoint.discovery import BrowserInventory, InvalidCursor, PreparedVmInventory, ProgramInventory, _account_root
 from standpoint.prepared_vm import (
-    PreparedVmError, PreparedVmHandle, _SerialConsole, _registration, serial_action_allowed,
+    PreparedVmError, PreparedVmHandle, _NativeSerial, _SerialConsole, _registration, serial_action_allowed, serial_provider,
 )
 from standpoint.program import (
     LaunchUnavailable, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS, _editor_startup_limitation,
@@ -380,10 +380,6 @@ class _FacadeRegistry(OperationRegistry):
 
 def _context(lease):
     return {key: getattr(lease, key) for key in (*BOUND, "session_id")}
-
-
-def _past_result(result):
-    return {key: value for key, value in result.items() if key not in {"next_context", "observation"}}
 
 
 def _original_next_action(reply, action, replace_actions):
@@ -1593,6 +1589,7 @@ class SessionActor:
         self.cleanup_grant = None
         self.state = "OPENING"
         self.cleanup_timed_out = False
+        self._defer_disposal = False
         self.input_fenced = False
         self.authority_revoked = False
 
@@ -1682,10 +1679,10 @@ class SessionActor:
     def request_close(self, request):
         context = request["context"]
         self.close_context = {key: context[key] for key in (*BOUND, "session_id")}
-        grant = getattr(request, "opaque_context", None)
-        if grant is not None:
-            self.cleanup_grant = (request.opaque_scope,
-                                  replace(grant, targets=frozenset(), guest_extent=None, expires_ns=None, spent=True))
+        opaque = getattr(request, "opaque_claim", None)
+        if opaque is not None:
+            self.cleanup_grant = (opaque.scope, replace(opaque.context, targets=frozenset(), guest_extent=None,
+                                                        expires_ns=None, spent=True))
         self.closing.set()
 
     def _status(self):
@@ -2250,6 +2247,9 @@ class SessionActor:
                 result["effect"]["ax_fallback"] = fallback
         return result
 
+    def _open_vm(self, request):
+        return self.allocation.open()
+
     def open(self, request):
         args = request["args"]
         self.kind = args["launch"]["kind"]
@@ -2264,7 +2264,7 @@ class SessionActor:
             elif self.kind == "browser":
                 self.session, self.browser = open_browser(self.allocation, args["launch"])
             else:
-                self.session = self.allocation.open()
+                self.session = self._open_vm(request)
             status = self._status()
             require(status["holder"] == "ai", "native custody is not held by the agent")
             require(not self.stopping.is_set(), "transport closed during open")
@@ -2930,6 +2930,9 @@ class SessionActor:
             return Outcome(False, "STALE_FRAME", error_detail=detail)
         cdp = self.browser is not None and not raster
         execute = getattr(self.allocation, "execute_raster" if browser_raster else "execute_decision", None)
+        serial_run = isinstance(self.session, _NativeSerial)
+        if isinstance(self, SerialVmActor) and self._serial() is not None:
+            execute = partial(self._execute_serial, request)
         if not cdp and not callable(execute):
             return Outcome(False, "UNSUPPORTED_CAPABILITY")
         native_decision = None
@@ -2942,7 +2945,7 @@ class SessionActor:
             native_decision = dict(decision, action=dict(action, x=x, y=y, element_id=None))
         call = getattr(request, "mcp_call", None)
         cancellation = DispatchCancellation(lambda: self._current_authority(observed.metadata["control_epoch"]),
-                                            call, request_scoped=browser_raster and call is not None)
+                                            call, request_scoped=(browser_raster or serial_run) and call is not None)
         if not observed.claim():
             self._retire_observation()
             return Outcome(False, "STALE_FRAME")
@@ -3320,18 +3323,59 @@ class SessionActor:
             return self.close().ok
         finally:
             self._stop_capture_worker()
-            # Even after failed cleanup the allocator must stop its resident and retain custody.
-            dispose = getattr(self.allocation, "dispose", None)
-            if dispose is not None:
-                dispose()
+            # Transport shutdown can retry with the allocator's pinned custody still held.
+            if not self._defer_disposal:
+                dispose = getattr(self.allocation, "dispose", None)
+                if dispose is not None:
+                    dispose()
 
 
 class SerialVmActor(SessionActor):
     """Prepared VM text projection using the shared lease and claim lifecycle."""
 
+    serial_factory = None
+
+    @staticmethod
+    def _serial_ingress_ns(request):
+        call = getattr(request, "mcp_call", None)
+        if call is not None:
+            return call.ingress_ns
+        # A long-running host can round float seconds past the current tick.
+        return min(int(request.started * 1_000_000_000), time.monotonic_ns())
+
+    def _open_vm(self, request):
+        if self.serial_factory is None:
+            return super()._open_vm(request)
+        with serial_provider(self.serial_factory, self._serial_ingress_ns(request)):
+            session = self.allocation.open()
+        serial = self._serial()
+        if isinstance(serial, _NativeSerial):
+            self.allocation._check_paths()
+            serial.bind(self.allocation.run)
+            self.allocation._check_paths()
+            return serial
+        return session
+
+    def request_close(self, request):
+        super().request_close(request)
+        # A concurrent close clears the session attribute on its pool.
+        session = self.session
+        if isinstance(session, _NativeSerial):
+            session.native.stop()
+
+    def close(self):
+        allocation = self.allocation
+        if getattr(allocation, "rollback_unproved", False) is True:
+            try:
+                if allocation.registry.retry_native_cleanup(allocation.launch["preparation_id"]):
+                    allocation.rollback_unproved = False
+            except PreparedVmError:
+                pass
+        return super().close()
+
     def _serial(self):
         serial = getattr(self.allocation, "serial", None)
-        return serial if isinstance(serial, _SerialConsole) else None
+        return serial if isinstance(serial, (_SerialConsole, _NativeSerial)) else None
 
     def _observe(self, request, retained=None):
         serial = self._serial()
@@ -3351,12 +3395,15 @@ class SerialVmActor(SessionActor):
         identity = uuid4().hex
         generation = serial.generation
         context = _context(self.lease)
-        metadata = dict(frame_id=identity, sequence=sequence, generation=generation,
+        frame_id = serial.context if isinstance(serial, _NativeSerial) else identity
+        metadata = dict(frame_id=frame_id, sequence=sequence, generation=generation,
                         control_epoch=context["control_epoch"])
         request_id = request.get("request_id") if isinstance(request, Mapping) else getattr(request, "request_id", None)
         self.observation = Observation(identity, self.session, text, metadata, None,
                                        scale=getattr(request, "scale", None) or _request_scale(),
                                        request_id=request_id)
+        if isinstance(serial, _NativeSerial):
+            self.observation.expires_ns = min(self.observation.expires_ns, serial.expires_ns)
         return Outcome(True, "OK", {
             "schema": OBSERVATION_SCHEMA, "session_id": self.identity, "context": context,
             "observation_id": identity,
@@ -3377,6 +3424,12 @@ class SerialVmActor(SessionActor):
         serial = self._serial()
         if serial is None:
             return True
+        if isinstance(serial, _NativeSerial):
+            # Only the executor drains again, under its original step cutoff.
+            # A second snapshot here would silently replace the live grant.
+            return (serial is self.session and serial.generation == observation.metadata["generation"]
+                    and serial.sequence == observation.metadata["sequence"]
+                    and serial.context == observation.metadata["frame_id"])
         sequence, _, _ = serial.snapshot()
         return (sequence == observation.metadata["sequence"]
                 and serial.generation == observation.metadata["generation"])
@@ -3392,6 +3445,63 @@ class SerialVmActor(SessionActor):
         if self._serial() is not None:
             return self._settle_serial(proposal, settled)
         return super()._settlement(proposal, settled, exit_wake)
+
+    def _execute_serial(self, request, observed, decision, identity, cancellation):
+        """A single proposal uses the same owner selected at open."""
+        serial = self.session
+        if not isinstance(serial, _NativeSerial):
+            return self.allocation.execute_decision(observed, decision, identity, cancellation)
+        meta = observed.metadata
+        action = decision["action"]
+        typing = action["kind"] == "type"
+        field = "text" if typing else "keysym"
+        step = dict(action={"kind": action["kind"], field: action[field]},
+                    target={"kind": "session"}, expect={"kind": "value" if typing else "state"},
+                    timeout_ms=3000)
+        plan = dict(schema="standpoint.run.req/v1", mode="execute", run_id=identity,
+                    context=meta["frame_id"], evidence_policy="v1", timeout_ms=5000, steps=[step])
+        body = dict(proposal_id=identity, generation=meta["generation"], sequence=meta["sequence"],
+                    control_epoch=meta["control_epoch"], action_sha256=digest(json_bytes(action)))
+        observed.persist_native(body, digest(json_bytes(body)))
+        try:
+            call = serial.negotiate_run(meta["generation"], json_bytes(plan).decode(),
+                                        ingress_ns=self._serial_ingress_ns(request))
+            cancellation.attach_native(call)
+            if cancellation.is_set():
+                call.cancel()
+                raise ProgramActionRefused("CANCELLED")
+            reply = call.execute()
+        except ValueError as exc:
+            # Only typed, definite pre-input refusals can leave the actor live.
+            if getattr(exc, "rc", None) != 2:
+                raise
+            code = getattr(exc, "code", None)
+            if code in {"cancelled", "disconnected", "deadline", "host_stopping", "closed"}:
+                raise ProgramActionRefused("CANCELLED") from exc
+            if code in {"stale_frame", "invalid_context"}:
+                raise ProgramActionRefused("STALE_FRAME") from exc
+            if code in {"session_busy", "queue_overflow"}:
+                raise ProgramActionRefused("REFUSED") from exc
+            raise
+        receipt, = json.loads(reply)["receipts"]
+        if receipt["dispatch_count"] == 0:
+            # Known non-delivery does not restore a lost guest or asset pin.
+            if receipt.get("custody") == "fenced":
+                self.input_fenced = serial.fenced = True
+                self.state = "INPUT_UNCERTAIN"
+            reason = {"stale_probe": "STALE_FRAME", "serial_line": "UNSUPPORTED_CAPABILITY",
+                      "cancelled": "CANCELLED", "disconnected": "CANCELLED"}.get(receipt["reason"], "REFUSED")
+            raise ProgramActionRefused(reason)
+        proof = None
+        if receipt["status"] == "SETTLED":
+            proof = json.loads(serial.native.effect())
+            require(proof["generation"] == meta["generation"] and proof["before_sequence"] == meta["sequence"]
+                    and proof["sequence"] == receipt["sequence"][1] and proof["kind"] == receipt["reason"]
+                    and digest(proof["nonce"].encode()) == receipt["proposal_id"], "foreign serial proof")
+            proof = {key: proof[key] for key in ("nonce", "kind", "sequence", "value_sha256", "exit_status")
+                     if proof[key] is not None}
+        return Settlement(receipt["epoch"][1], serial_proof=proof,
+                          serial_delivery="delivered" if receipt["dispatch_count"] == 1 else "uncertain")
 
     def _settle_serial(self, proposal, settled):
         status = settled.serial_delivery
@@ -3462,6 +3572,7 @@ class TransportCoordinator(Dispatcher):
         self.max_open_sessions = configured_limit if configured_limit > 0 else MAX_OPEN_SESSIONS
         self.shutdown_lock = Lock()
         self._shutdown_jobs = {}
+        self._shutdown_disposals = {}
         self.stopping = Event()
         # An opening actor becomes listable after publication or a cleanup failure.
         self.sessions, self.closed_sessions, self.flights = {}, {}, {}
@@ -3482,18 +3593,26 @@ class TransportCoordinator(Dispatcher):
         self._contexts_lock = RLock()
         self.registry = _FacadeRegistry(handlers)
         self.run_bindings = {}
+        self.serial_factory = None
         self.dispatcher = self
 
     def enable_mcp_run(self):
         from standpoint.mcp import build_identity
 
-        operation = negotiated_run(self._probe_mcp_run(), build_identity()["build_revision"])
+        witness = self._probe_mcp_run()
+        operation = negotiated_run(witness, build_identity()["build_revision"])
+        self.serial_factory = None
         if operation is None or not callable(self._dispatch_run):
             self.handlers.pop(RUN, None)
             self.registry.set_run(None)
         else:
             self.handlers[RUN] = self._dispatch_run
             self.registry.set_run(operation)
+            serial = witness.get("serial")
+            methods = ("start", "bind", "status", "snapshot", "cancel", "negotiate_run", "effect", "stop", "close")
+            if (isinstance(serial, type) and operation.capabilities["evidence_policy"] == "v1"
+                    and all(callable(getattr(serial, method, None)) for method in methods)):
+                self.serial_factory = serial
 
     def _probe_mcp_run(self):
         from standpoint.cli import ROOT, _host_binary, _owned_host
@@ -3520,7 +3639,7 @@ class TransportCoordinator(Dispatcher):
                 with _owned_host(Path(probe), runtime=runtime) as (client, _, incarnation):
                     capabilities = json.loads(client.run_capabilities(incarnation))
             return dict(build_revision=runtime.extension["revision"], tool_map_sha256=selected_map["sha256"],
-                        capabilities=capabilities)
+                        capabilities=capabilities, serial=getattr(module, "SerialSession", None))
         except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError):
             return None
 
@@ -3548,7 +3667,8 @@ class TransportCoordinator(Dispatcher):
                         or self._session_tokens.get(context.binding["session_id"]) != token):
                     raise self._invalid_context()
                 actor = self.sessions.get(context.binding["session_id"])
-                if (actor is None or actor.kind not in {"program", "browser"} or actor.busy
+                if (actor is None or actor.busy
+                        or (actor.kind not in {"program", "browser"} and not self._serial_route(actor))
                         or actor.session is None or actor.allocation is None or actor.observation is None
                         or not actor.admits({"op": RUN, "context": context.binding})):
                     raise self._invalid_context()
@@ -3598,6 +3718,7 @@ class TransportCoordinator(Dispatcher):
                     and self._session_tokens.get(binding.actor_id) == binding.token
                     and self.sessions.get(binding.actor_id) is actor and binding.matches(actor)
                     and actor.lease is lease and actor.observation is observed
+                    and (actor.kind != "vm" or self._serial_route(actor))
                     and not actor.input_fenced and not actor.authority_revoked
                     and observed.metadata["frame_id"] == binding.frame_id
                     and observed.frame is not None and observation_remaining_ns(observed.expires_ns) > 0)
@@ -3652,6 +3773,11 @@ class TransportCoordinator(Dispatcher):
                     binding.uncertain = actor.input_fenced = fenced
                     if not fenced and actor.state == "INPUT_UNCERTAIN":
                         actor.state = "AGENT"
+                    if (not fenced and isinstance(actor.session, _NativeSerial) and result["receipts"]
+                            and result["receipts"][-1]["status"] == "SETTLED"
+                            and result["receipts"][-1]["reason"] == "guest-serial-poweroff"):
+                        actor.input_fenced = True
+                        actor.state = "HOLD"
             if not fenced and (lease := self._run_successor(actor, binding, result)) is not None:
                 reply["context"] = _context(lease)
             if native.measurements is not None:
@@ -3814,6 +3940,55 @@ class TransportCoordinator(Dispatcher):
             observed["structure"] = observed["structure"] | {"inventory_sha256": inventory_sha}
         return observed
 
+    def _serial_route(self, actor):
+        if not isinstance(actor, SerialVmActor) or actor.kind != "vm" or actor.state != "AGENT":
+            return False
+        serial, allocation = actor.session, actor.allocation
+        if (not isinstance(serial, _NativeSerial) or type(serial.native) is not self.serial_factory
+                or actor._serial() is not serial or actor.closing.is_set()
+                or actor.authority_revoked or actor.input_fenced):
+            return False
+        handle, binding, lease = serial.handle, allocation.vm_binding, actor.lease
+        return (handle is not None and handle.serial is serial and allocation.handle is handle
+                and actor.principal == self.identity and lease is not None and lease.session_id == actor.identity
+                and (lease.holder_kind, lease.holder) == (self.identity.caller, self.identity.agent_instance)
+                and lease.incarnation == allocation.incarnation == serial.generation == serial.id
+                and isinstance(binding, dict) and binding.get("session") == serial.id
+                and binding.get("preparation_id") == handle.preparation_id
+                and binding.get("preparation_revision") == handle.revision
+                and binding.get("registration_digest") == handle.record_digest
+                and binding.get("guest") == {"pid": handle.launcher.pid, "birth": handle.launcher.birth}
+                and binding.get("console") == {"kind": "serial", "generation": serial.generation})
+
+    def _project_run_routes(self, result):
+        # Refresh even on request-id replay. Never hold the actor table lock
+        # during the native checks or replace an outstanding observation.
+        with self.lock:
+            candidates = [(a, a.session, a.lease) for a in self.sessions.values()
+                          if self._serial_route(a) and not a.busy]
+        verified = []
+        for actor, serial, lease in candidates:
+            try:
+                if serial.native.status(serial.generation) == lease.control_epoch:
+                    verified.append((actor, serial, lease))
+            except (OSError, ValueError):
+                continue
+        with self.lock:
+            result = dict(result)
+            result.pop("run", None)
+            if self.registry.run_capabilities is not None:
+                run = result["run"] = deepcopy(self.registry.run_capabilities)
+                run.pop("serial_sessions", None)
+                sessions = {a.identity: serial.room for a, serial, lease in verified
+                            if self.sessions.get(a.identity) is a and not a.busy and a.session is serial
+                            and a.lease is lease and self._serial_route(a)}
+                if sessions and not self.stopping.is_set():
+                    run["min_room_ms"]["serial"] = max(sessions.values())
+                    run["serial_sessions"] = sorted(sessions)
+                    return result
+            result["blockers"] = [*result["blockers"], "serial_run_unavailable"]
+            return result
+
     def _capabilities(self, request):
         from standpoint.control import _host_calibration
         from standpoint.mcp import build_identity
@@ -3843,8 +4018,6 @@ class TransportCoordinator(Dispatcher):
         }
         if request["args"].get("detail", False):
             result["tool_map"] = tool_map
-        if self.registry.run_capabilities is not None:
-            result["run"] = deepcopy(self.registry.run_capabilities)
         return Outcome(True, "OK", result)
 
     def _launch_list(self, request):
@@ -3995,6 +4168,14 @@ class TransportCoordinator(Dispatcher):
             actor.expired_proposals.discard(proposal_id)
         return reply
 
+    def _recorded_reply(self, request, sha):
+        # A timeout can publish before the owner finishes retiring a provisional view.
+        # Use the same binding check on every read of that terminal.
+        saved = self.requests.lookup(request["request_id"], sha, opaque=getattr(request, "opaque_claim", None))
+        if isinstance(saved, dict):
+            return saved
+        return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
+
     def _publish_context(self, actor, request, sha, reply):
         op, result = request["op"], reply["result"]
         context = result.get("context" if op in {SESSION_OPEN, SESSION_RESUME} else "next_context")
@@ -4142,7 +4323,7 @@ class TransportCoordinator(Dispatcher):
                         return reply
                     if proposal_published:
                         # The timeout won publication. Only the actor retires the late frame.
-                        return self.requests.lookup(request["request_id"], sha)
+                        return self._recorded_reply(request, sha)
                     return self._record(request, sha, outcome)
                 except Exception:
                     current = actor.observation
@@ -4207,7 +4388,7 @@ class TransportCoordinator(Dispatcher):
             if request["op"] == PROPOSE and proposal is not None and proposal.request_id == request["request_id"]:
                 ready = self.proposal_ready[proposal.request_id]
                 if ready.is_set():
-                    return self._publish_context(actor, request, sha, self.requests.lookup(proposal.request_id, sha))
+                    return self._publish_context(actor, request, sha, self._recorded_reply(request, sha))
                 # Settlement precedes optional view registration. Never turn its known
                 # delivery back into a pending proposal when the response expires.
                 outcome = proposal.outcome
@@ -4451,7 +4632,7 @@ class TransportCoordinator(Dispatcher):
                     or any(not check.result() for check in done)):
                 return historical
             if pending or any(target.busy for target in targets):
-                if getattr(request, "opaque_context", None) is not None:
+                if getattr(request, "opaque_claim", None) is not None:
                     return historical
                 return _reply(request, sha, _hold("replay", "session_status_pending", "wait_original", retry_after_ms=50))
             if request["op"] == SESSION_OPEN:
@@ -4464,7 +4645,10 @@ class TransportCoordinator(Dispatcher):
             keys.add(original)
         with self._track_requests(keys, request=request):
             # Durable replies can predate structured error details.
-            return _with_error_detail(self._dispatch_request(request, identity))
+            reply = _with_error_detail(self._dispatch_request(request, identity))
+            if request["op"] == CAPABILITIES and reply["code"] == "OK":
+                reply = dict(reply, result=self._project_run_routes(reply["result"]))
+            return reply
 
     def dispatch_mcp(self, tool, params, identity):
         if tool == RUN_TOOL:
@@ -4477,8 +4661,7 @@ class TransportCoordinator(Dispatcher):
                 return reply
             finally:
                 call.finish()
-        with self._mcp_reply_scope(params):
-            return super().dispatch_mcp(tool, params, identity)
+        return self.dispatch_mcp_call(tool, params, identity, None)
 
     def dispatch_mcp_call(self, tool, params, identity, call):
         from standpoint.mcp import _dispatch_bound_call
@@ -4486,12 +4669,17 @@ class TransportCoordinator(Dispatcher):
         if tool == RUN_TOOL:
             params = self.registry.from_mcp(tool, params, identity)
             return self.handlers[RUN](params, identity, call)
-        with self._mcp_reply_scope(params):
-            return _dispatch_bound_call(self, tool, params, identity, call)
+        with self._mcp_reply_scope(params) as admitted:
+            if admitted:
+                return _dispatch_bound_call(self, tool, params, identity, call)
+            # A late call must not resolve an opaque token or look up a replay in SQLite.
+            request = self.registry.from_mcp(tool, params, identity)
+            return _with_error_detail(self._dispatch_request(request, identity))
 
     def _mcp_reply_scope(self, params):
         request_id = params.get("request_id") if isinstance(params, dict) else None
-        return self._track_requests({request_id}) if isinstance(request_id, str) else nullcontext()
+        return (self._track_requests({request_id}) if isinstance(request_id, str)
+                else nullcontext(not self.stopping.is_set()))
 
     def _opaque_cleanup_grant(self, scope, token, identity):
         with self.lock:
@@ -4520,7 +4708,7 @@ class TransportCoordinator(Dispatcher):
                 if self.active_requests:
                     self.calls_finished.clear()
         try:
-            yield
+            yield registered
         finally:
             if registered:
                 with self.lock:
@@ -4552,16 +4740,16 @@ class TransportCoordinator(Dispatcher):
         request_id, op = request["request_id"], request["op"]
         if op == WAIT_VERIFY and "original_request_id" in request["args"]:
             return self._wait_original(request, identity, sha, deadline)
-        opaque = getattr(request, "opaque_context", None)
+        opaque = getattr(request, "opaque_claim", None)
         call = getattr(request, "mcp_call", None)
         with (self._contexts_lock if opaque is not None else nullcontext()), self.lock:
             if identity != self.identity:
                 return _reply(request, sha, _no_lease("session_not_on_connection"))
             if self.stopping.is_set():
                 return _reply(request, sha, _no_lease("connection_closing"))
-            if opaque is not None and request.opaque_scope != self._context_scope:
+            if opaque is not None and opaque.scope != self._context_scope:
                 raise self._invalid_context()
-            saved = self.requests.lookup(request_id, sha) if opaque is not None else None
+            saved = self.requests.lookup(request_id, sha, opaque=opaque) if opaque is not None else None
             if saved == "REQUEST_ID_CONFLICT":
                 return _reply(request, sha, Outcome(False, saved))
             session_id = request["context"].get("session_id")
@@ -4633,14 +4821,6 @@ class TransportCoordinator(Dispatcher):
                 if targets is None:
                     return historical
                 if not targets:
-                    # The capabilities request can be replayed after a new MCP
-                    # negotiation. Only the currently registered branch is callable.
-                    if op == CAPABILITIES and saved["result"].get("run") != self.registry.run_capabilities:
-                        result = dict(saved["result"])
-                        result.pop("run", None)
-                        if self.registry.run_capabilities is not None:
-                            result["run"] = deepcopy(self.registry.run_capabilities)
-                        return dict(saved, result=result)
                     return saved
                 if any(target.busy or (target.replay_check is not None and not target.replay_check.done())
                        for target in targets):
@@ -4658,17 +4838,18 @@ class TransportCoordinator(Dispatcher):
                         return self._record(request, sha, actor.close())
                     return _reply(request, sha, Outcome(False, saved))
                 if opaque is not None:
-                    current = self._contexts.get(opaque.token)
+                    current = self._contexts.get(opaque.context.token)
                     if op == SESSION_CLOSE:
                         cleanup = getattr(actor, "cleanup_grant", None)
                         retained = cleanup is not None and (cleanup[0], cleanup[1].token) == (
-                            request.opaque_scope, opaque.token)
+                            opaque.scope, opaque.context.token)
                         if (isinstance(actor, _ClosedSession)
                                 or (current is None and not retained)):
                             return denied
                     else:
-                        status = self._dynamic_context_snapshot(current if current is not None else opaque)
-                        if current is None and isinstance(status, tuple):
+                        status = self._dynamic_context_snapshot(current if current is not None else opaque.context)
+                        # The unlocked native check belongs only to its original publication.
+                        if isinstance(status, tuple) and current != opaque.context:
                             status = "STALE_FRAME"
                         native = getattr(request, "opaque_status", "STALE_FRAME")
                         if isinstance(status, tuple):
@@ -4698,7 +4879,7 @@ class TransportCoordinator(Dispatcher):
                                                                  expectation.get("region"),
                                                                  expectation_kind=expectation.get("kind")))):
                         return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
-                claim = (self.requests.claim(request_id, sha, opaque=(request.opaque_scope, opaque))
+                claim = (self.requests.claim(request_id, sha, opaque=opaque)
                          if opaque is not None else self.requests.claim(request_id, sha))
                 if claim is not None:
                     return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
@@ -4730,6 +4911,8 @@ class TransportCoordinator(Dispatcher):
                         actor_type = (self.vm_actor if request["args"]["launch"]["kind"] == "vm" and self.vm_actor
                                       else SessionActor)
                         actor = actor_type(self.identity, self.allocate, self.stopping, self.images, self.requests)
+                        if isinstance(actor, SerialVmActor):
+                            actor.serial_factory = self.serial_factory
                         actor.open_request_id = request_id
                     elif actor.state == "CLOSED":
                         outcome = actor.close() if op == SESSION_CLOSE else actor.verify(request)
@@ -4778,10 +4961,7 @@ class TransportCoordinator(Dispatcher):
                 if request_id in self.flights:
                     return self._accepted(request, sha, actor)
                 # The terminal is durable before the executor marks its future done.
-                terminal = self.requests.lookup(request_id, sha)
-                if isinstance(terminal, dict):
-                    return self._publish_context(actor, request, sha, terminal)
-                return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
+                return self._publish_context(actor, request, sha, self._recorded_reply(request, sha))
 
     def shutdown(self):
         deadline = time.monotonic() + _SHUTDOWN_SECONDS
@@ -4801,36 +4981,72 @@ class TransportCoordinator(Dispatcher):
         except Exception:
             return False
 
+    def _finish_shutdown(self, deadline):
+        outstanding = {future: actor for actor, future in self._shutdown_jobs.items()}
+        disposals = self._shutdown_disposals
+        proved = True
+        while outstanding:
+            done, _ = wait(outstanding, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+            if not done:
+                for actor in outstanding.values():
+                    actor.cleanup_timed_out = True
+                proved = False
+                break
+            for future in done:
+                actor = outstanding.pop(future)
+                if self._shutdown_proved(actor, future):
+                    continue
+                proved = False
+                dispose = getattr(actor.allocation, "dispose", None)
+                if dispose is not None and actor not in disposals:
+                    finalizer = _SessionExecutor("standpoint-dispose")
+                    disposals[actor] = finalizer.submit(dispose)
+                    finalizer.shutdown(wait=False)
+        wait(disposals.values(), timeout=max(0, deadline - time.monotonic()))
+        return proved
+
     def _shutdown(self, deadline):
         self.stopping.set()
-        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
-            return False
-        try:
-            jobs = self._shutdown_jobs
-            actors = set(self.sessions.values()) | set(self.flights.values()) | jobs.keys()
-            for actor in actors:
-                actor.closing.set()
-                previous = jobs.get(actor)
-                if previous is None:
-                    # Serialize the first cleanup behind all admitted operations.
-                    if actor.state != "CLOSED" or actor.busy:
-                        jobs[actor] = actor.pool.submit(actor.shutdown)
-                    actor.pool.shutdown(wait=False)
-                elif previous.done() and not self._shutdown_proved(actor, previous):
-                    # Never reopen the input queue or duplicate a still-running cleanup.
-                    retry = _SessionExecutor("standpoint-cleanup")
-                    jobs[actor] = retry.submit(actor.shutdown)
-                    retry.shutdown(wait=False)
-        finally:
-            self.lock.release()
+        jobs = self._shutdown_jobs
+        # Leave time for resident termination and reaping when removal stays unproved.
+        retry_deadline = deadline - _SHUTDOWN_SECONDS / 2
+        # EOF calls shutdown once. Give completed failures one retry in the same budget.
+        for attempt in range(2):
+            lock_deadline = retry_deadline if attempt else deadline
+            if not self.lock.acquire(timeout=max(0, lock_deadline - time.monotonic())):
+                if attempt:
+                    self._finish_shutdown(deadline)
+                return False
+            try:
+                actors = set(self.sessions.values()) | set(self.flights.values()) | jobs.keys()
+                for actor in actors:
+                    actor.closing.set()
+                    # An earlier cleanup retry may clear the attribute meanwhile.
+                    session = actor.session
+                    if isinstance(session, _NativeSerial):
+                        session.native.stop()
+                    previous = jobs.get(actor)
+                    if previous is None:
+                        # Serialize the first cleanup behind all admitted operations.
+                        if actor.state != "CLOSED" or actor.busy:
+                            actor._defer_disposal = True
+                            jobs[actor] = actor.pool.submit(actor.shutdown)
+                        actor.pool.shutdown(wait=False)
+                    elif (previous.done() and actor not in self._shutdown_disposals
+                          and not self._shutdown_proved(actor, previous) and time.monotonic() < retry_deadline):
+                        # Never reopen the input queue or duplicate a still-running cleanup.
+                        retry = _SessionExecutor("standpoint-cleanup")
+                        jobs[actor] = retry.submit(actor.shutdown)
+                        retry.shutdown(wait=False)
+            finally:
+                self.lock.release()
 
-        _, pending = wait(jobs.values(), timeout=max(0, deadline - time.monotonic()))
-        if pending:
-            for actor, future in jobs.items():
-                if future in pending:
-                    actor.cleanup_timed_out = True
-            return False
-        if not all(self._shutdown_proved(actor, future) for actor, future in jobs.items()):
+            _, pending = wait(jobs.values(), timeout=max(0, retry_deadline - time.monotonic()))
+            if pending or all(self._shutdown_proved(actor, future) for actor, future in jobs.items()):
+                break
+            if time.monotonic() >= retry_deadline:
+                break
+        if not self._finish_shutdown(deadline):
             return False
         if not self.calls_finished.wait(timeout=max(0, deadline - time.monotonic())):
             return False
@@ -4839,10 +5055,16 @@ class TransportCoordinator(Dispatcher):
                 if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
                     return False
                 locks.callback(lock.release)
+            if self.active_requests or not all(self._shutdown_proved(actor, future) for actor, future in jobs.items()):
+                return False
+            if not self.requests.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                return False
             try:
                 self.images.sweep(set(), shutdown=True)
             except (OSError, ValueError):
                 return False
+            finally:
+                self.requests.lock.release()
             self.clear_action_contexts()
             self.sessions.clear()
             self.closed_sessions.clear()

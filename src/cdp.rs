@@ -2516,6 +2516,130 @@ pub(crate) struct RunField<'a> {
 
 type OwnedSurface<'a> = (&'a crate::profile::Candidate, &'a x11::X, &'a x11::Witness);
 
+const INSERT_ROOM: Duration = Duration::from_millis(250);
+
+enum TypingSurface {
+    Clear(Vec<u8>),
+    Retired(bool),
+}
+
+fn popup_fault(error: Fault) -> Fault {
+    if error.code == "drawable_obscured" {
+        Fault::refuse("unproved_browser_popup")
+    } else {
+        error
+    }
+}
+
+impl ProfilePort {
+    fn wait_for_tooltips(
+        &mut self,
+        x: &x11::X,
+        w: &x11::Witness,
+        bounds: x11::SurfaceRect,
+        window: Option<&StepWindow<'_>>,
+        clear: impl Fn(&[x11::SurfaceRect]) -> Result<Vec<u8>>,
+        prepare: impl FnOnce(&mut Self) -> Result<Vec<[i64; 2]>>,
+    ) -> Result<TypingSurface> {
+        let [left, top, right, bottom] = bounds;
+        let end = self.port.transport.end();
+        // Reserve time for the CDP field checks and the insert acknowledgement.
+        // Check the latter again after revalidation, while input is still unsent.
+        let recheck_room = Duration::from_millis(250);
+        let now = Instant::now();
+        let until = end
+            .checked_sub(recheck_room + INSERT_ROOM)
+            .unwrap_or(now)
+            .min(now + Duration::from_millis(1500));
+        let mut pending = HashSet::new();
+        let grace = now + Duration::from_millis(450);
+        // Only open_owned_browser (Placement::New) admits this CDP pipe.
+        // Consume the opportunity once, even when no safe margin exists.
+        let mut prepare = (self.port.owned
+            && !self.external
+            && matches!(self.port.transport, Transport::Pipe { .. }))
+        .then_some(prepare);
+        let mut parked = false;
+        let mut points = Vec::new();
+        // Proposals report the motion as its own stage. The run timing seal
+        // accepts only timing-v1 stages, so a run step keeps it inside cdp.
+        let stage = window.is_none().then_some("pointer_park");
+        loop {
+            // Observe run cancellation outside the grab on every iteration.
+            if let Some(window) = window {
+                window.check()?;
+            }
+            let ready = x11::grabbed(x, || {
+                let popups = x11::browser_surface(x, w).map_err(popup_fault)?;
+                let mut overlapping = false;
+                if !popups.is_empty() {
+                    x11::browser_tooltips(x, w, |id, [l, t, r, b]| {
+                        if l < right && r > left && t < bottom && b > top {
+                            overlapping = true;
+                            pending.insert(id);
+                        }
+                    })?;
+                }
+                if pending.is_empty() {
+                    return Ok(Some(TypingSurface::Clear(clear(&popups)?)));
+                }
+                // Consume the candidates only in the first grab after the DOM
+                // proof. Recheck ownership, type, overlap and focus in that grab.
+                let candidates = std::mem::take(&mut points);
+                if overlapping && !candidates.is_empty() {
+                    parked =
+                        x11::park_owned_pointer(x, w, bounds, &popups, &candidates, stage, || {
+                            if let Some(window) = window {
+                                window.check()?;
+                            }
+                            crate::authority::authority_live()?;
+                            require(Instant::now() < until, "browser_tooltip_overlap")
+                        })?;
+                }
+                // Moving or lowering a tooltip does not retire it. Destruction
+                // and unmap both end its lifetime as a visible obstruction.
+                for &id in &pending {
+                    if x11::sibling_reply(id, x.get_window_attributes(id)?.reply())?
+                        .is_some_and(|attrs| attrs.map_state != MapState::UNMAPPED)
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(TypingSurface::Retired(parked)))
+            })?;
+            // Never sleep or contact Chrome under the X server grab.
+            match ready {
+                Some(ready) => {
+                    if matches!(ready, TypingSurface::Retired(_)) {
+                        require(Instant::now() < until, "browser_tooltip_overlap")?;
+                    }
+                    return Ok(ready);
+                }
+                // Preparation issues several CDP reads. Start it only with
+                // room for them, so a late deadline cannot cut an RPC and
+                // invalidate the attachment. Otherwise the poll refuses.
+                None if Instant::now() >= grace
+                    && Instant::now() + recheck_room < until
+                    && let Some(prepare) = prepare.take() =>
+                {
+                    points = self.bounded(until, prepare)?;
+                }
+                None => require(
+                    crate::authority::retry_poll(until),
+                    "browser_tooltip_overlap",
+                )?,
+            }
+        }
+    }
+}
+
+struct TypingContext<'a, 'b> {
+    port: &'a mut ProfilePort,
+    doc: &'a OwnedDocument,
+    before: Option<&'a FieldValue>,
+    window: Option<&'a StepWindow<'b>>,
+}
+
 // Keep the window/clipboard owner and the independent pixel reader on the
 // other side of a small boundary from the CDP reader. No renderer call may
 // run inside the server grab.
@@ -2540,10 +2664,9 @@ trait EditSurface: Copy {
         field: &BrowserField,
         input: &BrowserInput,
         pixels: bool,
-        _end: Instant,
-        _recheck: impl FnOnce() -> Result<()>,
-    ) -> Result<Vec<u8>> {
-        self.guard(field, input, false, pixels)
+        _context: TypingContext<'_, '_>,
+    ) -> Result<(Vec<u8>, bool)> {
+        Ok((self.guard(field, input, false, pixels)?, false))
     }
     fn clipboard_vacant(self) -> Result<()>;
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument>;
@@ -2608,83 +2731,48 @@ impl EditSurface for OwnedSurface<'_> {
         field: &BrowserField,
         input: &BrowserInput,
         pixels: bool,
-        end: Instant,
-        recheck: impl FnOnce() -> Result<()>,
-    ) -> Result<Vec<u8>> {
+        context: TypingContext<'_, '_>,
+    ) -> Result<(Vec<u8>, bool)> {
+        let TypingContext {
+            port,
+            doc,
+            before,
+            window,
+        } = context;
+        let end = port.port.transport.end();
         let (_, x, w) = self;
-        let [left, top, right, bottom] = field.bounds();
-        // Reserve time for the CDP field checks and the insert acknowledgement.
-        // Check the latter again after revalidation, while input is still unsent.
-        let recheck_room = Duration::from_millis(250);
-        let insert_room = Duration::from_millis(250);
-        let now = Instant::now();
-        let until = end
-            .checked_sub(recheck_room + insert_room)
-            .unwrap_or(now)
-            .min(now + Duration::from_millis(1500));
-        let popup_fault = |error: Fault| {
-            if error.code == "drawable_obscured" {
-                Fault::refuse("unproved_browser_popup")
-            } else {
-                error
-            }
+        let parked = match port.wait_for_tooltips(
+            x,
+            w,
+            field.bounds(),
+            window,
+            |popups| {
+                if pixels {
+                    FeedbackRegion::for_field(field, w, false)?.capture(x, w, popups)
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            |port| {
+                if !doc.tab_selected || doc.world <= 0 {
+                    return Ok(Vec::new());
+                }
+                let view = port.recheck_after_tooltip(self, doc, field, before)?;
+                port.tooltip_parking_points(doc, view)
+            },
+        )? {
+            TypingSurface::Clear(bytes) => return Ok((bytes, false)),
+            TypingSurface::Retired(parked) => parked,
         };
-        let mut pending = HashSet::new();
-        enum TypingSurface {
-            Clear(Vec<u8>),
-            Covered,
-            Retired,
-        }
-        loop {
-            let ready = x11::grabbed(x, || {
-                let popups = x11::browser_surface(x, w).map_err(popup_fault)?;
-                if !popups.is_empty() {
-                    x11::browser_tooltips(x, w, |id, [l, t, r, b]| {
-                        if l < right && r > left && t < bottom && b > top {
-                            pending.insert(id);
-                        }
-                    })?;
-                }
-                if pending.is_empty() {
-                    return Ok(TypingSurface::Clear(if pixels {
-                        FeedbackRegion::for_field(field, w, false)?.capture(x, w, &popups)?
-                    } else {
-                        Vec::new()
-                    }));
-                }
-                // Moving or lowering a tooltip does not retire it. Destruction
-                // and unmap both end its lifetime as a visible obstruction.
-                for &id in &pending {
-                    if x11::sibling_reply(id, x.get_window_attributes(id)?.reply())?
-                        .is_some_and(|attrs| attrs.map_state != MapState::UNMAPPED)
-                    {
-                        return Ok(TypingSurface::Covered);
-                    }
-                }
-                Ok(TypingSurface::Retired)
-            })?;
-            // Never sleep or contact Chrome under the X server grab.
-            match ready {
-                TypingSurface::Clear(bytes) => return Ok(bytes),
-                TypingSurface::Retired => {
-                    require(Instant::now() < until, "browser_tooltip_overlap")?;
-                    break;
-                }
-                TypingSurface::Covered => require(
-                    crate::authority::retry_poll(until),
-                    "browser_tooltip_overlap",
-                )?,
-            }
-        }
-        recheck()?;
+        port.recheck_after_tooltip(self, doc, field, before)?;
         let bytes = self
             .guard(field, input, false, pixels)
             .map_err(popup_fault)?;
         require(
-            Instant::now() + insert_room <= end,
+            Instant::now() + INSERT_ROOM <= end,
             "browser_tooltip_overlap",
         )?;
-        Ok(bytes)
+        Ok((bytes, parked))
     }
 
     fn clipboard_vacant(self) -> Result<()> {
@@ -6852,13 +6940,48 @@ impl ProfilePort {
         )
     }
 
+    // Inspect only the page background in the bound isolated world. No
+    // renderer calls under the X grab and no guessing about Chrome toolbar
+    // controls, scrollbars, descendants or another frame.
+    fn tooltip_parking_points(
+        &mut self,
+        doc: &OwnedDocument,
+        view: Viewport,
+    ) -> Result<Vec<[i64; 2]>> {
+        let (width, height, dx, dy) = view;
+        let (right, bottom) = (width as i64 - 4, height as i64 - 4);
+        if right <= 3 || bottom <= 3 {
+            return Ok(Vec::new());
+        }
+        let points = [[3, bottom], [right, bottom], [3, 3], [right, 3]];
+        let expression = format!(
+            r#"{}.map(([x,y]) => {{
+            const stack = document.elementsFromPoint(x,y);
+            return document.hasFocus() && window === top && stack.length > 0 && stack.every(el =>
+                (el === document.documentElement || el === document.body) &&
+                !el.isContentEditable && !el.draggable && !el.shadowRoot &&
+                !el.matches('[role],[tabindex],[title],[href],[popover]') &&
+                !el.getAttributeNames().some(name => /^on(click|mouse|pointer|wheel)/.test(name)) &&
+                ['auto','default'].includes(getComputedStyle(el).cursor));
+        }})"#,
+            json!(points)
+        );
+        let result = self.port.evaluate_in(doc.world, &expression)?;
+        Ok(points
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| result["result"]["value"][*index] == true)
+            .map(|(_, [x, y])| [x + dx as i64, y + dy as i64])
+            .collect())
+    }
+
     fn recheck_after_tooltip(
         &mut self,
         surface: impl EditSurface,
         doc: &OwnedDocument,
         field: &BrowserField,
         before: Option<&FieldValue>,
-    ) -> Result<()> {
+    ) -> Result<Viewport> {
         self.owned_deadline();
         surface.check_document(self, doc)?;
         let view = self.owned_viewport(doc, surface.witness())?;
@@ -6876,7 +6999,8 @@ impl ProfilePort {
                     json!(bounds) == field.row["box"] && center_in_view(bounds, view) == field.point
                 }),
             "stale_browser_target",
-        )
+        )?;
+        Ok(view)
     }
 
     fn deliver_input(
@@ -7039,13 +7163,22 @@ impl ProfilePort {
             surface.check_document(self, doc)?;
         }
         let pixels = delivery.window.is_some();
-        delivery.pressed = if matches!(input, BrowserInput::Type { .. }) {
+        let parked;
+        (delivery.pressed, parked) = if matches!(input, BrowserInput::Type { .. }) {
             self.owned_deadline();
-            surface.guard_type(field, input, pixels, self.port.transport.end(), || {
-                self.recheck_after_tooltip(surface, doc, field, before.as_ref())
-            })?
+            surface.guard_type(
+                field,
+                input,
+                pixels,
+                TypingContext {
+                    port: self,
+                    doc,
+                    before: before.as_ref(),
+                    window: delivery.window.as_deref(),
+                },
+            )?
         } else {
-            surface.guard(field, input, copy || paste, pixels)?
+            (surface.guard(field, input, copy || paste, pixels)?, false)
         };
         if let Some(text) = copied {
             let current = self.field_value(doc, field)?;
@@ -7202,7 +7335,7 @@ impl ProfilePort {
                         after: after.value.clone(),
                     });
                 }
-                let effect = if key_readback.is_some() {
+                let mut effect = if key_readback.is_some() {
                     json!({"kind":"field_key","sha256":crate::frame::digest(after.value.as_bytes()),
                     "focused":after.focused,"selection":[after.start,after.end]})
                 } else if let Some((value, _)) = wanted {
@@ -7210,6 +7343,9 @@ impl ProfilePort {
                 } else {
                     json!({"kind":"focused_control"})
                 };
+                if parked {
+                    effect["pointer_park"] = json!(true);
+                }
                 return Ok((effect, None));
             }
             require(retry.wait(end), "unsettled_browser_input")?;
@@ -10459,6 +10595,244 @@ mod tests {
             incoming,
             requests,
         )
+    }
+
+    // Fields drop in order: both clients disconnect before the server stops.
+    struct Bt2Tooltip {
+        x: x11::X,
+        _app: x11::X,
+        root: u32,
+        w: x11::Witness,
+        _display: x11::tests::TestDisplay,
+    }
+
+    impl Bt2Tooltip {
+        /// A same-client tooltip that stays mapped even after motion.
+        fn new() -> Self {
+            use x11rb::wrapper::ConnectionExt as _;
+            let display = x11::tests::TestDisplay::new();
+            let x = display.connect();
+            let app = display.connect();
+            let root = x11::root(&x);
+            let id = x11::tests::window(&app, root, 10, WindowClass::INPUT_OUTPUT);
+            app.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            let pid = std::process::id();
+            let w = x11::witness_with(&x, id, pid, x11::start(pid).unwrap(), false).unwrap();
+            let tip = x11::tests::window(&app, root, 70, WindowClass::INPUT_OUTPUT);
+            app.change_window_attributes(
+                tip,
+                &ChangeWindowAttributesAux::new().override_redirect(1),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let atom = |name| app.intern_atom(false, name).unwrap().reply().unwrap().atom;
+            app.change_property32(
+                PropMode::REPLACE,
+                tip,
+                atom(b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[atom(b"_NET_WM_WINDOW_TYPE_TOOLTIP")],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            Self {
+                x,
+                _app: app,
+                root,
+                w,
+                _display: display,
+            }
+        }
+
+        fn rest_on_field(&self) {
+            x11::inject(&self.x, MOTION_NOTIFY_EVENT, 0, (50, 50)).unwrap();
+        }
+
+        fn pointer(&self) -> (i16, i16) {
+            let pointer = self.x.query_pointer(self.root).unwrap().reply().unwrap();
+            (pointer.root_x, pointer.root_y)
+        }
+
+        /// The caller keeps the peers open so the pipe stays attached.
+        fn profile(
+            &self,
+            end: Instant,
+            owned: bool,
+            external: bool,
+        ) -> (ProfilePort, [UnixStream; 2]) {
+            let (mut port, incoming, requests) = duplex_pipe(end);
+            port.owned = owned;
+            (ProfilePort::new(port, external), [incoming, requests])
+        }
+
+        /// The first candidates cover the field and the tooltip respectively.
+        fn wait(
+            &self,
+            profile: &mut ProfilePort,
+            window: Option<&StepWindow<'_>>,
+            attempts: &mut usize,
+        ) -> Result<TypingSurface> {
+            profile.wait_for_tooltips(
+                &self.x,
+                &self.w,
+                [30, 30, 80, 80],
+                window,
+                |_| panic!("still covered"),
+                |_| {
+                    *attempts += 1;
+                    Ok(vec![[40, 40], [100, 100], [8, 8]])
+                },
+            )
+        }
+    }
+
+    fn bt2_run_window<T>(
+        work: impl FnOnce(&StepWindow<'_>, crate::run_reactor::Control) -> T,
+    ) -> T {
+        let owner = crate::run_reactor::Owner::default();
+        let far = Instant::now() + Duration::from_secs(20);
+        let clock = crate::run_reactor::RunClock::new(
+            crate::budget::RequestBudget::current(crate::budget::Kind::Ordinary),
+            10_000,
+            far,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let ticket = owner.queue(clock).unwrap();
+        let control = ticket.control();
+        let mut writer = ticket.acquire().unwrap();
+        let step: crate::run_protocol::Step =
+            serde_json::from_value(json!({"action":{"kind":"key","keysym":"a"},"timeout_ms":5000}))
+                .unwrap();
+        let window = writer.step(&step, far, far).unwrap();
+        work(&window, control)
+    }
+
+    fn bt2_stage_names() -> Vec<String> {
+        crate::authority::native_timing().map_or_else(Vec::new, |timing| {
+            timing["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row[0].as_str().unwrap().to_owned())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn bt2_stuck_tooltip_refuses_after_park_and_never_moves_unowned_pointer() {
+        let fixture = Bt2Tooltip::new();
+        for (owned, external) in [(true, false), (false, false), (true, true)] {
+            fixture.rest_on_field();
+            let end = Instant::now() + Duration::from_millis(1400);
+            let (mut profile, _peers) = fixture.profile(end, owned, external);
+            let eligible = owned && !external;
+            let mut attempts = 0;
+            let result = fixture.wait(&mut profile, None, &mut attempts);
+            assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
+            assert!(Instant::now() < end);
+            assert_eq!(attempts, usize::from(eligible));
+            assert_eq!(
+                fixture.pointer(),
+                if eligible { (18, 18) } else { (50, 50) }
+            );
+        }
+    }
+
+    #[test]
+    fn bt2_pointer_park_stage_only_on_proposals() {
+        // Every stage a run seal accepts (src/ipc.rs RunTiming::validate).
+        const RUN_STAGES: [&str; 10] = [
+            "dispatch",
+            "atspi",
+            "cdp",
+            "dispatch_input",
+            "launch",
+            "observe_capture",
+            "settle_probe",
+            "poll_wait",
+            "queue_wait",
+            "settle_wait",
+        ];
+        let fixture = Bt2Tooltip::new();
+        {
+            fixture.rest_on_field();
+            let _timing = crate::authority::TimingRequest::start();
+            let (mut profile, _peers) =
+                fixture.profile(Instant::now() + Duration::from_millis(1400), true, false);
+            let mut attempts = 0;
+            let result = fixture.wait(&mut profile, None, &mut attempts);
+            assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
+            assert_eq!((attempts, fixture.pointer()), (1, (18, 18)));
+            assert!(bt2_stage_names().iter().any(|name| name == "pointer_park"));
+        }
+        bt2_run_window(|window, _| {
+            fixture.rest_on_field();
+            let _timing = crate::authority::TimingRequest::start();
+            let (mut profile, _peers) =
+                fixture.profile(Instant::now() + Duration::from_millis(1400), true, false);
+            let mut attempts = 0;
+            let result = crate::authority::timed("cdp", || {
+                fixture.wait(&mut profile, Some(window), &mut attempts)
+            });
+            assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
+            assert_eq!((attempts, fixture.pointer()), (1, (18, 18)));
+            let stages = bt2_stage_names();
+            assert!(stages.iter().any(|name| name == "cdp"));
+            assert!(
+                stages
+                    .iter()
+                    .all(|name| RUN_STAGES.contains(&name.as_str())),
+                "{stages:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn bt2_tight_deadline_skips_preparation_and_keeps_attachment() {
+        let fixture = Bt2Tooltip::new();
+        fixture.rest_on_field();
+        // until = end - 500 ms lands after the 450 ms grace but with less than
+        // the 250 ms recheck room left, so no CDP read may start.
+        let end = Instant::now() + Duration::from_millis(1100);
+        let (mut profile, _peers) = fixture.profile(end, true, false);
+        let mut attempts = 0;
+        let result = fixture.wait(&mut profile, None, &mut attempts);
+        assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
+        assert!(Instant::now() < end);
+        assert_eq!(attempts, 0);
+        assert_eq!(fixture.pointer(), (50, 50));
+        assert!(profile.port.valid);
+    }
+
+    #[test]
+    fn bt2_run_cancellation_interrupts_tooltip_wait() {
+        let fixture = Bt2Tooltip::new();
+        fixture.rest_on_field();
+        bt2_run_window(|window, control| {
+            let (mut profile, _peers) =
+                fixture.profile(Instant::now() + Duration::from_millis(2500), true, false);
+            let started = Instant::now();
+            let cancel = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                control.cancel();
+            });
+            let mut attempts = 0;
+            let result = fixture.wait(&mut profile, Some(window), &mut attempts);
+            cancel.join().unwrap();
+            assert!(matches!(result,Err(error) if error.code == "cancelled"));
+            // Cancellation lands within the grace, before any preparation.
+            assert!(started.elapsed() < Duration::from_millis(450));
+            assert_eq!(attempts, 0);
+            assert_eq!(fixture.pointer(), (50, 50));
+            assert!(profile.port.valid);
+        });
     }
 
     fn lifecycle_pipe(end: Instant) -> (Port, fs::File) {

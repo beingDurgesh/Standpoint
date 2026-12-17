@@ -1,5 +1,6 @@
 //! Run-local grounding. Only the binding's writer can issue or spend a private
-//! publication. Reference bytes come from the original native observation.
+//! publication. The issued observation anchors templates and the first input.
+//! A settled input hands its independently confirmed publication to the next.
 use super::*;
 use crate::{
     atspi::run_ax as ax,
@@ -517,6 +518,76 @@ pub(super) enum GuardPhase {
     Text,
 }
 
+pub(super) struct GuardCell {
+    pub(super) area: Rect,
+    expected: Vec<u8>,
+}
+
+impl GuardCell {
+    fn new(frame: Plane<'_>, area: Rect) -> Result<Self> {
+        Ok(Self {
+            area,
+            expected: frame.copy(area)?,
+        })
+    }
+
+    pub(super) fn check(&self, live: Plane<'_>) -> Result<()> {
+        if live.area == self.area {
+            return require(live.rgb == self.expected, "stale_region");
+        }
+        require(live.copy(self.area)? == self.expected, "stale_region")
+    }
+}
+
+pub(super) fn visual_cells(
+    issued: &VisualPublication,
+    current: &VisualPublication,
+    effects: &[Rect],
+    step: &Step,
+    point: Pixel,
+    region: Rect,
+) -> Result<(GuardCell, Option<GuardCell>)> {
+    let area = extent(issued.0.width, issued.0.height);
+    let pixels = Plane::new(area, &current.1)?;
+    let target = Rect {
+        x: point.0.into(),
+        y: point.1.into(),
+        w: 1,
+        h: 1,
+    };
+    let fixed = matches!(step.target, Some(Locator::Point { .. }));
+    // A read alone cannot rebase a point. Only committed() reopens the
+    // writer after an input advances the epoch, retaining its final J.
+    if fixed && current.0.control_epoch > issued.0.control_epoch {
+        // A dependent point cannot claim an earlier effect, by its proof box
+        // or by its click point alone. Adjacent half-open boxes are disjoint,
+        // even if their old padding intersected.
+        let claims = |probe: Rect| {
+            effects.iter().any(|r| {
+                r.x < probe.x + probe.w
+                    && probe.x < r.x + r.w
+                    && r.y < probe.y + probe.h
+                    && probe.y < r.y + r.h
+            })
+        };
+        require(
+            step.independent == Some(true) || !(claims(region) || claims(target)),
+            "stale_region",
+        )?;
+        // Never guard the intervening pixels when a point is outside its
+        // proof box. Both reads still happen under the same X server grab.
+        let anchor = (!contains(region, target))
+            .then(|| GuardCell::new(pixels, target))
+            .transpose()?;
+        return Ok((GuardCell::new(pixels, region)?, anchor));
+    }
+    let cell = GuardCell::new(pixels, padded(union(region, target), area, 1))?;
+    if fixed {
+        cell.check(Plane::new(area, &issued.1)?)?;
+    }
+    Ok((cell, None))
+}
+
 /// A non-cloneable placement, bound to one publication and deadline. It is
 /// checked in both grabs, including when a hover witness falls back to dwell.
 pub(super) struct VisualGuard<'s> {
@@ -525,8 +596,8 @@ pub(super) struct VisualGuard<'s> {
     pub region: Rect,
     action: &'s RunAction,
     receiver: Receiver,
-    cell: Rect,
-    expected: Vec<u8>,
+    cell: GuardCell,
+    anchor: Option<GuardCell>,
     matched: Option<(Template, Rect)>,
     pub(super) caret: Cell<Option<CaretRegion>>,
     full: Cell<u32>,
@@ -597,9 +668,16 @@ impl VisualGuard<'_> {
         let area = match (&self.matched, &phase) {
             (None, GuardPhase::AfterHover) => return Ok(()),
             (Some((t, _)), GuardPhase::AfterHover) => t.search,
-            (None, _) => self.cell,
-            (Some((t, _)), _) => union(self.cell, t.search),
+            (None, _) => self.cell.area,
+            (Some((t, _)), _) => union(self.cell.area, t.search),
         };
+        if let Some(anchor) = &self.anchor {
+            self.narrow.set(self.narrow.get() + 1);
+            let bytes = timed("observe_capture", || {
+                read_pixels(x, w, browser, anchor.area)
+            })?;
+            anchor.check(Plane::new(anchor.area, &bytes)?)?;
+        }
         let counter = if area == extent(w.width, w.height) {
             &self.full
         } else {
@@ -616,9 +694,7 @@ impl VisualGuard<'_> {
         }
         match phase {
             GuardPhase::AfterHover => Ok(()),
-            GuardPhase::BeforeMotion => {
-                require(live.copy(self.cell)? == self.expected, "stale_region")
-            }
+            GuardPhase::BeforeMotion => self.cell.check(live),
             GuardPhase::Text => self.check_text_guard(live),
         }
     }
@@ -626,12 +702,12 @@ impl VisualGuard<'_> {
     // Only the proof region is subject to dispatch's bound-field or caret
     // check. Keep the rest byte-exact, including a point outside the region.
     fn check_text_guard(&self, live: Plane<'_>) -> Result<()> {
-        let (cell, region) = (self.cell, self.region);
+        let (cell, region) = (self.cell.area, self.region);
         require(
             contains(live.area, cell) && contains(cell, region),
             "outside_frame",
         )?;
-        let expected = Plane::new(cell, &self.expected)?;
+        let expected = Plane::new(cell, &self.cell.expected)?;
         let left = (region.x - cell.x) as usize * 3;
         let right = left + region.w as usize * 3;
         for y in cell.y..cell.y + cell.h {
@@ -735,6 +811,7 @@ fn publication<'a>(b: &'a Binding, id: &str) -> Result<&'a VisualPublication> {
 struct Pending {
     pin: Pin,
     proposal: Option<String>,
+    visual_effect: Option<Rect>,
     stimulus: Option<(Rect, Rect)>,
     semantic: Option<Transition>,
 }
@@ -754,6 +831,7 @@ pub(super) struct Grounding<'b> {
     targets: Targets,
     plan: Option<(String, String)>,
     stimuli: Vec<(Rect, Rect)>,
+    visual_effects: Vec<Rect>,
     index: u8,
     trace: Trace,
 }
@@ -910,6 +988,7 @@ impl<'b> Grounding<'b> {
             targets,
             plan: None,
             stimuli: Vec::new(),
+            visual_effects: Vec::new(),
             index: 0,
             trace: Trace::default(),
         })
@@ -958,7 +1037,6 @@ impl<'b> Grounding<'b> {
         }
         let original = self.reference()?;
         let area = extent(original.0.width, original.0.height);
-        let source = Plane::new(area, &original.1)?;
         require(contains(area, *effect), "outside_frame")?;
         let (point, region, matched, receiver) = match locator {
             Locator::Point { x, y } => {
@@ -973,7 +1051,7 @@ impl<'b> Grounding<'b> {
             }
             Locator::Match { await_ms, .. } => {
                 require(*await_ms <= step.timeout_ms, "invalid_match")?;
-                let template = Template::new(source, locator)?;
+                let template = Template::new(Plane::new(area, &original.1)?, locator)?;
                 let cutoff = window.deadline().min(start + template.wait);
                 let found =
                     with_child_deadline(cutoff, || self.await_match(&template, window, cutoff))?;
@@ -983,27 +1061,15 @@ impl<'b> Grounding<'b> {
             }
             _ => return Err(Fault::refuse("unsupported_target")),
         };
-        let cell = padded(
-            union(
-                region,
-                Rect {
-                    x: point.0.into(),
-                    y: point.1.into(),
-                    w: 1,
-                    h: 1,
-                },
-            ),
-            area,
-            1,
-        );
         let current = self.live()?;
-        let expected = Plane::new(area, &current.1)?.copy(cell)?;
-        if matched.is_none() {
-            require(
-                Plane::new(area, &self.reference()?.1)?.copy(cell)? == expected,
-                "stale_region",
-            )?;
-        }
+        let (cell, anchor) = visual_cells(
+            self.reference()?,
+            current,
+            &self.visual_effects,
+            step,
+            point,
+            region,
+        )?;
         let pin = Pin::new(&current.0, step, window)?;
         if self.binding.owned_browser.is_some() {
             self.binding.browser_observe(&pin.frame)?;
@@ -1016,7 +1082,7 @@ impl<'b> Grounding<'b> {
             action: &step.action,
             receiver,
             cell,
-            expected,
+            anchor,
             matched,
             caret: Cell::new(None),
             full: Cell::new(0),
@@ -1166,6 +1232,7 @@ impl<'b> Grounding<'b> {
             self.pending = Some(Pending {
                 pin: guard.pin,
                 proposal: Some(p.proposal_id.clone()),
+                visual_effect: Some(guard.region),
                 semantic: None,
                 stimulus: guard.matched.map(|(t, at)| (t.source, at)),
             });
@@ -1216,6 +1283,9 @@ impl<'b> Grounding<'b> {
                 .get_or_insert_with(|| (r.plan_digest.clone(), r.evidence_policy.clone()));
             if let Some(stimulus) = pending.stimulus {
                 self.stimuli.push(stimulus);
+            }
+            if let Some(region) = pending.visual_effect {
+                self.visual_effects.push(region);
             }
             self.targets.commit(self.index, pending.semantic);
             self.index = self
@@ -1966,6 +2036,12 @@ impl Grounding<'_> {
             require(after == guard.selected.rows, "stale_target")?;
         }
         let SemanticGuard { pin, selected, .. } = guard;
+        // A committed input repaints its own control. A later dependent point
+        // cannot claim that box, but a read-only step repaints nothing.
+        let visual_effect = proposal
+            .is_some()
+            .then(|| selected.row.bounds())
+            .transpose()?;
         let key = selected.row.key;
         let focus = field_focus(&selected.rows)?
             .zip(field_focus(&after)?)
@@ -1982,6 +2058,7 @@ impl Grounding<'_> {
         self.pending = Some(Pending {
             pin,
             proposal: proposal.map(str::to_owned),
+            visual_effect,
             stimulus: None,
             semantic: Some(Transition {
                 key,

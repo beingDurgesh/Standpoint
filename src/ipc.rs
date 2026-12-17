@@ -1,16 +1,27 @@
 use crate::{
     Fault, Result,
+    action::{
+        Ledger,
+        run_journal::{RunAdmission as JournalAdmission, RunScope},
+    },
     authority::{
         Operation, Output, Service,
         run_executor::{Published, Report, RunJob},
+        serial_run_policy,
     },
     budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
     environment::{temporary_overflow_uid, trusted_temporary_owner_mode},
     frame::{self, Frame, MAX_BODY},
     require, run_protocol as run,
-    run_reactor::{Control as RunControl, Input as RunInput},
+    run_reactor::{
+        Control as RunControl, Input as RunInput, Owner, RunClock, Source, Stamp, StepExecutor,
+        StepWindow, Transport,
+    },
     token,
-    vm::endpoint as vm_endpoint,
+    vm::{
+        endpoint as vm_endpoint,
+        run_serial::{Serial, SerialControl, Snapshot},
+    },
 };
 use nix::sys::socket::{UnixCredentials, getsockopt, sockopt::PeerCredentials};
 use rustix::{
@@ -923,6 +934,15 @@ enum RunAdmission {
     Execute {
         frame: RunFrame,
     },
+    // Only the local, pinned PTY owner can mint this admission. A GUI
+    // resident cannot supply one in a remote negotiation.
+    #[serde(skip_deserializing)]
+    Serial {
+        context: String,
+        generation: String,
+        epoch: u64,
+        sequence: u64,
+    },
     // The journal validated every saved step identity before this read-only
     // snapshot. Pin its complete bytes, including timing, at negotiation.
     Rejoin {
@@ -1043,6 +1063,34 @@ impl RunReady {
                 .claim(body, &self.binding)
                 .map(RunProof::Live)
                 .map(Some),
+            RunAdmission::Serial {
+                context,
+                generation,
+                epoch,
+                sequence,
+            } => {
+                require(
+                    crate::native::digest_form(context, 48)
+                        && crate::native::digest_form(generation, 32)
+                        && *epoch > 0
+                        && *sequence > 0,
+                    "invalid_context",
+                )?;
+                let live = run::Observation {
+                    context,
+                    capabilities: &serial_run_policy(),
+                    route: run::Route::Serial,
+                    width: 0,
+                    height: 0,
+                    regions: &[],
+                };
+                let run::Admission::Execute { claim, .. } =
+                    run::admit(body, &self.binding, None, Some(&live))?
+                else {
+                    return Err(Fault::refuse("invalid_context"));
+                };
+                Ok(Some(RunProof::Live(claim)))
+            }
             RunAdmission::Rejoin {
                 plan_digest,
                 reply_sha256,
@@ -1085,7 +1133,10 @@ impl RunReady {
             "invalid_length",
         )?;
         let reply = match (&self.admission, claim) {
-            (RunAdmission::Execute { .. }, Some(RunProof::Live(claim))) => {
+            (
+                RunAdmission::Execute { .. } | RunAdmission::Serial { .. },
+                Some(RunProof::Live(claim)),
+            ) => {
                 require(claim.binding == self.binding, "wrong_binding")?;
                 run::Reply::decode(body, claim)?
             }
@@ -1110,6 +1161,19 @@ impl RunReady {
             _ => return Err(Fault::refuse("wrong_binding")),
         };
         require(reply.run_id == self.run_id, "wrong_run")?;
+        if let RunAdmission::Serial {
+            epoch, sequence, ..
+        } = self.admission
+        {
+            let mut cursor = (epoch, sequence);
+            for receipt in &reply.receipts {
+                require(
+                    (receipt.epoch[0], receipt.sequence[0]) == cursor,
+                    "receipt_mismatch",
+                )?;
+                cursor = (receipt.epoch[1], receipt.sequence[1]);
+            }
+        }
         Ok(reply)
     }
 }
@@ -1442,7 +1506,7 @@ impl RunSeal {
         ))?))
     }
 
-    fn encode(id: &str, ready: &RunReady, report: &Report) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn seal(id: &str, ready: &RunReady, report: &Report) -> Result<(Self, Vec<u8>)> {
         let body = serde_json::to_vec(&report.reply)?;
         require(body.len() <= run::MAX_REPLY_BYTES, "reply_too_large")?;
         let mut result = Self {
@@ -1452,6 +1516,11 @@ impl RunSeal {
             shadow: serde_json::from_value(json!(report.shadow))?,
         };
         result.seal = result.digest(id, ready, body.len())?;
+        Ok((result, body))
+    }
+
+    fn encode(id: &str, ready: &RunReady, report: &Report) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (result, body) = Self::seal(id, ready, report)?;
         let header = serde_json::to_vec(&Reply {
             version: 1,
             request_id: id.into(),
@@ -1900,7 +1969,19 @@ impl ProposalCall {
 
 /// Pinned, single-use attempt. Bind this object to the RPC before execute().
 /// A new negotiation (including ID-only rejoin) always gets a different ticket.
-pub struct RunCall(RunClient<UnixStream>);
+pub struct RunCall(RunAttempt);
+
+enum RunAttempt {
+    Peer(Box<RunClient<UnixStream>>),
+    Serial(SerialCall),
+}
+
+struct SerialCall {
+    // Order Start and step handoffs against cancel/EOF. Never take the
+    // reactor lock under RunWake's internal latch.
+    pending: Mutex<Option<Box<SerialAttempt>>>,
+    wake: RunWake,
+}
 
 struct RunClient<S> {
     id: String,
@@ -1908,6 +1989,25 @@ struct RunClient<S> {
     claim: Option<RunProof>,
     end: Instant,
     phase: Mutex<CallPhase<S>>,
+}
+
+fn ingress_budget(ingress_ns: Option<u64>, kind: Kind) -> Result<RequestBudget> {
+    let now_ns = crate::action::mono_ns();
+    let now = Instant::now();
+    let start = ingress_ns.unwrap_or(now_ns);
+    require(start != 0, "invalid_run_clock")?;
+    let age = now_ns
+        .checked_sub(start)
+        .ok_or_else(|| Fault::refuse("invalid_run_clock"))?;
+    let began = now
+        .checked_sub(Duration::from_nanos(age))
+        .ok_or_else(|| Fault::refuse("deadline"))?;
+    Ok(RequestBudget::at(
+        began,
+        start,
+        Calibration::process(),
+        kind,
+    ))
 }
 
 impl RunCall {
@@ -1919,18 +2019,8 @@ impl RunCall {
         body: &[u8],
         ingress_ns: Option<u64>,
     ) -> Result<Self> {
-        let now_ns = crate::action::mono_ns();
-        let now = Instant::now();
-        let start = ingress_ns.unwrap_or(now_ns);
-        require(start != 0, "invalid_run_clock")?;
-        let age = now_ns
-            .checked_sub(start)
-            .ok_or_else(|| Fault::refuse("invalid_run_clock"))?;
-        let began = now
-            .checked_sub(Duration::from_nanos(age))
-            .ok_or_else(|| Fault::refuse("deadline"))?;
-        let budget = RequestBudget::at(began, start, Calibration::process(), Kind::Ordinary);
-        RunClient::negotiate(
+        let budget = ingress_budget(ingress_ns, Kind::Ordinary)?;
+        let call = RunClient::negotiate(
             |b| {
                 // Queue time counts against the operation. Only the socket
                 // handshake gets its own interval starting here.
@@ -1945,20 +2035,41 @@ impl RunCall {
             session,
             body,
             budget,
-        )
-        .map(Self)
+        )?;
+        Ok(Self(RunAttempt::Peer(Box::new(call))))
+    }
+
+    fn interrupt(&self, command: RunCommand, reason: &'static str) {
+        match &self.0 {
+            RunAttempt::Peer(client) => client.interrupt(command, reason),
+            RunAttempt::Serial(call) => {
+                let _handoff = call.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                call.wake.interrupt(command);
+            }
+        }
     }
 
     pub fn cancel(&self) {
-        self.0.interrupt(RunCommand::Cancel, "cancelled")
+        self.interrupt(RunCommand::Cancel, "cancelled")
     }
 
     pub fn disconnect(&self) {
-        self.0.interrupt(RunCommand::Disconnect, "disconnected")
+        self.interrupt(RunCommand::Disconnect, "disconnected")
     }
 
     pub fn execute(&self) -> Result<RunResult> {
-        self.0.execute()
+        match &self.0 {
+            RunAttempt::Peer(client) => client.execute(),
+            RunAttempt::Serial(call) => {
+                let attempt = call
+                    .pending
+                    .lock()
+                    .map_err(Fault::runtime)?
+                    .take()
+                    .ok_or_else(|| Fault::refuse("run_already_started"))?;
+                attempt.start(call)
+            }
+        }
     }
 }
 
@@ -2077,6 +2188,564 @@ impl<S: RunChannel> RunClient<S> {
             &body,
             self.claim.as_ref(),
         )?))
+    }
+}
+
+// The supervisor and serial resident share a process. Bind the attempt to
+// this exact resident (including PID birth), not a peer chosen by the caller.
+// The same Start boundary, interrupt latch and sealed reply apply locally.
+struct SerialAttempt {
+    owner: Arc<SerialSession>,
+    budget: RequestBudget,
+    body: Vec<u8>,
+    input: run::Request,
+    ready: RunReady,
+    claim: Option<RunProof>,
+    saved: Option<run::Reply>,
+}
+
+impl SerialAttempt {
+    fn start(self, call: &SerialCall) -> Result<RunResult> {
+        remaining(self.budget.operation_deadline())?;
+        require(
+            run_principal(&UnixCredentials::new())? == self.owner.principal,
+            "wrong_binding",
+        )?;
+        require(!self.owner.stopped.load(Ordering::Acquire), "host_stopping")?;
+        match call.wake.state().reason {
+            Some(RunCommand::Cancel) => return Err(Fault::refuse("cancelled")),
+            Some(RunCommand::Disconnect) => return Err(Fault::refuse("disconnected")),
+            _ => (),
+        }
+        let id = token()?;
+        let _timing = crate::authority::TimingRequest::start();
+        let reply = match self.saved {
+            // A journal hit is read-only. Its verification is the dispatch.
+            Some(reply) => Self::rejoin(
+                &self.ready,
+                self.claim.as_ref(),
+                reply,
+                self.budget.operation_deadline(),
+            )?,
+            None => crate::authority::timed("dispatch", || {
+                self.owner
+                    .execute(&self.body, &self.input, self.budget, call)
+            })
+            .map_err(terminal_error)?,
+        };
+        let report = Report {
+            reply,
+            trace: vec![],
+            journal: vec![],
+            shadow: vec![],
+        };
+        let (seal, bytes) = RunSeal::seal(&id, &self.ready, &report).map_err(run_uncertain)?;
+        seal.open(&id, &self.ready, &bytes, self.claim.as_ref())
+            .map_err(run_uncertain)
+    }
+
+    // A fresh TimingRequest has no earlier span, so a saved reply that needs
+    // no work leaves nothing to seal: a coarse clock then refuses every valid
+    // read-only rejoin. Verify the reply inside the measured dispatch and
+    // repeat that read-only check until the clock has advanced across it.
+    fn rejoin(
+        ready: &RunReady,
+        claim: Option<&RunProof>,
+        reply: run::Reply,
+        end: Instant,
+    ) -> Result<run::Reply> {
+        loop {
+            crate::authority::timed("dispatch", || {
+                ready.verify_reply(&serde_json::to_vec(&reply)?, claim)
+            })
+            .map_err(terminal_error)?;
+            if crate::authority::native_timing().is_some() {
+                return Ok(reply);
+            }
+            remaining(end)?;
+            thread::sleep(Duration::from_micros(1));
+        }
+    }
+}
+
+/// The sole PTY reader lives here. No descriptor crosses the Python boundary.
+pub struct SerialSession {
+    principal: String,
+    host: String,
+    session: String,
+    opening: RequestBudget,
+    control: SerialControl,
+    stopped: AtomicBool,
+    state: Mutex<SerialState>,
+}
+
+struct SerialState {
+    console: Serial,
+    ledger: Option<Ledger>,
+    generation: Option<String>,
+    epoch: u64,
+    published: Option<(Snapshot, Instant)>,
+}
+
+fn serial_clock(parent: RequestBudget, cleanup: Duration) -> Result<RunClock> {
+    RunClock::new(
+        parent,
+        crate::budget::MAX_TIMEOUT_MS,
+        parent.operation_deadline(),
+        cleanup,
+        Duration::from_millis(50),
+    )
+}
+
+/// A read only bounds a window. It never authorizes input.
+fn serial_read_step(timeout_ms: u32) -> run::Step {
+    run::Step {
+        action: run::Action::Assert {},
+        target: None,
+        expect: None,
+        precondition: None,
+        wait_until: None,
+        independent: None,
+        timeout_ms,
+    }
+}
+
+/// An exclusive writer has ended the previous window by the time a selection
+/// refuses. Stop or expire a detached window with the selection's own code,
+/// then commit the next ordinal's zero-dispatch refusal through it exactly
+/// once. That owner is bound to neither the call nor the console, so the
+/// refusal fences no live successor and reaches no PTY.
+fn commit_serial_refusal(
+    detached: (Owner, RunControl, StepWindow<'_>),
+    fault: &str,
+    executor: &mut dyn StepExecutor,
+    ordinal: u8,
+    next: &run::Step,
+) -> Result<()> {
+    let (owner, control, mut refused) = detached;
+    let stamp = Stamp {
+        generation: 0,
+        sequence: 0,
+    };
+    let expected = match fault {
+        code @ ("closed" | "takeover") => {
+            if code == "closed" {
+                owner.close();
+            } else {
+                owner.takeover();
+            }
+            code
+        }
+        code @ ("cancelled" | "disconnected") => {
+            if code == "cancelled" {
+                control.cancel();
+            } else {
+                control.disconnect();
+            }
+            code
+        }
+        "event_overflow" => {
+            owner.consumer(Transport::Serial, stamp)?.overflow();
+            fault
+        }
+        "event_order" => {
+            let mut consumer = owner.consumer(Transport::Serial, stamp)?;
+            // The initial stamp never follows itself.
+            require(
+                consumer.event(stamp).is_err_and(|e| e.code == fault),
+                "input_uncertain",
+            )?;
+            fault
+        }
+        // Already expired: the read shares the run cut and starts before
+        // every successor.
+        "deadline" => fault,
+        _ => {
+            owner.input_uncertain();
+            "input_uncertain"
+        }
+    };
+    require(
+        refused.check().is_err_and(|e| e.code == expected),
+        "input_uncertain",
+    )?;
+    executor.execute(ordinal, next, &mut refused).map(drop)
+}
+
+impl SerialSession {
+    pub fn reserve(
+        home: &Path,
+        id: &str,
+        revision: u64,
+        pin: &str,
+        ingress_ns: u64,
+    ) -> Result<Self> {
+        let parent = ingress_budget(Some(ingress_ns), Kind::OwnedOpen)?;
+        let opening = serial_clock(parent, Duration::from_secs(3))?;
+        let principal = run_principal(&UnixCredentials::new())?;
+        let host = token()?;
+        let session = token()?;
+        let scope = RunScope {
+            principal: &principal,
+            incarnation: &host,
+            session: &session,
+        };
+        let console = Serial::reserve(home, id, revision, pin, scope, 1, &opening)?;
+        Ok(Self {
+            principal,
+            host,
+            session,
+            opening: parent,
+            control: console.control(),
+            stopped: AtomicBool::new(false),
+            state: Mutex::new(SerialState {
+                console,
+                ledger: None,
+                generation: None,
+                epoch: 1,
+                published: None,
+            }),
+        })
+    }
+
+    fn scope(&self) -> RunScope<'_> {
+        RunScope {
+            principal: &self.principal,
+            incarnation: &self.host,
+            session: &self.session,
+        }
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, SerialState>> {
+        require(
+            run_principal(&UnixCredentials::new())? == self.principal,
+            "wrong_binding",
+        )?;
+        self.state.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Fault::refuse("session_busy"),
+            TryLockError::Poisoned(_) => Fault::refuse("input_uncertain"),
+        })
+    }
+
+    pub fn start(&self) -> Result<Value> {
+        let mut state = self.state()?;
+        let clock = serial_clock(self.opening, Duration::from_secs(3))?;
+        state.console.start(&clock)?;
+        let writer = state.console.ticket(self.scope(), clock)?.acquire()?;
+        let snap = state.console.snapshot(self.scope(), writer.clock())?;
+        require(snap.epoch == state.epoch, "wrong_binding")?;
+        let pid = state
+            .console
+            .pid()
+            .ok_or_else(|| Fault::refuse("VM_LAUNCH_EXITED"))?;
+        let ready = json!({"pid":pid,"birth":crate::x11::start(pid)?,"generation":snap.generation});
+        state.generation = Some(snap.generation);
+        Ok(ready)
+    }
+
+    /// Bind the journal to the already claimed private allocation directory.
+    pub fn bind(&self, directory: &Path) -> Result<Value> {
+        let mut state = self.state()?;
+        require(
+            state.generation.is_some() && state.ledger.is_none(),
+            "wrong_binding",
+        )?;
+        state.ledger = Some(Ledger::new(directory)?);
+        Ok(json!(serial_run_policy()))
+    }
+
+    /// Recheck the holder, record, pins, child and both slave descriptors
+    /// without calling snapshot: that would retire an outstanding grant.
+    pub fn status(&self, generation: &str) -> Result<u64> {
+        let mut state = self.state()?;
+        require(
+            state.ledger.is_some() && state.generation.as_deref() == Some(generation),
+            "wrong_binding",
+        )?;
+        let clock = serial_clock(request_budget(Kind::Ordinary), Duration::ZERO)?;
+        let end = clock.work_end();
+        let mut writer = state.console.ticket(self.scope(), clock)?.acquire()?;
+        let window = writer.step(&serial_read_step(1000), end, end)?;
+        state.console.arm(&window)?;
+        window.check()?;
+        Ok(state.epoch)
+    }
+
+    pub fn snapshot(&self) -> Result<Value> {
+        let mut state = self.state()?;
+        state.published = None;
+        let clock = serial_clock(request_budget(Kind::Ordinary), Duration::ZERO)?;
+        let end = clock.work_end();
+        let writer = state.console.ticket(self.scope(), clock)?.acquire()?;
+        let snap = state.console.snapshot(self.scope(), writer.clock())?;
+        require(
+            state.generation.as_ref() == Some(&snap.generation) && state.epoch == snap.epoch,
+            "wrong_binding",
+        )?;
+        let mut value = json!(snap);
+        value["expires_ns"] = json!(crate::action::mono_ns() + remaining(end)?.as_nanos() as u64);
+        state.published = Some((snap, end));
+        Ok(value)
+    }
+
+    pub fn retire(&self, context: &str) -> Result<()> {
+        let mut state = self.state()?;
+        if state
+            .published
+            .as_ref()
+            .is_some_and(|(s, _)| s.context == context)
+        {
+            state.published = None;
+        }
+        Ok(())
+    }
+
+    pub fn effect(&self) -> Result<Value> {
+        Ok(json!(self.state()?.console.last_effect()))
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.control.close();
+    }
+
+    pub fn close(&self) -> Result<Value> {
+        self.stop();
+        let clock = serial_clock(request_budget(Kind::Teardown), Duration::ZERO)?;
+        let mut state = self.settle(&clock)?;
+        state.published = None;
+        let cleanup = state.console.close(&clock)?;
+        state.ledger = None;
+        state.generation = None;
+        Ok(json!(cleanup))
+    }
+
+    // Teardown outranks the holders of `state`. An interrupted execute, status
+    // or observation release is still unwinding, or its holder panicked:
+    // neither may keep the guest, PTY or reservation. Wait inside the cleanup
+    // cut, then take over what the holder left.
+    fn settle(&self, clock: &RunClock) -> Result<MutexGuard<'_, SerialState>> {
+        require(
+            run_principal(&UnixCredentials::new())? == self.principal,
+            "wrong_binding",
+        )?;
+        let end = clock.cleanup_end();
+        loop {
+            match self.state.try_lock() {
+                Ok(state) => return Ok(state),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    remaining(end).map_err(|_| Fault::cleanup("session_busy"))?;
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    pub fn negotiate(
+        self: &Arc<Self>,
+        generation: &str,
+        body: &[u8],
+        ingress_ns: u64,
+    ) -> Result<RunCall> {
+        let offer = RunOffer {
+            host: self.host.clone(),
+            session: self.session.clone(),
+            sha256: frame::digest(body),
+            ingress_ns,
+        };
+        let input = offer.decode(body)?;
+        let budget = run_budget(ingress_budget(Some(ingress_ns), Kind::Ordinary)?, &input);
+        remaining(budget.operation_deadline())?;
+        let state = self.state()?;
+        require(
+            state.generation.as_deref() == Some(generation),
+            "wrong_binding",
+        )?;
+        let ledger = state
+            .ledger
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("wrong_binding"))?;
+        let (admission, saved) = match self.lookup(ledger, body) {
+            Ok(reply) => (
+                RunAdmission::Rejoin {
+                    plan_digest: reply.plan_digest.clone(),
+                    reply_sha256: frame::digest(&serde_json::to_vec(&reply)?),
+                },
+                Some(reply),
+            ),
+            Err(error) if error.code == "invalid_context" => {
+                let (snap, expires) = state
+                    .published
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("invalid_context"))?;
+                remaining(*expires)?;
+                (
+                    RunAdmission::Serial {
+                        context: snap.context.clone(),
+                        generation: snap.generation.clone(),
+                        epoch: snap.epoch,
+                        sequence: snap.sequence,
+                    },
+                    None,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        let ready = RunReady {
+            ticket: token()?,
+            binding: offer.binding(&self.principal)?,
+            ingress_ns,
+            sha256: offer.sha256.clone(),
+            run_id: run_id(&input).into(),
+            admission,
+        };
+        ready.authenticate(&offer, &self.principal)?;
+        let claim = ready.claim(body, &input)?;
+        let attempt = SerialAttempt {
+            owner: Arc::clone(self),
+            ready,
+            claim,
+            saved,
+            body: body.to_vec(),
+            input,
+            budget,
+        };
+        Ok(RunCall(RunAttempt::Serial(SerialCall {
+            pending: Mutex::new(Some(Box::new(attempt))),
+            wake: RunWake::default(),
+        })))
+    }
+
+    fn lookup(&self, ledger: &Ledger, body: &[u8]) -> Result<run::Reply> {
+        let JournalAdmission::Rejoin(reply) = ledger.admit_run(self.scope(), body, None)? else {
+            return Err(Fault::refuse("unknown_run"));
+        };
+        Ok(reply)
+    }
+
+    fn execute(
+        &self,
+        body: &[u8],
+        input: &run::Request,
+        budget: RequestBudget,
+        call: &SerialCall,
+    ) -> Result<run::Reply> {
+        let run::Request::Execute(plan) = input else {
+            return Err(Fault::refuse("unknown_run"));
+        };
+        let mut state = self.state()?;
+        let SerialState {
+            console,
+            ledger,
+            generation,
+            published,
+            epoch,
+        } = &mut *state;
+        let ledger = ledger
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("wrong_binding"))?;
+        // A late Start may race a replacement observation or an earlier claim.
+        // A journal hit is always read-only, even for an execute retry.
+        match self.lookup(ledger, body) {
+            Ok(reply) => return Ok(reply),
+            Err(error) if error.code == "invalid_context" => (),
+            Err(error) => return Err(error),
+        }
+        let (snapshot, expires) = published
+            .as_ref()
+            .ok_or_else(|| Fault::refuse("invalid_context"))?;
+        require(
+            snapshot.context == plan.context
+                && snapshot.epoch == *epoch
+                && Some(&snapshot.generation) == generation.as_ref(),
+            "stale_frame",
+        )?;
+        let clock = RunClock::new(
+            budget,
+            plan.timeout_ms,
+            *expires,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        )?;
+        let end = clock.work_end();
+        let ticket = console.ticket(self.scope(), clock)?;
+        call.wake.bind(ticket.control());
+        let mut writer = ticket.acquire()?;
+        // The exclusive writer ends the previous window at every selection.
+        // A cut or a close that lands there still owes the next ordinal its
+        // refusal, so hold one detached read window in reserve. It starts
+        // before the claim, shares the run cut and has the shortest successor
+        // timeout: it has expired whenever a selection reports `deadline`.
+        // Nothing binds it to this call or to the console.
+        let mut local = None;
+        let mut detached = None;
+        if let Some(ms) = plan.steps.iter().skip(1).map(|step| step.timeout_ms).min() {
+            let owner = Owner::default();
+            let ticket = owner.queue(serial_clock(budget, Duration::ZERO)?)?;
+            let control = ticket.control();
+            let reader = local.insert(ticket.acquire()?);
+            let refused = reader.step(&serial_read_step(ms), end, end)?;
+            detached = Some((owner, control, refused));
+        }
+        // Establish the first cutoff before the durable claim. Expiry or
+        // cancellation during the claim is then a journalled no-send.
+        let mut window = writer.step(&plan.steps[0], end, end)?;
+        let mut executor = console.executor(self.scope(), ledger, body, &serial_run_policy())?;
+        *published = None;
+        for (index, step) in plan.steps.iter().enumerate() {
+            let receipt = executor
+                .execute(index as u8, step, &mut window)
+                .map_err(run_uncertain)?;
+            *epoch = receipt.epoch[1];
+            if receipt.status != run::StepStatus::Settled {
+                break;
+            }
+            let Some(next) = plan.steps.get(index + 1) else {
+                break;
+            };
+            // Hold the handoff guard only through check and selection of the
+            // next window, never during journal or guest I/O.
+            let handoff = call.pending.lock().map_err(Fault::runtime)?;
+            // A stopped window can only record the next ordinal's refusal.
+            // A prior step's local timeout must not stop a live successor.
+            if window
+                .check()
+                .is_err_and(|e| e.code != "deadline" || Instant::now() >= end)
+            {
+                drop(handoff);
+                executor
+                    .execute((index + 1) as u8, next, &mut window)
+                    .map_err(run_uncertain)?;
+                break;
+            }
+            // The run cut or a close can land between that check and the
+            // selection. An unrecorded successor leaves the run pending, so
+            // a refused selection commits its own fault at the next ordinal.
+            let selected = writer.step(next, end, end);
+            drop(handoff);
+            window = match selected {
+                Ok(selected) => selected,
+                Err(fault) => {
+                    let Some(detached) = detached.take() else {
+                        return Err(Fault::refuse("input_uncertain"));
+                    };
+                    commit_serial_refusal(
+                        detached,
+                        &fault.code,
+                        &mut executor,
+                        (index + 1) as u8,
+                        next,
+                    )
+                    .map_err(run_uncertain)?;
+                    break;
+                }
+            };
+        }
+        drop(executor);
+        let mut reply = self.lookup(ledger, body).map_err(run_uncertain)?;
+        reply.timing = writer.timing();
+        Ok(reply)
     }
 }
 
@@ -2702,7 +3371,10 @@ fn handle_queued<'a>(
     let end = budget.ipc_deadline();
     let operation_fault = |error: Fault| {
         if error.code == "deadline"
-            && matches!(req.op.as_str(), "open_program" | "open_owned_browser")
+            && matches!(
+                req.op.as_str(),
+                "open_program" | "open_owned_browser" | "profile_open"
+            )
             && let Ok(Value::Object(mut attempt)) = serde_json::from_str(&error.detail)
             && attempt.contains_key("stage")
             && let Ok(report) = budget.report(None, Some("operation"))
@@ -3216,6 +3888,9 @@ fn handle_queued<'a>(
             crate::authority::with_open_budget(budget, kind, || state.request(op))
         }
         Operation::ProfileOpen(q) if q.mode == "launch" => {
+            crate::authority::with_open_budget(budget, Kind::Ordinary, || state.request(op))
+        }
+        Operation::Open { .. } | Operation::OpenAct { .. } | Operation::OpenFixture { .. } => {
             crate::authority::with_open_budget(budget, Kind::Ordinary, || state.request(op))
         }
         _ => remaining(operation_end).and_then(|_| state.request(op)),
@@ -3945,6 +4620,33 @@ mod budget_tests {
             }))
             .unwrap(),
         ));
+        let legacy = [
+            (
+                Operation::Open {
+                    display: ":159".into(),
+                    seed: "x".repeat(4097),
+                },
+                "invalid_seed",
+            ),
+            (
+                Operation::OpenAct {
+                    run: "invalid/run".into(),
+                    display: ":159".into(),
+                    seed: String::new(),
+                    visual: true,
+                },
+                "invalid_run",
+            ),
+            (
+                Operation::OpenFixture {
+                    run: token().unwrap(),
+                    display: ":159".into(),
+                    url: "about:blank".into(),
+                    title: "HV012".into(),
+                },
+                "invalid_arguments",
+            ),
+        ];
         for (op, kind, reserve, code) in [
             (
                 profile,
@@ -3964,47 +4666,70 @@ mod budget_tests {
                 Duration::from_millis(5250),
                 "unsupported_browser_family",
             ),
-        ] {
-            let (mut client, server) = UnixStream::pair().unwrap();
-            let id = token().unwrap();
-            let ingress = Instant::now();
-            let ingress_ns = crate::action::mono_ns();
-            let age = Duration::from_millis(200);
-            let calibration = calibrated_budget();
-            let sent = RequestBudget::at(
-                ingress - age,
-                ingress_ns - age.as_nanos() as u64,
-                calibration,
-                kind,
-            )
-            .limit(Duration::from_secs(10));
-            let mut request = envelope(&op, &id).unwrap();
-            put_budget(&mut request, &sent).unwrap();
-            let admitted = sent.wire().unwrap().admit(
-                ingress,
-                ingress_ns,
-                RequestBudget::at(ingress, ingress_ns, calibration, kind),
-            );
-            let end = sent.ipc_deadline();
-            send(&mut client, &request, &[], end).unwrap();
-            handle_at(
-                server,
-                state.clone(),
-                Arc::default(),
-                ingress,
-                ingress_ns,
-                calibration,
-            )
-            .unwrap();
-            let fault = receive(&mut client, &id, end, None).err().unwrap();
-            assert_eq!(
-                (fault.rc, fault.code.as_str(), fault.detail.as_str()),
-                (2, code, code)
-            );
-            assert_eq!(
-                crate::authority::AUDISS39_OPEN_CUTOFF.take(),
-                Some(admitted.operation_deadline() - reserve),
-            );
+        ]
+        .into_iter()
+        .chain(legacy.map(|(op, code)| (op, Kind::Ordinary, Duration::from_millis(2250), code)))
+        {
+            for expired in [false, true] {
+                let (mut client, server) = UnixStream::pair().unwrap();
+                let id = token().unwrap();
+                let ingress = Instant::now();
+                let ingress_ns = crate::action::mono_ns();
+                // Expire construction only. Queue and reply must still have time.
+                let age = if expired {
+                    Duration::from_millis(10250) - reserve
+                } else {
+                    Duration::from_millis(200)
+                };
+                let calibration = calibrated_budget();
+                let sent = RequestBudget::at(
+                    ingress - age,
+                    ingress_ns - age.as_nanos() as u64,
+                    calibration,
+                    kind,
+                )
+                .limit(Duration::from_secs(10));
+                let mut request = envelope(&op, &id).unwrap();
+                let operation = request["op"].as_str().unwrap().to_owned();
+                put_budget(&mut request, &sent).unwrap();
+                let admitted = sent.wire().unwrap().admit(
+                    ingress,
+                    ingress_ns,
+                    RequestBudget::at(ingress, ingress_ns, calibration, kind),
+                );
+                let end = sent.ipc_deadline();
+                send(&mut client, &request, &[], end).unwrap();
+                handle_at(
+                    server,
+                    state.clone(),
+                    Arc::default(),
+                    ingress,
+                    ingress_ns,
+                    calibration,
+                )
+                .unwrap();
+                let fault = receive(&mut client, &id, end, None).err().unwrap();
+                if expired {
+                    assert_eq!(
+                        (fault.rc, fault.code.as_str()),
+                        (2, "deadline"),
+                        "{operation}"
+                    );
+                    let report: Value = serde_json::from_str(&fault.detail).unwrap();
+                    assert_eq!(report["exhausted_phase"], "operation");
+                    assert_eq!(report["started_ns"], ingress_ns - age.as_nanos() as u64);
+                } else {
+                    assert_eq!(
+                        (fault.rc, fault.code.as_str(), fault.detail.as_str()),
+                        (2, code, code)
+                    );
+                }
+                assert_eq!(
+                    crate::authority::AUDISS39_OPEN_CUTOFF.take(),
+                    Some(admitted.operation_deadline() - reserve),
+                    "{operation}",
+                );
+            }
         }
         assert!(fs::read_dir(&work).unwrap().next().is_none());
         fs::remove_dir(&work).unwrap();
@@ -4017,7 +4742,7 @@ mod budget_tests {
     }
 
     #[test]
-    #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
+    #[ignore = "requires installed Xvfb, xmessage, gedit and Chrome on private displays"]
     fn resident_startup_cutoff_before_spawn_proves_rollback() {
         resident_startup(StartupCase::BeforeClone);
         resident_startup(StartupCase::DuringClone);
@@ -4089,6 +4814,7 @@ mod budget_tests {
             display: format!(":{display}"),
             screen: "640x480x24".into(),
         };
+        let legacy = case == StartupCase::BeforeDisplay;
         let operations = [
             (!matches!(
                 case,
@@ -4123,19 +4849,58 @@ mod budget_tests {
                     requested_capabilities: vec!["observe".into()],
                 }))
             }),
+            legacy.then(|| {
+                Operation::ProfileOpen(Box::new(
+                    serde_json::from_value(json!({
+                        "app": "chrome",
+                        "mode": "launch",
+                        "viewer": "none",
+                        "route": "observe",
+                        "display": format!(":{display}"),
+                        "user_data_dir": source,
+                    }))
+                    .unwrap(),
+                ))
+            }),
+            legacy.then(|| Operation::Open {
+                display: format!(":{display}"),
+                seed: "HV012".into(),
+            }),
+            legacy.then(|| Operation::OpenAct {
+                run: token().unwrap(),
+                display: format!(":{display}"),
+                seed: "HV012".into(),
+                visual: true,
+            }),
+            legacy.then(|| Operation::OpenFixture {
+                run: token().unwrap(),
+                display: format!(":{display}"),
+                url: "http://127.0.0.1:1/".into(),
+                title: "HV012".into(),
+            }),
         ];
         let state = Arc::new(StateCell::new(
             Service::new(&work).unwrap(),
             Flights::default(),
         ));
-        // Service itself pins its work directory. Compare every descriptor
-        // beneath the fixture root to the live resident before admission.
+        // The resident pins its work directory. Include display nodes, Unix
+        // sockets (including abstract and unnamed endpoints), and child pipes.
         let descriptors = || {
             let mut paths = Vec::new();
             for entry in fs::read_dir("/proc/self/fd").unwrap() {
                 match fs::read_link(entry.unwrap().path()) {
-                    Ok(path) if path.starts_with(&root) => paths.push(path),
-                    Ok(_) => (),
+                    Ok(path) => {
+                        let target = path.as_os_str().as_encoded_bytes();
+                        let name = target.strip_suffix(b" (deleted)").unwrap_or(target);
+                        if path.starts_with(&root)
+                            || name == socket.as_os_str().as_encoded_bytes()
+                            || name == lock.as_os_str().as_encoded_bytes()
+                            || target.starts_with(b"socket:[")
+                            || target.starts_with(b"pipe:[")
+                        {
+                            paths.push(path);
+                        }
+                    }
                     Err(error) if error.kind() == ErrorKind::NotFound => (),
                     Err(error) => panic!("descriptor census: {error}"),
                 }
@@ -4151,12 +4916,13 @@ mod budget_tests {
             let (mut client, server) = UnixStream::pair().unwrap();
             let id = token().unwrap();
             let mut request = envelope(&op, &id).unwrap();
-            let kind = request_kind(request["op"].as_str());
+            let operation = request["op"].as_str().unwrap().to_owned();
+            let kind = request_kind(Some(&operation));
             let (cap, age, rollback_seconds) = match case {
                 StartupCase::AfterProgramSpawn => (13, 7, 2),
                 StartupCase::AfterBrowserReady => (18, 6, 5),
                 StartupCase::BeforeClone => (18, 11, 5),
-                _ if index == 0 => (13, 9, 2),
+                _ if kind == Kind::Ordinary => (13, 8, 2),
                 // Leave room to reach the copy or display barrier before CDP.
                 _ => (18, 8, 5),
             };
@@ -4241,7 +5007,6 @@ mod budget_tests {
                         && crate::authority::AUDISS39_BROWSER_READY.take().is_none();
                     (
                         result,
-                        fs::read_to_string("/proc/thread-self/children").unwrap(),
                         crate::environment::AUDISS39_STARTUP_SPAWNS.get(),
                         crate::environment::AUDISS39_ROLLBACK_CUTOFF.get(),
                         crate::authority::AUDISS39_OPEN_CUTOFF.get(),
@@ -4256,21 +5021,35 @@ mod budget_tests {
             drop(opening);
             let reply = receive(&mut client, &id, end, None);
             let received_at = Instant::now();
-            let (sent, children, spawns, rollback_cutoff, admitted_cutoff, completed_barriers) =
+            drop(client);
+            let (sent, spawns, rollback_cutoff, admitted_cutoff, completed_barriers) =
                 worker.join().unwrap();
+            // Once the worker exits, its remaining children and subreaper adoptees
+            // belong to the process leader. Include sibling threads in the census.
+            let mut children = Vec::new();
+            for task in fs::read_dir("/proc/self/task").unwrap() {
+                match fs::read_to_string(task.unwrap().path().join("children")) {
+                    Ok(list) => children.extend(list.split_whitespace().map(str::to_owned)),
+                    Err(error) if error.kind() == ErrorKind::NotFound => (),
+                    Err(error) => panic!("child census: {error}"),
+                }
+            }
             assert!(
                 completed_barriers,
                 "post-spawn barrier was missed; receive fault: {:?}",
                 reply.as_ref().err()
             );
             let barrier = reached.try_recv().ok();
-            let cloned = index != 0;
+            let cloned = matches!(
+                op,
+                Operation::OpenOwnedBrowser(_) | Operation::ProfileOpen(_)
+            );
             if case == StartupCase::BeforeClone {
                 assert!(released < expected_cutoff);
                 assert!(expected_cutoff - released < Duration::from_secs(3));
             }
             if expire {
-                if reply.is_ok() || !children.trim().is_empty() {
+                if reply.is_ok() || !children.is_empty() {
                     // Recover the fixture even when the negative control wrongly publishes or retains custody.
                     crate::x11::deadline(Instant::now() + Duration::from_secs(12));
                     state.lock().unwrap().0.shutdown().unwrap();
@@ -4295,7 +5074,7 @@ mod budget_tests {
                         "the rollback did not exercise live child groups"
                     );
                 }
-                assert!(children.trim().is_empty(), "{children}");
+                assert!(children.is_empty(), "{children:?}");
                 assert!(!socket.exists() && !lock.exists());
                 assert_eq!(
                     (fault.rc, fault.code.as_str()),
@@ -4309,7 +5088,7 @@ mod budget_tests {
                 assert_eq!(report["started_ns"], origin);
                 assert_eq!(report["operation_deadline_ns"], stamp(operation_end));
                 assert_eq!(report["ipc_deadline_ns"], stamp(end));
-                if index == 1 {
+                if cloned {
                     let stage = match case {
                         StartupCase::AfterBrowserReady => "cdp_attach",
                         StartupCase::BeforeClone | StartupCase::DuringClone => {
@@ -4393,7 +5172,7 @@ mod budget_tests {
             assert_eq!(descriptors(), baseline);
             assert_eq!(admitted_cutoff, Some(expected_cutoff));
             eprintln!(
-                "{kind:?} {case:?} release={:?} cutoff={:?} reply={:?} spawns={spawns}",
+                "{operation} {case:?} release={:?} cutoff={:?} reply={:?} spawns={spawns}",
                 released - began,
                 expected_cutoff - began,
                 received_at - began

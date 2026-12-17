@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. When the installed build, tool map and authenticated native run branch agree, dynamic MCP Profile D advertises `standpoint_run` for bounded CDP, AT-SPI and visual GUI plans. Run receipts expose the verified prefix for replay-safe recovery. Prepared serial guests use the session observation and proposal tools. Lab owns paired fixtures, independent effect witnesses and release checks. [Architecture and evidence](MAP.md)
+The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D advertises `standpoint_run` and capabilities `result.run` together when the installed build, tool map and authenticated native branch agree. CDP, AT-SPI and visual GUI plans report a durable verified prefix for rejoin. Prepared serial guests use the session observation and proposal tools. Lab owns independent effect and custody witnesses, including fixtures for late proposal projection and incomplete shutdown. [Architecture and evidence](MAP.md)
 
 ## Support
 
-Version 0.0.22 reports pending first paint in owned Browser observations, retains session evidence when shutdown cannot be proved, and improves the durability and delivery reporting of bounded MCP runs. Source-build and fixture tests cover these changes. Full installed qualification for this release is pending. [Release notes](CHANGELOG.md#0022--2026-12-17)
+Version 0.0.23 improves bounded MCP runs over visual targets and GNOME Calculator, preserves session evidence during shutdown cleanup, and improves deadline reporting for native opens. Source-build and fixture tests cover these changes. Full installed qualification for this release is pending. [Release notes](CHANGELOG.md#0023--2026-12-17)
 
 | Surface | Evidence |
 |---|---|

@@ -340,6 +340,8 @@ fn journal(bytes: &[u8], stores: &[CString]) -> bool {
 thread_local! {
     pub(crate) static AFTER_OWNED_CHUNK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_OWNED_REFLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// One copy of a profile tree. The source stays in use by its own browser: entries are
@@ -366,6 +368,8 @@ struct CopyProfile {
     after_store_read: Option<Box<dyn FnMut()>>,
     #[cfg(test)]
     after_first_chunk: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    after_first_reflink: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
     on_short_read: Option<Box<dyn FnOnce()>>,
 }
@@ -404,6 +408,8 @@ impl CopyProfile {
             after_store_read: None,
             #[cfg(test)]
             after_first_chunk: None,
+            #[cfg(test)]
+            after_first_reflink: None,
             #[cfg(test)]
             on_short_read: None,
         }
@@ -491,7 +497,13 @@ impl CopyProfile {
         #[cfg(test)]
         let mut injected_short_read = false;
         let reflink = match clone() {
-            Ok(()) => true,
+            Ok(()) => {
+                #[cfg(test)]
+                if let Some(after_first_reflink) = self.after_first_reflink.take() {
+                    after_first_reflink();
+                }
+                true
+            }
             Err(
                 Errno::OPNOTSUPP
                 | Errno::NOTTY
@@ -1805,6 +1817,7 @@ impl Candidate {
             #[cfg(test)]
             {
                 copy.after_first_chunk = AFTER_OWNED_CHUNK.take();
+                copy.after_first_reflink = AFTER_OWNED_REFLINK.take();
             }
         } else {
             copy.deadline = copy.deadline.min(until);

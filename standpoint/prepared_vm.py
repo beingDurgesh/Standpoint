@@ -31,6 +31,7 @@ root index, for example "library_dirs/0/libviewer.so".
 
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
@@ -119,7 +120,7 @@ class PreparedVmHandle:
     socket_inode: int | None
     launcher: LauncherReceipt
     viewer: ViewerPin | None
-    serial: "_SerialConsole | None" = None
+    serial: "_SerialConsole | _NativeSerial | None" = None
 
 
 def record_digest(record):
@@ -746,6 +747,86 @@ class _SerialConsole:
             return "delivered", None
 
 
+_serial_provider = ContextVar("serial_provider", default=None)
+
+
+@contextmanager
+def serial_provider(factory, ingress_ns):
+    """Scope the negotiated extension to this actor's allocation.open call."""
+    token = _serial_provider.set((factory, ingress_ns) if factory is not None else None)
+    try:
+        yield
+    finally:
+        _serial_provider.reset(token)
+
+
+class _NativeSerial:
+    """VM allocation facade. Rust alone holds the lock, child and PTY."""
+
+    def __init__(self, owner, native):
+        self.owner = ref(owner)
+        self.native = native
+        self.guard = Lock()
+        self.resources = ExitStack()
+        self.quarantined = self.fenced = False
+        self.handle = self.cleanup = self.context = None
+        self.pidfd = None
+
+    def start(self, row):
+        ready = json.loads(self.native.start())
+        self.id = self.generation = ready["generation"]
+        pid, birth = ready["pid"], ready["birth"]
+        self.pidfd = os.pidfd_open(pid)
+        self.resources.callback(os.close, self.pidfd)
+        _require(_birth(pid) == birth, "VM_IDENTITY_UNPROVED")
+        launcher = LauncherReceipt(tuple(row["launch"]["argv"]), row["launch"]["sha256"], pid, birth)
+        self.handle = PreparedVmHandle(row["id"], row["revision"], row["digest"], "serial",
+                                       None, None, launcher, None, self)
+        return self.handle
+
+    def bind(self, directory):
+        policy = json.loads(self.native.bind(directory))
+        room = policy["min_room_ms"]["serial"]
+        _require(type(room) is int and room > 0 and policy["evidence_policy"] == "v1", "VM_IDENTITY_UNPROVED")
+        self.room = room
+
+    def owns_channel(self):
+        try:
+            return self.native.status(self.generation) > 0
+        except (ValueError, OSError):
+            return False
+
+    def status(self):
+        epoch = self.native.status(self.generation)
+        return json_bytes(dict(session=self.id, host=self.generation, control_epoch=epoch, holder="ai"))
+
+    def snapshot(self):
+        snap = json.loads(self.native.snapshot())
+        if snap["generation"] != self.generation:
+            raise ValueError("foreign serial generation")
+        self.context, self.sequence = snap["context"], snap["sequence"]
+        self.expires_ns = snap["expires_ns"]
+        return self.sequence, snap["text"], True
+
+    def cancel(self, context):
+        self.native.cancel(context)
+
+    def negotiate_run(self, host, body, *, ingress_ns):
+        if host != self.generation:
+            raise ValueError("foreign serial host")
+        return self.native.negotiate_run(host, body, ingress_ns=ingress_ns)
+
+    def stop(self):
+        try:
+            cleanup = json.loads(self.native.close())
+        except (ValueError, OSError) as exc:
+            raise PreparedVmError("CLEANUP_UNPROVED") from exc
+        _require(cleanup.get("guest_absent") is True and cleanup.get("pty_absent") is True,
+                 "CLEANUP_UNPROVED")
+        self.cleanup = cleanup
+        self.handle = None
+
+
 @dataclass
 class _Reservation:
     resources: ExitStack
@@ -894,7 +975,7 @@ class PreparedVmRegistry:
         return {"candidates": candidates, "invalid": invalid}
 
     @staticmethod
-    def _lease(resources, directory, preparation_id):
+    def _lease(resources, directory, preparation_id, *, recover_serial=False):
         try:
             fd = os.open(f".{preparation_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
                          os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=directory)
@@ -923,7 +1004,18 @@ class PreparedVmRegistry:
                     path = _path(console["pty"])
                     _require(path.parent == Path("/dev/pts") and path.name.isascii() and path.name.isdecimal()
                              and _socket_stat(None, path) is None and _group_absent(pid), "VM_RESERVED")
+                    if recover_serial:
+                        # The native owner refuses any nonempty marker. Clear
+                        # only this exact, independently retired serial claim
+                        # while holding the same exclusive registry lock.
+                        name = f".{preparation_id}.lock"
+                        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        _require(_file_id(current) == _file_id(os.fstat(fd))
+                                 and os.pread(fd, _RECORD_LIMIT + 1, 0) == data, "VM_RESERVED")
+                        os.ftruncate(fd, 0)
+                        os.fsync(fd)
                 else:
+                    _require(not recover_serial, "VM_RESERVED")
                     path = _path(console)
                     _require(_socket_stat(None, path) is None and not _listeners(path), "VM_RESERVED")
         except (OSError, PreparedVmError) as error:
@@ -944,7 +1036,8 @@ class PreparedVmRegistry:
     def _finish(self, key, reservation):
         try:
             reservation.stop()
-            reservation.clear_custody()
+            if not isinstance(reservation, _NativeSerial):
+                reservation.clear_custody()
         except BaseException as error:
             reservation.quarantined = True
             if isinstance(error, (OSError, PreparedVmError)):
@@ -967,11 +1060,45 @@ class PreparedVmRegistry:
                 self._finish(key, reservation)
                 return
             _require(reservation.handle is None or owner is None, "VM_RESERVED")
-            _require(reservation.proc.poll() is not None, "VM_RESERVED")
+            if isinstance(reservation, _NativeSerial):
+                _require(owner is None and reservation.pidfd is not None
+                         and select.select([reservation.pidfd], [], [], 0)[0], "VM_RESERVED")
+            else:
+                _require(reservation.proc.poll() is not None, "VM_RESERVED")
             try:
                 self._finish(key, reservation)
             except PreparedVmError as error:
                 raise PreparedVmError("VM_RESERVED") from error
+
+    def _reserve_native(self, key, row, factory, ingress_ns):
+        reservation = None
+        try:
+            native = factory(self._root, row["id"], row["revision"], row["digest"], ingress_ns)
+            reservation = _NativeSerial(self, native)
+            with self._lock:
+                self._reservations[key] = reservation
+            return reservation.start(row)
+        except BaseException as exc:
+            if reservation is not None:
+                with reservation.guard:
+                    self._finish(key, reservation)
+            if isinstance(exc, (ValueError, OSError, OverflowError)):
+                code = getattr(exc, "code", "runtime")
+                if code == "deadline":
+                    code = "VM_READINESS_TIMEOUT"
+                elif not code.startswith("VM_") and code != "kvm_unavailable":
+                    code = "VM_LAUNCH_UNAVAILABLE"
+                raise PreparedVmError(code) from exc
+            raise
+
+    def retry_native_cleanup(self, preparation_id):
+        key = self._root, preparation_id
+        reservation = self._lookup(key)
+        if (isinstance(reservation, _NativeSerial) and reservation.owner() is self
+                and reservation.handle is None and reservation.quarantined):
+            self._recover_quarantine(key)
+            return True
+        return False
 
     def reserve(self, preparation_id, revision):
         resources = ExitStack()
@@ -982,6 +1109,18 @@ class PreparedVmRegistry:
                 _require(type(revision) is int and row["revision"] == revision, "VM_REVISION_MISMATCH")
                 key = self._root, preparation_id
                 self._recover_quarantine(key)
+                provider = _serial_provider.get()
+                if provider is not None and path is None and row["launch"].get("backend") != "firecracker":
+                    # Interpreted launchers have no matching /proc/pid/exe.
+                    # Select once from the pinned executable before any lease
+                    # or PTY is opened. A native refusal cannot fall through.
+                    with _pinned(row["launch"]["argv"][0], row["launch"]["sha256"], executable=True) as (fd, _):
+                        if os.pread(fd, 4, 0) == b"\x7fELF":
+                            marker = _socket_stat(directory, f".{preparation_id}.lock")
+                            if marker is not None and marker.st_size:
+                                with ExitStack() as check:
+                                    self._lease(check, directory, preparation_id, recover_serial=True)
+                            return self._reserve_native(key, row, *provider)
                 lease = self._lease(resources, directory, preparation_id)
             home = path.parent if path is not None else self._root
             console_directory = resources.enter_context(_private_directory(home, "VM_CONSOLE_UNSAFE"))
@@ -1070,6 +1209,9 @@ class PreparedVmRegistry:
         with reservation.guard:
             _require(self._lookup(key) is reservation, "VM_HANDLE_UNOWNED")
             self._finish(key, reservation)
+        if isinstance(reservation, _NativeSerial):
+            return dict(reservation.cleanup, status="CLOSED", pid=handle.launcher.pid,
+                        birth=handle.launcher.birth, console_absent=True)
         receipt = {
             "status": "CLOSED", "pid": handle.launcher.pid, "birth": handle.launcher.birth,
             "exit_code": reservation.proc.returncode, "guest_absent": True, "console_absent": True,

@@ -182,6 +182,10 @@ def canonical(value):
     return json_bytes(value, allow_nan=False) + b"\n"
 
 
+def _past_result(result):
+    return {key: value for key, value in result.items() if key not in {"next_context", "observation"}}
+
+
 def _unbound(request):
     return (request["op"] in UNBOUND_OPS
             and TARGET_FIELDS.isdisjoint(request["context"].keys() | request["args"].keys()))
@@ -243,7 +247,12 @@ class RequestStore:
             db.execute("CREATE TABLE IF NOT EXISTS action_contexts("
                        "namespace TEXT NOT NULL, scope TEXT NOT NULL, token TEXT NOT NULL,"
                        "request_id TEXT NOT NULL, principal BLOB NOT NULL, binding BLOB NOT NULL,"
+                       "proposal_digest TEXT,"
                        "PRIMARY KEY(namespace, scope, token, request_id))")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(action_contexts)")}
+            if "proposal_digest" not in columns:
+                # Previously retained publications cannot attest to the original opaque arguments.
+                db.execute("ALTER TABLE action_contexts ADD COLUMN proposal_digest TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS action_context_requests ON action_contexts(namespace, request_id)")
 
     @contextmanager
@@ -271,42 +280,63 @@ class RequestStore:
 
     def claim(self, request_id, sha, *, opaque=None):
         with self._transaction() as db:
-            saved = self._find(db, request_id)
-            if saved is None:
-                # Leaving the transaction commits the claim before the caller can dispatch.
-                db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (self.namespace, request_id, sha))
-                if opaque is not None:
-                    scope, context = opaque
-                    self._remember_context(db, scope, request_id, context, sha)
-                return None
-        return self._claim_result(saved, sha)
+            saved = self._lookup(db, request_id, sha, opaque)
+            if saved is not None:
+                return saved
+            # Commit the request and its original opaque binding together before dispatch.
+            db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (self.namespace, request_id, sha))
+            if opaque is not None:
+                self._remember_context(db, opaque.scope, request_id, opaque.context, sha, opaque.proposal_digest)
+            return None
 
     def _find(self, db, request_id):
         return db.execute("SELECT digest, reply FROM requests WHERE namespace=? AND id=?",
                           (self.namespace, request_id)).fetchone()
 
-    @staticmethod
-    def _claim_result(saved, sha):
+    def _lookup(self, db, request_id, sha, opaque):
+        saved = self._find(db, request_id)
         if saved is None:
             return None
         if saved[0] != sha:
             return "REQUEST_ID_CONFLICT"
-        return "UNCERTAIN_OUTCOME" if saved[1] is None else json.loads(saved[1])
+        if opaque is not None and opaque.proposal_digest is not None:
+            # The journal row alone cannot tell which token, principal and
+            # pre-normalization body were admitted under this request ID.
+            # Only the claim retained with that proposal can.
+            context = opaque.context
+            match = db.execute(
+                "SELECT 1 FROM action_contexts WHERE namespace=? AND scope=? AND token=? AND request_id=? "
+                "AND principal=? AND binding=? AND proposal_digest=?",
+                (self.namespace, opaque.scope, digest(context.token.encode()), request_id,
+                 canonical(asdict(context.identity)), canonical(context.binding), opaque.proposal_digest),
+            ).fetchone()
+            if match is None:
+                return "REQUEST_ID_CONFLICT"
+        if saved[1] is None:
+            return "UNCERTAIN_OUTCOME"
+        reply = json.loads(saved[1])
+        # A stored receipt that names another request never leaves the journal.
+        if (opaque is not None and opaque.proposal_digest is not None
+                and (reply.get("op"), reply.get("request_id"), reply.get("effective_request_sha256"))
+                != (PROPOSE, request_id, sha)):
+            return "UNCERTAIN_OUTCOME"
+        return reply
 
-    def lookup(self, request_id, sha):
+    def lookup(self, request_id, sha, *, opaque=None):
         with self._transaction() as db:
-            return self._claim_result(self._find(db, request_id), sha)
+            return self._lookup(db, request_id, sha, opaque)
 
     def remember_context(self, scope, request_id, context, *, sha=None):
         with self._transaction() as db:
             self._remember_context(db, scope, request_id, context, sha)
 
-    def _remember_context(self, db, scope, request_id, context, sha):
+    def _remember_context(self, db, scope, request_id, context, sha, proposal_digest=None):
         db.execute("INSERT OR IGNORE INTO action_contexts "
-                   "SELECT namespace, ?, ?, id, ?, ? FROM requests "
+                   "(namespace, scope, token, request_id, principal, binding, proposal_digest) "
+                   "SELECT namespace, ?, ?, id, ?, ?, ? FROM requests "
                    "WHERE namespace=? AND id=? AND digest=coalesce(?, digest)",
                    (scope, digest(context.token.encode()), canonical(asdict(context.identity)),
-                    canonical(context.binding), self.namespace, request_id, sha))
+                    canonical(context.binding), proposal_digest, self.namespace, request_id, sha))
 
     def context_binding(self, scope, token, identity):
         with self._transaction() as db:
@@ -390,6 +420,13 @@ class ActionContext:
     spent: bool = False
 
 
+@dataclass(frozen=True)
+class OpaqueClaim:
+    scope: str
+    context: ActionContext
+    proposal_digest: str | None
+
+
 class Dispatcher:
     def __init__(self, requests, *, authority, handlers, serialize=None, replay_unbound=None,
                  replay_observation=None, replay_verification=None, closed=None, observation_image=None,
@@ -407,6 +444,7 @@ class Dispatcher:
         self._contexts_lock = threading.Lock()
         self._contexts, self._session_tokens = {}, {}
         self._context_scope = uuid4().hex
+        self._pending_proposals = set()
 
     @property
     def manifest(self):
@@ -469,12 +507,14 @@ class Dispatcher:
             if op in {SESSION_CLOSE, SESSION_RESUME, PROPOSE}:
                 prior = self._contexts.get(self._session_tokens.get(session_id))
                 successor = result.get("context", result.get("next_context"))
+                opaque = getattr(request, "opaque_claim", None)
                 if prior is not None and (
                         (op == SESSION_CLOSE and reply["code"] == "OK" and not request.get("dry_run"))
                         or (op == SESSION_RESUME and successor is not None
                             and any(prior.binding[key] != successor[key] for key in BOUND))
                         or (op == PROPOSE and result.get("status") != "CANCELLED_BEFORE_INPUT"
                             and prior.identity == identity
+                            and (opaque is None or prior.token == opaque.context.token)
                             and all(request["context"].get(key) == value for key, value in prior.binding.items()))):
                     self._forget_context(session_id)
             if op != OBSERVE or result.get("schema") != OBSERVATION_SCHEMA:
@@ -601,14 +641,17 @@ class Dispatcher:
             return (saved is None or request["op"] != OBSERVE or self.replay_observation is None
                     or self.replay_observation(request, saved))
 
+    def _serialization(self, request, identity):
+        if self.serialize_request is not None:
+            return self.serialize_request(request, identity)
+        return self.serialize() if self.serialize is not None else nullcontext()
+
     def _dispatch(self, request, identity):
         try:
             sha = digest(canonical(request))
         except ValueError:
             raise InvalidRequest(-32602) from None
-        serialization = (self.serialize_request(request, identity) if self.serialize_request is not None else
-                         self.serialize() if self.serialize is not None else nullcontext())
-        with serialization as available:
+        with self._serialization(request, identity) as available:
             if isinstance(available, Outcome):
                 return _reply(request, sha, available)
             if not self._has_lease(request, identity):
@@ -627,26 +670,30 @@ class Dispatcher:
                 return _reply(request, sha, Outcome(False, "NO_LEASE"))
             if claim is not None and not polling and not closed_recovery:
                 return _reply(request, sha, Outcome(False, claim))
-            if request["dry_run"]:
-                outcome = _hold(op, "dry_run", "submit_new_request")
-            elif not self._has_lease(request, identity):
-                outcome = Outcome(False, "NO_LEASE")
+            return self._execute_claim(request, identity, sha, pending=claim if polling else None)
+
+    def _execute_claim(self, request, identity, sha, *, pending=None):
+        request_id, op = request["request_id"], request["op"]
+        if request["dry_run"]:
+            outcome = _hold(op, "dry_run", "submit_new_request")
+        elif not self._has_lease(request, identity):
+            outcome = Outcome(False, "NO_LEASE")
+        else:
+            try:
+                outcome = self.handlers[op](request, identity)
+            except Exception:
+                outcome = Outcome(False, "UNCERTAIN_OUTCOME")
             else:
-                try:
-                    outcome = self.handlers[op](request, identity)
-                except Exception:
-                    outcome = Outcome(False, "UNCERTAIN_OUTCOME")
-                else:
-                    observed = ({"result": outcome.result, _OBSERVATION_EXPIRY: outcome.expires_ns}
-                                if op == OBSERVE and outcome.ok else None)
-                    if op in {OBSERVE, WAIT_VERIFY} and not self._has_lease(request, identity, saved=observed):
-                        outcome = Outcome(False, "NO_LEASE")
-            reply = _reply(request, sha, outcome)
-            if polling:
-                self.requests.finish_wait(request_id, sha, claim, reply)
-            else:
-                self.requests.complete(request_id, sha, reply)
-            return reply
+                observed = ({"result": outcome.result, _OBSERVATION_EXPIRY: outcome.expires_ns}
+                            if op == OBSERVE and outcome.ok else None)
+                if op in {OBSERVE, WAIT_VERIFY} and not self._has_lease(request, identity, saved=observed):
+                    outcome = Outcome(False, "NO_LEASE")
+        reply = _reply(request, sha, outcome)
+        if pending is not None:
+            self.requests.finish_wait(request_id, sha, pending, reply)
+        else:
+            self.requests.complete(request_id, sha, reply)
+        return reply
 
 
 def open_args(request):
@@ -903,11 +950,11 @@ class BoundControl(_ControlRegistry):
 
     def _replay_verification(self, reply):
         with self.lock:
-            if not self.authority_revoked or "next_context" not in reply["result"]:
-                return reply
-            result = dict(reply["result"])
-            result.pop("next_context")
-            return dict(reply, result=result)
+            if self.stopping or self.evidence_invalid:
+                return _reply(reply, reply["effective_request_sha256"], self._deny("NO_LEASE"))
+            if self.authority_revoked or reply["op"] == PROPOSE:
+                return dict(reply, result=_past_result(reply["result"]))
+            return reply
 
     def _verification_cycle(self, request):
         context = request["context"]

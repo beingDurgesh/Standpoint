@@ -2,6 +2,17 @@
 pub mod custody;
 #[path = "run_executor.rs"]
 pub mod run_executor;
+
+/// Only the owner of a prepared line console can offer this policy. In
+/// particular a graphical VM frame cannot admit a session locator.
+pub(crate) fn serial_run_policy() -> crate::run_protocol::Capabilities {
+    use crate::run_protocol::{Capabilities, Route};
+    Capabilities {
+        min_room_ms: [(Route::Serial, 100)].into(),
+        evidence_policy: "v1".into(),
+    }
+}
+
 #[path = "run_grounding.rs"]
 mod run_grounding;
 use crate::{
@@ -5325,7 +5336,7 @@ impl Service {
                         drop(port.take());
                         let e = open_fault(e);
                         let _cleanup = open_cleanup_scope();
-                        Err((e, owned.rollback()))
+                        Err((e, owned.rollback(), "browser_launch"))
                     }
                     Ok((x, w, mut info)) => {
                         let check = (|| {
@@ -5346,15 +5357,26 @@ impl Service {
                                     cleanup_failed_open_with(&mut owned, &x, &w, &e, || {
                                         drop(view_owner);
                                     });
-                                Err((e, cleanup))
+                                Err((e, cleanup, "cdp_attach"))
                             }
                         }
                     }
                 };
                 match outcome {
                     Ok((x, w, info)) => (x, w, info, Some(owned)),
-                    Err((e, Ok(_))) => return Err(e),
-                    Err((e, Err(clean))) => {
+                    Err((mut e, Ok(_), stage)) => {
+                        if e.code == "deadline" {
+                            e.detail = json!({
+                                "stage": stage,
+                                "reason": e.code,
+                                "exit_status": null,
+                                "rollback_proved": true,
+                            })
+                            .to_string();
+                        }
+                        return Err(e);
+                    }
+                    Err((e, Err(clean), _)) => {
                         self.keep_custody(id, owned, true, None);
                         return Err(Fault::cleanup(format!("{e}; {clean}")));
                     }
@@ -5917,6 +5939,8 @@ impl Service {
                 let outcome = match owned.open_fixture(&url, &mut port) {
                     Err(e) => {
                         drop(port.take());
+                        let e = open_fault(e);
+                        let _cleanup = open_cleanup_scope();
                         Err((e, owned.rollback()))
                     }
                     Ok((x, w, profile, mut info)) => {
@@ -5933,6 +5957,7 @@ impl Service {
                         match check {
                             Ok(port) => Ok((x, w, info, profile, port)),
                             Err(e) => {
+                                let e = open_fault(e);
                                 let cleanup = cleanup_failed_open(&mut owned, &x, &w, &e);
                                 Err((e, cleanup))
                             }
@@ -5987,25 +6012,31 @@ impl Service {
                 require(seed.len() <= 4096, "invalid_seed")?;
                 let id = token()?;
                 let mut owned = Owned::new(&self.work, n)?;
-                match owned.open(&seed).and_then(|(x, w, v)| {
-                    watch(&x, w.xid)?;
-                    authority_live()?;
-                    Ok((x, w, v))
-                }) {
+                let opened = owned
+                    .open(&seed)
+                    .and_then(|(x, w, v)| {
+                        watch(&x, w.xid)?;
+                        authority_live()?;
+                        Ok((x, w, v))
+                    })
+                    .map_err(open_fault);
+                match opened {
                     Ok((x, w, info)) => {
                         Ok(self.publish(n, Binding::new(x, w, Some(owned)), info, id))
                     }
-                    Err(e) => match owned.rollback() {
-                        Ok(receipt) => {
-                            let mut e = e;
-                            e.detail = receipt.to_string();
-                            Err(e)
+                    Err(e) => {
+                        let _cleanup = open_cleanup_scope();
+                        match owned.rollback() {
+                            Ok(receipt) => Err(Fault {
+                                detail: receipt.to_string(),
+                                ..e
+                            }),
+                            Err(clean) => {
+                                self.keep_custody(id, owned, true, None);
+                                Err(Fault::cleanup(clean))
+                            }
                         }
-                        Err(clean) => {
-                            self.keep_custody(id, owned, true, None);
-                            Err(Fault::cleanup(clean))
-                        }
-                    },
+                    }
                 }
             }
             Attach {
@@ -6394,7 +6425,10 @@ impl Service {
         // Custody recovery and a checked close outlive an ordinary work cutoff.
         // In that case avoid graceful profile notification on the expiring X11 lane.
         let expired = authority_live().is_err();
-        let _scope = DeadlineGuard(DEADLINE.replace(None));
+        let failed_open = open_cleanup_scope();
+        let _scope = failed_open
+            .is_none()
+            .then(|| DeadlineGuard(DEADLINE.replace(None)));
         if let Some(retired) = self.retired.iter().find(|item| item.session == s) {
             require(retired.owned == owned, "wrong_custody")?;
             if let Some(epoch) = epoch {
@@ -6468,7 +6502,7 @@ impl Service {
             drop(view_owner);
         };
         let result = if let Some(mut env) = b.owned.take() {
-            let result = if poisoned || (expired && env.is_profile()) {
+            let result = if failed_open.is_some() || poisoned || (expired && env.is_profile()) {
                 release_cdp();
                 env.rollback()
             } else {
@@ -6484,7 +6518,7 @@ impl Service {
         match result {
             Ok(receipt) => self.remember_close(s, owned, epoch, Ok(receipt)),
             Err((env, e)) => {
-                let remove_staging = env.is_profile() || env.is_program();
+                let remove_staging = failed_open.is_some() || env.is_profile() || env.is_program();
                 let fault = Fault::cleanup(e);
                 if self.keep_custody(s.into(), env, remove_staging, epoch) {
                     return Err(fault);

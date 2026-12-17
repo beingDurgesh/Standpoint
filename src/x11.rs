@@ -741,11 +741,35 @@ pub(crate) fn direct_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Res
 fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<u32> {
     use std::collections::{HashMap, HashSet};
 
+    #[derive(PartialEq, Eq)]
+    enum Hint {
+        Absent,
+        Parent(u32),
+        MalformedForeign,
+    }
+
     struct Link {
         pid: Option<u32>,
         member: bool,
-        parent: Option<u32>,
+        hint: Hint,
     }
+
+    let read_hint = |id, pid: Option<u32>, member: bool| match transient(x, id) {
+        Ok(Some(parent)) => Ok(Hint::Parent(parent)),
+        Ok(None) => Ok(Hint::Absent),
+        // A proven foreign window cannot belong to an owned modal chain.
+        // Keep malformed hints distinct from absence for exclusion and revalidation.
+        Err(e)
+            if !direct
+                && id != main
+                && pid.is_some()
+                && !member
+                && e.code == "invalid_transient" =>
+        {
+            Ok(Hint::MalformedForeign)
+        }
+        Err(e) => Err(e),
+    };
 
     // The active top-level, the stacking order and the evidence below share one grab.
     let focus = x.get_input_focus()?.reply()?.focus;
@@ -766,16 +790,12 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
             .map_err(|e| target_error(id, e))?;
         if viewable_modal(&a) {
             let pid = client_pid(x, id)?;
-            let parent = transient(x, id)?;
-            parents.extend(parent);
-            inventory.insert(
-                id,
-                Link {
-                    pid,
-                    member: pid.is_some_and(&owned),
-                    parent,
-                },
-            );
+            let member = pid.is_some_and(&owned);
+            let hint = read_hint(id, pid, member)?;
+            if let Hint::Parent(parent) = hint {
+                parents.insert(parent);
+            }
+            inventory.insert(id, Link { pid, member, hint });
         }
     }
     // Each later read must repeat the inventory: a window that disappears
@@ -789,10 +809,14 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
                 "target_mismatch",
             )?;
         }
-        let parent = transient(x, id)?;
+        let hint = read_hint(id, pid, member)?;
         if let Some(prior) = inventory.get(&id) {
-            require(parent == prior.parent, "target_mismatch")?;
+            require(hint == prior.hint, "target_mismatch")?;
         }
+        let parent = match hint {
+            Hint::Parent(parent) => Some(parent),
+            Hint::Absent | Hint::MalformedForeign => None,
+        };
         Ok((member, parent))
     };
     let mut deepest = (0, main);
@@ -806,7 +830,7 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
         if id != main
             && id != active
             && prior.pid.is_some()
-            && prior.parent.is_none()
+            && prior.hint == Hint::Absent
             && !parents.contains(&id)
         {
             match link(id) {
@@ -818,7 +842,7 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
         }
         if direct && id != main && !prior.member {
             link(id)?;
-            require(prior.parent != Some(main), "foreign_transient")?;
+            require(prior.hint != Hint::Parent(main), "foreign_transient")?;
             continue;
         }
         match modal_path(x, main, id, link) {
@@ -3963,6 +3987,61 @@ pub(crate) fn browser_tooltips(
         visit(id, rect);
         Ok(true)
     })
+}
+
+/// Called under the same grab as browser_surface and browser_tooltips, only
+/// for an owned Chrome pipe. Never move a pointer that has left the field.
+pub(crate) fn park_owned_pointer(
+    x: &X,
+    w: &Witness,
+    field: SurfaceRect,
+    popups: &[SurfaceRect],
+    candidates: &[[i64; 2]],
+    stage: Option<&'static str>,
+    admit: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let Some(&[px, py]) = candidates
+        .iter()
+        .find(|&&point| !covers(field, point) && !popups.iter().any(|&rect| covers(rect, point)))
+    else {
+        return Ok(false);
+    };
+    let pointer = x.query_pointer(w.xid)?.reply()?;
+    if !pointer.same_screen
+        || !covers(field, [pointer.win_x.into(), pointer.win_y.into()])
+        || u16::from(pointer.mask) != 0
+        || x.query_keymap()?.reply()?.keys != [0; 32]
+        || x.extension_information(xtest::X11_EXTENSION_NAME)?
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let point = hit(
+        x,
+        w,
+        px.try_into().map_err(Fault::runtime)?,
+        py.try_into().map_err(Fault::runtime)?,
+        |pid| pid == w.pid,
+    )?;
+    pointer_idle(x, w.xid)?;
+    admit()?;
+    let park = || {
+        inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
+        let after = x.query_pointer(root(x))?.reply()?;
+        require(
+            after.same_screen
+                && (after.root_x, after.root_y) == point
+                && u16::from(after.mask) == 0,
+            "stale_geometry",
+        )?;
+        Ok(true)
+    };
+    // A run seal admits only the timing-v1 stages, so its caller passes None
+    // and the motion stays inside the enclosing stage.
+    match stage {
+        Some(stage) => crate::authority::timed(stage, park),
+        None => park(),
+    }
 }
 
 pub(crate) fn capture_browser(
