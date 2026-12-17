@@ -71,6 +71,8 @@ Release wheel copies must match the pinned byte count and SHA-256. Owner-only wr
 
 Bootstrap runs its gedit probe from a short private directory in `/tmp`. The client entry in the receipt uses its own private home beside the installation prefix. Task-free sessions and doctor place sockets that would exceed the Linux AF_UNIX limit in owner-only directories under `/tmp`. A path that still exceeds the limit is reported as `socket_path_too_long` with its byte count and the limit.
 
+For a socket that fits in the runs tree, doctor reports `unsafe runs directory ancestor` with the offending mode before starting the resident. Choose a runs directory with trusted ancestors or make the affected ancestor owner-only (mode `0700`). If doctor reports `unsafe runs directory`, choose a runs directory owned by the current user with mode `0700`.
+
 ## Native install
 
 To install manually, prepare a verified release using the build and manifest checks under [Locked offline wheel install](#locked-offline-wheel-install), or use a supplied release with both digests from its release owner. Set `INSTALLER` and `MANIFEST` to the release's `standpoint-install` and `runtime-manifest.json`.

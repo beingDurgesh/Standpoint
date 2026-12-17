@@ -103,6 +103,7 @@ pub(crate) type EditSnapshot = std::result::Result<Editable, String>;
 pub(crate) struct ProgramSnapshot {
     pub(crate) editable: EditSnapshot,
     pub(crate) targets: Vec<ClickTarget>,
+    pub(crate) click_budget_omitted: bool,
 }
 
 impl ProgramSnapshot {
@@ -1035,6 +1036,7 @@ impl ProgramWindow {
             snapshot: ProgramSnapshot {
                 editable: Err(reason.into()),
                 targets: Vec::new(),
+                click_budget_omitted: false,
             },
         }
     }
@@ -1130,6 +1132,7 @@ async fn program_tree(
     let mut spreadsheet = None;
     let mut targets = Vec::new();
     let mut click_bytes = 2;
+    let mut click_budget_omitted = false;
     while let Some((node, mut viewport, depth)) = stack.pop().or_else(|| deferred.pop()) {
         require(
             seen.len() < 384 && depth <= PROGRAM_TREE_DEPTH,
@@ -1158,6 +1161,7 @@ async fn program_tree(
                 candidate = None;
                 ambiguous_edit = false;
                 targets.clear();
+                click_budget_omitted = false;
             }
             if matches!(Role::try_from(role), Ok(Role::Table | Role::TreeTable)) {
                 if spreadsheet.is_some() {
@@ -1218,6 +1222,8 @@ async fn program_tree(
                 if click_bytes + size <= CLICK_JSON_LIMIT {
                     click_bytes += size;
                     targets.push(target);
+                } else {
+                    click_budget_omitted = true;
                 }
             }
         }
@@ -1249,7 +1255,11 @@ async fn program_tree(
         path: path.into(),
         focused: Some(focused),
         spreadsheet,
-        snapshot: ProgramSnapshot { editable, targets },
+        snapshot: ProgramSnapshot {
+            editable,
+            targets,
+            click_budget_omitted,
+        },
     })
 }
 

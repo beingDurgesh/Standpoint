@@ -151,6 +151,13 @@ def _with_hold_detail(reply):
     return reply | {"error_detail": complete}
 
 
+def _transient_context_read(error):
+    return any(isinstance(cause, (BlockingIOError, InterruptedError, TimeoutError))
+               or getattr(cause, "code", None) in {"deadline", "session_busy"}
+               or str(cause) == "native control status stayed busy"
+               for cause in (error, error.__cause__) if cause is not None)
+
+
 @dataclass(frozen=True)
 class ControlLease:
     session_id: str
@@ -233,6 +240,11 @@ class RequestStore:
             columns = {row[1] for row in db.execute("PRAGMA table_info(observation_claims)")}
             if "expires_ns" not in columns:
                 db.execute("ALTER TABLE observation_claims ADD COLUMN expires_ns INTEGER")
+            db.execute("CREATE TABLE IF NOT EXISTS action_contexts("
+                       "namespace TEXT NOT NULL, scope TEXT NOT NULL, token TEXT NOT NULL,"
+                       "request_id TEXT NOT NULL, principal BLOB NOT NULL, binding BLOB NOT NULL,"
+                       "PRIMARY KEY(namespace, scope, token, request_id))")
+            db.execute("CREATE INDEX IF NOT EXISTS action_context_requests ON action_contexts(namespace, request_id)")
 
     @contextmanager
     def _transaction(self, *, initialize=False):
@@ -257,12 +269,15 @@ class RequestStore:
         if mode != "wal":
             raise sqlite3.OperationalError("request store requires WAL")
 
-    def claim(self, request_id, sha):
+    def claim(self, request_id, sha, *, opaque=None):
         with self._transaction() as db:
             saved = self._find(db, request_id)
             if saved is None:
                 # Leaving the transaction commits the claim before the caller can dispatch.
                 db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (self.namespace, request_id, sha))
+                if opaque is not None:
+                    scope, context = opaque
+                    self._remember_context(db, scope, request_id, context, sha)
                 return None
         return self._claim_result(saved, sha)
 
@@ -281,6 +296,28 @@ class RequestStore:
     def lookup(self, request_id, sha):
         with self._transaction() as db:
             return self._claim_result(self._find(db, request_id), sha)
+
+    def remember_context(self, scope, request_id, context, *, sha=None):
+        with self._transaction() as db:
+            self._remember_context(db, scope, request_id, context, sha)
+
+    def _remember_context(self, db, scope, request_id, context, sha):
+        db.execute("INSERT OR IGNORE INTO action_contexts "
+                   "SELECT namespace, ?, ?, id, ?, ? FROM requests "
+                   "WHERE namespace=? AND id=? AND digest=coalesce(?, digest)",
+                   (scope, digest(context.token.encode()), canonical(asdict(context.identity)),
+                    canonical(context.binding), self.namespace, request_id, sha))
+
+    def context_binding(self, scope, token, identity):
+        with self._transaction() as db:
+            row = db.execute("SELECT binding FROM action_contexts WHERE namespace=? AND scope=? "
+                             "AND token=? AND principal=? LIMIT 1",
+                             (self.namespace, scope, digest(token.encode()), canonical(asdict(identity)))).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def clear_contexts(self, scope):
+        with self._transaction() as db:
+            db.execute("DELETE FROM action_contexts WHERE namespace=? AND scope=?", (self.namespace, scope))
 
     def complete(self, request_id, sha, reply):
         with self._transaction() as db:
@@ -349,7 +386,7 @@ class ActionContext:
     binding: dict
     targets: frozenset
     guest_extent: tuple[int, int] | None
-    expires_ns: int
+    expires_ns: int | None
     spent: bool = False
 
 
@@ -369,6 +406,7 @@ class Dispatcher:
         self._facade_live = self._dynamic_context_live if authority is None else facade_live
         self._contexts_lock = threading.Lock()
         self._contexts, self._session_tokens = {}, {}
+        self._context_scope = uuid4().hex
 
     @property
     def manifest(self):
@@ -380,48 +418,9 @@ class Dispatcher:
         return self._finish_context(request, reply, identity, publish=False)
 
     def dispatch_mcp(self, tool, params, identity):
-        resolved = None
-        denied = False
+        from standpoint.mcp import _dispatch_bound_call
 
-        def check_token(context, principal):
-            if (context is None or self._contexts.get(context.token) is not context or context.spent
-                    or context.identity != principal or observation_remaining_ns(context.expires_ns) <= 0):
-                raise self._invalid_context()
-
-        def resolve(token, action, principal):
-            nonlocal resolved, denied
-            with self._contexts_lock:
-                entry = self._contexts.get(token)
-                if action is None:
-                    # The normal close path checks the session lease and owns teardown.
-                    if entry is None or entry.identity != principal:
-                        raise self._invalid_context()
-                    return entry.binding
-                resolved = entry
-                check_token(resolved, principal)
-            if self._facade_live is None:
-                raise self._invalid_context()
-            status = self._facade_live(resolved, True)
-            if status is not True:
-                with self._contexts_lock:
-                    check_token(resolved, principal)
-                    raise self._invalid_context(retry=status is None and self._facade_live(resolved, False) is not False)
-            denied = self._check_action(resolved, action) is False
-            return resolved.binding
-
-        request = self.registry.from_mcp(tool, params, identity, resolve_context=resolve)
-        if resolved is not None:
-            with self._contexts_lock:
-                check_token(resolved, identity)
-                status = self._facade_live(resolved, False)
-                if status is not True:
-                    raise self._invalid_context(retry=status is None)
-                if denied:
-                    request.capability_denied = True
-                elif not request["dry_run"]:
-                    resolved.spent = True
-        reply = _with_hold_detail(self._dispatch(request, identity))
-        return self._finish_context(request, reply, identity, publish=True)
+        return _dispatch_bound_call(self, tool, params, identity, None)
 
     @staticmethod
     def _invalid_context(*, retry=False):
@@ -447,6 +446,9 @@ class Dispatcher:
         with self._contexts_lock:
             self._contexts.clear()
             self._session_tokens.clear()
+            if self._facade_live is not None and self.requests.path.exists():
+                self.requests.clear_contexts(self._context_scope)
+            self._context_scope = uuid4().hex
 
     def _forget_context(self, session_id):
         token = self._session_tokens.pop(session_id, None)
@@ -468,18 +470,16 @@ class Dispatcher:
                 prior = self._contexts.get(self._session_tokens.get(session_id))
                 successor = result.get("context", result.get("next_context"))
                 if prior is not None and (
-                        (op == SESSION_CLOSE and reply["code"] != "HOLD")
+                        (op == SESSION_CLOSE and reply["code"] == "OK" and not request.get("dry_run"))
                         or (op == SESSION_RESUME and successor is not None
                             and any(prior.binding[key] != successor[key] for key in BOUND))
-                        or (op == PROPOSE and prior.identity == identity
+                        or (op == PROPOSE and result.get("status") != "CANCELLED_BEFORE_INPUT"
+                            and prior.identity == identity
                             and all(request["context"].get(key) == value for key, value in prior.binding.items()))):
                     self._forget_context(session_id)
             if op != OBSERVE or result.get("schema") != OBSERVATION_SCHEMA:
                 return reply
             binding = dict(result["context"], observation_id=result["observation_id"])
-            for existing in tuple(self._contexts.values()):
-                if observation_remaining_ns(existing.expires_ns) <= 0:
-                    self._forget_context(existing.binding["session_id"])
             prior = self._contexts.get(self._session_tokens.get(session_id))
             if prior is not None and prior.binding == binding and prior.identity == identity:
                 if (publish and prior.expires_ns == expires_ns and not prior.spent
@@ -503,81 +503,92 @@ class Dispatcher:
                 remaining = observation_remaining_ns(expires_ns)
                 if remaining <= 0:
                     return reply
+                if "request_id" in request:
+                    self.requests.remember_context(self._context_scope, request["request_id"], context)
                 self._contexts[context.token] = context
                 self._session_tokens[session_id] = context.token
                 return reply | {"context": context.token, "context_ttl_ms": remaining // 1_000_000}
             return reply
 
     def _dynamic_context_live(self, context, check_native, *, reserved=None):
-        # A retained publication may be temporarily busy. A mismatch is terminal for this token.
+        status = self._dynamic_context_status(context, check_native, reserved=reserved)
+        return None if status == "HOLD" else status is True
+
+    def _dynamic_context_snapshot(self, context, *, reserved=None):
+        # Called with the actor table locked.
         binding = context.binding
+        actor = self.sessions.get(binding["session_id"])
+        if (context.identity != self.identity or actor is None or actor.authority_revoked
+                or actor.closing.is_set() or self.stopping.is_set() or actor.state == "HUMAN"):
+            return "NO_LEASE"
+        observed, lease = actor.observation, actor.lease
+        if (lease is None or not replace(lease, control_epoch=binding["control_epoch"]).admits(
+                {"context": binding}, context.identity)):
+            return "NO_LEASE"
+        if actor.input_fenced:
+            return "INPUT_UNCERTAIN"
+        if actor.state == "HOLD":
+            return "NO_LEASE"
+        if (context.spent or observed is None or observed.identity != binding["observation_id"]
+                or observed.timer is None or observed.frame is None or observed.expires_ns != context.expires_ns
+                or observation_remaining_ns(observed.expires_ns) <= 0
+                or lease.control_epoch != binding["control_epoch"]):
+            return "STALE_FRAME"
+        if reserved is not None:
+            if actor.pending_jobs != 1 or not self._same_context((actor, observed, lease), reserved):
+                return "STALE_FRAME"
+        elif actor.busy:
+            return "HOLD"
+        if actor.replay_check is not None and not actor.replay_check.done():
+            return "HOLD"
+        return actor, observed, lease
 
-        def snapshot():
-            actor = self.sessions.get(binding["session_id"])
-            if (context.identity != self.identity or actor is None or actor.input_fenced
-                    or actor.authority_revoked or actor.closing.is_set() or self.stopping.is_set()):
-                return False
-            observed, lease = actor.observation, actor.lease
-            if (observed is None or lease is None or observed.identity != binding["observation_id"]
-                    or observed.timer is None or observed.frame is None or observed.expires_ns != context.expires_ns
-                    or observation_remaining_ns(observed.expires_ns) <= 0
-                    or not lease.admits({"context": binding}, context.identity)):
-                return False
-            if reserved is not None:
-                # The run owns this one queued job. A replacement observation or
-                # lease cannot inherit a reservation, even with identical fields.
-                if actor.pending_jobs != 1 or not same((actor, observed, lease), reserved):
-                    return False
-            elif actor.busy:
-                return None
-            if actor.replay_check is not None and not actor.replay_check.done():
-                return None
-            return actor, observed, lease
+    @staticmethod
+    def _same_context(after, before):
+        return isinstance(after, tuple) and all(left is right for left, right in zip(after, before, strict=True))
 
-        def same(after, before):
-            return after and all(left is right for left, right in zip(after, before, strict=True))
-
+    def _dynamic_context_status(self, context, check_native, *, reserved=None):
+        # A retained publication may be temporarily busy. A mismatch is terminal for this token.
         with self.lock:
-            current = snapshot()
-        if not current:
+            current = self._dynamic_context_snapshot(context, reserved=reserved)
+        if isinstance(current, str):
             return current
         if not check_native:
             return True
         actor, observed, lease = current
         try:
             status = actor._status()
-            if reserved is not None and status.get("input_fenced"):
-                return False
+            if status.get("input_fenced") is True:
+                return "INPUT_UNCERTAIN"
             returned = status.get("human_return")
             if (status.get("holder") != "ai" or status["control_epoch"] != lease.control_epoch
                     or (isinstance(returned, dict) and wire.positive(returned.get("take_epoch"))
                         and returned["take_epoch"] > lease.control_epoch)):
                 with self.lock:
-                    retired = same(snapshot(), current)
+                    retired = self._same_context(self._dynamic_context_snapshot(context, reserved=reserved), current)
                     if retired:
                         actor.observation = None
+                        actor.state = "HOLD"
                 if retired:
                     observed.release()
-                return False
-            if not actor._current_observation(observed):
-                return False
+                return "NO_LEASE"
+            if not actor._current_observation(observed, retry_busy=True):
+                return "STALE_FRAME"
         except (OSError, ValueError) as error:
             # A failed status read is transient only while the same publication is still retained.
-            transient = (isinstance(error, (BlockingIOError, InterruptedError, TimeoutError))
-                         or getattr(error, "code", None) in {"deadline", "session_busy"})
-            if not transient:
-                return False
+            if not _transient_context_read(error):
+                return "NO_LEASE"
             with self.lock:
-                after = snapshot()
-            return None if after is None or same(after, current) else False
+                after = self._dynamic_context_snapshot(context, reserved=reserved)
+            return after if isinstance(after, str) else "HOLD" if self._same_context(after, current) else "STALE_FRAME"
         except AttributeError:
             # Close can release the session or allocation during unlocked native I/O.
             if not actor.closing.is_set():
                 raise
-            return False
+            return "NO_LEASE"
         with self.lock:
-            after = snapshot()
-        return same(after, current)
+            after = self._dynamic_context_snapshot(context, reserved=reserved)
+        return after if isinstance(after, str) else True if self._same_context(after, current) else "STALE_FRAME"
 
     def _has_lease(self, request, identity, *, saved=None):
         if not isinstance(identity, LaneIdentity) or (request["op"] == SESSION_LIST and not _unbound(request)):
@@ -1654,9 +1665,14 @@ def decode_message(line):
 
 def project_reply_remedy(reply):
     """Publish the tool-map remedy alongside the reply's operation-specific hints."""
-    recovery = remedy(reply.get("code"))
+    code = reply.get("code")
+    recovery = remedy(code)
     if recovery is None:
         return reply
+    if (isinstance(detail := reply.get("error_detail"), dict)
+            and (code == "NO_LEASE" or (code == "HOLD" and detail.get("reason") == "active_session_limit"))
+            and isinstance(action := detail.get("next_action"), str) and action):
+        return reply | recovery | {"next_action": action}
     if "next_action" in reply:
         recovery = recovery | {"next_action": reply["next_action"]}
     return reply | recovery
@@ -1679,7 +1695,17 @@ def serve_cli(control, source, sink, *, identity=None, cancelled=None):
             reply = control.dispatcher.dispatch_cli(message["verb"], message["request"], identity)
             encoded = json_bytes(project_reply_remedy(reply))
         except InvalidRequest as error:
-            encoded = json_bytes({"error": error.code if type(error.code) is int else -32602})
+            code = error.code if type(error.code) is int else -32602
+            body = {"error": code}
+            if code == -32602:
+                data = error.data
+                if (path := data["path"]) == "/args/decision/action/keysym":
+                    from standpoint.mcp import _argument_error_data
+
+                    data = _argument_error_data(data | {"path": path.removeprefix("/args")},
+                                                message["request"]["args"], control.dispatcher) | {"path": path}
+                body["data"] = data
+            encoded = json_bytes(body)
         except Exception:
             encoded = json_bytes({"error": -32603})
         sink.write(encoded + b"\n")

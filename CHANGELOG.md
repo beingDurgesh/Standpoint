@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.0.20 — 2026-12-17
+
+The release delta starts at the REL19 Product integration `2f388c0` and Lab receipt `079dfe7` (accepted writer `bff89e2`). Full installed exact-pair qualification is AUSENTE.
+
+### MCP and CLI behavior
+
+- **ISS40** [Fixture/test] When successor capture, projection or OCR outlasts the reply budget, session open and action replies retain a proved `OK`, `SETTLED` or `UNPROVED` and direct the caller to `observe`. Before proof, the reply remains `ACCEPTED`. Duplicates preserve the original dispatch and expired views issue no context. The prior stuck-`ACCEPTED` behavior reproduced at `6abc692`. The candidate passed 40/40 stress trials [CITED]. Matched before/after timing is AUSENTE (Product `b2a6136`, Lab `9d1d43c`). [#40](https://github.com/oguirado/Standpoint/issues/40)
+- **D60MCP** [Fixture/test] Exact opaque proposal retries now replay the original outcome and changed bodies receive `REQUEST_ID_CONFLICT`. Fresh requests on known contexts receive state-specific refusals. An opaque close can retry with a fresh request ID after `CLEANUP_UNPROVED`, and `CLOSED` retires the context. The candidate passed 7/7 focused cases, 140/140 focused Lab and roster cases, and 10/10 GTCX regressions [CITED]. Matched before/after measurements are AUSENTE (Product `98d8c54`, Lab `96078d0`). [Discussion #60](https://github.com/oguirado/Standpoint/discussions/60)
+- **CAPREMEDY** [Fixture/test] An `active_session_limit` refusal now directs MCP and raw CLI clients to `close_session_and_submit_new_request`, including on replay. Genuinely pending replies retain polling guidance. Matched before/after measurements are AUSENTE (Product `1093226`, Lab `9f05d3e`).
+- **D54TIM1** [Fixture/test] Browser proposals with successors now attribute projection time to `dispatch_breakdown.successor_projection` without double-counting native capture. The component is omitted when `successor_include` is empty. Internal fixture traces distinguish CDP phases and hover waits. Matched before/after timing is AUSENTE (Product `e661e0f`, Lab `6f5dd5a`). [Discussion #54](https://github.com/oguirado/Standpoint/discussions/54)
+- **ISS35** [Fixture/test] Raw CLI validation replies now expose sanitized `-32602` details with paths, expected input and recovery hints. Other JSON-RPC error codes retain their numeric-only form. The candidate passed 14/14 focused Lab and roster tests and three additional `serve_cli` tests [CITED]. Matched before/after measurements are AUSENTE (Product `8f16a3b`, Lab `6dee3f0`). [#35](https://github.com/oguirado/Standpoint/issues/35)
+- **ISS11** [Fixture/test and live Program fixtures] Compact Program observations now advertise raster actions only when the current frame and receiver support them. Unsupported requests fail before dispatch, and failed PNG publication revokes the associated raster offers. The candidate passed 134 Rust workspace tests, 84 contract, projection and roster tests, 31 Program settlement and lifecycle tests, and three live Program tests [CITED]. Matched before/after measurements are AUSENTE (Product `841170e`, Lab `b534f32`). [#11](https://github.com/oguirado/Standpoint/issues/11)
+- **ISS68** [Fixture/test and live Program fixtures] Program observations disclose when the native 8,192-byte [CITED] AT-SPI click-target budget omits eligible targets, with the omission marker scoped to validated inventories. The candidate passed 134 Rust workspace tests and focused live and fixture checks [CITED]. Matched before/after measurements are AUSENTE (Product `3ce8c1d`, Lab `3109c99`). [#68](https://github.com/oguirado/Standpoint/issues/68)
+- **HV001** [Fixture/test] `standpoint doctor` detects unsafe run-directory ancestors before resident startup and gives distinct, path-free diagnostics for unsafe ancestors and unsafe leaves. Long socket paths retain their existing relocation behavior. Matched before/after measurements are AUSENTE (Product `44a1ebd`, Lab `b3dd4d2`).
+
+### Internal run groundwork
+
+- **PC1** [Fixture/test and live Chrome fixtures] Added an off-by-default CDP witness that checks whether the same owned DOM control changes after a trusted click and retains the change after paint. The candidate passed 101/101 overlaid CDP tests, including 10/10 PC1 cases, and 3/3 live PC1 runs [CITED]. Promotion to the public settlement path and matched before/after timing are AUSENTE (Product `c8a7115`, Lab `ed955fa`).
+- **HV006** [Fixture/test] A full run queue rejects only the excess ticket with `queue_overflow`. Admitted work keeps its queue order and existing protections for uncertain delivery. Matched before/after measurements are AUSENTE (Product `70b2d7d`, Lab `f040ea2`).
+
+### Audit fixes
+
+- **AUDISS29** [Fixture/test and live Chrome fixture] Verified close receipts report the latest group termination grace and include the actual resident kill-and-reap wait when one occurred. The candidate passed the timing-bound and stale-notification mutation contrasts [CITED]. Matched before/after timing is AUSENTE (Product `2904d71`, Lab `8e8ca54`). [#29](https://github.com/oguirado/Standpoint/issues/29)
+- **AUDISS35** [Fixture/test and installed overlay] Raw and MCP replies agree on the operation-specific `NO_LEASE` remedy and sanitized keysym validation guidance. Installed overlay parity passed with zero dispatches [CITED]. Matched before/after measurements are AUSENTE (Product `8d7d9ad`, Lab `592d430`). [#35](https://github.com/oguirado/Standpoint/issues/35)
+
+### Documentation and Lab
+
+- **ISS70** [Documentation] The runbook explains `successor_include` and compact observation limits. The workflow guide describes the headless prepared-serial-VM route and its outstanding qualification. The README links to the live tracker. Before/after measurements are AUSENTE (Product `17c1ff3`, Lab `6628afe`). [#70](https://github.com/oguirado/Standpoint/issues/70)
+- **R16** [Lab fixture/test] Added dry-run, preregistration, timed acceptance and paired throughput analysis for `standpoint_run`, including independent GTK focus and Browser output-line checks. Installed throughput measurements and matched before/after results are AUSENTE (Lab `2f571b8`, receipt `dc7e60c`).
+- **AUDE2E1** [Lab fixture/test] The paired harness now verifies cleanup independently, binds observations to the session, checks proposal and plan gates, and labels skipped trials accurately. The candidate passed 33/33 harness and roster tests and killed 57/61 scoped mutants [CITED]. Matched before/after timing and live installed qualification are AUSENTE (Lab `6a5c1af`, receipt `f7cd680`).
+- **E2E2** [Lab fixture/test] Added scripted and headless model drivers, independent GTK and signed-in Chrome witnesses, and a live runner that retains failed and skipped offers in per-arm metrics. The candidate passed 59/59 Lab and roster tests [CITED]. Live paired model, signed-in Chrome and matched before/after throughput results are AUSENTE (Lab `9b3f6da`, receipt `74923aa`).
+- **HV007** [Lab fixture/test] Expanded legacy run-journal coverage across all recorded wait metadata forms. Tests verify format parity, reject changed and foreign requests, and independently confirm single delivery. The candidate passed 14/14 overlaid journal tests [CITED]. Matched before/after measurements are AUSENTE (Lab `dcb4dcc`, receipt `252eb28`).
+
+### Inherited packaging and compaction
+
+**WHL1** [Source and Lab fixture] Synchronized the wheel source inventory after planner retirement and added a tracked-file parity test. The earlier Product census dropped from 860,048 to approximately 766,000 o200k tokens [MEASURED, snapshot `6f7b390`]. A compaction census for this cut is AUSENTE (Product `ecba49f`, Lab `6363d63`).
+
+**Known issue (#56).** ISS56 can return `UNPROVED` for a genuine canvas effect when it lacks a witness tied to the click. An external rerun of the original reproduction remains AUSENTE. Historically, P9R fixed PERF9's early release for multi-frame hover fades. The X86C-era path could still falsely report `SETTLED` for an inert click when hover paint first appeared more than 325 ms and up to 450 ms after motion [CITED]. AUDP9R shipped in `0.0.16` and is in this cut's ancestry. Its delayed-paint fixtures returned `UNPROVED` (Product `ad4330b`, Lab `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
 ## 0.0.19 — 2026-12-16
 
 The REL18 integration receipt is `e682cf4`. The published `v0.0.18` used snapshot `e2efb51` (public commit `7d658bd`), which also includes M10. Prebuilt Linux `x86_64` assets are available for `v0.0.18` [CITED]. [0.0.18 release](https://github.com/oguirado/Standpoint/releases/tag/v0.0.18)
@@ -287,7 +326,7 @@ This fix release prepares the prebuilt Linux `x86_64` assets for publication.
 
 This fix release prepares the prebuilt Linux `x86_64` assets for publication.
 
-- **PAR1** [Fixture/test] Raw control and MCP return the same top-level `next_action` and `retryable` for every reply code, including aliases and replayed replies. Nested recovery hints are preserved (`4e38a8e`, lab `99515f3`).
+- **PAR1** [Fixture/test] Raw control and MCP project top-level `next_action` and `retryable` for the handled refusal codes listed in the tool map, including aliases and replayed replies. Nested recovery hints are preserved. For validation errors (`-32602`), use `data.path`, `data.expected`, and `data.next_action` to correct the request (`4e38a8e`, lab `99515f3`).
 - **CLK1** [Fixture/test] Owned Chrome clicks replace the fixed 450 ms focus wait with a one-second baseline scaled to the host and bounded by the request deadline. Press and release acknowledgements prove delivery. Missing or late effect proof after those acknowledgements returns `UNPROVED`, and unknown delivery still returns `INPUT_UNCERTAIN`. This addresses the false `INPUT_UNCERTAIN` seen in the hosted `x86_64` release stage (`d487887`, lab `880c245`).
 - **Hosted smoke** [Installed CI, reported] The first passing hosted Linux `x86_64` smoke run was reported for `0.0.6`. The run receipt is unavailable in the release record. Hosted staging and asset publication for `0.0.7` are pending.
 

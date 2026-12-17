@@ -194,9 +194,8 @@ impl Owner {
         state.live()?;
         state.prune(Instant::now());
         require(Instant::now() < clock.work, "deadline")?;
-        if state.queue.len() >= MAX_PENDING {
-            return Err(self.stop(&mut state, "queue_overflow"));
-        }
+        // Capacity rejects only this request, even while a write awaits its reply.
+        require(state.queue.len() < MAX_PENDING, "queue_overflow")?;
         let stop = Stop::default();
         state.queue.push_back(Entry {
             stop: stop.clone(),

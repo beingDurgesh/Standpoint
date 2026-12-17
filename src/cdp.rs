@@ -660,6 +660,8 @@ struct Port {
     // payloads, field contents and renderer object IDs out of the trace.
     #[cfg(test)]
     trace: Option<Vec<Value>>,
+    #[cfg(test)]
+    projection_trace: Option<Vec<Value>>,
 }
 
 struct ClickDiagnostic {
@@ -923,17 +925,25 @@ struct OwnedWorld {
     observed: Option<(String, u64)>,
 }
 
+const DIALOG_IDENTITY_UNRESOLVED: &str = "js_dialog_identity_unresolved";
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct JavaScriptDialog {
     serial: u64,
     generation: u64,
-    frame: String,
+    frame: Option<String>,
     kind: String,
     url: String,
     default_prompt: Option<String>,
 }
 
 impl JavaScriptDialog {
+    fn frame(&self) -> Result<&str> {
+        self.frame
+            .as_deref()
+            .ok_or_else(|| Fault::refuse(DIALOG_IDENTITY_UNRESOLVED))
+    }
+
     pub(crate) fn target(&self, frame: &str) -> String {
         crate::frame::digest(format!("{frame}:dialog:{}", self.serial).as_bytes())
     }
@@ -1014,6 +1024,8 @@ impl Port {
             lifecycle_retry: Backoff::default(),
             #[cfg(test)]
             trace: None,
+            #[cfg(test)]
+            projection_trace: None,
         }
     }
     fn socket(port: u16, browser_id: &str, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -1269,43 +1281,45 @@ impl Port {
         }
     }
 
+    fn dialog_fence(&self) -> Option<&'static str> {
+        self.dialog.as_ref().map(|dialog| {
+            if dialog.frame.is_some() {
+                "js_dialog_open"
+            } else {
+                DIALOG_IDENTITY_UNRESOLVED
+            }
+        })
+    }
+
+    fn require_clear_dialog(&self) -> Result<()> {
+        self.dialog_fence()
+            .map_or(Ok(()), |code| Err(Fault::refuse(code)))
+    }
+
     fn session_rpc(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         let trace_fault = self.trace_rpc(click_rpc(method, &params));
         (|| {
             require(self.valid, "attachment_lost")?;
             self.transport.live()?;
             if method == "Page.handleJavaScriptDialog" {
-                require(
-                    self.dialog.is_some()
-                        && session.is_some()
-                        && session == self.session.as_deref(),
-                    "stale_browser_target",
-                )
-            } else {
-                require(session.is_none() || self.dialog.is_none(), "js_dialog_open")
+                self.dialog
+                    .as_ref()
+                    .filter(|_| session.is_some() && session == self.session.as_deref())
+                    .ok_or_else(|| Fault::refuse("stale_browser_target"))?
+                    .frame()?;
+            } else if session.is_some() {
+                self.require_clear_dialog()?;
             }
+            Ok(())
         })()
         .map_err(|fault| trace_fault(fault, true))?;
         self.valid = false;
         #[cfg(test)]
-        let start = self.trace.as_ref().map(|_| {
-            let operation = match method {
-                "Input.dispatchMouseEvent" => params["type"].as_str().unwrap_or(method),
-                "Runtime.callFunctionOn"
-                    if params["arguments"][0]["value"].is_boolean()
-                        && params["arguments"][2]["value"].is_string() =>
-                {
-                    "fieldSample"
-                }
-                _ => method,
-            };
-            (operation.to_owned(), mono_ns())
-        });
+        let start = self.trace.as_ref().map(Vec::len);
         let result = self.exchange(method, params, session);
         #[cfg(test)]
-        if let (Some(trace), Some((operation, begin))) = (&mut self.trace, start) {
-            trace.push(json!({"id":self.seq,"method":operation,"begin":begin,
-                "ack":result.is_ok().then(mono_ns)}));
+        if let (Some(trace), Some(index)) = (&mut self.trace, start) {
+            trace[index]["end"] = json!(mono_ns());
         }
         result.map_err(|mut fault| {
             if !self.click_trace
@@ -1330,13 +1344,15 @@ impl Port {
         }
         match event {
             "Page.javascriptDialogOpening" => {
-                let Some(frame) = params["frameId"].as_str().filter(|id| !id.is_empty()) else {
+                // A later opening cannot supply the identity of an earlier modal.
+                if self.dialog_fence() == Some(DIALOG_IDENTITY_UNRESOLVED) {
                     return Ok(None);
-                };
+                }
+                let frame = params["frameId"].as_str().filter(|id| !id.is_empty());
                 let kind = field(params, "/type")?;
                 require(
                     matches!(kind, "alert" | "confirm" | "prompt" | "beforeunload")
-                        && self.dialog.is_none(),
+                        && (frame.is_none() || self.dialog.is_none()),
                     "invalid_cdp_reply",
                 )?;
                 self.dialog_serial = self
@@ -1346,7 +1362,7 @@ impl Port {
                 let dialog = JavaScriptDialog {
                     serial: self.dialog_serial,
                     generation: self.generation,
-                    frame: frame.to_owned(),
+                    frame: frame.map(str::to_owned),
                     kind: kind.to_owned(),
                     url: field(params, "/url")?.to_owned(),
                     default_prompt: if kind == "prompt" {
@@ -1365,9 +1381,11 @@ impl Port {
             }
             "Page.javascriptDialogClosed" => {
                 if self.dialog.as_ref().is_some_and(|dialog| {
-                    params
-                        .get("frameId")
-                        .is_none_or(|frame| frame.as_str() == Some(&dialog.frame))
+                    dialog.frame.as_deref().is_some_and(|opening| {
+                        params
+                            .get("frameId")
+                            .is_none_or(|frame| frame.as_str() == Some(opening))
+                    })
                 }) {
                     return Ok(self.dialog.take());
                 }
@@ -1430,18 +1448,18 @@ impl Port {
                 Some("Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameDetached")
             )
         {
-            if let Some(root) = self
-                .root_frame
+            let dialog_frame = self
+                .dialog
                 .as_ref()
-                .or_else(|| self.dialog.as_ref().map(|dialog| &dialog.frame))
-            {
+                .and_then(|dialog| dialog.frame.as_deref());
+            if let Some(root) = self.root_frame.as_deref().or(dialog_frame) {
                 let path = if res["method"] == "Page.frameNavigated" {
                     "/params/frame/id"
                 } else {
                     "/params/frameId"
                 };
                 let frame = field(res, path)?;
-                if frame != root && self.dialog.as_ref().is_none_or(|d| d.frame != frame) {
+                if frame != root && dialog_frame != Some(frame) {
                     return Ok(None);
                 }
             }
@@ -1450,7 +1468,17 @@ impl Port {
                 "attachment_lost",
             )?;
             self.generation += 1;
-            self.dialog = None;
+            // Same-document and child events cannot retire an unidentified modal.
+            let frame = &res["params"]["frame"];
+            let root_navigated = event == "Page.frameNavigated"
+                && frame["id"]
+                    .as_str()
+                    .is_some_and(|id| Some(id) == self.root_frame.as_deref())
+                && frame.get("parentId").is_none()
+                && frame["loaderId"].as_str().is_some_and(|id| !id.is_empty());
+            if dialog_frame.is_some() || root_navigated {
+                self.dialog = None;
+            }
         }
         if matches!(
             event,
@@ -1483,6 +1511,8 @@ impl Port {
         }
         let record = format!("{{\"id\":{id},\"method\":\"SystemInfo.getInfo\",\"params\":{{}}}}\0");
         #[cfg(test)]
+        let begin = self.trace.as_ref().map(|_| mono_ns());
+        #[cfg(test)]
         let outcome = self
             .gpu_probe_write_fault
             .take()
@@ -1494,6 +1524,12 @@ impl Port {
             // A probe that wrote no bytes never entered the CDP stream.
             _ => return,
         };
+        #[cfg(test)]
+        if let (Some(trace), Some(begin)) = (&mut self.trace, begin) {
+            trace.push(
+                json!({"id":id,"group":id,"method":"SystemInfo.getInfo","begin":begin,"ack":null}),
+            );
+        }
         self.gpu_suffix
             .extend_from_slice(&record.as_bytes()[wrote..]);
         self.gpu_pending = Some(id);
@@ -1526,6 +1562,15 @@ impl Port {
                 "foreign_or_failed_reply",
             )?;
             self.gpu_pending = None;
+            #[cfg(test)]
+            if let Some(trace) = &mut self.trace
+                && let Some(row) = trace
+                    .iter_mut()
+                    .rev()
+                    .find(|row| row["id"] == id && row["method"] == "SystemInfo.getInfo")
+            {
+                row["ack"] = json!(mono_ns());
+            }
             if let Some(trace) = &mut self.click_diagnostic
                 && trace.gpu_id == Some(id)
             {
@@ -1551,7 +1596,7 @@ impl Port {
     // siblings behind for a subsequent RPC (including focus restoration).
     fn read_batch<const N: usize>(&mut self, reads: [ReadQuery<'_>; N]) -> Result<[Value; N]> {
         require(self.valid, "attachment_lost")?;
-        require(self.dialog.is_none(), "js_dialog_open")?;
+        self.require_clear_dialog()?;
         self.transport.live()?;
         let session = self
             .session
@@ -1577,7 +1622,7 @@ impl Port {
             for record in &records {
                 let query: Value = serde_json::from_str(record).expect("serialized read");
                 trace.push(
-                    json!({"id":query["id"],"method":query["method"],"begin":begin,"ack":null}),
+                    json!({"id":query["id"],"group":first,"method":query["method"],"begin":begin,"ack":null}),
                 );
             }
             start
@@ -1626,10 +1671,8 @@ impl Port {
                 self.receive_event(field(&reply, "/method")?, &reply)?;
                 let interruption = if self.session.as_deref() != Some(session) {
                     Some("stale_target")
-                } else if self.dialog.is_some() {
-                    Some("js_dialog_open")
                 } else {
-                    None
+                    self.dialog_fence()
                 };
                 if let Some(code) = interruption {
                     require(self.interrupted.len() + remaining <= 256, "cdp_event_limit")?;
@@ -1672,9 +1715,7 @@ impl Port {
                 results[index] = Value::Bool(false);
             }
             #[cfg(test)]
-            if let (Some(trace), Some(start)) = (&mut self.trace, trace_start)
-                && results[index].is_object()
-            {
+            if let (Some(trace), Some(start)) = (&mut self.trace, trace_start) {
                 trace[start + index]["ack"] = json!(mono_ns());
             }
             remaining -= 1;
@@ -1750,6 +1791,26 @@ impl Port {
     fn exchange(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         let probe = self.reserve_gpu_probe();
         self.seq += 1;
+        #[cfg(test)]
+        let trace_index = self.trace.as_mut().map(|trace| {
+            let operation = match method {
+                "Input.dispatchMouseEvent" => params["type"].as_str().unwrap_or(method),
+                "Runtime.callFunctionOn" if params["functionDeclaration"] == NATIVE_HOVER_WAIT => {
+                    "waitForNativeMotion"
+                }
+                "Runtime.callFunctionOn"
+                    if params["arguments"][0]["value"].is_boolean()
+                        && params["arguments"][2]["value"].is_string() =>
+                {
+                    "fieldSample"
+                }
+                _ => method,
+            };
+            let index = trace.len();
+            trace.push(json!({"id":self.seq,"group":self.seq,"method":operation,
+                "begin":mono_ns(),"ack":null}));
+            index
+        });
         let mut req = json!({"id":self.seq,"method":method,"params":params});
         if let Some(s) = session {
             req["sessionId"] = json!(s);
@@ -1815,7 +1876,9 @@ impl Port {
                 }
                 // A matching detach or rotation can retire the dialog before
                 // Chrome sends its close event. The command still needs its ACK.
-                retired |= handling.is_some() && self.generation != generation;
+                retired |= handling.is_some()
+                    && self.generation != generation
+                    && self.dialog_fence() != Some(DIALOG_IDENTITY_UNRESOLVED);
                 if (closed || retired)
                     && let Some(result) = acknowledged
                 {
@@ -1825,11 +1888,12 @@ impl Port {
                 if self.dialog_serial != serial
                     && handling.is_none()
                     && let Some(session) = session
+                    && let Some(code) = self.dialog_fence()
                 {
                     require(self.interrupted.len() < 256, "cdp_event_limit")?;
                     self.interrupted.insert(self.seq, Some(session.to_owned()));
                     self.valid = true;
-                    return Err(Fault::refuse("js_dialog_open"));
+                    return Err(Fault::refuse(code));
                 }
                 continue;
             }
@@ -1844,6 +1908,10 @@ impl Port {
             require(acknowledged.is_none(), "foreign_or_failed_reply")?;
             if let Some(error) = res.get("error") {
                 require(valid_cdp_error(&res), "foreign_or_failed_reply")?;
+                #[cfg(test)]
+                if let (Some(trace), Some(index)) = (&mut self.trace, trace_index) {
+                    trace[index]["ack"] = json!(mono_ns());
+                }
                 // A matching event proves that the requested session is already detached.
                 self.valid = detach_confirmed || method != "Target.detachFromTarget";
                 if detached {
@@ -1873,6 +1941,10 @@ impl Port {
                 });
             }
             require(valid_cdp_result(&res), "foreign_or_failed_reply")?;
+            #[cfg(test)]
+            if let (Some(trace), Some(index)) = (&mut self.trace, trace_index) {
+                trace[index]["ack"] = json!(mono_ns());
+            }
             if handling.is_some() && !closed && !retired {
                 acknowledged = Some(res["result"].take());
                 continue;
@@ -2554,7 +2626,7 @@ impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
     fn prepare(self, deadline: Instant) -> Result<Self::Prepared> {
         let port = self.port;
         require(port.valid, "attachment_lost")?;
-        require(port.dialog.is_none(), "js_dialog_open")?;
+        port.require_clear_dialog()?;
         require(
             port.owned && matches!(port.transport, Transport::Pipe { .. }),
             "owned_browser_required",
@@ -2637,7 +2709,8 @@ impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
             for record in &ready.records {
                 let query: Value = serde_json::from_str(record.trim_end_matches('\0')).unwrap();
                 let op = query["params"].get("type").unwrap_or(&query["method"]);
-                trace.push(json!({"id":query["id"],"method":op,"begin":ready.begin,"ack":null}));
+                trace.push(json!({"id":query["id"],"group":port.seq - N as u64 + 1,
+                    "method":op,"begin":ready.begin,"ack":null}));
             }
             start
         });
@@ -2719,6 +2792,8 @@ impl<'a, 'b> Delivery<'a, 'b> {
 
 #[derive(Clone, Copy)]
 struct FeedbackRegion(u16, u16, u16, u16);
+
+const LOCAL_PAINT: Duration = Duration::from_millis(17);
 
 // Two identical captures can be the same frame of a stepped animation. Watch
 // the actual crop in the isolated world across dispatch, paint and readback.
@@ -2840,7 +2915,6 @@ impl FeedbackRegion {
         end: Instant,
         mut sample: impl FnMut() -> Result<Vec<u8>>,
     ) -> Result<String> {
-        const PAINT: Duration = Duration::from_millis(17);
         let width = usize::from(self.2);
         let size = width * usize::from(self.3) * 3;
         require(
@@ -2861,7 +2935,7 @@ impl FeedbackRegion {
             } else if let Some((since, previous)) = &candidate
                 && previous == &pixels
             {
-                if now.duration_since(*since) >= PAINT {
+                if now.duration_since(*since) >= LOCAL_PAINT {
                     return Ok(crate::frame::digest(&pixels));
                 }
             } else {
@@ -2884,7 +2958,7 @@ impl FeedbackRegion {
             }
             let next = candidate
                 .as_ref()
-                .map_or(end, |(since, _)| end.min(*since + PAINT));
+                .map_or(end, |(since, _)| end.min(*since + LOCAL_PAINT));
             retry.wait(next);
         }
         Err(Fault::refuse("visible_effect_unproved"))
@@ -3252,6 +3326,7 @@ pub(crate) struct ProfilePort {
     pending_hover: Option<PendingHover>,
     deferred_hover_release: Option<String>,
     deferred_h1: Option<h1::Cleanup>,
+    deferred_c1: Option<String>,
     scope: Option<FieldScope>,
 }
 
@@ -3415,6 +3490,20 @@ impl ProfilePort {
     }
 
     #[cfg(test)]
+    pub(crate) fn start_fixture_trace(&mut self) {
+        self.port.trace = Some(Vec::new());
+        self.port.projection_trace = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_fixture_trace(&mut self) -> (Vec<Value>, Vec<Value>) {
+        (
+            self.port.trace.take().unwrap(),
+            self.port.projection_trace.take().unwrap(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn evaluate_browser_fixture(&mut self, expression: &str) -> Result<Value> {
         self.owned_deadline();
         let reply = self.port.call(
@@ -3516,6 +3605,7 @@ impl ProfilePort {
             pending_hover: None,
             deferred_hover_release: None,
             deferred_h1: None,
+            deferred_c1: None,
             scope: None,
         }
     }
@@ -3987,6 +4077,7 @@ impl ProfilePort {
         let Some(dialog) = self.port.dialog.clone() else {
             return Ok(None);
         };
+        dialog.frame()?;
         let target = self
             .owned_target
             .clone()
@@ -4039,6 +4130,7 @@ impl ProfilePort {
         let Some(dialog) = &self.port.dialog else {
             return Ok(None);
         };
+        let frame = dialog.frame()?;
         let target = field(page, "/targetId")?;
         let page_url = field(page, "/url")?;
         if browser_url(page_url).is_err()
@@ -4054,7 +4146,7 @@ impl ProfilePort {
         )?;
         if let Some(root) = &self.port.root_frame {
             require(
-                dialog.frame == *root && dialog.url == page_url,
+                frame == root && dialog.url == page_url,
                 "stale_browser_target",
             )?;
         } else {
@@ -4098,13 +4190,14 @@ impl ProfilePort {
         let Some(dialog) = &self.port.dialog else {
             return Ok(None);
         };
+        let frame = dialog.frame()?;
         let root_frame = (!doc.root.frame.is_empty()).then_some(doc.root.frame.as_str());
         let frame_proved = if doc.world == 0 {
             self.pending_doc
                 .as_ref()
                 .is_some_and(|(pending, serial)| pending == doc && *serial == Some(dialog.serial))
         } else {
-            frame_matches(&doc.frames["frameTree"], &dialog.frame, &dialog.url)
+            frame_matches(&doc.frames["frameTree"], frame, &dialog.url)
         };
         require(
             self.port.session.is_some()
@@ -4432,7 +4525,7 @@ impl ProfilePort {
         w: &x11::Witness,
     ) -> Result<OwnedDocument> {
         require(!self.external, "owned_browser_required")?;
-        require(self.port.dialog.is_none(), "js_dialog_open")?;
+        self.port.require_clear_dialog()?;
         p.recheck()?;
         p.confirm(x, w, true)?;
         self.sample_document(|this, context| this.sample(x, w, context))
@@ -4834,6 +4927,12 @@ impl ProfilePort {
             self.port.generation == doc.root.generation,
             "rotated_document",
         )?;
+        #[cfg(test)]
+        let trace_start = self
+            .port
+            .projection_trace
+            .as_ref()
+            .map(|_| (mono_ns(), self.port.seq));
         if let Some(scope) = self.scope.take()
             && scope.publication == frame_id
             && scope.sequence == sequence
@@ -4848,6 +4947,14 @@ impl ProfilePort {
                         scope.revision == self.port.world_revision && self.can_fuse(doc),
                         "rotated_document",
                     )?;
+                    #[cfg(test)]
+                    if let (Some(trace), Some((begin, previous_id))) =
+                        (&mut self.port.projection_trace, trace_start)
+                    {
+                        trace.push(json!({"route":"scoped","begin":begin,"end":mono_ns(),
+                            "previous_id":previous_id,"last_id":self.port.seq,
+                            "k":0,"eligible":1,"projected":1,"truncated":false}));
+                    }
                     self.scope = Some(scope);
                     return Ok(vec![row]);
                 }
@@ -4860,6 +4967,12 @@ impl ProfilePort {
                 "rotated_document",
             )?;
         }
+        #[cfg(test)]
+        let trace_start = self
+            .port
+            .projection_trace
+            .as_ref()
+            .map(|_| (mono_ns(), self.port.seq));
         let revision = self.port.world_revision;
         let ax = self.port.full_ax_tree(Some(&doc.root.frame))?;
         ax_root(list(&ax, "nodes")?, &doc.root.frame)?;
@@ -4879,6 +4992,8 @@ impl ProfilePort {
             crate::ipc::result_room() / 2,
             Some(&mut fields),
         )?;
+        #[cfg(test)]
+        let (eligible, mut k) = (fields.len(), 0);
         let result = (|| {
             let mut projected = Vec::new();
             for row in list(&snapshot, "elements")? {
@@ -4895,12 +5010,20 @@ impl ProfilePort {
                 ];
                 let point = center_in_view(bounds, view);
                 if node.kind == BrowserControl::Activate {
+                    #[cfg(test)]
+                    {
+                        k += 1;
+                    }
                     node.activation =
                         self.control_details(doc, node.backend, "activation", point)?;
                     if !safe_activation(&node.activation) {
                         continue;
                     }
                 } else if node.kind == BrowserControl::SingleLine && row["focused"] == true {
+                    #[cfg(test)]
+                    {
+                        k += 1;
+                    }
                     node.activation = self.control_details(doc, node.backend, "enter", point)?;
                 }
                 projected.push(BrowserField::projected(node, point, row.clone()));
@@ -4931,6 +5054,14 @@ impl ProfilePort {
             revision == self.port.world_revision && self.port.generation == doc.root.generation,
             "rotated_document",
         )?;
+        #[cfg(test)]
+        if let (Some(trace), Some((begin, previous_id))) =
+            (&mut self.port.projection_trace, trace_start)
+        {
+            trace.push(json!({"route":"full","begin":begin,"end":mono_ns(),
+                "previous_id":previous_id,"last_id":self.port.seq,"k":k,
+                "eligible":eligible,"projected":fields.len(),"truncated":snapshot["truncated"]}));
+        }
         self.scope = scope;
         Ok(fields)
     }
@@ -5056,19 +5187,27 @@ impl ProfilePort {
     }
 
     fn release_hover(&mut self, session: String) -> Result<()> {
+        self.release_control_group(session, "standpoint-owned-control")
+    }
+
+    fn release_control_group(&mut self, session: String, group: &str) -> Result<()> {
         if !self.port.valid || self.port.session.as_ref() != Some(&session) {
             return Ok(());
         }
         let result = self.port.session_rpc(
             "Runtime.releaseObjectGroup",
-            json!({"objectGroup":"standpoint-owned-control"}),
+            json!({"objectGroup":group}),
             Some(&session),
         );
-        if matches!(&result, Err(error) if matches!(error.code.as_str(), "child_deadline" | "js_dialog_open"))
+        if matches!(&result, Err(error) if matches!(error.code.as_str(), "child_deadline" | "js_dialog_open" | DIALOG_IDENTITY_UNRESOLVED))
             && self.port.valid
             && self.port.session.as_ref() == Some(&session)
         {
-            self.deferred_hover_release = Some(session);
+            if group == c1::GROUP {
+                self.deferred_c1 = Some(session);
+            } else {
+                self.deferred_hover_release = Some(session);
+            }
         }
         result.map(|_| ())
     }
@@ -5080,12 +5219,28 @@ impl ProfilePort {
         if let Some(pending) = self.deferred_h1.take() {
             let _ = pending.release(self);
         }
+        if let Some(session) = self.deferred_c1.take() {
+            let _ = self.release_control_group(session, c1::GROUP);
+        }
     }
 
     fn resolve_control(&mut self, doc: &OwnedDocument, backend: i64) -> Result<String> {
-        let obj = self
-            .port
-            .resolve_node(backend, doc.world, "standpoint-owned-control")?;
+        self.resolve_control_in(doc, backend, "standpoint-owned-control")
+    }
+
+    fn resolve_control_in(
+        &mut self,
+        doc: &OwnedDocument,
+        backend: i64,
+        group: &str,
+    ) -> Result<String> {
+        let obj = self.port.resolve_node(backend, doc.world, group)?;
+        if group == c1::GROUP {
+            require(
+                obj["object"]["type"] == "object" && obj["object"]["subtype"] == "node",
+                "invalid_cdp_reply",
+            )?;
+        }
         Ok(field(&obj, "/object/objectId")?.to_owned())
     }
 
@@ -5241,7 +5396,7 @@ impl ProfilePort {
                 sequence: self.motion,
             };
             require(self.port.valid, "attachment_lost")?;
-            require(self.port.dialog.is_none(), "js_dialog_open")?;
+            self.port.require_clear_dialog()?;
             self.port.transport.live()?;
             self.trace_click_phase("native_start_ms");
             let route = send_motion(window);
@@ -5333,7 +5488,7 @@ impl ProfilePort {
                 let reply = self.port.call(
                     "Runtime.callFunctionOn",
                     json!({"objectId":pending.promise,"awaitPromise":true,"returnByValue":true,
-                           "functionDeclaration":"function() { return this.waitForNativeMotion(); }"}),
+                           "functionDeclaration":NATIVE_HOVER_WAIT}),
                 );
                 self.trace_click_phase("quiet_end_ms");
                 reply?
@@ -5345,7 +5500,7 @@ impl ProfilePort {
                 && reply["result"]["value"]["quiet"] == true
             {
                 require(original(&self.port), "rotated_document")?;
-                require(self.port.dialog.is_none(), "js_dialog_open")?;
+                self.port.require_clear_dialog()?;
                 if let Some(trace) = &mut self.port.click_diagnostic {
                     trace.route = Some("quiet_fallback");
                 }
@@ -5387,6 +5542,48 @@ impl ProfilePort {
         require(original(&self.port), "rotated_document")
     }
 
+    const CONTROL_DETAILS: &str = r#"function (operation, x, y) {
+        if (!this.isConnected || this.ownerDocument !== document ||
+            this.matches(":disabled") || !document.hasFocus()) return null;
+        if (operation === "hit") {
+            for (let node = document.elementFromPoint(x, y); node; node = node.parentElement) {
+                if (node === this) return true;
+                if (!/^(span|div|b|i|em|strong|small|mark|s|u|img|svg|path|g)$/.test(node.localName) ||
+                    node.matches("[tabindex],[role],[contenteditable],[onclick],[onmousedown],[onmouseup]")) {
+                    return false;
+                }
+            }
+            return false;
+        }
+        const base = document.querySelector("base[target]");
+        const sameTab = target => !target || target.toLowerCase() === "_self";
+        const baseTarget = base ? base.getAttribute("target") : "";
+        if (this.localName === "a" && this.hasAttribute("href")) {
+            const target = this.getAttribute("target") || baseTarget;
+            if (!sameTab(target) || this.hasAttribute("download")) return null;
+            return {kind:"link", url:this.href, href:this.getAttribute("href"), target,
+                    rel:this.getAttribute("rel"), ping:this.getAttribute("ping")};
+        }
+        const entering = operation === "enter";
+        if (entering && document.activeElement !== this) return null;
+        const form = this.form;
+        let submit = this;
+        if (entering && form) {
+            submit = Array.from(document.querySelectorAll("button,input")).find(node =>
+                node.form === form && /^(submit|image)$/.test(node.type)) || null;
+            if (submit && submit.matches(":disabled")) return null;
+        }
+        if (!form || (!entering && this.type !== "submit")) return {kind:"script", type:this.type};
+        const attr = name => submit && submit.hasAttribute("form" + name);
+        const target = (attr("target") ? submit.formTarget : form.target) || baseTarget;
+        const method = attr("method") ? submit.formMethod : form.method;
+        if (!sameTab(target) || !/^(get|post)$/.test(method)) return null;
+        return {kind:"form", url:attr("action") ? submit.formAction : form.action, target,
+                method, encoding:attr("enctype") ? submit.formEnctype : form.enctype,
+                noValidate:form.noValidate || !!(submit && submit.formNoValidate),
+                name:submit && submit.name, value:submit && submit.value};
+    }"#;
+
     fn control_details(
         &mut self,
         doc: &OwnedDocument,
@@ -5400,47 +5597,7 @@ impl ProfilePort {
             json!({
                 "objectId":id, "returnByValue":true,
                 "arguments":[{"value":operation},{"value":point[0]},{"value":point[1]}],
-                "functionDeclaration":r#"function (operation, x, y) {
-                    if (!this.isConnected || this.ownerDocument !== document ||
-                        this.matches(":disabled") || !document.hasFocus()) return null;
-                    if (operation === "hit") {
-                        for (let node = document.elementFromPoint(x, y); node; node = node.parentElement) {
-                            if (node === this) return true;
-                            if (!/^(span|div|b|i|em|strong|small|mark|s|u|img|svg|path|g)$/.test(node.localName) ||
-                                node.matches("[tabindex],[role],[contenteditable],[onclick],[onmousedown],[onmouseup]")) {
-                                return false;
-                            }
-                        }
-                        return false;
-                    }
-                    const base = document.querySelector("base[target]");
-                    const sameTab = target => !target || target.toLowerCase() === "_self";
-                    const baseTarget = base ? base.getAttribute("target") : "";
-                    if (this.localName === "a" && this.hasAttribute("href")) {
-                        const target = this.getAttribute("target") || baseTarget;
-                        if (!sameTab(target) || this.hasAttribute("download")) return null;
-                        return {kind:"link", url:this.href, href:this.getAttribute("href"), target,
-                                rel:this.getAttribute("rel"), ping:this.getAttribute("ping")};
-                    }
-                    const entering = operation === "enter";
-                    if (entering && document.activeElement !== this) return null;
-                    const form = this.form;
-                    let submit = this;
-                    if (entering && form) {
-                        submit = Array.from(document.querySelectorAll("button,input")).find(node =>
-                            node.form === form && /^(submit|image)$/.test(node.type)) || null;
-                        if (submit && submit.matches(":disabled")) return null;
-                    }
-                    if (!form || (!entering && this.type !== "submit")) return {kind:"script", type:this.type};
-                    const attr = name => submit && submit.hasAttribute("form" + name);
-                    const target = (attr("target") ? submit.formTarget : form.target) || baseTarget;
-                    const method = attr("method") ? submit.formMethod : form.method;
-                    if (!sameTab(target) || !/^(get|post)$/.test(method)) return null;
-                    return {kind:"form", url:attr("action") ? submit.formAction : form.action, target,
-                            method, encoding:attr("enctype") ? submit.formEnctype : form.enctype,
-                            noValidate:form.noValidate || !!(submit && submit.formNoValidate),
-                            name:submit && submit.name, value:submit && submit.value};
-                }"#
+                "functionDeclaration":Self::CONTROL_DETAILS
             }),
         )?;
         require(
@@ -6753,6 +6910,7 @@ const ACTIONS: [&str; 9] = [
 ];
 const REPEATED: [&str; 3] = ["article", "listitem", "row"];
 const GRAPH_CAP: usize = 100_000;
+const NATIVE_HOVER_WAIT: &str = "function() { return this.waitForNativeMotion(); }";
 const ROW_CAP: usize = 300;
 const TEXT_CAP: usize = 64 * 1024;
 // Header room kept back from the rows for a selected text and its fields.
@@ -7826,19 +7984,16 @@ impl Browser {
     }
 }
 
-/// Passive raster diagnostics for the run owner. Nothing here dispatches input,
-/// changes the dwell, or establishes a click effect. R17 owns that later join.
-#[allow(dead_code)]
-pub(crate) mod h1 {
+// Neither passive probe publishes a tab view, changes focus emulation, or
+// supplies a BrowserRasterReadback. Only the owner can bind a checked motion.
+mod raster_probe {
     use super::*;
     use sha2::{Digest, Sha256};
-
-    const GROUP: &str = "standpoint-h1";
 
     /// The raster publication stamp is independent of CDP's document generation.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct Target {
-        stamp: Stamp,
+        pub(super) stamp: Stamp,
         point: [u16; 2],
         region: (u16, u16, u16, u16),
     }
@@ -7862,7 +8017,7 @@ pub(crate) mod h1 {
             })
         }
 
-        fn project(self, w: &x11::Witness, view: Viewport) -> Result<Projection> {
+        pub(super) fn project(self, w: &x11::Witness, view: Viewport) -> Result<Projection> {
             let (vw, vh, left, top) = view;
             require(left.fract() == 0. && top.fract() == 0., "invalid_viewport")?;
             let [x, y] = self.point.map(i64::from);
@@ -7893,10 +8048,10 @@ pub(crate) mod h1 {
     }
 
     #[derive(PartialEq)]
-    struct Projection {
-        point: [i64; 2],
-        screen: [i64; 2],
-        region: x11::SurfaceRect,
+    pub(super) struct Projection {
+        pub(super) point: [i64; 2],
+        pub(super) screen: [i64; 2],
+        pub(super) region: x11::SurfaceRect,
         view: Viewport,
     }
 
@@ -7907,7 +8062,11 @@ pub(crate) mod h1 {
         pub(crate) route: x11::HoverMotion,
     }
 
-    fn binding(profile: &ProfilePort, doc: &OwnedDocument, w: &x11::Witness) -> Result<[u8; 32]> {
+    pub(super) fn binding(
+        profile: &ProfilePort,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+    ) -> Result<[u8; 32]> {
         fn neighbor(n: &HistoryNeighbor) -> (i64, &str) {
             (n.id, &n.url)
         }
@@ -7935,6 +8094,35 @@ pub(crate) mod h1 {
         ))?)
         .into())
     }
+
+    // Passive probes never toggle focus emulation. A second page can make the cached
+    // selection ambiguous even before the tab tracker sees a birth event.
+    pub(super) fn single_page(page: &Value, infos: &[Value]) -> Result<()> {
+        for info in infos {
+            if field(info, "/type")? == "page"
+                && field(info, "/browserContextId")? == page["browserContextId"]
+            {
+                require(info["targetId"] == page["targetId"], "stale_target")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn normal(reply: &Value) -> Result<&Value> {
+        require(reply.get("exceptionDetails").is_none(), "invalid_cdp_reply")?;
+        reply.get("result").ok_or_else(invalid_cdp_reply)
+    }
+}
+
+/// Passive raster diagnostics for the run owner. Nothing here dispatches input,
+/// changes the dwell, or establishes a click effect. R17 owns that later join.
+#[allow(dead_code)]
+pub(crate) mod h1 {
+    pub(crate) use super::raster_probe::{Motion, Target};
+    use super::raster_probe::{Projection, binding, normal, single_page};
+    use super::*;
+
+    const GROUP: &str = "standpoint-h1";
 
     /// Fixed-size, read-only handoff. No page text, renderer handles, or verdict.
     pub(crate) struct Evidence {
@@ -8042,19 +8230,6 @@ pub(crate) mod h1 {
         })
     }
 
-    // H1 never toggles focus emulation. A second page can make the cached
-    // selection ambiguous even before the tab tracker sees a birth event.
-    fn single_page(page: &Value, infos: &[Value]) -> Result<()> {
-        for info in infos {
-            if field(info, "/type")? == "page"
-                && field(info, "/browserContextId")? == page["browserContextId"]
-            {
-                require(info["targetId"] == page["targetId"], "stale_target")?;
-            }
-        }
-        Ok(())
-    }
-
     fn counters(reply: &Value) -> Result<[u64; 2]> {
         let mut counts = [None; 2];
         for metric in reply["metrics"].as_array().ok_or_else(invalid_cdp_reply)? {
@@ -8073,11 +8248,6 @@ pub(crate) mod h1 {
             return Err(invalid_cdp_reply());
         };
         Ok([layout, style])
-    }
-
-    fn normal(reply: &Value) -> Result<&Value> {
-        require(reply.get("exceptionDetails").is_none(), "invalid_cdp_reply")?;
-        reply.get("result").ok_or_else(invalid_cdp_reply)
     }
 
     // Both listener walks reuse the pinned path. A sparse array, a duplicate
@@ -8247,7 +8417,7 @@ pub(crate) mod h1 {
             }
             if original(port) {
                 let release = port.release_objects(GROUP);
-                if matches!(&release, Err(e) if matches!(e.code.as_str(), "child_deadline" | "js_dialog_open"))
+                if matches!(&release, Err(e) if matches!(e.code.as_str(), "child_deadline" | "js_dialog_open" | DIALOG_IDENTITY_UNRESOLVED))
                     && original(port)
                 {
                     profile.deferred_h1 = Some(self);
@@ -8589,6 +8759,793 @@ pub(crate) mod h1 {
         #[cfg(test)]
         pub(super) fn profile(&mut self) -> &mut ProfilePort {
             self.inspection.profile
+        }
+    }
+}
+
+/// Passive, single-use CDP observations for an owned staged raster click.
+/// AUTH supplies the checked X11 boundaries. No sampler error authorizes,
+/// suppresses or retries input, or contributes to the default proof.
+#[allow(dead_code, reason = "The run owner wires passive profiles separately")]
+pub(crate) mod c1 {
+    use super::raster_probe::{Projection, binding, normal, single_page};
+    use super::*;
+    use crate::authority::run_executor::StepTrace;
+    use crate::run_protocol::{Custody, Receipt, Route, StepStatus};
+    use sha2::{Digest, Sha256};
+
+    pub(super) const GROUP: &str = "standpoint-c1";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Target {
+        raster: raster_probe::Target,
+        action: [u8; 32],
+    }
+
+    fn action(frame: &str, r: &Receipt) -> Result<[u8; 32]> {
+        require(
+            crate::action::valid_id(frame)
+                && r.proposal_id
+                    .as_deref()
+                    .is_some_and(crate::action::valid_id)
+                && [&r.plan_digest, &r.action_digest, &r.expectation_digest]
+                    .into_iter()
+                    .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            "stale_probe",
+        )?;
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            frame,
+            r.index,
+            &r.proposal_id,
+            &r.plan_digest,
+            &r.action_digest,
+            &r.expectation_digest,
+            &r.evidence_policy,
+            r.epoch[0],
+            r.sequence[0],
+        ))?)
+        .into())
+    }
+
+    impl Target {
+        /// Use the original journal identity, even if grounding mapped a locator.
+        pub(crate) fn raster(
+            r: &Receipt,
+            frame: &str,
+            gesture: &Gesture,
+            region: (u16, u16, u16, u16),
+            readback: Option<&BrowserRasterReadback>,
+        ) -> Result<Self> {
+            let stamp = Stamp {
+                generation: r.epoch[0],
+                sequence: r.sequence[0],
+            };
+            let raster = raster_probe::Target::raster(stamp, gesture, region, readback)?;
+            let Gesture::Click(x, y) = *gesture else {
+                return Err(unsupported_capability());
+            };
+            let (left, top, width, height) = region;
+            require(
+                x.checked_sub(left).is_some_and(|dx| dx < width)
+                    && y.checked_sub(top).is_some_and(|dy| dy < height),
+                "invalid_expectation_region",
+            )?;
+            Ok(Self {
+                raster,
+                action: action(frame, r)?,
+            })
+        }
+    }
+
+    /// All timestamps use action::mono_ns, the native StepTrace clock.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Motion {
+        pub(crate) target: Target,
+        pub(crate) at_ns: u64,
+        pub(crate) route: x11::HoverMotion,
+    }
+
+    /// Supply only for the owner's checked, ordered pair. Unknown delivery
+    /// stays with the owner and consumes the probe with None.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Ack {
+        pub(crate) motion: Motion,
+        pub(crate) press_ns: u64,
+        pub(crate) down_ack_ns: u64,
+        pub(crate) release_ack_ns: u64,
+    }
+
+    /// Independent local V1 and expectation observations for the same action.
+    /// When either is unavailable there is no Feedback to join.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Feedback {
+        binding: [u8; 32],
+        pub(crate) ack: Ack,
+        pub(crate) observed_ns: u64,
+        pub(crate) expected: bool,
+        pub(crate) visible: bool,
+    }
+
+    impl Feedback {
+        /// Seal the owner's final receiver and document recheck with the
+        /// independent observations, before the terminal is committed.
+        pub(crate) fn observed(
+            profile: &ProfilePort,
+            doc: &OwnedDocument,
+            witness: &x11::Witness,
+            ack: Ack,
+            observed_ns: u64,
+            expected: bool,
+            visible: bool,
+        ) -> Result<Self> {
+            Ok(Self {
+                binding: binding(profile, doc, witness)?,
+                ack,
+                observed_ns,
+                expected,
+                visible,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub(crate) enum Latch {
+        Checked,
+        Selected,
+        Open,
+        AriaChecked,
+        AriaPressed,
+        AriaSelected,
+        AriaExpanded,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Sample {
+        tag: String,
+        role: String,
+        activation: Value,
+        bounds: [f64; 4],
+        latch: Latch,
+        state: bool,
+    }
+
+    impl Sample {
+        fn applicable(&self) -> bool {
+            use Latch::*;
+            let role = self.role.as_str();
+            let tag = self.tag.as_str();
+            let kind = match self.activation.get("type") {
+                None => None,
+                Some(Value::String(kind)) => Some(kind.as_str()),
+                _ => return false,
+            };
+            if self.activation["kind"] != "script"
+                || !safe_activation(&self.activation)
+                || self
+                    .activation
+                    .as_object()
+                    .is_none_or(|a| a.len() != 1 + usize::from(kind.is_some()))
+            {
+                return false;
+            }
+            match (tag, kind) {
+                ("input", Some("checkbox")) => {
+                    self.latch == Checked && matches!(role, "" | "checkbox" | "switch")
+                }
+                ("input", Some("radio")) => self.latch == Checked && matches!(role, "" | "radio"),
+                ("option", None) => self.latch == Selected && matches!(role, "" | "option"),
+                ("summary" | "details", None) => {
+                    self.latch == Open && matches!(role, "" | "button")
+                }
+                ("button", Some("button" | "submit"))
+                | ("input", Some("button"))
+                | ("div" | "span" | "li" | "td" | "th" | "tr", None) => match self.latch {
+                    AriaChecked => matches!(
+                        role,
+                        "checkbox"
+                            | "radio"
+                            | "switch"
+                            | "menuitemcheckbox"
+                            | "menuitemradio"
+                            | "option"
+                            | "treeitem"
+                    ),
+                    AriaPressed => role == "button",
+                    AriaSelected => matches!(
+                        role,
+                        "option"
+                            | "tab"
+                            | "treeitem"
+                            | "row"
+                            | "gridcell"
+                            | "columnheader"
+                            | "rowheader"
+                    ),
+                    AriaExpanded => matches!(
+                        role,
+                        "button"
+                            | "combobox"
+                            | "menuitem"
+                            | "menuitemcheckbox"
+                            | "menuitemradio"
+                            | "treeitem"
+                            | "row"
+                            | "gridcell"
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+
+        fn same_control(&self, other: &Self) -> bool {
+            self.tag == other.tag
+                && self.role == other.role
+                && self.activation == other.activation
+                && self.bounds == other.bounds
+                && self.latch == other.latch
+        }
+    }
+
+    // Only the pinned object can supply the latch. A summary is the native
+    // activation surface of its *original* details element. Never follow a
+    // replacement parent, a label, or a fresh selector to find another latch.
+    const SAMPLE: &str = r#"function(owner, x, y) {
+        const tag = this.localName;
+        if (!(this instanceof HTMLElement) || this.getRootNode() !== document ||
+            document.elementFromPoint(x,y) !== this || window !== top ||
+            document.visibilityState !== "visible" || devicePixelRatio !== 1 ||
+            this.isContentEditable ||
+            this.closest('[inert],[hidden],[disabled],[readonly],[aria-disabled="true" i],'+
+                         '[aria-readonly="true" i],[aria-hidden="true" i],a[href],label[for]') ||
+            this.matches(':disabled,[popovertarget],[commandfor]') ||
+            !this.checkVisibility({opacityProperty:true,visibilityProperty:true})) return null;
+        const activation = (CONTROL_DETAILS).call(this,"activation",x,y);
+        if (!activation || activation.kind !== "script") return null;
+        if (tag === "summary") {
+            if (!(owner instanceof HTMLDetailsElement) || this.parentElement !== owner ||
+                owner.querySelector(":scope > summary") !== this) return null;
+        } else if (owner !== this) return null;
+        const role = (this.getAttribute("role") ??
+            (tag==="button" || (tag==="input" && this.type==="button") ? "button" : "")
+        ).trim().toLowerCase();
+        if (role.length>32) return null;
+        let latch, state;
+        if (this instanceof HTMLInputElement && /^(checkbox|radio)$/.test(this.type)) {
+            if (this.indeterminate) return null;
+            latch="checked"; state=this.checked;
+        } else if (this instanceof HTMLOptionElement) {
+            if (!this.closest("select")) return null;
+            latch="selected"; state=this.selected;
+        } else if (owner instanceof HTMLDetailsElement) {
+            latch="open"; state=owner.open;
+        } else {
+            const attrs=["aria-checked","aria-pressed","aria-selected","aria-expanded"]
+                .filter(name=>this.hasAttribute(name));
+            if (attrs.length!==1) return null;
+            latch=attrs[0];
+            const value=this.getAttribute(latch).toLowerCase();
+            if (value!=="true" && value!=="false") return null;
+            state=value==="true";
+        }
+        const b=this.getBoundingClientRect();
+        return {sample:{tag,role,activation,latch,state,bounds:[b.x,b.y,b.width,b.height]},
+                status:LIVE_VISIBILITY,inner:[innerWidth,innerHeight]};
+    }"#;
+
+    // XTEST acknowledges delivery to X before Chrome necessarily runs the
+    // click. Observe it in the pinned node's isolated world. A frame queued
+    // from capture runs after handlers and native activation (e.g. summary).
+    const CLICK: &str = r#"function(x, y, timeout) {
+        let cancel;
+        const done = new Promise(resolve => {
+            let frame;
+            const finish = value => {
+                removeEventListener("click", clicked, true);
+                clearTimeout(timer);
+                if (frame !== undefined) cancelAnimationFrame(frame);
+                resolve(value);
+            };
+            cancel = () => finish(false);
+            const clicked = e => {
+                if (!e.isTrusted) return;
+                if (frame !== undefined || e.target !== this || e.pointerType !== "mouse" ||
+                    e.button !== 0 || e.buttons !== 0 || e.clientX !== x || e.clientY !== y)
+                    return cancel();
+                frame = requestAnimationFrame(() => finish(true));
+            };
+            const timer = setTimeout(cancel, timeout);
+            addEventListener("click", clicked, {capture:true, passive:true});
+        });
+        return Object.assign(done, {cancel});
+    }"#;
+
+    /// A fixed-size handoff. No renderer object, DOM text, page state or
+    /// authority survives group release.
+    pub(crate) struct Evidence {
+        binding: [u8; 32],
+        backend: i64,
+        latch: Latch,
+        ack: Ack,
+        before: Reading,
+        after: Reading,
+        confirmed: Reading,
+        finished_ns: u64,
+        cutoff_ns: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Reading {
+        state: bool,
+        at_ns: u64,
+    }
+
+    impl Evidence {
+        pub(crate) fn backend(&self) -> i64 {
+            self.backend
+        }
+        pub(crate) fn latch(&self) -> Latch {
+            self.latch
+        }
+        pub(crate) fn lag_ns(&self) -> u64 {
+            self.after.at_ns - self.ack.release_ack_ns
+        }
+
+        /// Post-hover baseline, first post-ACK read and confirming read.
+        pub(crate) fn observations(&self) -> [(u64, bool); 3] {
+            [self.before, self.after, self.confirmed].map(|r| (r.at_ns, r.state))
+        }
+
+        pub(crate) fn matches(
+            &self,
+            profile: &ProfilePort,
+            doc: &OwnedDocument,
+            w: &x11::Witness,
+        ) -> bool {
+            binding(profile, doc, w).is_ok_and(|b| b == self.binding)
+        }
+
+        /// Pure post-barrier join for Report::record_shadow. The native
+        /// verdict is never the oracle for an in-page activation.
+        pub(crate) fn evaluate(
+            &self,
+            trace: &StepTrace,
+            receipt: &Receipt,
+            feedback: Option<Feedback>,
+        ) -> Option<bool> {
+            let feedback = feedback?;
+            let motion = self.ack.motion;
+            let ack = trace.ack_ns?;
+            let commit = trace.commit_ns?;
+            if trace.route != Route::Visual
+                || trace.index != receipt.index
+                || action(trace.frame_id.as_deref()?, receipt).ok()? != motion.target.action
+                || !matches!(receipt.status, StepStatus::Unproved | StepStatus::Settled)
+                || receipt.custody != Custody::Released
+                || !receipt.motion
+                || receipt.dispatch_count != Some(1)
+                || receipt.ack != Some(true)
+                || receipt.epoch[0].checked_add(1) != Some(receipt.epoch[1])
+                || receipt.sequence[1] < receipt.sequence[0]
+                || !matches!(receipt.wait_outcome.as_deref(), None | Some("verified"))
+                || trace.input_ns? > motion.at_ns
+                || ack != self.ack.release_ack_ns
+                || feedback.binding != self.binding
+                || feedback.ack != self.ack
+                || feedback.observed_ns < ack
+                || feedback.observed_ns >= self.cutoff_ns
+                || feedback.observed_ns >= commit
+                || self.finished_ns >= commit
+                || trace.effect_ns.is_some_and(|at| at < ack || at >= commit)
+            {
+                return None;
+            }
+            Some(
+                self.before.state != self.after.state
+                    && self.after.state == self.confirmed.state
+                    && feedback.expected
+                    && feedback.visible,
+            )
+        }
+    }
+
+    // The mutable borrow excludes any other bracket on this attachment. The
+    // group is disjoint from H1 and from the normal control/readback handles.
+    struct Inspection<'a, 'writer> {
+        profile: &'a mut ProfilePort,
+        doc: &'a OwnedDocument,
+        witness: &'a x11::Witness,
+        window: &'a StepWindow<'writer>,
+        previous: Instant,
+        session: Option<String>,
+        click: Option<String>,
+        binding: [u8; 32],
+        cutoff_ns: u64,
+    }
+
+    impl Drop for Inspection<'_, '_> {
+        fn drop(&mut self) {
+            let _ = self.close();
+            self.profile.port.transport.deadline(self.previous);
+        }
+    }
+
+    impl Inspection<'_, '_> {
+        fn close(&mut self) -> Result<()> {
+            let Some(session) = self.session.take() else {
+                return Ok(());
+            };
+            // Cancel an unconsumed listener even on lost ACK or drop. The
+            // renderer timer also retires it if the session cannot drain.
+            let port = &mut self.profile.port;
+            let mut result = Ok(());
+            if let Some(id) = self.click.take()
+                && port.valid
+                && port.session.as_ref() == Some(&session)
+            {
+                result = port
+                    .call(
+                        "Runtime.callFunctionOn",
+                        json!({"objectId":id,"returnByValue":true,
+                           "functionDeclaration":"function(){ this.cancel(); }"}),
+                    )
+                    .and_then(|v| normal(&v).map(drop));
+            }
+            result.and(self.profile.release_control_group(session, GROUP))
+        }
+
+        fn live(&self) -> Result<()> {
+            self.window.check()?;
+            self.profile.port.transport.live()?;
+            require(mono_ns() < self.cutoff_ns, "stale_probe")?;
+            require(
+                binding(self.profile, self.doc, self.witness)? == self.binding,
+                "rotated_document",
+            )
+        }
+
+        fn listen(&mut self, control: &Control) -> Result<()> {
+            self.live()?;
+            let [x, y] = control.projection.point;
+            let timeout = browser_click_focus_deadline()
+                .min(self.profile.port.transport.end())
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(LOCAL_PAINT)
+                .as_millis() as u64;
+            require(timeout > 0, "stale_probe")?;
+            let reply = self.profile.port.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":control.id,"objectGroup":GROUP,"functionDeclaration":CLICK,
+                    "arguments":[{"value":x},{"value":y},{"value":timeout}],
+                }),
+            )?;
+            let promise = normal(&reply)?;
+            let id = field(promise, "/objectId")?;
+            require(
+                promise["type"] == "object"
+                    && promise["subtype"] == "promise"
+                    && id != control.id
+                    && id != control.owner,
+                "invalid_cdp_reply",
+            )?;
+            self.click = Some(id.to_owned());
+            self.live()
+        }
+
+        fn await_click(&mut self) -> Result<()> {
+            self.live()?;
+            let id = self.click.as_ref().ok_or_else(invalid_cdp_reply)?;
+            let reply = self.profile.port.call(
+                "Runtime.awaitPromise",
+                json!({"promiseObjectId":id,"returnByValue":true}),
+            )?;
+            let result = normal(&reply)?;
+            require(
+                result["type"] == "boolean" && result["value"] == true,
+                "stale_probe",
+            )?;
+            self.click = None;
+            Ok(())
+        }
+
+        fn geometry(&mut self, target: Target) -> Result<(Projection, i64)> {
+            self.live()?;
+            let viewport = self.profile.owned_viewport(self.doc, self.witness)?;
+            let projection = target.raster.project(self.witness, viewport)?;
+            let hit = self
+                .profile
+                .port
+                .read_query(ReadQuery::Hit(projection.point))?;
+            require(hit["frameId"] == self.doc.root.frame, "foreign_frame")?;
+            let backend = hit["backendNodeId"]
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid_cdp_reply)?;
+            self.live()?;
+            Ok((projection, backend))
+        }
+
+        fn resolve(&mut self, target: Target) -> Result<Control> {
+            let (projection, backend) = self.geometry(target)?;
+            self.session = self.profile.port.session.clone();
+            let id = self.profile.resolve_control_in(self.doc, backend, GROUP)?;
+            let node = self.profile.port.call(
+                "DOM.describeNode",
+                json!({
+                    "objectId":id,"depth":0,"pierce":true,
+                }),
+            )?;
+            let node = &node["node"];
+            require(
+                node["nodeType"] == 1
+                    && node["backendNodeId"] == backend
+                    && node.get("pseudoType").is_none()
+                    && node.get("shadowRoots").is_none_or(|roots| {
+                        roots.as_array().is_some_and(|items| {
+                            items
+                                .iter()
+                                .all(|root| root["shadowRootType"] == "user-agent")
+                        })
+                    })
+                    && node.get("contentDocument").is_none(),
+                "stale_browser_target",
+            )?;
+            let tag = field(node, "/localName")?.to_owned();
+            let owner = if tag == "summary" {
+                let parent = self.profile.port.call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId":id,"objectGroup":GROUP,
+                        "functionDeclaration":"function(){return this.parentElement;}",
+                    }),
+                )?;
+                let parent = normal(&parent)?;
+                require(parent["subtype"] == "node", "stale_browser_target")?;
+                field(parent, "/objectId")?.to_owned()
+            } else {
+                id.clone()
+            };
+            Ok(Control {
+                target,
+                projection,
+                backend,
+                id,
+                owner,
+                tag,
+                sample: SAMPLE
+                    .replace("CONTROL_DETAILS", ProfilePort::CONTROL_DETAILS)
+                    .replace("LIVE_VISIBILITY", LIVE_VISIBILITY),
+            })
+        }
+
+        fn read(&mut self, control: &Control, landed: bool) -> Result<(Sample, Reading)> {
+            self.live()?;
+            let [x, y] = control.projection.point;
+            let response = self.profile.port.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":control.id,"objectGroup":GROUP,"returnByValue":true,
+                    "functionDeclaration":control.sample,
+                    "arguments":[{"objectId":control.owner},{"value":x},{"value":y}],
+                }),
+            )?;
+            let at_ns = mono_ns();
+            let remote = normal(&response)?;
+            require(
+                remote["type"] == "object" && remote["value"].is_object(),
+                "invalid_cdp_reply",
+            )?;
+            let value = &remote["value"];
+            let sample: Sample = serde_json::from_value(value["sample"].clone())
+                .map_err(|_| Fault::refuse("c1_latch"))?;
+            require(sample.tag == control.tag && sample.applicable(), "c1_latch")?;
+            let [l, t, w, h] = sample.bounds;
+            require(
+                l <= x as f64 && (x as f64) < l + w && t <= y as f64 && (y as f64) < t + h,
+                "stale_geometry",
+            )?;
+            // Read the renderer's dimensions and visibility epoch atomically
+            // with the latch, then fence them against browser-owned state.
+            self.live()?;
+            if landed {
+                let [metrics, hit] = self
+                    .profile
+                    .port
+                    .read_batch([ReadQuery::Metrics, ReadQuery::Hit([x, y])])?;
+                let view = viewport_with_inner(self.witness, &metrics, &value["inner"])?;
+                require(
+                    control.target.raster.project(self.witness, view)? == control.projection,
+                    "stale_geometry",
+                )?;
+                require(hit["frameId"] == self.doc.root.frame, "foreign_frame")?;
+                require(
+                    hit["backendNodeId"] == control.backend,
+                    "stale_browser_target",
+                )?;
+            }
+            let (current, ()) =
+                self.profile
+                    .read_identity(self.doc, &value["status"], None, single_page)?;
+            require(&current == self.doc, "rotated_document")?;
+            self.live()?;
+            let reading = Reading {
+                state: sample.state,
+                at_ns,
+            };
+            Ok((sample, reading))
+        }
+    }
+
+    struct Control {
+        target: Target,
+        projection: Projection,
+        backend: i64,
+        id: String,
+        owner: String,
+        tag: String,
+        sample: String,
+    }
+
+    pub(crate) struct Probe<'a, 'writer> {
+        inspection: Inspection<'a, 'writer>,
+        control: Control,
+        initial: Sample,
+        armed_ns: u64,
+    }
+
+    impl<'a, 'writer> Probe<'a, 'writer> {
+        /// Before the owner's motion, outside the X grab. Pin the hit and its
+        /// policy now. The cold latch is deliberately not the click baseline.
+        pub(crate) fn arm(
+            profile: &'a mut ProfilePort,
+            doc: &'a OwnedDocument,
+            witness: &'a x11::Witness,
+            target: Target,
+            window: &'a StepWindow<'writer>,
+        ) -> Result<Self> {
+            window.check()?;
+            let binding = binding(profile, doc, witness)?;
+            require(
+                profile.pending_hover.is_none() && profile.deferred_c1.is_none(),
+                "stale_probe",
+            )?;
+            let previous = profile.port.transport.end();
+            let limit = window.deadline().min(previous);
+            let limit = profile.step_end.map_or(limit, |end| end.min(limit));
+            let limit = limit.min(child_deadline(
+                4.,
+                limit.saturating_duration_since(Instant::now()),
+            ));
+            let cutoff_ns = mono_ns()
+                .saturating_add(limit.saturating_duration_since(Instant::now()).as_nanos() as u64);
+            profile.port.transport.deadline(limit);
+            let mut inspection = Inspection {
+                profile,
+                doc,
+                witness,
+                window,
+                previous,
+                session: None,
+                click: None,
+                binding,
+                cutoff_ns,
+            };
+            let control = inspection.resolve(target)?;
+            let (initial, _) = inspection.read(&control, false)?;
+            Ok(Self {
+                inspection,
+                control,
+                initial,
+                armed_ns: mono_ns(),
+            })
+        }
+
+        fn read(&mut self) -> Result<Reading> {
+            let (sample, value) = self.inspection.read(&self.control, true)?;
+            require(sample.same_control(&self.initial), "stale_browser_target")?;
+            Ok(value)
+        }
+
+        /// After the trusted landing and dwell. The owner still rechecks the
+        /// receiver and grant under its own grab before pressing.
+        pub(crate) fn before_button(
+            mut self,
+            checked: Option<Motion>,
+        ) -> Result<Armed<'a, 'writer>> {
+            let motion = checked.ok_or_else(|| Fault::refuse("stale_probe"))?;
+            require(
+                motion.route == x11::HoverMotion::X11
+                    && motion.target == self.control.target
+                    && self.armed_ns <= motion.at_ns
+                    && motion.at_ns <= mono_ns(),
+                "stale_probe",
+            )?;
+            let before = self.read()?;
+            self.inspection.listen(&self.control)?;
+            Ok(Armed {
+                probe: self,
+                before,
+                motion,
+                ready_ns: mono_ns(),
+            })
+        }
+    }
+
+    pub(crate) struct Armed<'a, 'writer> {
+        probe: Probe<'a, 'writer>,
+        motion: Motion,
+        before: Reading,
+        ready_ns: u64,
+    }
+
+    impl<'a, 'writer> Armed<'a, 'writer> {
+        /// Both the release ACK and renderer dispatch must precede the first
+        /// read. The wait spends the original effect budget starting at ACK.
+        pub(crate) fn after_ack(
+            mut self,
+            checked: Option<Ack>,
+        ) -> Result<Confirmation<'a, 'writer>> {
+            let ack = checked.ok_or_else(|| Fault::refuse("stale_probe"))?;
+            require(
+                ack.motion == self.motion
+                    && self.ready_ns <= ack.press_ns
+                    && ack.press_ns < ack.down_ack_ns
+                    && ack.down_ack_ns < ack.release_ack_ns
+                    && ack.release_ack_ns <= mono_ns(),
+                "stale_probe",
+            )?;
+            let room = browser_click_focus_deadline().saturating_duration_since(Instant::now());
+            let cutoff = &mut self.probe.inspection.cutoff_ns;
+            *cutoff = (*cutoff).min(ack.release_ack_ns.saturating_add(room.as_nanos() as u64));
+            self.probe.inspection.await_click()?;
+            let after = self.probe.read()?;
+            Ok(Confirmation {
+                armed: self,
+                ack,
+                after,
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn profile(&mut self) -> &mut ProfilePort {
+            self.probe.inspection.profile
+        }
+    }
+
+    pub(crate) struct Confirmation<'a, 'writer> {
+        armed: Armed<'a, 'writer>,
+        ack: Ack,
+        after: Reading,
+    }
+
+    impl Confirmation<'_, '_> {
+        /// Confirm on a later native paint observation. Do not sleep, extend
+        /// the step, or keep polling for a more favourable latch transition.
+        pub(crate) fn finish(mut self) -> Result<Evidence> {
+            let probe = &mut self.armed.probe;
+            require(
+                mono_ns().saturating_sub(self.after.at_ns) >= LOCAL_PAINT.as_nanos() as u64,
+                "stale_probe",
+            )?;
+            let confirmed = probe.read()?;
+            probe.inspection.close()?;
+            probe.inspection.live()?;
+            let finished_ns = mono_ns();
+            require(finished_ns < probe.inspection.cutoff_ns, "stale_probe")?;
+            Ok(Evidence {
+                binding: probe.inspection.binding,
+                backend: probe.control.backend,
+                latch: probe.initial.latch,
+                ack: self.ack,
+                before: self.armed.before,
+                after: self.after,
+                confirmed,
+                finished_ns,
+                cutoff_ns: probe.inspection.cutoff_ns,
+            })
         }
     }
 }
@@ -9173,6 +10130,7 @@ mod tests {
             diagnostic.request_gpu = false;
             profile.port.click_diagnostic = Some(diagnostic);
             profile.trace_click_cutoff();
+            profile.start_fixture_trace();
             std::thread::scope(|scope| {
                 let (done, finished) = std::sync::mpsc::channel();
                 let peer = scope.spawn(move || {
@@ -9267,6 +10225,13 @@ mod tests {
                 assert_eq!(phases["move_ack"], acknowledged);
                 assert_eq!(phases["initial_cutoff_ms"], 2000);
                 eprintln!("quiet_at={quiet_at} landed={landed} phases={phases}");
+                let (trace, projections) = profile.take_fixture_trace();
+                assert!(projections.is_empty());
+                let motion = trace
+                    .iter()
+                    .find(|row| row["method"] == "mouseMoved")
+                    .unwrap();
+                assert_eq!(motion["ack"].is_u64(), acknowledged);
                 if landed {
                     result.unwrap();
                 } else if acknowledged {

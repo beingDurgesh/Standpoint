@@ -8,7 +8,7 @@ The Python control layer manages session custody and exposes observation, propos
 
 ## Support
 
-Version 0.0.19 adds conditional MCP run discovery, cancellation fixes for owned Browser raster clicks and clearer installed runtime diagnostics. Fixture tests cover these changes. Installed qualification for this release is pending. [Release notes](CHANGELOG.md#0019--2026-12-16)
+Version 0.0.20 preserves proved MCP outcomes when successor views time out, supports opaque proposal replay and close recovery, and aligns Program action offers with receiver readiness. Fixture tests cover these changes. Full installed qualification for this release is pending. [Release notes](CHANGELOG.md#0020--2026-12-17)
 
 | Surface | Evidence |
 |---|---|
@@ -17,14 +17,9 @@ Version 0.0.19 adds conditional MCP run discovery, cancellation fixes for owned 
 | Prepared and saved VM consoles | Fixtures cover graphical guests, saved VNC/SPICE binding and replay, QEMU serial poweroff and Firecracker admission. The external adapted QEMU route saw `INPUT_UNCERTAIN` on Ctrl+D. Installed native guest qualification remains open. |
 | Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` uses staged, attested assets after hosted smoke. A passing `0.0.6` hosted smoke was reported and its receipt is absent. Live end-to-end use with a real AI client remains open. |
 
-The [truth map](MAP.md) links implementations to witnesses and limits. The tracker items below remain open. Audit #26 records partial coverage for #8, #11, #12 and #14 and failures for #9, #10 and #13. [External audit](https://github.com/oguirado/Standpoint/issues/26)
+The truth map links implementations to witnesses and limits. See the live tracker for current open issues. [Truth map](MAP.md) · [Open issues](https://github.com/oguirado/Standpoint/issues?q=is%3Aissue+is%3Aopen)
 
-| Area | Open issues |
-|---|---|
-| MCP and custody | Repeated opens [#1](https://github.com/oguirado/Standpoint/issues/1), unproved delivery [#10](https://github.com/oguirado/Standpoint/issues/10), close arguments [#19](https://github.com/oguirado/Standpoint/issues/19), context expiry [#23](https://github.com/oguirado/Standpoint/issues/23), retained run directories [#24](https://github.com/oguirado/Standpoint/issues/24). |
-| Observation and input | Clipboard and gestures [#7](https://github.com/oguirado/Standpoint/issues/7), visual marks [#8](https://github.com/oguirado/Standpoint/issues/8), OCR [#9](https://github.com/oguirado/Standpoint/issues/9), Program readiness [#11](https://github.com/oguirado/Standpoint/issues/11), first observation [#14](https://github.com/oguirado/Standpoint/issues/14), xcalc [#20](https://github.com/oguirado/Standpoint/issues/20). |
-| Chrome and VM | Dialogs [#17](https://github.com/oguirado/Standpoint/issues/17), downloads and clone diagnostics [#18](https://github.com/oguirado/Standpoint/issues/18), native serial poweroff [#21](https://github.com/oguirado/Standpoint/issues/21). |
-| Install and release | Public schema marker [#5](https://github.com/oguirado/Standpoint/issues/5), Rust test reliability [#12](https://github.com/oguirado/Standpoint/issues/12), bootstrap diagnostics [#13](https://github.com/oguirado/Standpoint/issues/13). |
+External audit #26 recorded partial coverage for #8, #11, #12 and #14 and failures for #9, #10 and #13. [External audit](https://github.com/oguirado/Standpoint/issues/26)
 
 ## Install on Linux
 

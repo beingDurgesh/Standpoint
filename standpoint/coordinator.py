@@ -31,7 +31,8 @@ from standpoint.computer_use import (
 from standpoint.control import (
     BOUND, CAPABILITIES, LAUNCH_LIST, OBSERVE, PROPOSE, SESSION, SESSION_CLOSE,
     SESSION_LIST, SESSION_OPEN, SESSION_RESUME, WAIT_VERIFY, ControlLease, Dispatcher, LaneIdentity, Outcome,
-    RequestStore, _OBSERVATION_EXPIRY, _hold, _reply as _control_reply, _request_scale, _unbound, canonical,
+    RequestStore, _OBSERVATION_EXPIRY, _hold, _reply as _control_reply, _request_scale, _transient_context_read,
+    _unbound, canonical,
 )
 from standpoint.decision_source import SuppliedDecision
 from standpoint.effects import (
@@ -405,6 +406,7 @@ class Observation:
         self.program_controls = None
         self.windows = None
         self.raster = False
+        self.program_raster_actions = frozenset()
         self.expires_ns = observation_expiry(scale)
         self.lock = Lock()
         self.timer = Timer(max(0, observation_remaining_ns(self.expires_ns)) / 1e9, self.release)
@@ -455,6 +457,14 @@ class BrowserSettlementFrame:
     def release(self):
         if (frame := self.take()) is not None:
             cancel_native_frame(self.session, frame, self.metadata)
+
+
+@dataclass
+class _SuccessorView:
+    request_id: str
+    deadline: float
+    fallback: Outcome
+    abandoned: bool = False
 
 
 @dataclass(frozen=True)
@@ -550,8 +560,8 @@ class _TransportJournal(RequestStore):
         db.execute("PRAGMA auto_vacuum=FULL")
         super()._enable_wal(db)
 
-    def claim(self, request_id, sha):
-        saved = super().claim(request_id, sha)
+    def claim(self, request_id, sha, *, opaque=None):
+        saved = super().claim(request_id, sha, opaque=opaque)
         if saved is None:
             self.admissions += 1
         return saved
@@ -562,6 +572,7 @@ class _TransportJournal(RequestStore):
                 "SELECT id FROM requests WHERE namespace=? ORDER BY rowid DESC LIMIT -1 OFFSET ?",
                 (self.namespace, _REPLAY_REQUESTS))} - pinned
             keys = [(self.namespace, key) for key in expired]
+            db.executemany("DELETE FROM action_contexts WHERE namespace=? AND request_id=?", keys)
             db.executemany("DELETE FROM observation_claims WHERE namespace=? AND request_id=?", keys)
             db.executemany("DELETE FROM requests WHERE namespace=? AND id=?", keys)
             replies = [json.loads(body) for (body,) in db.execute(
@@ -1514,9 +1525,9 @@ class SessionActor:
         self.capture_pool = None
         self.capture_flight = None
         self.startup_capture = None
-        self.capture_lock = Lock()
-        self.view_capture = None
-        self.early_view = False
+        # The actor registers the view. The coordinator decides abandonment and completion.
+        self.view_lock = Lock()
+        self.successor_view = None
         self.pending_jobs = 0
         self.replay_check = None
         self.allocation = self.session = self.lease = self.observation = self.proposal = None
@@ -1527,10 +1538,10 @@ class SessionActor:
         self.open_request_id = None
         self.program_image = None
         self.browser = None
-        self.opened = None
         self.ready_views = False
         self.closing = Event()
         self.close_context = None
+        self.cleanup_grant = None
         self.state = "OPENING"
         self.cleanup_timed_out = False
         self.input_fenced = False
@@ -1622,6 +1633,10 @@ class SessionActor:
     def request_close(self, request):
         context = request["context"]
         self.close_context = {key: context[key] for key in (*BOUND, "session_id")}
+        grant = getattr(request, "opaque_context", None)
+        if grant is not None:
+            self.cleanup_grant = (request.opaque_scope,
+                                  replace(grant, targets=frozenset(), guest_extent=None, expires_ns=None, spent=True))
         self.closing.set()
 
     def _status(self):
@@ -2267,7 +2282,6 @@ class SessionActor:
         opened = Outcome(True, "OK", {"schema": SESSION, **context, "context": context,
                                       "state": "VISUAL_ONLY" if limitation else self.state, "kind": self.kind,
                                       "pace": args["pace"], "risk_ceiling": args["risk_ceiling"], **profile})
-        self.opened = opened
         if "ready_include" not in args:
             return opened
         viewed = self._with_view(opened, args["ready_include"], request)
@@ -2313,6 +2327,9 @@ class SessionActor:
                              for begin, end in tuple(progress.captures) if begin < cutoff)
 
     def _with_view(self, outcome, include, request, settlement_frame=None):
+        fallback = replace(outcome, result=outcome.result | {"next_action": "observe"})
+        with self.view_lock:
+            self.successor_view = _SuccessorView(request["request_id"], request.deadline, fallback)
         if self.kind == "vm":
             include = list(dict.fromkeys((*include, "image", "targets")))
         view_args = {"include": include}
@@ -2322,14 +2339,14 @@ class SessionActor:
         view.view_deadline = request.deadline
         view.scale = getattr(request, "scale", None)
         view.settlement_frame = settlement_frame
-        fallback = {"next_action": "observe"} | outcome.result
-        with _dispatch_span("successor_projection", enabled=self.kind == "program"):
+        timed = self.kind == "program" or (self.kind == "browser" and request.get("op") == PROPOSE)
+        with _dispatch_span("successor_projection", enabled=timed):
             try:
                 observed = self.observe(view)
             except Exception:
-                return replace(outcome, result=fallback)
+                return fallback
             if not observed.ok:
-                return replace(outcome, result=fallback)
+                return fallback
             result, observation = outcome.result, observed.result
             binding = observation.get("next_context")
             if binding is not None and binding == result.get("next_context", result.get("context")):
@@ -2359,8 +2376,6 @@ class SessionActor:
         # A native capture can outlive the response. Only the actor can adopt
         # its frame. Expired captures are drained by frame ID off the actor.
         deadline = request.view_deadline
-        with self.capture_lock:
-            self.view_capture = (request["request_id"], deadline)
         if (time.monotonic() >= deadline or self.closing.is_set() or self.stopping.is_set()
                 or (self.capture_flight is not None and not self.capture_flight.done())):
             return None
@@ -2377,11 +2392,9 @@ class SessionActor:
                 if trace is not None:
                     capture_spans = (("discarded_capture", submitted_ns, time.monotonic_ns()),)
             else:
-                with self.capture_lock:
-                    if time.monotonic() < deadline:
-                        self.view_capture = None
-                        discarded = frame is None
-                        return frame
+                if time.monotonic() < deadline:
+                    discarded = frame is None
+                    return frame
             if not capture.cancel():
                 self.capture_flight = self.capture_pool.submit(self._discard_capture, session, capture)
             return None
@@ -2598,6 +2611,7 @@ class SessionActor:
                 return controls is not None and controls.click_refusal(target, calculator=readback.calculator) is None
 
             retained_targets = []
+            raster_actions = set()
             ocr_deadline = getattr(request, "deadline", deadline)
             result = public_observation(_context(self.lease), identity, metadata, projection_frame, self.images,
                                         kind=self.kind, modal=browser_modal or (window is not None and window.dialog),
@@ -2606,7 +2620,8 @@ class SessionActor:
                                         program_save=save_offer, compact=compact,
                                         calculator=readback is not None and readback.calculator,
                                         raster=raster and callable(getattr(frame, "resolve_mark", None)),
-                                        retained_targets=retained_targets, click_filter=click_filter, windows=windows,
+                                        retained_targets=retained_targets, retained_raster_actions=raster_actions,
+                                        click_filter=click_filter, windows=windows,
                                         window_input=can_execute, ocr_languages=request["args"].get("ocr_languages"),
                                         ocr_expires_ns=None if ocr_deadline is None else int(ocr_deadline * 1e9))
             if browser_modal and "key" in result["capabilities"]["actions"]:
@@ -2672,7 +2687,9 @@ class SessionActor:
                                            request_id=request.get("request_id"))
             self.observation.program_controls = controls
             self.observation.windows = windows
-            self.observation.raster = "click_at" in result["capabilities"]["actions"]
+            self.observation.raster = bool(raster_actions)
+            if self.kind == "program":
+                self.observation.program_raster_actions = frozenset(raster_actions)
             self.observation.browser_tabs = browser_tabs if browser_input else None
             self.observation.browser_modal = browser_modal
             if windows is not None and self.lease != self.published_lease:
@@ -2687,7 +2704,7 @@ class SessionActor:
             finally:
                 del frame
 
-    def _current_observation(self, observation):
+    def _current_observation(self, observation, *, retry_busy=False):
         if observation.frame is None or observation_remaining_ns(observation.expires_ns) <= 0:
             return False
         if observation.window is None:
@@ -2699,7 +2716,9 @@ class SessionActor:
             else:
                 current = program_window(self.session, binding, observation.metadata, project=_program_window)
             return current == observation.window
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            if retry_busy and _transient_context_read(error):
+                raise
             return False
 
     def _program_detail(self, action, reason, *, stage="program_input"):
@@ -2799,6 +2818,8 @@ class SessionActor:
             _, native_action = tab
             tabs = observed.browser_tabs or {}
             return native_action["kind"] != "tab_key" or native_action["keysym"] in tabs.get("tab_shortcuts", ())
+        if self.kind == "program" and kind not in observed.program_raster_actions:
+            return False
         execute = "execute_raster" if self.kind == "browser" else "execute_decision"
         return observed.raster and callable(getattr(self.allocation, execute, None))
 
@@ -3276,8 +3297,8 @@ class SerialVmActor(SessionActor):
             "limitations": ["fixture_text_projection", "serial_grammar:echo_<16-64hex>|count|true|false"],
         }, expires_ns=self.observation.expires_ns)
 
-    def _current_observation(self, observation):
-        if not super()._current_observation(observation):
+    def _current_observation(self, observation, *, retry_busy=False):
+        if not super()._current_observation(observation, retry_busy=retry_busy):
             return False
         serial = self._serial()
         if serial is None:
@@ -3601,35 +3622,35 @@ class TransportCoordinator(Dispatcher):
                 return actor.lease
 
     def _check_action(self, context, action):
+        # The coordinator holds the actor table stable through fresh admission.
         if context.binding["display_endpoint"].startswith("display:serial-"):
             if not serial_action_allowed(action):
                 return False
-        with self.lock:
-            actor = self.sessions.get(context.binding["session_id"])
-            if self._session_key_denied(actor, action):
-                return False
-            observed = actor.observation if actor is not None else None
-            kind = action["kind"]
-            if observed is None or observed.identity != context.binding["observation_id"]:
-                if kind not in RASTER_ACTIONS and kind != "select_window":
-                    return super()._check_action(context, action)
-                raise self._invalid_context()
-            region = action.get("region")
-            if not actor._observation_allows(observed, action, region):
-                return False
-            if kind not in RASTER_ACTIONS:
+        actor = self.sessions.get(context.binding["session_id"])
+        if self._session_key_denied(actor, action):
+            return False
+        observed = actor.observation if actor is not None else None
+        kind = action["kind"]
+        if observed is None or observed.identity != context.binding["observation_id"]:
+            if kind not in RASTER_ACTIONS and kind != "select_window":
                 return super()._check_action(context, action)
-            if kind == "key_visible" and action["keysym"].lower() in _WINDOW_SHORTCUTS:
-                return
-            if actor.browser is not None and OwnedBrowser.tab_command(observed, action) is not None:
-                return
-            try:
-                actor._raster_point(observed, action.get("x"), action.get("y"), action.get("mark_id"),
-                                    region, action=action)
-            except InvalidRequest as error:
-                if error.data["reason"] in {"unavailable", "out_of_bounds"}:
-                    return False
-                raise
+            raise self._invalid_context()
+        region = action.get("region")
+        if not actor._observation_allows(observed, action, region):
+            return False
+        if kind not in RASTER_ACTIONS:
+            return super()._check_action(context, action)
+        if kind == "key_visible" and action["keysym"].lower() in _WINDOW_SHORTCUTS:
+            return
+        if actor.browser is not None and OwnedBrowser.tab_command(observed, action) is not None:
+            return
+        try:
+            actor._raster_point(observed, action.get("x"), action.get("y"), action.get("mark_id"),
+                                region, action=action)
+        except InvalidRequest as error:
+            if error.data["reason"] in {"unavailable", "out_of_bounds"}:
+                return False
+            raise
 
     @staticmethod
     def _session_key_denied(actor, action):
@@ -3658,7 +3679,7 @@ class TransportCoordinator(Dispatcher):
             projected, image = _observation_content({"result": observed}, self, identity)
             observed = projected["result"]
         with self._contexts_lock:
-            if "click_at" in observed["capabilities"]["actions"]:
+            if any(action in RASTER_ACTIONS for action in observed["capabilities"]["actions"]):
                 with self.lock:
                     actor = self.sessions.get(observed["session_id"])
                     current = actor.observation if actor is not None else None
@@ -3673,7 +3694,7 @@ class TransportCoordinator(Dispatcher):
                 expires_ns = reply.get(_OBSERVATION_EXPIRY)
                 reply = super()._finish_context(request, reply, identity, publish=True)
                 delivery = super()._finish_context(
-                    {"op": OBSERVE, "context": observed["context"], "args": {}},
+                    {"op": OBSERVE, "context": observed["context"], "args": {}, "request_id": request["request_id"]},
                     {"ok": True, "result": observed, _OBSERVATION_EXPIRY: expires_ns}, identity, publish=True)
                 reply |= {key: delivery[key] for key in ("context", "context_ttl_ms") if key in delivery}
                 observed = {key: value for key, value in observed.items() if key != "context"}
@@ -3692,10 +3713,15 @@ class TransportCoordinator(Dispatcher):
             matches = current is not None and current.identity == observation_id
             if matches:
                 current.raster = False
+                if actor.kind == "program":
+                    current.program_raster_actions = frozenset()
+                    current.targets = tuple(row for row in current.targets if row["source"] != "visual")
         caps = observed["capabilities"].copy()
-        tab_actions = ({"key_visible"} if caps.get("tab_shortcuts") else set()) | (
+        independent_actions = ({"key_visible"} if caps.get("tab_shortcuts") or "select_window" in caps["actions"] else set()) | (
             {"type_visible"} if caps.get("tab_url") else set())
-        caps["actions"] = [action for action in caps["actions"] if action not in RASTER_ACTIONS or action in tab_actions]
+        caps["actions"] = [
+            action for action in caps["actions"] if action not in RASTER_ACTIONS or action in independent_actions
+        ]
         caps["effects"] = [effect for effect in caps["effects"] if effect != "program-region-change"]
         caps["input"] = bool(caps["actions"])
         if not caps["input"]:
@@ -3899,19 +3925,26 @@ class TransportCoordinator(Dispatcher):
             return reply
         lease = actor.lease
         if (actor.closing.is_set() or self.stopping.is_set() or actor.authority_revoked or actor.input_fenced
-                or lease is None or context != _context(lease)):
+                or actor.state != "AGENT" or lease is None or context != _context(lease)):
             if op in {PROPOSE, WAIT_VERIFY}:
                 return dict(reply, result=_past_result(result))
             refusal = _no_lease("connection_closing") if self.stopping.is_set() else actor.lease_refusal(request)
             return _reply(request, sha, refusal)
         actor.published_lease = lease
         view = result.get("observation")
-        if view is not None and (actor.observation is None or actor.observation.identity != view["observation_id"]
-                                 or actor.observation.expires_ns != reply.get(_OBSERVATION_EXPIRY)
-                                 or observation_remaining_ns(actor.observation.expires_ns) <= 0):
-            reply = dict(reply, result={"next_action": "observe"}
-                         | {key: value for key, value in result.items() if key != "observation"})
+        if view is not None and not self._view_matches(actor, request, view, reply.get(_OBSERVATION_EXPIRY)):
+            reply = dict(reply, result={key: value for key, value in result.items() if key != "observation"}
+                         | {"next_action": "observe"})
         return reply
+
+    @staticmethod
+    def _view_matches(actor, request, view, expires_ns):
+        observed, lease = actor.observation, actor.lease
+        return (observed is not None and lease is not None and observed.frame is not None and observed.timer is not None
+                and observed.request_id == request["request_id"] and observed.identity == view["observation_id"]
+                and view.get("frame", {}).get("id", observed.identity) == observed.metadata["frame_id"]
+                and view.get("context") == _context(lease) and observed.metadata["control_epoch"] == lease.control_epoch
+                and observed.expires_ns == expires_ns and observation_remaining_ns(expires_ns) > 0)
 
     def _run(self, actor, request, sha, *, pending=None):
         with self.images.track():
@@ -3929,6 +3962,7 @@ class TransportCoordinator(Dispatcher):
                     return actor.lease_refusal(request)
                 if actor.closing.is_set():
                     actor.close_context = None
+                    actor.cleanup_grant = None
                     actor.closing.clear()
                 if not actor._prior_close_admits(request, lease):
                     return actor.lease_refusal(request)
@@ -3984,9 +4018,30 @@ class TransportCoordinator(Dispatcher):
             outcome = (_observe_failure(error) if op == OBSERVE and actor.browser is not None
                        else Outcome(False, "UNCERTAIN_OUTCOME"))
         retired = None
+        closed = False
         try:
-            with self.lock:
+            with self.lock, actor.view_lock:
+                view = actor.successor_view
+                owns_view = view is not None and view.request_id == request["request_id"]
                 try:
+                    if owns_view:
+                        observation = outcome.result.get("observation")
+                        lease = actor.lease
+                        context = outcome.result.get("context" if op == SESSION_OPEN else "next_context")
+                        # Commit the reply under the same lock as the timeout/duplicate decision.
+                        # A frame adopted inside the actor is still provisional here.
+                        if (view.abandoned or time.monotonic() >= view.deadline or observation is None
+                                or actor.closing.is_set() or self.stopping.is_set()
+                                or actor.authority_revoked or actor.input_fenced
+                                or actor.state != "AGENT" or lease is None or context != _context(lease)
+                                or not self._view_matches(actor, request, observation, outcome.expires_ns)):
+                            current = actor.observation
+                            if current is not None and current.request_id == view.request_id:
+                                retired, actor.observation = current, None
+                            outcome = view.fallback
+                            proposal = actor.proposal
+                            if proposal is not None and proposal.request_id == view.request_id:
+                                proposal.outcome = outcome
                     if actor.closing.is_set() or self.stopping.is_set():
                         if op == OBSERVE:
                             retired, actor.observation = actor.observation, None
@@ -4008,21 +4063,22 @@ class TransportCoordinator(Dispatcher):
                         return reply
                     return self._record(request, sha, outcome)
                 except Exception:
-                    if op == OBSERVE and retired is None:
-                        retired, actor.observation = actor.observation, None
+                    current = actor.observation
+                    if retired is None and (op == OBSERVE or (owns_view and current is not None
+                                                             and current.request_id == view.request_id)):
+                        retired, actor.observation = current, None
                     if op == SESSION_CLOSE:
                         return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
                     raise
                 finally:
-                    if op == SESSION_OPEN:
-                        actor.opened = None
-                    actor.view_capture = None
-                    actor.early_view = False
+                    if owns_view:
+                        actor.successor_view = None
                     self.flights.pop(request["request_id"], None)
                     self.responses.pop(request["request_id"], None)
                     actor.pending_jobs -= 1
                     self._prune_proposals(actor)
                     if actor.state == "CLOSED":
+                        closed = True
                         self.sessions.pop(actor.identity, None)
                         self.run_bindings = {key: route for key, route in self.run_bindings.items()
                                              if route.actor_id != actor.identity}
@@ -4032,6 +4088,9 @@ class TransportCoordinator(Dispatcher):
                         if not actor.busy:
                             actor.pool.shutdown(wait=False)
         finally:
+            if closed:
+                with self._contexts_lock:
+                    self._forget_context(actor.identity)
             if retired is not None:
                 retired.release()
 
@@ -4042,25 +4101,17 @@ class TransportCoordinator(Dispatcher):
                 return _reply(request, sha, actor.pending_verification(proposal))
             return _reply(request, sha, _hold("verification", "verification_pending", "wait_verify",
                                               retry_after_ms=50, result={"status": "pending"}))
-        with actor.capture_lock:
-            capture = actor.view_capture
-            expired_view = (capture is not None and capture[0] == request["request_id"]
-                            and time.monotonic() >= capture[1])
         if request["op"] == SESSION_OPEN:
             self.sessions[actor.identity] = actor
-            if expired_view and actor.opened is not None:
-                actor.early_view = True
-                opened = replace(actor.opened, result={"next_action": "observe"} | actor.opened.result)
-                return self._publish_context(actor, request, sha, _reply(request, sha, opened))
+        with actor.view_lock:
+            view = actor.successor_view
+            if view is not None and view.request_id == request["request_id"] and time.monotonic() >= view.deadline:
+                view.abandoned = True
+                return self._publish_context(actor, request, sha, _reply(request, sha, view.fallback))
         result = actor.snapshot()
         result.update(status="pending", retry_after_ms=50, original_request_id=request["request_id"])
         proposal = actor.proposal
         if proposal is not None and request["request_id"] == proposal.request_id:
-            if (expired_view and proposal.outcome is not None
-                    and proposal.outcome.code in {"SETTLED", "UNPROVED"}):
-                actor.early_view = True
-                outcome = replace(proposal.outcome, result={"next_action": "observe"} | proposal.outcome.result)
-                return self._publish_context(actor, request, sha, _reply(request, sha, outcome))
             result.update(actor.pending_verification(proposal).result)
         return _reply(request, sha, Outcome(True, "ACCEPTED", result))
 
@@ -4262,6 +4313,8 @@ class TransportCoordinator(Dispatcher):
                     or any(not check.result() for check in done)):
                 return historical
             if pending or any(target.busy for target in targets):
+                if getattr(request, "opaque_context", None) is not None:
+                    return historical
                 return _reply(request, sha, _hold("replay", "session_status_pending", "wait_original", retry_after_ms=50))
             if request["op"] == SESSION_OPEN:
                 actor = self.sessions.get(saved["result"]["session_id"])
@@ -4301,6 +4354,16 @@ class TransportCoordinator(Dispatcher):
     def _mcp_reply_scope(self, params):
         request_id = params.get("request_id") if isinstance(params, dict) else None
         return self._track_requests({request_id}) if isinstance(request_id, str) else nullcontext()
+
+    def _opaque_cleanup_grant(self, scope, token, identity):
+        with self.lock:
+            for actor in self.sessions.values():
+                if actor.cleanup_grant is None or actor.state == "CLOSED":
+                    continue
+                owner, grant = actor.cleanup_grant
+                if owner == scope and grant.token == token and grant.identity == identity:
+                    return grant
+        return None
 
     @contextmanager
     def _track_requests(self, keys, *, request=None):
@@ -4351,11 +4414,18 @@ class TransportCoordinator(Dispatcher):
         request_id, op = request["request_id"], request["op"]
         if op == WAIT_VERIFY and "original_request_id" in request["args"]:
             return self._wait_original(request, identity, sha, deadline)
-        with self.lock:
+        opaque = getattr(request, "opaque_context", None)
+        call = getattr(request, "mcp_call", None)
+        with (self._contexts_lock if opaque is not None else nullcontext()), self.lock:
             if identity != self.identity:
                 return _reply(request, sha, _no_lease("session_not_on_connection"))
             if self.stopping.is_set():
                 return _reply(request, sha, _no_lease("connection_closing"))
+            if opaque is not None and request.opaque_scope != self._context_scope:
+                raise self._invalid_context()
+            saved = self.requests.lookup(request_id, sha) if opaque is not None else None
+            if saved == "REQUEST_ID_CONFLICT":
+                return _reply(request, sha, Outcome(False, saved))
             session_id = request["context"].get("session_id")
             actor = self.sessions.get(session_id)
             if actor is None:
@@ -4364,15 +4434,16 @@ class TransportCoordinator(Dispatcher):
                     if op not in {SESSION_CLOSE, PROPOSE, WAIT_VERIFY}:
                         return _reply(request, sha, _no_lease("session_closed"))
                     actor = closed
-                elif not _unbound(request):
+                elif not _unbound(request) and not (opaque is not None and isinstance(saved, dict)):
                     return _reply(request, sha, _no_lease("session_not_on_connection"))
             denial = (actor.lease_refusal(request) if isinstance(actor, SessionActor) else
                       _no_lease("session_closed" if isinstance(actor, _ClosedSession) else "lease_unavailable"))
             denied = _reply(request, sha, denial)
-            saved = self.requests.lookup(request_id, sha)
+            if opaque is None:
+                saved = self.requests.lookup(request_id, sha)
+                if saved == "REQUEST_ID_CONFLICT":
+                    return _reply(request, sha, Outcome(False, saved))
             polling = (op == WAIT_VERIFY and isinstance(saved, dict) and saved["result"].get("status") == "pending")
-            if saved == "REQUEST_ID_CONFLICT":
-                return _reply(request, sha, Outcome(False, saved))
             if saved == "UNCERTAIN_OUTCOME" and request_id in self.listing:
                 stage = "session_list" if op == SESSION_LIST else op
                 return _reply(request, sha, _hold(stage, "original_request_pending", "retry_original",
@@ -4398,14 +4469,21 @@ class TransportCoordinator(Dispatcher):
                 future = actor.pool.submit(copy_context().run, self._run, actor, request, sha, pending=saved)
                 self.responses[request_id] = (op, future)
             elif isinstance(saved, dict):
+                if opaque is not None:
+                    if op == SESSION_CLOSE:
+                        return saved
+                    historical = dict(saved, result=_past_result(saved["result"]))
+                else:
+                    historical = denied
                 if not saved["ok"] and not (op in {PROPOSE, WAIT_VERIFY} and saved["code"] == "UNPROVED"):
+                    if opaque is not None:
+                        return historical
                     return saved if actor is None or actor.admits(request) else denied
-                historical = denied
                 if op in {PROPOSE, WAIT_VERIFY}:
                     if "observation" in saved["result"]:
                         saved = dict(saved, result={key: value for key, value in saved["result"].items()
                                                    if key != "observation"})
-                    proposal = actor.proposals.get(saved["result"].get("proposal_id"))
+                    proposal = actor.proposals.get(saved["result"].get("proposal_id")) if actor is not None else None
                     if proposal is not None and request["context"] == proposal.context:
                         historical = dict(saved, result=_past_result(saved["result"]))
                 targets = self._replay_targets(request, saved, actor)
@@ -4423,6 +4501,8 @@ class TransportCoordinator(Dispatcher):
                     return saved
                 if any(target.busy or (target.replay_check is not None and not target.replay_check.done())
                        for target in targets):
+                    if opaque is not None:
+                        return historical
                     return _reply(request, sha, _hold("replay", "session_busy", "wait_original", retry_after_ms=50))
                 checks = []
                 for target, state in targets.items():
@@ -4434,6 +4514,33 @@ class TransportCoordinator(Dispatcher):
                             and actor.state == "CLOSED" and actor.admits(request)):
                         return self._record(request, sha, actor.close())
                     return _reply(request, sha, Outcome(False, saved))
+                if opaque is not None:
+                    current = self._contexts.get(opaque.token)
+                    if op == SESSION_CLOSE:
+                        cleanup = getattr(actor, "cleanup_grant", None)
+                        retained = cleanup is not None and (cleanup[0], cleanup[1].token) == (
+                            request.opaque_scope, opaque.token)
+                        if (isinstance(actor, _ClosedSession)
+                                or (current is None and not retained)):
+                            return denied
+                    else:
+                        status = self._dynamic_context_snapshot(current if current is not None else opaque)
+                        if current is None and isinstance(status, tuple):
+                            status = "STALE_FRAME"
+                        native = getattr(request, "opaque_status", "STALE_FRAME")
+                        if isinstance(status, tuple):
+                            status = native
+                        elif status == "STALE_FRAME" and native in {"NO_LEASE", "INPUT_UNCERTAIN"}:
+                            status = native
+                        if status == "HOLD":
+                            return _reply(request, sha, _hold(PROPOSE, "session_busy", "retry_original",
+                                                               retry_after_ms=50))
+                        if status == "NO_LEASE":
+                            return denied
+                        if status is not True:
+                            return _reply(request, sha, Outcome(False, status))
+                        if self._check_action(current, request.opaque_action) is False:
+                            return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
                 if actor is not None and not actor.admits(request):
                     return denied
                 if op == PROPOSE and not (isinstance(actor, SessionActor) and actor.input_fenced):
@@ -4448,9 +4555,20 @@ class TransportCoordinator(Dispatcher):
                                                                  expectation.get("region"),
                                                                  expectation_kind=expectation.get("kind")))):
                         return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
-                claim = self.requests.claim(request_id, sha)
+                claim = (self.requests.claim(request_id, sha, opaque=(request.opaque_scope, opaque))
+                         if opaque is not None else self.requests.claim(request_id, sha))
                 if claim is not None:
                     return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
+                if opaque is not None and op == PROPOSE:
+                    spend = current if not request["dry_run"] else None
+                    if call is not None and (reason := call.admit(spend)) is not None:
+                        from standpoint.mcp import _interrupted_reply
+
+                        reply = _interrupted_reply(request, sha, reason)
+                        self.requests.complete(request_id, sha, reply)
+                        return reply
+                    if call is None and spend is not None:
+                        spend.spent = True
                 if op == SESSION_CLOSE and isinstance(actor, _ClosedSession):
                     # A dry-run reply has no session ID for the journal sweep to read.
                     actor.close_request_id = request_id
@@ -4477,7 +4595,8 @@ class TransportCoordinator(Dispatcher):
                         lease = actor.lease
                         if lease.admits(request, actor.principal) or actor._published_admits(request, lease):
                             actor.request_close(request)
-                    elif actor.busy and not (op == OBSERVE and actor.early_view and actor.pending_jobs == 1):
+                    elif actor.busy and not (op == OBSERVE and actor.pending_jobs == 1
+                                             and (view := actor.successor_view) is not None and view.abandoned):
                         if op == WAIT_VERIFY:
                             proposal = actor.proposals[request["args"]["proposal_id"]]
                             if proposal.outcome is None:
@@ -4488,7 +4607,6 @@ class TransportCoordinator(Dispatcher):
                     self.flights[request_id] = actor
                     future = actor.pool.submit(copy_context().run, self._run, actor, request, sha)
                     self.responses[request_id] = (op, future)
-                    call = getattr(request, "mcp_call", None)
                     if call is not None:
                         # The durable claim's owner outlives the RPC response budget.
                         call.follow(future)

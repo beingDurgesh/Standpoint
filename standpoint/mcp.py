@@ -16,8 +16,8 @@ from time import monotonic_ns
 import tomllib
 
 from standpoint.control import (
-    OBSERVE, PROPOSE, Dispatcher, InvalidRequest, Outcome, _reply as control_reply, _with_hold_detail, canonical,
-    decode_message, project_reply_remedy, stdio_lines,
+    OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, Outcome,
+    _reply as control_reply, _with_hold_detail, canonical, decode_message, project_reply_remedy, stdio_lines,
 )
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA, observation_remaining_ns
 from standpoint.program import _dispatch_trace
@@ -522,9 +522,8 @@ def _journal_interruption(dispatcher, request, identity, sha, reason, saved):
 
 
 def _dispatch_bound_call(dispatcher, tool, params, identity, call):
-    """Use the production registry and recheck transport control at context spend."""
-    resolved = None
-    denied = False
+    """Authenticate opaque bindings for normalization before checking fresh input authority."""
+    resolved = action_arg = scope = None
 
     def check_context(entry, principal):
         if (entry is None or dispatcher._contexts.get(entry.token) is not entry or entry.spent
@@ -532,56 +531,92 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
             raise dispatcher._invalid_context()
 
     def resolve(token, action, principal):
-        nonlocal resolved, denied
+        nonlocal resolved, action_arg, scope
         with dispatcher._contexts_lock:
+            scope = dispatcher._context_scope
             entry = dispatcher._contexts.get(token)
-            if action is None:
-                if entry is None or entry.identity != principal:
+            if entry is None and action is None and dispatcher.authority is None:
+                entry = dispatcher._opaque_cleanup_grant(scope, token, principal)
+            if entry is None:
+                if not isinstance(principal, LaneIdentity) or not token.isascii():
                     raise dispatcher._invalid_context()
-                return entry.binding
+                binding = dispatcher.requests.context_binding(scope, token, principal)
+                if binding is None:
+                    raise dispatcher._invalid_context()
+                entry = ActionContext(token, principal, binding, frozenset(), None, None, spent=True)
+            elif entry.identity != principal:
+                raise dispatcher._invalid_context()
             resolved = entry
-            check_context(resolved, principal)
-        if dispatcher._facade_live is None:
-            raise dispatcher._invalid_context()
-        status = dispatcher._facade_live(resolved, True)
-        if status is not True:
-            with dispatcher._contexts_lock:
-                check_context(resolved, principal)
-                raise dispatcher._invalid_context(retry=status is None
-                                                  and dispatcher._facade_live(resolved, False) is not False)
-        denied = dispatcher._check_action(resolved, action) is False
-        return resolved.binding
+            action_arg = action
+            return entry.binding
 
     request = dispatcher.registry.from_mcp(tool, params, identity, resolve_context=resolve)
-    if hasattr(request, "started"):
+    if call is not None and hasattr(request, "started"):
         request.started = call.ingress_ns / 1e9
     saved = None
-    if request["op"] == PROPOSE:
+    op = request["op"]
+    if resolved is not None or (call is not None and op == PROPOSE):
         sha = digest(canonical(request))
         saved = dispatcher.requests.lookup(request["request_id"], sha)
-    if resolved is None:
-        reason = call.admit()
-    else:
-        with dispatcher._contexts_lock:
-            check_context(resolved, identity)
-            status = dispatcher._facade_live(resolved, False)
+    reason = None
+    dynamic_opaque = resolved is not None and dispatcher.authority is None
+    if dynamic_opaque:
+        request.opaque_context = resolved
+        request.opaque_scope = scope
+        request.opaque_action = action_arg
+        if saved is None:
+            if op == PROPOSE:
+                request.opaque_status = dispatcher._dynamic_context_status(resolved, True)
+                request.mcp_call = call
+            elif op == SESSION_CLOSE and call is not None:
+                reason = call.admit()
+    elif resolved is not None and saved is None:
+        if op == PROPOSE:
+            with dispatcher._contexts_lock:
+                check_context(resolved, identity)
+            if dispatcher._facade_live is None:
+                raise dispatcher._invalid_context()
+            status = dispatcher._facade_live(resolved, True)
             if status is not True:
-                raise dispatcher._invalid_context(retry=status is None)
-            if denied:
-                request.capability_denied = True
-            reason = call.admit(resolved if saved is None and not request["dry_run"] and not denied else None)
-    if request["op"] == PROPOSE:
+                with dispatcher._contexts_lock:
+                    check_context(resolved, identity)
+                    raise dispatcher._invalid_context(retry=status is None
+                                                      and dispatcher._facade_live(resolved, False) is not False)
+            denied = dispatcher._check_action(resolved, action_arg) is False
+        with dispatcher._contexts_lock:
+            if dispatcher._contexts.get(resolved.token) is not resolved:
+                raise dispatcher._invalid_context()
+            spend = None
+            if op == PROPOSE:
+                check_context(resolved, identity)
+                status = dispatcher._facade_live(resolved, False)
+                if status is not True:
+                    raise dispatcher._invalid_context(retry=status is None)
+                if denied:
+                    request.capability_denied = True
+                elif not request["dry_run"]:
+                    spend = resolved
+            if call is not None:
+                reason = call.admit(spend)
+            elif spend is not None:
+                spend.spent = True
+    elif call is not None:
+        reason = call.admit()
+    if call is not None and op == PROPOSE and not dynamic_opaque:
         terminal = _pre_input_terminal(request, sha, saved)
         if (reason is not None and saved is None) or terminal is not None:
             reply = _journal_interruption(dispatcher, request, identity, sha, reason, terminal)
             if reply is not None:
                 return reply
         elif saved is None and hasattr(request, "started") and not request["dry_run"]:
-            # The coordinator attaches this candidate only if it wins the request claim.
             request.mcp_call = call
     elif reason is not None:
         return _interrupted_reply(request, digest(canonical(request)), reason)
     reply = _with_hold_detail(dispatcher._dispatch(request, identity))
+    if resolved is not None and not dynamic_opaque and saved is None:
+        with dispatcher._contexts_lock:
+            if scope == dispatcher._context_scope:
+                dispatcher.requests.remember_context(scope, request["request_id"], resolved, sha=sha)
     return dispatcher._finish_context(request, reply, identity, publish=True)
 
 

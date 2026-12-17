@@ -1788,6 +1788,8 @@ struct GroupTermGrace {
     timing: ClosePhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     survivors: Option<Vec<TermSurvivor>>,
+    #[serde(skip)]
+    escalated: bool,
 }
 
 #[derive(Serialize)]
@@ -2550,16 +2552,13 @@ impl Group {
                     }
                     thread::sleep(remaining.min(Duration::from_millis(25)));
                 };
-                // An escalation remains part of the receipt if cleanup has to be retried.
-                if term_grace
-                    .as_ref()
-                    .is_none_or(|phase| phase.timing.outcome != "expired")
-                {
-                    *term_grace = Some(GroupTermGrace {
-                        timing: ClosePhase::waited(started, exited, "exited"),
-                        survivors,
-                    });
-                }
+                // Report this wait while preserving the close method across retries.
+                let escalated = !exited || term_grace.as_ref().is_some_and(|phase| phase.escalated);
+                *term_grace = Some(GroupTermGrace {
+                    timing: ClosePhase::waited(started, exited, "exited"),
+                    survivors,
+                    escalated,
+                });
             }
             // Descendants can outlive a leader that exited during TERM grace.
             signal(Signal::KILL)?;
@@ -5981,6 +5980,14 @@ impl Owned {
         w: &Witness,
         after_notify: impl FnOnce(),
     ) -> Result<Value> {
+        self.finish_with_notification(|owned, profile| owned.notify(x, w, profile), after_notify)
+    }
+
+    fn finish_with_notification(
+        &mut self,
+        notify: impl FnOnce(&Self, &crate::profile::Candidate) -> Result<bool>,
+        after_notify: impl FnOnce(),
+    ) -> Result<Value> {
         self.sample_source_access();
         let Some(profile) = &self.profile else {
             after_notify();
@@ -5991,7 +5998,7 @@ impl Owned {
             };
         };
         let notification = if !self.profile_cloned || self.check_profile_roots().is_ok() {
-            self.notify(x, w, profile)
+            notify(self, profile)
         } else {
             Ok(false)
         };
@@ -6210,7 +6217,7 @@ impl Owned {
             .close_phases
             .group_term_grace
             .as_ref()
-            .is_some_and(|phase| phase.timing.outcome == "expired");
+            .is_some_and(|phase| phase.escalated);
         let method = if self.notified && !forced {
             "graceful"
         } else {

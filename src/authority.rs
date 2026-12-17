@@ -1407,6 +1407,40 @@ impl ProgramPublication {
         !ProgramEdit::expects_editor(&self.drawable, main)
             && matches!(&self.ax, ProgramAx::Pending(error) if error.code == APP_UNREGISTERED)
     }
+
+    fn raster_snapshot(
+        &self,
+        main: u32,
+        allow_unregistered: bool,
+    ) -> Result<Option<&ProgramSnapshot>> {
+        if allow_unregistered && self.unregistered_non_editor(main) {
+            return Ok(None);
+        }
+        self.snapshot().map(Some)
+    }
+
+    fn raster_input(&self, main: u32) -> Value {
+        let (pointer, key, text) = match self.raster_snapshot(main, true) {
+            Ok(None) => (true, true, true),
+            Ok(Some(snapshot)) => {
+                let pointer = !ProgramEdit::ambiguous_editable(snapshot);
+                // Key and text gestures both resolve the focused target.
+                let target =
+                    ProgramEdit::raster_target(snapshot, &Gesture::VisualText(String::new()));
+                let key = target
+                    .as_ref()
+                    .is_ok_and(|target| target.is_some() || pointer);
+                let editable = match target {
+                    Ok(Some(ProgramTarget::Editable(edit))) => Some(edit),
+                    _ => None,
+                };
+                let text = key && ProgramEdit::raster_text_receiver(&self.drawable, main, editable);
+                (pointer, key, text)
+            }
+            Err(_) => (false, false, false),
+        };
+        json!({"pointer": pointer, "key": key, "text": text})
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1522,6 +1556,17 @@ impl ProgramEdit {
         w.xid == main && w.executable.file_name().is_some_and(|name| name == "gedit")
     }
 
+    fn raster_text_receiver(w: &Witness, main: u32, editable: Option<&Editable>) -> bool {
+        !Self::expects_editor(w, main) || editable.is_some_and(|edit| edit.focused)
+    }
+
+    fn ambiguous_editable(snapshot: &ProgramSnapshot) -> bool {
+        snapshot
+            .editable
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with("ax_ambiguous"))
+    }
+
     fn join(
         before: ProgramSample,
         mut after: ProgramSample,
@@ -1538,9 +1583,12 @@ impl ProgramEdit {
         {
             return Err(Fault::refuse(reason));
         }
-        if before.snapshot.targets != after.snapshot.targets {
+        if before.snapshot.targets != after.snapshot.targets
+            || before.snapshot.click_budget_omitted != after.snapshot.click_budget_omitted
+        {
             after.snapshot.targets.clear();
         }
+        after.snapshot.click_budget_omitted |= before.snapshot.click_budget_omitted;
         Ok(after)
     }
 
@@ -1565,11 +1613,11 @@ impl ProgramEdit {
         view.snapshot().ok()?.targets.get(target)
     }
 
-    fn view(&self, frame: &str) -> Option<Value> {
+    fn view(&self, frame: &str, drawable: &Witness, main: u32) -> Option<Value> {
         let view = self
             .publication
             .as_ref()
-            .filter(|view| view.frame == frame)?;
+            .filter(|view| view.frame == frame && &view.drawable == drawable)?;
         let mut reply = json!({"status":"unavailable","frame_id":frame});
         if let Ok(snapshot) = view.snapshot() {
             match &snapshot.editable {
@@ -1578,6 +1626,9 @@ impl ProgramEdit {
             }
             if !snapshot.targets.is_empty() {
                 reply["click_targets"] = snapshot.click_views();
+            }
+            if snapshot.click_budget_omitted {
+                reply["click_budget_omitted"] = json!(true);
             }
         }
         if let ProgramAx::Joined(sample) = &view.ax {
@@ -1588,6 +1639,7 @@ impl ProgramEdit {
             }
         }
         view.ax.project(&mut reply);
+        reply["raster_input"] = view.raster_input(main);
         Some(reply)
     }
 }
@@ -3849,11 +3901,7 @@ impl Binding {
                         {
                             proof.receiver.replace(Some(receiver));
                         }
-                    } else if current
-                        .editable
-                        .as_ref()
-                        .is_err_and(|reason| reason.starts_with("ax_ambiguous"))
-                    {
+                    } else if ProgramEdit::ambiguous_editable(current) {
                         return Err(Fault::refuse("ax_ambiguous_target"));
                     } else if let Err(reason) = current.editable.as_ref() {
                         match reason.as_str() {
@@ -4914,10 +4962,12 @@ impl Binding {
         let view = self
             .program_edit
             .as_ref()
-            .and_then(|edit| edit.view(frame))
+            .and_then(|edit| edit.view(frame, &self.w, self.main()))
             .unwrap_or_else(|| {
+                let raster = self.program_edit.is_none();
                 json!({"status":"unavailable","frame_id":frame,
-                "ax_readiness":"unavailable","reason":"ax_bridge_unavailable"})
+                "ax_readiness":"unavailable","reason":"ax_bridge_unavailable",
+                "raster_input":{"pointer":raster,"key":raster,"text":raster}})
             });
         Ok(json_output(view))
     }
@@ -9599,24 +9649,18 @@ impl Visual {
                 view.frame == p.frame && view.drawable == source,
                 "ax_target_not_issued",
             )?;
-            if clipboard
-                || click.is_some()
-                || editable.is_some()
-                || !view.unregistered_non_editor(b.main())
-            {
-                match ProgramEdit::raster_target(view.snapshot()?, &gesture)? {
+            let allow_unregistered = !clipboard && click.is_none() && editable.is_none();
+            if let Some(snapshot) = view.raster_snapshot(b.main(), allow_unregistered)? {
+                match ProgramEdit::raster_target(snapshot, &gesture)? {
                     Some(ProgramTarget::Click(target)) => click = Some(target.clone()),
                     Some(ProgramTarget::Editable(target)) => editable = Some(target.clone()),
                     None => {}
                 }
             }
         }
-        if matches!(gesture, Gesture::VisualText(_))
-            && ProgramEdit::expects_editor(&source, b.main())
-            && b.program_edit.is_some()
-        {
+        if matches!(gesture, Gesture::VisualText(_)) && b.program_edit.is_some() {
             require(
-                editable.as_ref().is_some_and(|edit| edit.focused),
+                ProgramEdit::raster_text_receiver(&source, b.main(), editable.as_ref()),
                 "ax_editable_unavailable",
             )?;
         }
@@ -10885,12 +10929,25 @@ mod tests {
                 drawable: drawable.clone(),
                 ax: ProgramAx::failed(Fault::refuse(reason)),
             });
-            let view = editor.view("issued").unwrap();
+            let view = editor.view("issued", &drawable, drawable.xid).unwrap();
             assert_eq!(
                 view,
                 json!({"frame_id":"issued","status":"unavailable",
-                "ax_readiness":"pending","reason":reason,"next_action":"observe"})
+                "ax_readiness":"pending","reason":reason,"next_action":"observe",
+                "raster_input":{"pointer":reason == APP_UNREGISTERED,
+                                "key":reason == APP_UNREGISTERED,
+                                "text":reason == APP_UNREGISTERED}})
             );
+            let mut gedit = drawable.clone();
+            gedit.executable.set_file_name("gedit");
+            let mut editor_view = editor.publication.take().unwrap();
+            editor_view.drawable = gedit.clone();
+            editor.publication = Some(editor_view);
+            assert_eq!(
+                editor.view("issued", &gedit, gedit.xid).unwrap()["raster_input"],
+                json!({"pointer":false,"key":false,"text":false})
+            );
+            assert!(editor.view("other-frame", &gedit, gedit.xid).is_none());
             assert!(editor.published("issued").is_none());
             assert!(
                 editor
@@ -10904,6 +10961,226 @@ mod tests {
         let observed = f.binding.lock().unwrap().program_editable(id).unwrap().0;
         assert_eq!(observed["ax_readiness"], "unavailable");
         assert_eq!(observed["reason"], init.code);
+    }
+
+    #[test]
+    #[ignore = "requires GTK 3, PyGObject and AT-SPI on a private display"]
+    fn program_ax_joined_raster_offers_follow_receivers() {
+        use std::fs;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        let (display, _reservation) = (140..160)
+            .find_map(|n| {
+                let addr = std::os::unix::net::SocketAddr::from_abstract_name(format!(
+                    "standpoint-display-{n}"
+                ))
+                .unwrap();
+                let reservation = UnixListener::bind_addr(&addr).ok()?;
+                (!x11::xsocket(n).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
+                    .then_some((n, reservation))
+            })
+            .expect("free private display");
+        let work = std::env::temp_dir().join(format!("sp-joined-{}", token().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let mut owned = Owned::new(&work, display).unwrap();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let python = fs::canonicalize("/usr/bin/python3").unwrap();
+            let (image, _) =
+                environment::FileIdentity::open(&python, Path::new("/usr"), "fixture_image")
+                    .unwrap();
+            let expand = work.join("expand");
+            let launch = environment::Launch::Argv {
+                argv: vec![
+                    python.to_str().unwrap().into(),
+                    "-c".into(),
+                    r#"import gi, sys
+from pathlib import Path
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+window = Gtk.Window(title="joined raster fixture")
+window.set_default_size(360, 180)
+panel = Gtk.Fixed()
+window.add(panel)
+entry = Gtk.Entry()
+panel.put(entry, 20, 20)
+button = Gtk.Button(label="Focus")
+panel.put(button, 20, 70)
+window.show_all()
+button.grab_focus()
+
+def expand():
+    if not Path(sys.argv[1]).exists():
+        return True
+    for _ in range(400):
+        label = Gtk.Label(label="child")
+        panel.put(label, 0, 0)
+        label.show()
+    return False
+
+GLib.timeout_add(25, expand)
+Gtk.main()
+"#
+                    .into(),
+                    expand.to_str().unwrap().into(),
+                ],
+            };
+            let kind = Kind::Ordinary;
+            let (_, drawable, _, _, launch_info) =
+                with_open_budget(RequestBudget::current(kind), kind, || {
+                    owned.open_program(
+                        environment::Seat::New("640x480x24".into()),
+                        &launch,
+                        None,
+                        Some(&image),
+                    )
+                })
+                .unwrap();
+            let access = owned
+                .take_program_access()
+                .unwrap_or_else(|| panic!("{launch_info}"));
+            let mut reader = ProgramReader::new(access).unwrap();
+            let mut probe = |check: fn(&ProgramSample) -> bool| {
+                let until = Instant::now() + PROGRAM_STARTUP_BUDGET;
+                loop {
+                    let result = reader.probe(
+                        &drawable,
+                        "joined raster fixture",
+                        false,
+                        ProgramRead::Recheck(None),
+                        PROGRAM_READ_BUDGET,
+                    );
+                    match result {
+                        Ok(sample) if check(&sample) => break sample,
+                        other => assert!(
+                            retry_poll(until),
+                            "joined fixture not ready: {:?}",
+                            other.err()
+                        ),
+                    }
+                }
+            };
+            let mut sample = probe(|sample| {
+                sample
+                    .snapshot
+                    .editable
+                    .as_ref()
+                    .is_ok_and(|edit| !edit.focused)
+                    && sample
+                        .snapshot
+                        .click_views()
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row[3] == true)
+            });
+            let mut gedit = drawable.clone();
+            gedit.executable.set_file_name("gedit");
+            let mut editor = ProgramEdit {
+                reader: Err(Fault::refuse("test_reader_unused")),
+                startup_read: false,
+                raster_access: None,
+                publication: None,
+                history: None,
+            };
+            let mut view = |sample, drawable: &Witness| {
+                editor.publication = Some(ProgramPublication {
+                    frame: "issued".into(),
+                    drawable: drawable.clone(),
+                    ax: ProgramAx::Joined(Box::new(sample)),
+                });
+                assert!(editor.view("other-frame", drawable, drawable.xid).is_none());
+                editor.view("issued", drawable, drawable.xid).unwrap()
+            };
+            let ready = |sample: &ProgramSample| {
+                sample.snapshot.editable.is_ok() && !sample.snapshot.targets.is_empty()
+            };
+            for omitted_before in [true, false] {
+                let mut before = probe(ready);
+                let mut after = probe(ready);
+                assert_eq!(before.snapshot.targets, after.snapshot.targets);
+                before.snapshot.click_budget_omitted = omitted_before;
+                after.snapshot.click_budget_omitted = !omitted_before;
+                let joined = view(ProgramEdit::join(before, after, false).unwrap(), &drawable);
+                assert_eq!(joined["status"], "available");
+                assert_eq!(joined["click_budget_omitted"], true);
+                assert!(joined.get("click_targets").is_none());
+            }
+            let targets = std::mem::take(&mut sample.snapshot.targets);
+            sample.snapshot.editable.as_mut().unwrap().focused = true;
+            let focused = view(sample, &gedit);
+            assert_eq!(focused["ax_readiness"], "ready");
+            assert_eq!(
+                focused["raster_input"],
+                json!({"pointer":true,"key":true,"text":true})
+            );
+
+            let mut sample = probe(|sample| {
+                sample
+                    .snapshot
+                    .editable
+                    .as_ref()
+                    .is_ok_and(|edit| !edit.focused)
+            });
+            let unfocused = view(sample, &gedit);
+            assert_eq!(unfocused["ax_readiness"], "ready");
+            assert_eq!(
+                unfocused["raster_input"],
+                json!({"pointer":true,"key":true,"text":false})
+            );
+
+            for (witness, focused_control, expected) in [
+                (
+                    &gedit,
+                    false,
+                    json!({"pointer":false,"key":false,"text":false}),
+                ),
+                (
+                    &gedit,
+                    true,
+                    json!({"pointer":false,"key":true,"text":false}),
+                ),
+                (
+                    &drawable,
+                    true,
+                    json!({"pointer":false,"key":true,"text":true}),
+                ),
+            ] {
+                sample = probe(|sample| sample.receiver.tree_complete());
+                sample.snapshot.editable = Err("ax_ambiguous_editable".into());
+                sample.snapshot.targets = if focused_control {
+                    targets.clone()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(view(sample, witness)["raster_input"], expected);
+            }
+
+            fs::write(expand, b"").unwrap();
+            for (witness, text) in [(&gedit, false), (&drawable, true)] {
+                let sample = probe(|sample| {
+                    sample
+                        .snapshot
+                        .editable
+                        .as_ref()
+                        .is_err_and(|reason| reason == "ax_tree_incomplete")
+                });
+                let incomplete = view(sample, witness);
+                assert_eq!(incomplete["reason"], "ax_tree_incomplete");
+                assert_eq!(incomplete["ax_readiness"], "unavailable");
+                assert_eq!(incomplete["ax_scope"], "window");
+                assert_eq!(
+                    incomplete["raster_input"],
+                    json!({"pointer":true,"key":true,"text":text})
+                );
+            }
+        }));
+        owned.rollback().unwrap();
+        fs::remove_dir_all(work).unwrap();
+        if let Err(panic) = outcome {
+            resume_unwind(panic);
+        }
     }
 
     #[test]
@@ -10942,6 +11219,10 @@ mod tests {
         assert!(raster_events(&f.actor).is_empty());
         assert_eq!(view["ax_readiness"], "unavailable", "{view}");
         assert_eq!(view["reason"], "ax_bus_unavailable", "{view}");
+        assert_eq!(
+            view["raster_input"],
+            json!({"pointer":false,"key":false,"text":false})
+        );
         let frame = f.frame();
         let reply = f
             .run(&f.click(&frame, "missing-bus-raster"), false)
@@ -11003,7 +11284,8 @@ mod tests {
             assert_eq!(
                 view,
                 json!({"frame_id":id,"status":"unavailable","ax_readiness":"pending",
-                       "reason":"ax_deadline","next_action":"observe"})
+                       "reason":"ax_deadline","next_action":"observe",
+                       "raster_input":{"pointer":false,"key":false,"text":false}})
             );
             let editor = b.program_edit.as_ref().unwrap();
             assert!(editor.startup_read);
@@ -11031,6 +11313,16 @@ mod tests {
         });
         let reply = f.run(&f.click(&pending, "ax-reserve"), false).unwrap();
         assert_eq!(reply["terminal"]["reason"], "ax_deadline", "{reply}");
+        assert_eq!(reply["terminal"]["dispatch_count"], 0, "{reply}");
+        assert!(raster_events(&f.actor).is_empty());
+
+        let superseded = f.frame();
+        let current = f.frame();
+        assert_ne!(superseded["frame_id"], current["frame_id"]);
+        let reply = f
+            .run(&f.click(&superseded, "superseded-program-raster"), false)
+            .unwrap();
+        assert_eq!(reply["terminal"]["reason"], "stale_target", "{reply}");
         assert_eq!(reply["terminal"]["dispatch_count"], 0, "{reply}");
         assert!(raster_events(&f.actor).is_empty());
     }

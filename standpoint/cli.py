@@ -62,6 +62,12 @@ VIEWER_ENV = {"LANG": "C.UTF-8", "PATH": os.defpath}
 CALLER_DISPLAY = re.compile(r"(?:unix)?:([0-9]+)(?:\.0)?")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DEFAULT_MAX_RETAINED_RUNS = 16
+HOST_SOCKET_RELATIVE = "host/h.sock"
+UNIX_SOCKET_PATH_LIMIT = 107
+
+
+class _UnsafeDirectoryAncestor(LaunchPrerequisiteError):
+    """A directory walk refused an ancestor's owner or mode."""
 
 
 def __getattr__(name):
@@ -277,7 +283,13 @@ def _control_paths(args):
     runs = Path(runs_arg).absolute() if runs_arg is not None else home / "runs"
     if runs_arg is None:
         runs.mkdir(mode=0o700, exist_ok=True)
-    private_directory(runs)
+    try:
+        private_directory(runs)
+    except LaunchPrerequisiteError as exc:
+        mode = exc.error_detail.get("mode")
+        if args.command != "doctor" or mode is None:
+            raise
+        raise WireError(f"unsafe runs directory (mode={mode}). {exc.error_detail['next_action']}") from exc
     return home, runs
 
 
@@ -329,7 +341,7 @@ def _directory_fd(path, *, temporary=False):
             parent = os.fstat(fd)
             if not _trusted_owner_mode(parent.st_uid, parent.st_mode, overflow_uid):
                 mode = f"{stat.S_IMODE(parent.st_mode):04o}"
-                raise LaunchPrerequisiteError(
+                raise _UnsafeDirectoryAncestor(
                     f"unsafe directory ancestor {ancestor} has uid={parent.st_uid} and mode={mode}",
                     "private_prefix_required", "Choose a run directory with trusted ancestors.", mode=mode)
             ancestor /= component
@@ -1332,17 +1344,18 @@ def _viewer_binary():
 
 @contextmanager
 def _private_socket_path(path, *, retain_directory=None, temp_root=None):
-    if len(os.fsencode(path)) <= 107:
+    if len(os.fsencode(path)) <= UNIX_SOCKET_PATH_LIMIT:
         yield path
         return
     root = _temporary_root() if temp_root is None else temp_root
     directory = root / f"sp-{uuid4().hex[:8]}"
     socket = directory / path.name
     length = len(os.fsencode(socket))
-    if length > 107:
+    if length > UNIX_SOCKET_PATH_LIMIT:
         raise LaunchPrerequisiteError(
-            f"private socket path is {length} bytes (limit 107 bytes)",
-            "socket_path_too_long", "Choose a shorter socket name.", length_bytes=length, limit_bytes=107)
+            f"private socket path is {length} bytes (limit {UNIX_SOCKET_PATH_LIMIT} bytes)",
+            "socket_path_too_long", "Choose a shorter socket name.",
+            length_bytes=length, limit_bytes=UNIX_SOCKET_PATH_LIMIT)
     directory.mkdir(mode=0o700)
     with _directory_fd(directory) as fd:
         try:
@@ -1377,7 +1390,7 @@ def _claimed_host_socket(run_dir, temp_root):
     require(isinstance(marker, dict) and marker.get("run_id") == run_dir.name
             and marker.get("pid") == os.getpid() and marker.get("pid_starttime") == _process_start(os.getpid()),
             "foreign resident custody marker")
-    local = run_dir / "host/h.sock"
+    local = run_dir / HOST_SOCKET_RELATIVE
     raw = marker.get("socket")
     require(isinstance(raw, str), "invalid resident socket placement")
     socket = Path(raw)
@@ -1398,7 +1411,7 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
     if sock is None and evidence is not None and display_reservation is not None:
         sock = _claimed_host_socket(run_dir, temp_root)
     if sock is None:
-        with _private_socket_path(run_dir / "host/h.sock", temp_root=temp_root) as sock, _owned_host(
+        with _private_socket_path(run_dir / HOST_SOCKET_RELATIVE, temp_root=temp_root) as sock, _owned_host(
                 run_dir, runtime=runtime, display_reservation=display_reservation, evidence=evidence,
                 vm_viewer=vm_viewer, sock=sock, temp_root=temp_root) as host:
             yield host
@@ -1470,22 +1483,20 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
             evidence.update(start_time=start, incarnation=incarnation, socket=_resource_path(sock, st))
         yield client, proc, incarnation
     finally:
+        wait_started = time.monotonic_ns()
         if proc.poll() is None:
             proc.terminate()
-        wait_started = time.monotonic_ns()
-        outcome = "exited"
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            elapsed_ns = time.monotonic_ns() - wait_started
-            outcome = "expired"
-            proc.kill()
-            proc.wait(timeout=3)
-        else:
-            elapsed_ns = time.monotonic_ns() - wait_started
+            outcome = "exited"
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                outcome = "expired"
+                proc.kill()
+                proc.wait(timeout=3)
+            if evidence is not None:
+                evidence["exit_wait"] = {"elapsed_ns": time.monotonic_ns() - wait_started, "outcome": outcome}
         if evidence is not None:
             evidence["returncode"] = proc.returncode
-            evidence["exit_wait"] = {"elapsed_ns": elapsed_ns, "outcome": outcome}
 
 
 def _program_group(group):
@@ -2066,8 +2077,19 @@ def _doctor(_args, root, runs):
         scope = "installed_release"
         runtime = _admit_native_runtime(root, _host_binary())
         extension = runtime.extension
-    with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch, _owned_host(Path(scratch), runtime=runtime):
-        pass
+    with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch:
+        run = Path(scratch)
+        if len(os.fsencode(run / HOST_SOCKET_RELATIVE)) <= UNIX_SOCKET_PATH_LIMIT:
+            try:
+                with _directory_fd(runs):
+                    pass
+            except _UnsafeDirectoryAncestor as exc:
+                raise WireError(
+                    f"unsafe runs directory ancestor (mode={exc.error_detail['mode']}). "
+                    "Choose a runs directory with trusted ancestors or make the affected ancestor "
+                    "owner-only (mode 0700).") from exc
+        with _owned_host(run, runtime=runtime):
+            pass
     capabilities = {tool: shutil.which(tool, path=os.defpath) is not None
                     for tool in dict.fromkeys(("git", "tesseract", *VIEWER_TOOLS, *GRAPHICAL_VM_TOOLS))}
     missing = ["missing_" + tool.lower().replace("-", "_") for tool in GRAPHICAL_VM_TOOLS if not capabilities[tool]]
@@ -2243,7 +2265,7 @@ class _DynamicAllocation:
         if self.temp_root is None:
             self.temp_root = _temporary_root()
         self.runs_fd = self.paths.enter_context(_directory_fd(self.runs))
-        self.socket = self._claim_socket(self.run / "host/h.sock", "host_socket_directory")
+        self.socket = self._claim_socket(self.run / HOST_SOCKET_RELATIVE, "host_socket_directory")
         os.mkdir(self.run_id, mode=0o700, dir_fd=self.runs_fd)
         self.run_fd = self.paths.enter_context(_directory_fd(self.run))
         _require_same_directory(self.runs, self.runs_fd)
