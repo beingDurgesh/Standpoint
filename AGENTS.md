@@ -6,7 +6,7 @@ Use the [standalone guide](docs/AGENT_INSTALL.md) to install Standpoint, connect
 
 Start with [MAP.md](MAP.md). Trace the public entry point to the code that owns the effect. Keep the CLI and MCP on their shared Rust-backed control path. Declare the files you own before editing, and check `SOURCE_FILES` and `SOURCE_ONLY` in `install/linux/wheel_backend.py` when adding or moving a tracked file.
 
-Use live `tools/list` and `standpoint_capabilities` for client workflows. On dynamic MCP Profile D, use `standpoint_run` when discovery also reports `result.run`. The run contract maps each admitted route to its native proof, replay rules and Lab evidence. [Bounded runs over MCP](MAP.md#bounded-runs-over-mcp)
+Use live `tools/list` and `standpoint_capabilities` for client workflows. On dynamic MCP Profile D, use `standpoint_run` when discovery also reports `result.run`. Use the advertised route budgets and inspect the terminal and verified prefix before issuing more input. For Browser native selects and transient tooltip recovery, follow the owned proposal path. Lab's `LAB_MAP.md` locates fixture coverage and historical receipts by implementation. [Bounded runs over MCP](MAP.md#bounded-runs-over-mcp) · [Public route ownership](MAP.md#promises)
 
 ## Prove the effect
 
@@ -23,4 +23,4 @@ Use private Xvfb displays, private homes and browser profiles, and owned scratch
 
 ## Verify the change
 
-Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check generated projections and truth-map coordinates with `python3 -IB tools/tool_map.py --check`. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.
+Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check Product projections and coordinates with `python3 -IB tools/tool_map.py --check`. The paired Lab `tests/test_projection.py` checks both maps and their stale-coordinate contrasts. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.

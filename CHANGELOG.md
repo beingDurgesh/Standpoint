@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.0.22 — 2026-12-17
+
+The release delta starts at the REL21 Product integration `916b8b2` and Lab receipt `8af2bce` (accepted writer `f68638c`). Full installed exact-pair qualification is AUSENTE.
+
+### MCP behavior
+
+- **ISS71** [Live Browser fixtures and projection tests] `standpoint_session_open` and `standpoint_observe` distinguish a Browser still waiting for first paint from a painted page with no semantic targets. The joined stylesheet and capture witness changes `targets_unavailable` in the full view and silence in the compact view to `browser_first_paint_pending` in both. Compact views keep toolbar marks and visual click offers. The observer may recapture within its deadline. Matched before/after timing is AUSENTE (Product `9d19263`, Lab `2527c73`).
+- **HV002** [Transport fixtures] MCP shutdown retains sessions, contexts, journal sidecars and evidence when actor close, call completion or evidence cleanup is unproved. New input receives `connection_closing` and cleanup can be retried. Previously shutdown could clear that state on a failed or incomplete close. Matched before/after measurements are AUSENTE (Product `a18084c`, Lab `de9bfaf`).
+
+### Bounded MCP runs and internal profiles
+
+- **R18** [Paired storage and warm CDP fixtures] Native `standpoint_run` journals reserve chained segments before input and sync eligible terminal and next-intent records together. Replay supports legacy journals and fences ambiguous writes without repeating input. The R18 receipt reports atomic intent sync at 6.48/10.55 ms p50/p90 and atomic terminal sync at 8.05/10.42 ms p50/p90, versus joint sync at 4.16/6.59 ms p50/p90 [CITED]. Installed throughput is AUSENTE (Product `9369aa2`, Lab `811718b`).
+- **PH3** [Private Lab canary] The release-excluded H3 canvas canary binds hover calibration to the X11 receiver and window generation and falls back to the serial dwell when calibration is missing or revoked. Private pairs measured approximately 476–478 ms motion-to-button on the serial dwell and 2–3 ms with the canary [CITED]. Public release behavior is unaffected (Product `9711964`, Lab `7d861e5`).
+
+### Audit fixes
+
+- **HV012** [Native launch and rollback fixtures] Profile opens carry the admitted deadline through discovery, clone copy, helper startup and readiness. Rollback has its own cleanup budget. A display stays reserved while cleanup retains retryable custody. Matched before/after measurements are AUSENTE (Product `4360569`, Lab `b4f57d5`).
+- **HV004** [X11 Program fixtures] Program modal selection discards a vanished sibling only when the grabbed inventory proves it was unrelated. Changes to the modal candidate, its ancestry or active focus produce a typed refusal. Matched before/after measurements are AUSENTE (Product `3bc42c6`, Lab `0a5ac6f`).
+- **AUDPH3** [Private Lab canary] H3 now calibrates at the proposed click point and reserves time for the serial fallback. Its point-local late-paint fixture verifies that an inert button does not settle. Matched before/after measurements are AUSENTE (Product `982c088`, Lab `5cc66f0`).
+- **AUDR12** [Live Run fixtures] Native run receipts report observed proof stability in place of fixed durations. Cancellation or disconnect before a wait predicate is observed leaves it unproved. An interrupted acknowledgment window fences Program or Browser transition delivery while preserving the recorded acknowledgment and dispatch count. Matched before/after measurements are AUSENTE (Product `303c5e7`, Lab `8c7dcf0`).
+- **HV005** [X11 resource census and fixtures] Hover teardown verifies that the write buffer is empty before attempting checked DAMAGE removal. It retires the X11 connection if cleanup is ambiguous or action input is still buffered. The Lab observer detects the leaked resource when removal is omitted. Matched before/after measurements are AUSENTE (Product `1360220`, Lab `c341560`).
+
+### Measurement, Lab and documentation
+
+- **MAP21** [Documentation and Lab] Updated the truth maps and operator docs, corrected the selected-tab navigation and test coordinates, and refreshed the paired catalogue. The Product map grew from 5,822 to 6,562 o200k_base tokens. The Lab map reached 3,631 tokens, up 275 from MAP3. The projection had 16 MCP tools and zero drift [CITED] (Product `689a6c7`, Lab `2f58c93`).
+
+### Inherited packaging and compaction
+
+**WHL1** [Source and Lab fixture] Synchronized the wheel inventory after planner retirement and added a tracked-file parity check (Product `ecba49f`, Lab `6363d63`). The earlier Product census dropped from 860,048 to approximately 766,000 o200k tokens [MEASURED, snapshot `6f7b390`]. A compaction census for this cut is AUSENTE.
+
+**Known issue (#56).** ISS56 can return `UNPROVED` for a genuine canvas effect when proof tied to the click is unavailable. An external rerun of the original reproduction remains AUSENTE. P9R fixed PERF9's early hover release for multi-frame fades. On the X86C-era path, hover paint starting roughly 325–450 ms after motion could still let an inert visual click report `SETTLED` [CITED]. AUDP9R addressed that delayed-paint case in `0.0.16` and is already in this cut's ancestry (Product `ad4330b`, Lab `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
+**Linux x86_64 assets.** The previous release still lacks x86_64 assets [CITED]. X86C addressed the earlier hosted Browser pre-hover acknowledgment failure (Product `fc5b3d6`, Lab `c84d9b8`). The previous release's stage job failed during dependency provisioning and skipped publication. A fix for that provisioning failure is AUSENTE. [v0.0.21 assets](https://github.com/oguirado/Standpoint/releases/tag/v0.0.21) · [Hosted run](https://github.com/oguirado/Standpoint/actions/runs/49963221365)
+
 ## 0.0.21 — 2026-12-17
 
 The release delta starts at the REL20 Product integration `89aa8f1` and Lab receipt `dc8b893` (accepted writer `d0b8f00`). Full installed exact-pair qualification is AUSENTE.

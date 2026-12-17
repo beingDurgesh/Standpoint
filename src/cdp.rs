@@ -30,6 +30,9 @@ use x11rb::{
     protocol::{Event, xproto::*},
 };
 
+/// Minimum room required at the owned browser readiness boundary.
+pub(crate) const OWNED_READY_ROOM: Duration = Duration::from_secs(3);
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registration {
@@ -923,6 +926,7 @@ struct OwnedWorld {
     root: Document,
     context: i64,
     observed: Option<(String, u64)>,
+    first_paint_seen: bool,
 }
 
 const DIALOG_IDENTITY_UNRESOLVED: &str = "js_dialog_identity_unresolved";
@@ -1180,6 +1184,7 @@ impl Port {
                 root: root.clone(),
                 context,
                 observed: None,
+                first_paint_seen: false,
             });
         }
         Ok(context)
@@ -4064,7 +4069,7 @@ impl ProfilePort {
         w: &x11::Witness,
         url: &str,
     ) -> Result<()> {
-        let end = self.service_deadline(Duration::from_secs(3));
+        let end = self.service_deadline(OWNED_READY_ROOM);
         self.port.owned = true;
         require(self.command_line(p)?, "window_profile_unproved")?;
         // Both normal and modal startup require this browser-level acknowledgement.
@@ -4418,6 +4423,64 @@ impl ProfilePort {
             "stale_browser_target",
         )?;
         Ok(Some(expected))
+    }
+
+    pub(crate) fn first_paint_pending(&mut self, doc: &OwnedDocument) -> bool {
+        if !doc.handoff_eligible()
+            || !http_navigation_url(&doc.root.url)
+            || !self.port.owned_world.as_ref().is_some_and(|world| {
+                self.port.session.as_ref() == Some(&world.session)
+                    && world.context == doc.world
+                    && world.root == doc.root
+                    && world.target == doc.target
+                    && !world.first_paint_seen
+            })
+        {
+            return false;
+        }
+        let revision = self.port.world_revision;
+        // A matching head stylesheet can block rendering while the document
+        // is already interactive. Paint Timing alone is asynchronous and
+        // its absence cannot establish that barrier.
+        let sample = self.port.evaluate_in(
+            doc.world,
+            r#"(() => {
+                if (!PerformanceObserver.supportedEntryTypes.includes("paint"))
+                    return null;
+                if (performance.getEntriesByType("paint").some(entry =>
+                    entry.name === "first-paint" || entry.name === "first-contentful-paint"))
+                    return "painted";
+                if (document.contentType !== "text/html" || document.readyState === "complete" ||
+                    !document.head || document.head.children.length > 128)
+                    return null;
+                for (const link of document.head.children) {
+                    if (link instanceof HTMLLinkElement && link.rel.trim().toLowerCase() === "stylesheet" &&
+                        !link.disabled && !link.title && !link.sheet &&
+                        (!link.media || window.matchMedia(link.media).matches) &&
+                        link.hasAttribute("href") && /^https?:/.test(link.href) &&
+                        !performance.getEntriesByName(link.href, "resource").length)
+                        return "pending";
+                }
+                return null;
+            })()"#,
+        );
+        let Ok(sample) = sample else { return false };
+        if self.port.world_revision != revision
+            || self.port.generation != doc.root.generation
+            || sample.get("exceptionDetails").is_some()
+        {
+            return false;
+        }
+        match sample["result"]["value"].as_str() {
+            Some("painted") => {
+                if let Some(world) = &mut self.port.owned_world {
+                    world.first_paint_seen = true;
+                }
+                false
+            }
+            Some("pending") => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn owned_dialog_input(

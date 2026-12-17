@@ -682,11 +682,13 @@ pub(crate) fn owned_focus(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Resu
     Ok(proof)
 }
 /// Find the owned transient ancestry of a top-level candidate.
-fn modal_path(x: &X, main: u32, id: u32, owned: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
-    let path = chain(main, id, id, |id| {
-        let owned = client_pid(x, id)?.is_some_and(&owned);
-        Ok((owned, if owned { transient(x, id)? } else { None }))
-    })?;
+fn modal_path(
+    x: &X,
+    main: u32,
+    id: u32,
+    link: impl FnMut(u32) -> Result<(bool, Option<u32>)>,
+) -> Result<Vec<u32>> {
+    let path = chain(main, id, id, link)?;
     for &window in &path {
         let a = x
             .get_window_attributes(window)?
@@ -712,7 +714,10 @@ pub(crate) fn modal_above(
     id: u32,
     owned: impl Fn(u32) -> bool,
 ) -> Result<bool> {
-    let path = match modal_path(x, main, id, owned) {
+    let path = match modal_path(x, main, id, |id| {
+        let owned = client_pid(x, id)?.is_some_and(&owned);
+        Ok((owned, if owned { transient(x, id)? } else { None }))
+    }) {
         Ok(path) => path,
         Err(e) if ["focus_mismatch", "foreign_transient"].contains(&e.code.as_str()) => {
             return Ok(false);
@@ -734,19 +739,89 @@ pub(crate) fn direct_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Res
 }
 
 fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<u32> {
+    use std::collections::{HashMap, HashSet};
+
+    struct Link {
+        pid: Option<u32>,
+        member: bool,
+        parent: Option<u32>,
+    }
+
+    // The active top-level, the stacking order and the evidence below share one grab.
+    let focus = x.get_input_focus()?.reply()?.focus;
+    let active = if focus > 1 && focus != root(x) {
+        top(x, focus)?
+    } else {
+        focus
+    };
+    let children = x.query_tree(root(x))?.reply()?.children;
+    // Read every sibling before classifying any: until then a window that
+    // fails a read could still be a link of a later candidate.
+    let mut inventory = HashMap::new();
+    let mut parents = HashSet::new();
+    for &id in &children {
+        let a = x
+            .get_window_attributes(id)?
+            .reply()
+            .map_err(|e| target_error(id, e))?;
+        if viewable_modal(&a) {
+            let pid = client_pid(x, id)?;
+            let parent = transient(x, id)?;
+            parents.extend(parent);
+            inventory.insert(
+                id,
+                Link {
+                    pid,
+                    member: pid.is_some_and(&owned),
+                    parent,
+                },
+            );
+        }
+    }
+    // Each later read must repeat the inventory: a window that disappears
+    // must not mask a changed owner.
+    let link = |id| -> Result<_> {
+        let pid = client_pid(x, id)?;
+        let member = pid.is_some_and(&owned);
+        if let Some(prior) = inventory.get(&id) {
+            require(
+                (pid, member) == (prior.pid, prior.member),
+                "target_mismatch",
+            )?;
+        }
+        let parent = transient(x, id)?;
+        if let Some(prior) = inventory.get(&id) {
+            require(parent == prior.parent, "target_mismatch")?;
+        }
+        Ok((member, parent))
+    };
     let mut deepest = (0, main);
-    for id in x.query_tree(root(x))?.reply()?.children {
-        let Some(a) = sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
+    for id in children {
+        let Some(prior) = inventory.get(&id) else {
             continue;
         };
-        if !viewable_modal(&a) {
+        // The inventory proved this sibling is neither `main`, the active
+        // window, a modal owner nor the link of one. Only its own failed read,
+        // bound to its XID, is retired; a fault from walking an ancestry is not.
+        if id != main
+            && id != active
+            && prior.pid.is_some()
+            && prior.parent.is_none()
+            && !parents.contains(&id)
+        {
+            match link(id) {
+                Ok(_) => (),
+                Err(e) if e.code == "stale_target" && xres_vanished(x, id)? => (),
+                Err(e) => return Err(e),
+            }
             continue;
         }
-        if direct && id != main && !client_pid(x, id)?.is_some_and(&owned) {
-            require(transient(x, id)? != Some(main), "foreign_transient")?;
+        if direct && id != main && !prior.member {
+            link(id)?;
+            require(prior.parent != Some(main), "foreign_transient")?;
             continue;
         }
-        match modal_path(x, main, id, &owned) {
+        match modal_path(x, main, id, link) {
             Ok(path) if !path.is_empty() => {
                 require(
                     !direct || path.len() == 1 && deepest.0 == 0,
@@ -757,12 +832,11 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
                 }
             }
             Ok(_) => (),
-            Err(e)
-                if ["focus_mismatch", "foreign_transient", "stale_target"]
-                    .contains(&e.code.as_str()) => {}
+            Err(e) if ["focus_mismatch", "foreign_transient"].contains(&e.code.as_str()) => {}
             Err(e) => return Err(e),
         }
     }
+    require(x.get_input_focus()?.reply()?.focus == focus, "stale_focus")?;
     Ok(deepest.1)
 }
 pub fn captured(x: &X, w: &Witness) -> Result<(Vec<u8>, u8, u64, u64)> {
@@ -1247,6 +1321,7 @@ impl Hit {
 
 const MAX_PENDING_X_EVENTS: usize = 128;
 const HOVER_DWELL: Duration = Duration::from_millis(450);
+const HOVER_DAMAGE_TEARDOWN: Duration = Duration::from_millis(100);
 
 fn wait_x_event(
     x: &X,
@@ -1284,6 +1359,7 @@ pub(crate) struct HoverDamage<'a> {
     x: &'a X,
     opcode: u8,
     event_type: u8,
+    bad_damage: u8,
     drawable: u32,
     id: u32,
     local: (i16, i16),
@@ -1320,12 +1396,21 @@ impl<'a> HoverDamage<'a> {
             let mut create = extension_request::<16>(opcode, 1);
             create[4..8].copy_from_slice(&id.to_ne_bytes());
             create[8..12].copy_from_slice(&drawable.to_ne_bytes());
-            x.send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
-                .check()?;
+            require(cleanup_room(), "deadline")?;
+            let request = x
+                .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])
+                .inspect_err(|_| disconnect(x))?;
+            request.check().inspect_err(|error| {
+                if !matches!(error, ReplyError::X11Error(_)) {
+                    // The server may have created the watch before the check failed.
+                    disconnect(x);
+                }
+            })?;
             return Ok(Some(Self {
                 x,
                 opcode,
                 event_type: extension.first_event,
+                bad_damage: extension.first_error,
                 drawable,
                 id,
                 local: (translated.dst_x, translated.dst_y),
@@ -1409,13 +1494,40 @@ impl<'a> HoverDamage<'a> {
 
 impl Drop for HoverDamage<'_> {
     fn drop(&mut self) {
+        if disconnected(self.x) {
+            return;
+        }
+        {
+            // x11rb flushes immediately when its output buffer is empty.
+            // With I/O disabled, a failed flush marks queued work that teardown
+            // cannot send under a new deadline.
+            let _no_io = XDeadline(END.replace(None));
+            if self.x.flush().is_err() {
+                disconnect(self.x);
+                return;
+            }
+        }
+
+        // Only this destroy and its acknowledgement get a teardown budget.
+        // Restore the action cutoff before returning to the caller.
+        let _teardown = XDeadline(END.replace(Some(Instant::now() + HOVER_DAMAGE_TEARDOWN)));
         let mut destroy = extension_request::<8>(self.opcode, 2);
         destroy[4..8].copy_from_slice(&self.id.to_ne_bytes());
-        if let Ok(request) = self
+        let result = self
             .x
             .send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])
-        {
-            request.ignore_error();
+            .map_err(ReplyError::from)
+            .and_then(|request| request.check());
+        match result {
+            Ok(()) => {}
+            Err(ReplyError::X11Error(error))
+                if error.error_code == self.bad_damage
+                    && error.major_opcode == self.opcode
+                    && error.minor_opcode == 2
+                    && error.bad_value == self.id => {}
+            // Closing the X client retires its resources. The binding keeps
+            // its display custody and the disconnected reader cannot be reused.
+            Err(_) => disconnect(self.x),
         }
     }
 }
@@ -1434,6 +1546,8 @@ pub struct HoverQualification<'a> {
     motion: Option<(Stamp, Instant)>,
     #[cfg(test)]
     sample: Option<Duration>,
+    #[cfg(test)]
+    canvas: Option<canvas::Calibration>,
 }
 
 impl<'a> HoverQualification<'a> {
@@ -1469,6 +1583,8 @@ impl<'a> HoverQualification<'a> {
             motion: None,
             #[cfg(test)]
             sample: None,
+            #[cfg(test)]
+            canvas: None,
         }))
     }
 
@@ -1569,6 +1685,13 @@ impl<'a> HoverQualifier for HoverQualification<'a> {
         require(stamp == motion, "stale_probe")?;
         let cutoff = moved + HOVER_DWELL;
         let _deadline = XDeadline::cap(window.deadline());
+        #[cfg(test)]
+        if let Some(calibration) = self.canvas.take() {
+            return Ok(matches!(calibration, canvas::Calibration::Armed)
+                && canvas::approach(self, window)?
+                && terminal(motion, window)?
+                && Instant::now() < cutoff);
+        }
         let until = cutoff.min(window.deadline());
         if !self
             .damage
@@ -1609,6 +1732,649 @@ impl<'a> HoverQualifier for HoverQualification<'a> {
         }
         window.check()?;
         Ok(Instant::now() < cutoff)
+    }
+}
+
+/// Evidence for the isolated Lab canvas. A subscription belongs to a single
+/// binding and spans calibration, the actual hover, the button and J. It never
+/// survives a gap in coverage or transfers to another publication.
+#[cfg(test)]
+pub(crate) mod canvas {
+    use super::*;
+    use crate::action::mono_ns;
+
+    thread_local! {
+        pub(crate) static DROP_DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static DROP_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    type Point = (i16, i16);
+    pub(crate) const PAIRS: usize = 4;
+    pub(crate) const OBSERVE: Duration = HOVER_DWELL;
+
+    pub(super) enum Calibration {
+        Armed,
+        Revoked,
+    }
+
+    pub(crate) fn root_mask() -> EventMask {
+        EventMask::SUBSTRUCTURE_NOTIFY | EventMask::POINTER_MOTION
+    }
+
+    pub(crate) fn mask() -> EventMask {
+        EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW
+            | EventMask::POINTER_MOTION
+            | EventMask::SUBSTRUCTURE_NOTIFY
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::FOCUS_CHANGE
+            | EventMask::VISIBILITY_CHANGE
+    }
+
+    #[derive(Debug, Serialize)]
+    pub(crate) struct Leg {
+        pub enter: bool,
+        pub point: Point,
+        pub wire: SequenceNumber,
+        pub motion_ns: u64,
+        pub start_ns: Option<u64>,
+        pub end_ns: Option<u64>,
+    }
+
+    #[derive(Default, Debug, Serialize)]
+    pub(crate) struct Audit {
+        // The DAMAGE id is scoped to this reader and run, never a global id.
+        pub generation: u32,
+        pub drawable: u32,
+        pub geometry_epoch: u64,
+        pub control_epoch: u64,
+        pub frame_sequence: u64,
+        pub legs: Vec<Leg>,
+        pub armed_ns: Option<u64>,
+        pub motion_ns: Option<u64>,
+        pub qualified_ns: Option<u64>,
+        pub button_ns: Option<u64>,
+        pub early: bool,
+        pub revoked: Option<&'static str>,
+        pub revoked_ns: Option<u64>,
+        pub taint: Option<&'static str>,
+        pub taint_ns: Option<u64>,
+        pub events: usize,
+        pub samples: usize,
+    }
+
+    // One expected server crossing, then one checked motion. A pointer
+    // snapshot at the endpoint cannot distinguish leaving and coming back.
+    struct Edge {
+        wire: u16,
+        point: Point,
+        enter: bool,
+        crossed: bool,
+        landed: bool,
+    }
+
+    impl Edge {
+        fn new(wire: SequenceNumber, point: Point, enter: bool) -> Self {
+            Self {
+                wire: wire as u16,
+                point,
+                enter,
+                crossed: false,
+                landed: false,
+            }
+        }
+
+        fn accept(&mut self, e: &Event, xid: u32, root: u32) -> bool {
+            match e {
+                Event::EnterNotify(c) | Event::LeaveNotify(c)
+                    if !self.crossed
+                        && matches!(e, Event::EnterNotify(_)) == self.enter
+                        && c.event == xid
+                        && c.root == root
+                        && c.mode == NotifyMode::NORMAL
+                        && c.sequence == self.wire
+                        && (c.root_x, c.root_y) == self.point =>
+                {
+                    self.crossed = true;
+                    true
+                }
+                Event::MotionNotify(m)
+                    if self.crossed
+                        && !self.landed
+                        && m.sequence == self.wire
+                        && (m.root_x, m.root_y) == self.point
+                        && m.event == if self.enter { xid } else { root }
+                        && m.root == root
+                        && m.same_screen
+                        && m.child == 0
+                        && u16::from(m.state) == 0 =>
+                {
+                    self.landed = true;
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub(crate) struct Canvas {
+        pub audit: Audit,
+        reader: std::sync::Weak<X>,
+        witness: Witness,
+        root: u32,
+        geometry: u64,
+        map: Vec<u8>,
+        baseline: HoverBaseline,
+        damage: u8,
+        auxiliary: Option<u32>,
+        opcode: u8,
+        initialized: bool,
+        stamp: Stamp,
+        edge: Option<Edge>,
+        region: (u16, u16, u16, u16),
+        click: Point,
+        pub moved: bool,
+        // F is the first changed capture after the button and its queue is joined.
+        pub anchored: bool,
+    }
+
+    impl Canvas {
+        pub(crate) fn new(
+            reader: &std::sync::Arc<X>,
+            watch: &HoverDamage<'_>,
+            w: &Witness,
+            geometry: u64,
+            stamp: Stamp,
+            region: (u16, u16, u16, u16),
+            click: Point,
+        ) -> Result<Self> {
+            let x = watch.x;
+            require(watch.drawable == w.xid, "stale_hover_receiver")?;
+            let mut canvas = Self {
+                audit: Audit {
+                    generation: watch.id,
+                    drawable: w.xid,
+                    geometry_epoch: geometry,
+                    control_epoch: stamp.generation,
+                    frame_sequence: stamp.sequence,
+                    ..Audit::default()
+                },
+                reader: std::sync::Arc::downgrade(reader),
+                witness: w.clone(),
+                root: root(x),
+                geometry,
+                map: x.get_pointer_mapping()?.reply()?.map,
+                baseline: HoverBaseline::capture(x, w)?,
+                damage: watch.event_type,
+                auxiliary: None,
+                opcode: watch.opcode,
+                stamp,
+                initialized: false,
+                edge: None,
+                region,
+                click,
+                moved: false,
+                anchored: false,
+            };
+            canvas.identity(x, w, geometry)?;
+            Ok(canvas)
+        }
+
+        pub(crate) fn identity(&mut self, x: &X, w: &Witness, geometry: u64) -> Result<()> {
+            require(
+                std::ptr::eq(self.reader.as_ptr(), x),
+                "display_peer_mismatch",
+            )?;
+            require(
+                self.witness == *w && self.geometry == geometry,
+                "stale_geometry",
+            )?;
+            live_identity(x, w)?;
+            require(
+                root(x) == self.root
+                    && w.parent == self.root
+                    && focus(x, w.xid)? == w.xid
+                    && x.query_tree(self.root)?.reply()?.children == [w.xid]
+                    && x.query_tree(w.xid)?.reply()?.children.is_empty(),
+                "stale_hover_receiver",
+            )?;
+            require(
+                self.map.first() == Some(&1) && x.get_pointer_mapping()?.reply()?.map == self.map,
+                "unsupported_button",
+            )?;
+            if DROP_DAMAGE.take() {
+                let mut destroy = extension_request::<8>(self.opcode, 2);
+                destroy[4..8].copy_from_slice(&self.audit.generation.to_ne_bytes());
+                x.send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])?
+                    .check()?;
+            }
+            // A checked DamageSubtract on our RawRectangles object proves
+            // the subscription is still live. It cannot certify inertness.
+            let mut fence = extension_request::<16>(self.opcode, 3);
+            fence[4..8].copy_from_slice(&self.audit.generation.to_ne_bytes());
+            match x
+                .send_request_without_reply(&[io::IoSlice::new(&fence)], vec![])?
+                .check()
+            {
+                Ok(()) => (),
+                Err(ReplyError::X11Error(_)) => return Err(self.lost_coverage("lost_damage")),
+                Err(error) => return Err(error.into()),
+            }
+            if x.get_window_attributes(w.xid)?.reply()?.your_event_mask & mask() != mask()
+                || x.get_window_attributes(self.root)?.reply()?.your_event_mask & root_mask()
+                    != root_mask()
+            {
+                return Err(self.lost_coverage("lost_mask"));
+            }
+            Ok(())
+        }
+
+        fn lost_coverage(&mut self, reason: &'static str) -> Fault {
+            if self.audit.armed_ns.is_some() {
+                self.invalidate(reason);
+            } else {
+                self.revoke(reason);
+            }
+            Fault::refuse("canvas_coverage")
+        }
+
+        pub(crate) fn revoke(&mut self, why: &'static str) {
+            self.audit.revoked.get_or_insert(why);
+            self.audit.revoked_ns.get_or_insert_with(mono_ns);
+        }
+
+        pub(crate) fn invalidate(&mut self, why: &'static str) {
+            self.revoke(why);
+            self.audit.taint.get_or_insert(why);
+            self.audit.taint_ns.get_or_insert_with(mono_ns);
+        }
+
+        pub(crate) fn sample(&mut self, x: &X) -> Result<()> {
+            if !self.baseline.matches(x, &self.witness)? {
+                self.revoke("pixels");
+            }
+            self.audit.samples += 1;
+            Ok(())
+        }
+
+        pub(crate) fn note(&mut self, e: &Event) {
+            self.audit.events += 1;
+            if e.raw_response_type() & 0x80 != 0 {
+                self.invalidate("synthetic");
+                return;
+            }
+            match e {
+                Event::Unknown(raw) if raw.first() == Some(&self.damage) => {
+                    if raw.len() != 32
+                        || raw[1] & 0x7f != 0
+                        || wire_u32(raw, 4) != self.witness.xid
+                        || wire_u32(raw, 8) == 0
+                        || (wire_u16(raw, 28), wire_u16(raw, 30))
+                            != (self.witness.width, self.witness.height)
+                    {
+                        self.invalidate("damage_extent");
+                        return;
+                    }
+                    let (x, y, w, h) = (
+                        wire_u16(raw, 16),
+                        wire_u16(raw, 18),
+                        wire_u16(raw, 20),
+                        wire_u16(raw, 22),
+                    );
+                    if w == 0
+                        || h == 0
+                        || x.checked_add(w)
+                            .is_none_or(|right| right > self.witness.width)
+                        || y.checked_add(h)
+                            .is_none_or(|bottom| bottom > self.witness.height)
+                    {
+                        self.invalidate("damage_extent");
+                        return;
+                    }
+                    // Only the staged probe or its checked-in replacement may
+                    // share the reader with the uninterrupted canvas watcher.
+                    if wire_u32(raw, 8) != self.audit.generation {
+                        if self.auxiliary != Some(wire_u32(raw, 8)) {
+                            self.invalidate("foreign_damage");
+                        }
+                        return;
+                    }
+                    if !self.initialized
+                        && !self.moved
+                        && (x, y, w, h) == (0, 0, self.witness.width, self.witness.height)
+                    {
+                        self.initialized = true;
+                        return;
+                    }
+                    // Before the button every paint ends the calibration. After
+                    // an accelerated press the first paint inside R_j is the
+                    // click's own effect establishing F. Later paint, and any
+                    // paint reaching past R_j, cannot belong to that proof.
+                    if self.audit.button_ns.is_none() {
+                        self.revoke("damage");
+                    } else if self.audit.early {
+                        let (rx, ry, rw, rh) = self.region;
+                        if self.anchored
+                            || x < rx
+                            || y < ry
+                            || x + w > rx.saturating_add(rw)
+                            || y + h > ry.saturating_add(rh)
+                        {
+                            self.invalidate("late_or_neighbour_paint");
+                        }
+                    }
+                }
+                Event::MotionNotify(_) | Event::EnterNotify(_) | Event::LeaveNotify(_) => {
+                    if !self
+                        .edge
+                        .as_mut()
+                        .is_some_and(|edge| edge.accept(e, self.witness.xid, self.root))
+                    {
+                        self.invalidate("crossing");
+                    }
+                }
+                Event::MappingNotify(_) => self.invalidate("mapping"),
+                Event::Error(_)
+                | Event::Unknown(_)
+                | Event::VisibilityNotify(_)
+                | Event::CirculateNotify(_)
+                | Event::ConfigureNotify(_)
+                | Event::CreateNotify(_)
+                | Event::DestroyNotify(_)
+                | Event::GravityNotify(_)
+                | Event::MapNotify(_)
+                | Event::ReparentNotify(_)
+                | Event::UnmapNotify(_)
+                | Event::FocusIn(_)
+                | Event::FocusOut(_)
+                | Event::PropertyNotify(_) => self.invalidate("interference"),
+                _ => {}
+            }
+        }
+
+        pub(crate) fn available(&self) -> bool {
+            self.initialized && self.audit.revoked.is_none()
+        }
+
+        // All coordinates are derived from the live, isolated surface. Exit
+        // only onto bare root pixels. Never probe a sibling or a descendant.
+        pub(crate) fn points(&self, x: &X) -> Result<Option<[(Point, Point); PAIRS]>> {
+            let w = &self.witness;
+            let p = x.query_pointer(self.root)?.reply()?;
+            if !self.available() || !p.same_screen || p.child != 0 || w.width < 4 || w.height < 4 {
+                return Ok(None);
+            }
+            let screen = &x.setup().roots[0];
+            let mut out = [((0, 0), (0, 0)); PAIRS];
+            let (left, top) = (w.width / 4, w.height / 4);
+            let (right, bottom) = (w.width - 1 - left, w.height - 1 - top);
+            let click = (
+                i32::from(self.click.0) - i32::from(w.x),
+                i32::from(self.click.1) - i32::from(w.y),
+            );
+            let mut quadrants = [(left, top), (right, top), (left, bottom), (right, bottom)]
+                .into_iter()
+                .filter(|&(px, py)| (i32::from(px), i32::from(py)) != click);
+            for (i, pair) in out.iter_mut().enumerate() {
+                let landing = if i == 0 {
+                    self.click
+                } else {
+                    let Some((px, py)) = quadrants.next() else {
+                        return Ok(None);
+                    };
+                    let hit = program_hit(x, w, px, py, |pid| pid == w.pid)?;
+                    require(hit.windows == [w.xid], "stale_hover_receiver")?;
+                    hit.point
+                };
+                let away = (
+                    if i & 1 == 0 {
+                        0
+                    } else {
+                        i16::try_from(screen.width_in_pixels - 1).map_err(Fault::runtime)?
+                    },
+                    if i & 2 == 0 {
+                        0
+                    } else {
+                        i16::try_from(screen.height_in_pixels - 1).map_err(Fault::runtime)?
+                    },
+                );
+                if x.translate_coordinates(self.root, self.root, away.0, away.1)?
+                    .reply()?
+                    .child
+                    != 0
+                {
+                    return Ok(None);
+                }
+                *pair = (landing, away);
+            }
+            Ok(Some(out))
+        }
+
+        pub(crate) fn probe(
+            &mut self,
+            watch: &mut HoverDamage<'_>,
+            point: Point,
+            enter: bool,
+            window: &StepWindow<'_>,
+        ) -> Result<()> {
+            let _deadline = XDeadline::cap(window.deadline());
+            require(
+                self.available()
+                    && self.edge.is_none()
+                    && self.audit.armed_ns.is_none()
+                    && self.audit.legs.len() < PAIRS * 2
+                    && std::ptr::eq(self.reader.as_ptr(), watch.x)
+                    && watch.id == self.audit.generation,
+                "canvas_coverage",
+            )?;
+            window.check()?;
+            let motion_ns = mono_ns();
+            self.moved = true;
+            watch.move_pointer(point)?;
+            self.edge = Some(Edge::new(watch.motion, point, enter));
+            self.audit.legs.push(Leg {
+                enter,
+                point,
+                wire: watch.motion,
+                motion_ns,
+                start_ns: None,
+                end_ns: None,
+            });
+            Ok(())
+        }
+
+        pub(crate) fn landed(&self, x: &X) -> Result<()> {
+            let p = x.query_pointer(self.root)?.reply()?;
+            require(
+                self.edge.as_ref().is_some_and(|edge| {
+                    edge.landed
+                        && edge.point == (p.root_x, p.root_y)
+                        && p.same_screen
+                        && u16::from(p.mask) == 0
+                        && p.child == if edge.enter { self.witness.xid } else { 0 }
+                }),
+                "canvas_crossing",
+            )
+        }
+
+        pub(crate) fn start_leg(&mut self, x: &X) -> Result<()> {
+            self.landed(x)?;
+            self.sample(x)?;
+            let leg = self
+                .audit
+                .legs
+                .last_mut()
+                .ok_or_else(|| Fault::refuse("stale_probe"))?;
+            require(leg.start_ns.is_none(), "stale_probe")?;
+            leg.start_ns = Some(mono_ns());
+            Ok(())
+        }
+
+        pub(crate) fn end_leg(&mut self, x: &X) -> Result<()> {
+            self.landed(x)?;
+            self.edge = None;
+            let leg = self
+                .audit
+                .legs
+                .last_mut()
+                .ok_or_else(|| Fault::refuse("stale_probe"))?;
+            require(leg.start_ns.is_some(), "stale_probe")?;
+            leg.end_ns = Some(mono_ns());
+            Ok(())
+        }
+
+        pub(crate) fn seal(&mut self) -> bool {
+            let legs = &self.audit.legs;
+            if !self.available()
+                || self.edge.is_some()
+                || self.audit.armed_ns.is_some()
+                || legs.len() != PAIRS * 2
+                || !legs.iter().any(|leg| leg.enter && leg.point == self.click)
+                || legs.iter().enumerate().any(|(i, l)| {
+                    let (Some(start), Some(end)) = (l.start_ns, l.end_ns) else {
+                        return true;
+                    };
+                    l.enter != (i % 2 == 0)
+                        || start < l.motion_ns
+                        || end.saturating_sub(start) < OBSERVE.as_nanos() as u64
+                        || legs[..i].iter().any(|prior| {
+                            prior.point == l.point
+                                || prior.wire >= l.wire
+                                || prior.end_ns.is_none_or(|t| t > l.motion_ns)
+                        })
+                })
+            {
+                return false;
+            }
+            self.audit.armed_ns = Some(mono_ns());
+            true
+        }
+
+        pub(crate) fn bind(
+            &mut self,
+            probe: &mut HoverQualification<'_>,
+            stamp: Stamp,
+            geometry: u64,
+        ) -> Result<()> {
+            self.identity(probe.damage.x, probe.witness, geometry)?;
+            require(
+                self.audit.armed_ns.is_some()
+                    && self.audit.motion_ns.is_none()
+                    && self.stamp == stamp
+                    && probe.hit.point == self.click
+                    && probe.hit.windows == [self.witness.xid]
+                    && probe.damage.drawable == self.witness.xid,
+                "stale_probe",
+            )?;
+            if !self.baseline.same_rgb(&probe.baseline) {
+                self.revoke("pixels");
+            }
+            require(self.audit.taint.is_none(), "canvas_coverage")?;
+            self.auxiliary = Some(probe.damage.id);
+            probe.canvas = Some(if self.available() {
+                Calibration::Armed
+            } else {
+                Calibration::Revoked
+            });
+            Ok(())
+        }
+
+        pub(crate) fn replace_probe(&mut self, wake: Option<&HoverDamage<'_>>) {
+            self.auxiliary = wake.map(|watch| watch.id);
+        }
+
+        pub(crate) fn actual(&mut self, probe: &HoverQualification<'_>) {
+            self.audit.motion_ns = Some(mono_ns());
+            self.edge = Some(Edge::new(probe.damage.motion, probe.hit.point, true));
+        }
+
+        pub(crate) fn qualified(&mut self) {
+            // This records a provisional decision. Replay and the final grab
+            // can still require the remainder of the dwell or refuse input.
+            self.audit.qualified_ns = Some(mono_ns());
+        }
+
+        pub(crate) fn final_check(&mut self, x: &X, w: &Witness, geometry: u64) -> Result<bool> {
+            self.identity(x, w, geometry)?;
+            self.landed(x)?;
+            require(self.audit.taint.is_none(), "canvas_coverage")?;
+            self.sample(x)?;
+            Ok(self.available())
+        }
+
+        pub(crate) fn press(&mut self, early: bool) -> Result<()> {
+            require(
+                self.audit.taint.is_none() && (!early || self.available()),
+                "canvas_coverage",
+            )?;
+            self.edge = None;
+            self.audit.early = early;
+            self.audit.button_ns = Some(mono_ns());
+            Ok(())
+        }
+    }
+
+    // The usual wake path consumes a matching DAMAGE. Preserve the event
+    // itself for the independent, ordered departure guard.
+    pub(crate) fn wait(x: &X, until: Instant, pending: &mut Vec<Event>) -> Result<bool> {
+        if DROP_WAIT.take() {
+            return Ok(false);
+        }
+        let Some((event, _)) = wait_x_event(x, until, None)? else {
+            return Ok(false);
+        };
+        pending.push(event);
+        Ok(true)
+    }
+
+    pub(super) fn approach(
+        probe: &mut HoverQualification<'_>,
+        window: &StepWindow<'_>,
+    ) -> Result<bool> {
+        let x = probe.damage.x;
+        probe.validate_hit()?;
+        let mut edge = Edge::new(probe.damage.motion, probe.hit.point, true);
+        let mut clean = true;
+        for _ in 0..MAX_PENDING_X_EVENTS {
+            window.check()?;
+            require(probe.pending.len() < MAX_PENDING_X_EVENTS, "event_overflow")?;
+            let Some((event, sequence)) = x.poll_for_event_with_sequence()? else {
+                return Ok(clean && edge.landed && probe.baseline_matches(window)?);
+            };
+            // Synthetic input and interference already queued behind the motion
+            // owe this hover the full dwell. Only the initial DamageCreate
+            // notification may precede the checked wire sequence.
+            if event.raw_response_type() & 0x80 != 0 {
+                clean = false;
+            } else if probe.damage.own_damage(&event).is_some() {
+                clean &= sequence < probe.damage.motion;
+            } else {
+                match &event {
+                    Event::EnterNotify(_) | Event::LeaveNotify(_) | Event::MotionNotify(_) => {
+                        clean &= sequence == probe.damage.motion
+                            && edge.accept(&event, probe.witness.xid, root(x));
+                    }
+                    Event::Error(_)
+                    | Event::Unknown(_)
+                    | Event::MappingNotify(_)
+                    | Event::VisibilityNotify(_)
+                    | Event::CirculateNotify(_)
+                    | Event::ConfigureNotify(_)
+                    | Event::CreateNotify(_)
+                    | Event::DestroyNotify(_)
+                    | Event::GravityNotify(_)
+                    | Event::MapNotify(_)
+                    | Event::ReparentNotify(_)
+                    | Event::UnmapNotify(_)
+                    | Event::FocusIn(_)
+                    | Event::FocusOut(_)
+                    | Event::PropertyNotify(_) => clean = false,
+                    _ => {}
+                }
+            }
+            probe.pending.push(event);
+        }
+        Err(Fault::refuse("event_overflow"))
     }
 }
 

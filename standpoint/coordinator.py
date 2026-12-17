@@ -43,7 +43,8 @@ from standpoint.protocol import (
     _minimal_decision, negotiated_run, program_ax_state, remedy, validate, validate_run, visual_text,
 )
 from standpoint.observation import (
-    DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS, SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
+    BROWSER_FIRST_PAINT_PENDING, DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS,
+    SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
     compact_browser_tabs, observation_expiry, observation_remaining_ns, program_editable, public_observation,
     public_target, _program_witness,
 )
@@ -463,6 +464,14 @@ class BrowserSettlementFrame:
             cancel_native_frame(self.session, frame, self.metadata)
 
 
+class _ProposalReady(Event):
+    """Keep the original response deadline across duplicate calls."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+
+
 @dataclass
 class _SuccessorView:
     request_id: str
@@ -616,11 +625,16 @@ class _TransportEvidence(ObservationEvidence):
             self._check_directory(fd)
             for refs in self.active.values():
                 retained.update(refs)
-            for name in os.listdir(fd):
-                artifact = _EVIDENCE_NAME.fullmatch(name)
-                journal = shutdown and name in {"requests.sqlite", "requests.sqlite-shm", "requests.sqlite-wal"}
-                if (artifact or journal) and name not in retained:
-                    os.unlink(name, dir_fd=fd)
+            names = set(os.listdir(fd))
+            artifacts = {name for name in names if _EVIDENCE_NAME.fullmatch(name)}
+            if shutdown:
+                # Check that the directory can be retired before unlinking any receipts.
+                artifacts.update({"requests.sqlite", "requests.sqlite-shm", "requests.sqlite-wal"} & names)
+                require(not self.active and not retained and names == artifacts, "transport evidence still in use")
+                require(all(stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+                            for name in names), "unexpected transport evidence entry")
+            for name in artifacts - retained:
+                os.unlink(name, dir_fd=fd)
             _require_same_directory(self.directory, fd)
             if shutdown:
                 self.directory.rmdir()
@@ -1310,6 +1324,7 @@ class OwnedBrowser:
         self.tabs = None
         self.modal = False
         self.handoff = False
+        self.first_paint_pending = False
         self.profile = {"profile_id": binding["profile_id"], "profile_mode": binding["profile_mode"]}
         # The native receipt field of the keyring route's end, when the browser has a route receipt.
         self.removal = None
@@ -1337,6 +1352,7 @@ class OwnedBrowser:
         self.tabs = None
         self.modal = False
         self.handoff = False
+        self.first_paint_pending = False
         projection = json.loads(self.session.browser_observe(frame["frame_id"]))
         require(projection["publication"] == frame["frame_id"] and
                 projection["sequence"] == frame["sequence"] and
@@ -1353,6 +1369,7 @@ class OwnedBrowser:
         elif "tabs" in projection:
             self.tabs = projection
         self.handoff = not self.modal and projection.get("handoff") is True
+        self.first_paint_pending = not self.modal and projection.get("first_paint_pending") is True
         return projection["document_id"], targets
 
     @staticmethod
@@ -2404,11 +2421,17 @@ class SessionActor:
             self.capture_pool.shutdown(wait=False)
             self.capture_pool = self.capture_flight = self.startup_capture = None
 
+    def _view_deadline(self, request):
+        deadline = getattr(request, "view_deadline", None)
+        if deadline is None and self.browser is not None:
+            return getattr(request, "deadline", None)
+        return deadline
+
     def _capture_view(self, request, capture_frame=None, *, capture_spans=()):
         # A native capture can outlive the response. Only the actor can adopt
         # its frame. Expired captures are drained by frame ID off the actor.
-        deadline = request.view_deadline
-        if (time.monotonic() >= deadline or self.closing.is_set() or self.stopping.is_set()
+        deadline = self._view_deadline(request)
+        if (deadline is None or time.monotonic() >= deadline or self.closing.is_set() or self.stopping.is_set()
                 or (self.capture_flight is not None and not self.capture_flight.done())):
             return None
         session = self.session
@@ -2474,10 +2497,12 @@ class SessionActor:
         return Outcome(True, "OK", closed)
 
     def observe(self, request):
+        deadline = self._view_deadline(request)
         retained = getattr(request, "settlement_frame", None)
         if retained is not None:
             try:
-                if (time.monotonic() < request.view_deadline and observation_remaining_ns(retained.expires_ns) > 0
+                if (deadline is not None and time.monotonic() < deadline
+                        and observation_remaining_ns(retained.expires_ns) > 0
                         and not self.input_fenced and self._current_authority(retained.metadata["control_epoch"])):
                     observed = self._observe(request, retained)
                     if observed.ok:
@@ -2487,7 +2512,8 @@ class SessionActor:
             finally:
                 retained.release()
         try:
-            return self._observe(request)
+            started = time.monotonic()
+            observed = self._observe(request)
         except ValueError as error:
             if (refused := _observe_refusal(error)) is not None:
                 if self.kind == "program" and refused.error_detail["reason"] == "drawable_obscured":
@@ -2502,8 +2528,18 @@ class SessionActor:
                 raise
             if getattr(error, "code", None) not in _BROWSER_RECAPTURE:
                 return self._browser_observe_failure(error)
-        # A document or geometry change during observation discards that publication.
-        # Capture once more and require the complete native join on the successor.
+        else:
+            if (self.browser is None or not observed.ok or deadline is None
+                    or BROWSER_FIRST_PAINT_PENDING not in observed.result.get("limitations", ())
+                    or self.closing.is_set() or self.stopping.is_set()):
+                return observed
+            now = time.monotonic()
+            # Recapture retires the first grant. Reserve time for a second
+            # capture and projection, including any compact labels or OCR.
+            if deadline - now <= max(0.5, 2 * (now - started)):
+                return observed
+        # A pending paint or a rotated document can justify one fresh capture.
+        # The successor must pass the complete native join.
         try:
             return self._observe(request)
         except ValueError as error:
@@ -2521,6 +2557,8 @@ class SessionActor:
         if self.startup_capture is not None and not self.startup_capture.done():
             return _hold("observe", "capture_unavailable", "observe", retry_after_ms=50)
         deadline = getattr(request, "view_deadline", None)
+        if deadline is None and self.browser is not None:
+            deadline = getattr(request, "deadline", None)
         trace = _dispatch_trace.get() if self.kind == "program" and retained is None else None
         capture_spans = []
         if retained is not None:
@@ -2581,6 +2619,7 @@ class SessionActor:
             limitations = []
             browser_tabs = None
             browser_modal = False
+            first_paint_pending = False
             document = getattr(self.allocation, "program_document", None)
             readback = getattr(self.allocation, "program_readback", None)
 
@@ -2600,6 +2639,7 @@ class SessionActor:
                                 "Chrome settlement frame cannot be reused")
                     browser_tabs = getattr(self.browser, "tabs", None)
                     browser_modal = getattr(self.browser, "modal", False)
+                    first_paint_pending = getattr(self.browser, "first_paint_pending", False)
                     if browser_modal:
                         limitations.append("js_dialog_open")
                     source = "cdp"
@@ -2649,6 +2689,7 @@ class SessionActor:
                                         kind=self.kind, modal=browser_modal or (window is not None and window.dialog),
                                         include=include, input_available=can_execute,
                                         targets=targets, source=source, limitations=limitations,
+                                        first_paint_pending=first_paint_pending,
                                         program_save=save_offer, compact=compact,
                                         calculator=readback is not None and readback.calculator,
                                         raster=raster and callable(getattr(frame, "resolve_mark", None)),
@@ -3420,10 +3461,13 @@ class TransportCoordinator(Dispatcher):
             configured_limit = MAX_OPEN_SESSIONS
         self.max_open_sessions = configured_limit if configured_limit > 0 else MAX_OPEN_SESSIONS
         self.shutdown_lock = Lock()
+        self._shutdown_jobs = {}
         self.stopping = Event()
         # An opening actor becomes listable after publication or a cleanup failure.
         self.sessions, self.closed_sessions, self.flights = {}, {}, {}
         self.responses = {}
+        # A proposal can have a durable reply while its actor still owns a provisional frame.
+        self.proposal_ready = {}
         self.listing = set()
         self.closed = None
         # Dispatcher provides the common raw/MCP registry and normalization. The coordinator
@@ -4057,13 +4101,15 @@ class TransportCoordinator(Dispatcher):
                 view = actor.successor_view
                 owns_view = view is not None and view.request_id == request["request_id"]
                 try:
+                    proposal_published = op == PROPOSE and self.proposal_ready[request["request_id"]].is_set()
                     if owns_view:
                         observation = outcome.result.get("observation")
                         lease = actor.lease
                         context = outcome.result.get("context" if op == SESSION_OPEN else "next_context")
                         # Commit the reply under the same lock as the timeout/duplicate decision.
                         # A frame adopted inside the actor is still provisional here.
-                        if (view.abandoned or time.monotonic() >= view.deadline or observation is None
+                        if (proposal_published or view.abandoned or time.monotonic() >= view.deadline
+                                or observation is None
                                 or actor.closing.is_set() or self.stopping.is_set()
                                 or actor.authority_revoked or actor.input_fenced
                                 or actor.state != "AGENT" or lease is None or context != _context(lease)
@@ -4094,6 +4140,9 @@ class TransportCoordinator(Dispatcher):
                         self.requests.finish_wait(request["request_id"], sha, pending, reply)
                         actor.expired_proposals.discard(proposal_id)
                         return reply
+                    if proposal_published:
+                        # The timeout won publication. Only the actor retires the late frame.
+                        return self.requests.lookup(request["request_id"], sha)
                     return self._record(request, sha, outcome)
                 except Exception:
                     current = actor.observation
@@ -4108,6 +4157,8 @@ class TransportCoordinator(Dispatcher):
                         actor.successor_view = None
                     self.flights.pop(request["request_id"], None)
                     self.responses.pop(request["request_id"], None)
+                    if op == PROPOSE:
+                        self.proposal_ready.pop(request["request_id"]).set()
                     actor.pending_jobs -= 1
                     self._prune_proposals(actor)
                     if actor.state == "CLOSED":
@@ -4127,6 +4178,19 @@ class TransportCoordinator(Dispatcher):
             if retired is not None:
                 retired.release()
 
+    def _draining_outcome(self, proposal):
+        # A bound wait already passed the proposal-context check. It can read
+        # proof while the actor drains, but cannot revalidate a lease there.
+        ready = self.proposal_ready.get(proposal.request_id)
+        if ready is None or not ready.is_set():
+            return None
+        saved = self.requests.lookup(proposal.request_id, proposal.supplied.request_sha256)
+        if not isinstance(saved, dict) or saved["result"].get("proposal_id") != proposal.identity:
+            return None
+        historical = _original_next_action(saved, "inspect_session", {"observe"})
+        return Outcome(saved["ok"], saved["code"], _past_result(historical["result"]),
+                       saved["evidence"], historical.get("error_detail"))
+
     def _accepted(self, request, sha, actor):
         if request["op"] == WAIT_VERIFY:
             proposal = actor.proposals[request["args"]["proposal_id"]]
@@ -4138,7 +4202,29 @@ class TransportCoordinator(Dispatcher):
             self.sessions[actor.identity] = actor
         with actor.view_lock:
             view = actor.successor_view
-            if view is not None and view.request_id == request["request_id"] and time.monotonic() >= view.deadline:
+            owns_view = view is not None and view.request_id == request["request_id"]
+            proposal = actor.proposal
+            if request["op"] == PROPOSE and proposal is not None and proposal.request_id == request["request_id"]:
+                ready = self.proposal_ready[proposal.request_id]
+                if ready.is_set():
+                    return self._publish_context(actor, request, sha, self.requests.lookup(proposal.request_id, sha))
+                # Settlement precedes optional view registration. Never turn its known
+                # delivery back into a pending proposal when the response expires.
+                outcome = proposal.outcome
+                if (outcome is not None and outcome.code in {"SETTLED", "UNPROVED"}
+                        and outcome.result.get("delivery", {}).get("status") == "delivered"
+                        and time.monotonic() >= (view.deadline if owns_view else ready.deadline)):
+                    if owns_view:
+                        view.abandoned = True
+                        outcome = view.fallback
+                    elif "next_context" in outcome.result:
+                        outcome = replace(outcome, result=outcome.result | {"next_action": "observe"})
+                    if (actor.closing.is_set() or self.stopping.is_set()) and "next_context" in outcome.result:
+                        outcome = replace(outcome, result=_past_result(outcome.result))
+                    reply = self._record(request, sha, outcome)
+                    ready.set()
+                    return self._publish_context(actor, request, sha, reply)
+            if owns_view and request["op"] == SESSION_OPEN and time.monotonic() >= view.deadline:
                 view.abandoned = True
                 return self._publish_context(actor, request, sha, _reply(request, sha, view.fallback))
         result = actor.snapshot()
@@ -4183,6 +4269,7 @@ class TransportCoordinator(Dispatcher):
             elif isinstance(saved, str):
                 return _reply(request, sha, Outcome(False, saved))
             response = self.responses.get(original)
+            proposal_ready = self.proposal_ready.get(original)
         if isinstance(saved, dict):
             if saved["result"].get("status") != "pending":
                 return self._revalidate_original(saved, original, deadline)
@@ -4195,7 +4282,10 @@ class TransportCoordinator(Dispatcher):
             rejoin_deadline = deadline
             if deadline - time.monotonic() > 2 * _REVALIDATION_RESERVE:
                 rejoin_deadline -= _REVALIDATION_RESERVE
-            if response is not None and response[0] in _ORIGINAL_OPERATIONS:
+            if proposal_ready is not None:
+                if not proposal_ready.wait(timeout=max(0, rejoin_deadline - time.monotonic())):
+                    return pending
+            elif response is not None and response[0] in _ORIGINAL_OPERATIONS:
                 wait_until = rejoin_deadline if response[0] in {SESSION_OPEN, SESSION_RESUME, PROPOSE} else deadline
                 try:
                     response[1].result(timeout=max(0, wait_until - time.monotonic()))
@@ -4239,23 +4329,38 @@ class TransportCoordinator(Dispatcher):
             if binding is None:
                 return reply
             actor = self.sessions.get(binding["session_id"])
-            if (actor is None or actor.busy or actor.lease is None or actor.closing.is_set()
+            if (actor is None or actor.lease is None or actor.closing.is_set()
                     or actor.authority_revoked or self.stopping.is_set() or binding != _context(actor.lease)):
                 return reply
-            if actor.replay_check is not None and not actor.replay_check.done():
-                return reply
-            if time.monotonic() >= deadline:
-                return reply
+            fallback = reply
+            if op == PROPOSE:
+                proposal = actor.proposal
+                if (proposal is None or proposal.request_id != original
+                        or proposal.identity != reply["result"].get("proposal_id")):
+                    return reply
+                # With no time to prove a fresh lease, the caller can still try
+                # closing with its preceding lease. _close_actor checks native custody.
+                if (not actor.input_fenced and actor.state == "AGENT"
+                        and actor._prior_close_admits({"context": proposal.context}, actor.lease)):
+                    fallback = _original_next_action(reply, "session_close", {"inspect_session"})
+            if (actor.busy or (actor.replay_check is not None and not actor.replay_check.done())
+                    or time.monotonic() >= deadline):
+                return fallback
             lease = actor.lease
             check = actor.replay_check = actor.pool.submit(actor.replay_status, "AGENT")
         try:
             checked = check.result(timeout=max(0, deadline - time.monotonic()))
-        except (TimeoutError, OSError, ValueError):
+        except TimeoutError:
+            return fallback
+        except (OSError, ValueError):
             return reply
         with self.lock:
             if (checked and actor.replay_check is check and not actor.busy and actor.lease is lease
+                    and (op != PROPOSE or actor.proposal is proposal)
                     and actor.state == "AGENT" and not actor.input_fenced and not actor.closing.is_set()
                     and not actor.authority_revoked and not self.stopping.is_set()):
+                if op == PROPOSE and time.monotonic() >= deadline:
+                    return fallback
                 actor.published_lease = lease
                 current = dict(reply, result=reply["result"] | {key: binding})
                 return _original_next_action(current, "observe", {None, "inspect_session"})
@@ -4495,6 +4600,11 @@ class TransportCoordinator(Dispatcher):
                     return reply
                 if actor.busy:
                     proposal = actor.proposals[request["args"]["proposal_id"]]
+                    if (outcome := self._draining_outcome(proposal)) is not None:
+                        reply = _reply(request, sha, outcome)
+                        self.requests.finish_wait(request_id, sha, saved, reply)
+                        actor.expired_proposals.discard(proposal.identity)
+                        return reply
                     return saved if proposal.outcome is None else _reply(
                         request, sha, _hold("verification", "session_busy", "wait_verify", retry_after_ms=50))
                 actor.pending_jobs += 1
@@ -4632,12 +4742,16 @@ class TransportCoordinator(Dispatcher):
                                              and (view := actor.successor_view) is not None and view.abandoned):
                         if op == WAIT_VERIFY:
                             proposal = actor.proposals[request["args"]["proposal_id"]]
+                            if (outcome := self._draining_outcome(proposal)) is not None:
+                                return self._record(request, sha, outcome)
                             if proposal.outcome is None:
                                 return self._record(request, sha, actor.pending_verification(proposal))
                         return self._record(request, sha, _hold("dispatch", "session_busy", "submit_new_request",
                                                                retry_after_ms=50))
                     actor.pending_jobs += 1
                     self.flights[request_id] = actor
+                    if op == PROPOSE:
+                        self.proposal_ready[request_id] = _ProposalReady(deadline)
                     future = actor.pool.submit(copy_context().run, self._run, actor, request, sha)
                     self.responses[request_id] = (op, future)
                     if call is not None:
@@ -4670,51 +4784,69 @@ class TransportCoordinator(Dispatcher):
                 return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
 
     def shutdown(self):
-        with self.shutdown_lock:
-            if self.closed is None:
-                self.closed = self._shutdown()
-            return self.closed
-
-    def _shutdown(self):
         deadline = time.monotonic() + _SHUTDOWN_SECONDS
+        if not self.shutdown_lock.acquire(timeout=_SHUTDOWN_SECONDS):
+            return False
+        try:
+            if not self.closed:
+                self.closed = self._shutdown(deadline)
+            return self.closed
+        finally:
+            self.shutdown_lock.release()
+
+    @staticmethod
+    def _shutdown_proved(actor, future):
+        try:
+            return future.result() is True and actor.state == "CLOSED" and not actor.busy
+        except Exception:
+            return False
+
+    def _shutdown(self, deadline):
         self.stopping.set()
         if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
             return False
         try:
-            actors = set(self.sessions.values()) | set(self.flights.values())
-            # Queue the cleanup behind each actor's in-flight operation, all at once.
-            futures = {}
+            jobs = self._shutdown_jobs
+            actors = set(self.sessions.values()) | set(self.flights.values()) | jobs.keys()
             for actor in actors:
                 actor.closing.set()
-                if actor.state != "CLOSED" or actor.busy:
-                    futures[actor.pool.submit(actor.shutdown)] = actor
-                actor.pool.shutdown(wait=False)
+                previous = jobs.get(actor)
+                if previous is None:
+                    # Serialize the first cleanup behind all admitted operations.
+                    if actor.state != "CLOSED" or actor.busy:
+                        jobs[actor] = actor.pool.submit(actor.shutdown)
+                    actor.pool.shutdown(wait=False)
+                elif previous.done() and not self._shutdown_proved(actor, previous):
+                    # Never reopen the input queue or duplicate a still-running cleanup.
+                    retry = _SessionExecutor("standpoint-cleanup")
+                    jobs[actor] = retry.submit(actor.shutdown)
+                    retry.shutdown(wait=False)
         finally:
             self.lock.release()
 
-        done, pending = wait(futures, timeout=max(0, deadline - time.monotonic()))
-        for future in pending:
-            futures[future].cleanup_timed_out = True
-        clean = not pending
-        for future in done:
+        _, pending = wait(jobs.values(), timeout=max(0, deadline - time.monotonic()))
+        if pending:
+            for actor, future in jobs.items():
+                if future in pending:
+                    actor.cleanup_timed_out = True
+            return False
+        if not all(self._shutdown_proved(actor, future) for actor, future in jobs.items()):
+            return False
+        if not self.calls_finished.wait(timeout=max(0, deadline - time.monotonic())):
+            return False
+        with ExitStack() as locks:
+            for lock in (self._contexts_lock, self.lock):
+                if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                    return False
+                locks.callback(lock.release)
             try:
-                clean = future.result() and clean
-            except Exception:
-                clean = False
-        if pending or not self.calls_finished.wait(timeout=max(0, deadline - time.monotonic())):
-            # Late workers still own their receipts and may complete cleanup.
-            return False
-        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
-            return False
-        try:
-            self.sessions = {key: actor for key, actor in self.sessions.items() if actor.state != "CLOSED"}
+                self.images.sweep(set(), shutdown=True)
+            except (OSError, ValueError):
+                return False
+            self.clear_action_contexts()
+            self.sessions.clear()
             self.closed_sessions.clear()
-        finally:
-            self.lock.release()
-        self.clear_action_contexts()
-        try:
-            self.images.sweep(set(), shutdown=True)
-        except (OSError, ValueError):
-            clean = False
-        RequestStore._locks.pop(self.requests.path.resolve(), None)
-        return clean
+            self.run_bindings.clear()
+            jobs.clear()
+            RequestStore._locks.pop(self.requests.path.resolve(), None)
+            return True

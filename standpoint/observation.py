@@ -19,6 +19,7 @@ IMAGE_LIMIT = 33 * 1024 * 1024
 DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
+BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
 COMPACT_TARGET_LIMIT = 24
 _COMPACT_CALCULATOR_LIMIT = 12
 _COMPACT_EDITABLE_PROGRAM_LIMIT = 12
@@ -355,7 +356,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
                        program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
                        retained_raster_actions=None,
-                       click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None):
+                       click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
+                       first_paint_pending=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     limitations = list(limitations)
     ax = {}
@@ -470,8 +472,11 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if "structure" in include and source != "none":
         structure = {"source": source}
         structure.update({"inventory_sha256": inventory_sha} if compact else {"nodes": list(targets)})
+    pending = kind == "browser" and source == "cdp" and not modal and first_paint_pending is True and not targets
     if "targets" not in include and not compact:
         limitations.append("targets_omitted")
+    elif pending:
+        limitations.append(BROWSER_FIRST_PAINT_PENDING)
     elif not inventory:
         limitations.append("targets_unavailable")
     actions = {action for target in inventory for action in target["actions"]}

@@ -336,6 +336,12 @@ fn journal(bytes: &[u8], stores: &[CString]) -> bool {
         .is_some_and(|store| stores.iter().any(|name| name.as_bytes() == store))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_OWNED_CHUNK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// One copy of a profile tree. The source stays in use by its own browser: entries are
 /// read through held descriptors, a store that changed under the read is read again, an
 /// entry that left the source is skipped and recorded, and nothing here else refuses.
@@ -844,15 +850,24 @@ pub(crate) fn drain_directory(dir: &File) -> Result<()> {
     if tracked {
         fd::unlinkat(dir, CLONE_OWNER, AtFlags::empty())?;
     }
-    if let Some(work) = staging.as_deref().and_then(Path::parent) {
+    // A failed launch owes only its own pinned tree. A sibling sweep can
+    // wait on unrelated browsers after the rollback deadline.
+    if crate::authority::open_cleanup_end().is_none()
+        && let Some(work) = staging.as_deref().and_then(Path::parent)
+    {
         sweep_orphan_clones(work);
     }
     Ok(())
 }
 
 fn drain_entries(dir: &File, keep_owner: bool) -> Result<()> {
+    // Legacy rollback can outlive the request that triggered it.
+    let end = crate::authority::open_cleanup_end().or_else(crate::authority::open_deadline);
     let mut walk = vec![(Dir::read_from(dir)?, None)];
     while let Some((parent, entry_in_parent)) = walk.last_mut() {
+        if end.is_some_and(|end| Instant::now() >= end) {
+            return Err(Fault::cleanup("deadline"));
+        }
         if let Some(entry) = parent.find(is_entry).transpose()? {
             let name = entry.file_name();
             if keep_owner && entry_in_parent.is_none() && name == CLONE_OWNER {
@@ -1101,14 +1116,12 @@ impl CloneOwner {
             Err(Errno::SRCH) => return Ok(()),
             result => result?,
         }
+        let wait = Duration::from_secs(1);
+        let wait = crate::authority::open_deadline().map_or(wait, |end| {
+            wait.min(end.saturating_duration_since(Instant::now()))
+        });
         require(
-            process_exited(
-                &handle,
-                Timespec {
-                    tv_sec: 1,
-                    tv_nsec: 0,
-                },
-            ),
+            process_exited(&handle, wait.try_into().map_err(Fault::runtime)?),
             "clone_browser_exit_unproved",
         )
     }
@@ -1125,6 +1138,7 @@ fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
         return Ok(());
     }
     for entry in entries(work)? {
+        crate::authority::authority_live()?;
         let entry = entry?;
         let name = entry.file_name();
         let Some(run) = clone_run_id(OsStr::from_bytes(name.to_bytes())) else {
@@ -1180,7 +1194,13 @@ fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
                 {
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                let pause = Duration::from_millis(20);
+                if crate::authority::open_deadline()
+                    .is_some_and(|end| Instant::now() + pause >= end)
+                {
+                    break;
+                }
+                thread::sleep(pause);
                 outcome = remove();
             }
             outcome
@@ -1241,6 +1261,9 @@ pub(crate) fn sweep_orphan_clones(work: &Path) {
         return;
     };
     for sibling in siblings.flatten() {
+        if crate::authority::authority_live().is_err() {
+            return;
+        }
         let candidate = sibling.file_name();
         if candidate != name.as_c_str()
             && managed_run(candidate)
@@ -1624,6 +1647,7 @@ impl Candidate {
     fn owned_label(root: &Path, handle: &File, launcher: &Path, id: &str) -> Result<String> {
         let r = handle.metadata()?;
         for (i, entry) in entries(handle)?.enumerate() {
+            crate::authority::authority_live()?;
             require(i < ENTRY_LIMIT, "metadata_limit")?;
             let entry = entry?;
             let Ok(label) = entry.file_name().to_str() else {
@@ -1750,7 +1774,21 @@ impl Candidate {
         target: &File,
         until: Instant,
     ) -> Result<(Self, Value, SourceIdentity)> {
-        self.copy_profile(dest, target, until, true)
+        // The size-based extension must never borrow the room required by
+        // owned_ready. Keep a local transfer timeout distinct from exhausting
+        // the caller's remaining construction budget.
+        let cutoff = until
+            .checked_sub(crate::cdp::OWNED_READY_ROOM)
+            .ok_or_else(|| Fault::refuse("deadline"))?;
+        require(Instant::now() < cutoff, "deadline")?;
+        self.copy_profile(dest, target, cutoff, true)
+            .map_err(|error| {
+                if error.code == "profile_clone_timeout" && Instant::now() >= cutoff {
+                    Fault::refuse("deadline")
+                } else {
+                    error
+                }
+            })
     }
 
     fn copy_profile(
@@ -1764,6 +1802,10 @@ impl Candidate {
         let mut copy = CopyProfile::new(began);
         if owned {
             copy.allow_owned_copy(began, until);
+            #[cfg(test)]
+            {
+                copy.after_first_chunk = AFTER_OWNED_CHUNK.take();
+            }
         } else {
             copy.deadline = copy.deadline.min(until);
         }
@@ -1775,6 +1817,7 @@ impl Candidate {
                 && directory_identity(dest)? == (meta.dev(), meta.ino()),
             "staging_replaced",
         )?;
+        copy.check_time()?;
         CloneOwner::record(dest, target, &meta)?;
         let mut copy = CopySource::open(self, began, copy)?;
         copy.local_state(target)?;
@@ -1783,7 +1826,10 @@ impl Candidate {
             copy.copy.check_time()?;
             normalize_owned_exit(&directory)?;
         }
-        copy.finish(dest, owned)
+        copy.copy.check_time()?;
+        let result = copy.finish(dest, owned)?;
+        require(Instant::now() < until, "profile_clone_timeout")?;
+        Ok(result)
     }
 
     fn root_handle(&self) -> Result<File> {
@@ -1794,14 +1840,27 @@ impl Candidate {
     }
 
     pub fn lease(&self) -> Result<File> {
+        self.lease_checked(crate::authority::open_deadline())
+    }
+
+    pub(crate) fn lease_until(&self, deadline: Instant) -> Result<File> {
+        self.lease_checked(Some(deadline))
+    }
+
+    fn lease_checked(&self, deadline: Option<Instant>) -> Result<File> {
+        let live = || require(deadline.is_none_or(|end| Instant::now() < end), "deadline");
+        live()?;
         self.recheck()?;
+        live()?;
         let root = &self.root;
         // flock the already existing directory inode, shared by every resident,
         // without creating, removing or taking over a browser-owned lock file.
         let lease = exclusive(self.root_handle()?, "profile_busy")?;
         let m = lease.metadata()?;
         require((m.dev(), m.ino()) == identity(root)?, "profile_replaced")?;
+        live()?;
         self.idle()?;
+        live()?;
         Ok(lease)
     }
 
@@ -2157,7 +2216,9 @@ impl<'a> CopySource<'a> {
         // The lease shares reads while excluding a resident's in-place writer. The browser
         // that owns the profile holds no lease, so it may keep running on the source.
         copy.access.admit(SOURCE_FLAGS | OFlags::DIRECTORY)?;
+        copy.check_time()?;
         let root = read_lease(&candidate.root)?;
+        copy.check_time()?;
         copy.access.witness(&root)?;
         let label = candidate
             .dir
@@ -2344,7 +2405,13 @@ impl Catalogue {
         root: &Path,
         work: Option<&Path>,
     ) -> Result<(Vec<PathBuf>, Vec<Candidate>)> {
-        let until = Instant::now() + crate::environment::startup_span(7.5);
+        let local = Instant::now() + crate::environment::startup_span(7.5);
+        let launch = crate::authority::open_deadline();
+        let check_time = || {
+            let now = Instant::now();
+            require(launch.is_none_or(|end| now < end), "deadline")?;
+            require(now < local, "profile_discovery_timeout")
+        };
         let mut binaries = vec![];
         for name in names {
             for bin in bins {
@@ -2361,7 +2428,7 @@ impl Catalogue {
             }
         }
         if app == "gedit" {
-            require(Instant::now() < until, "profile_discovery_timeout")?;
+            check_time()?;
             return Ok((binaries, vec![]));
         }
         // package() admits one canonical launcher. Inspect it once per discovery.
@@ -2385,7 +2452,7 @@ impl Catalogue {
             )?;
         }
         let advisory = work.is_some();
-        require(Instant::now() < until, "profile_discovery_timeout")?;
+        check_time()?;
         let expected = if advisory {
             match open_directory(root, OFlags::PATH) {
                 Ok(handle) => {
@@ -2414,7 +2481,7 @@ impl Catalogue {
             )?;
         }
         for (i, e) in entries(&handle)?.enumerate() {
-            require(Instant::now() < until, "profile_discovery_timeout")?;
+            check_time()?;
             require(i < 4096, "metadata_limit")?;
             let e = e?;
             let name = OsStr::from_bytes(e.file_name().to_bytes());
@@ -2471,7 +2538,7 @@ impl Catalogue {
             require(root_inode == directory_identity(root)?, "profile_replaced")?;
         }
         items.sort_by(|a, b| a.dir.cmp(&b.dir).then(a.id.cmp(&b.id)));
-        require(Instant::now() < until, "profile_discovery_timeout")?;
+        check_time()?;
         Ok((binaries, items))
     }
 }

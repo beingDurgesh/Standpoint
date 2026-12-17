@@ -3215,6 +3215,9 @@ fn handle_queued<'a>(
             let kind = request_kind(Some(req.op.as_str()));
             crate::authority::with_open_budget(budget, kind, || state.request(op))
         }
+        Operation::ProfileOpen(q) if q.mode == "launch" => {
+            crate::authority::with_open_budget(budget, Kind::Ordinary, || state.request(op))
+        }
         _ => remaining(operation_end).and_then(|_| state.request(op)),
     };
     if let Some(run) = enrollment
@@ -3932,7 +3935,23 @@ mod budget_tests {
             }))
             .unwrap(),
         ));
+        let profile = Operation::ProfileOpen(Box::new(
+            serde_json::from_value(json!({
+                "app": "unsupported",
+                "mode": "launch",
+                "viewer": "none",
+                "route": "observe",
+                "display": ":159",
+            }))
+            .unwrap(),
+        ));
         for (op, kind, reserve, code) in [
+            (
+                profile,
+                Kind::Ordinary,
+                Duration::from_millis(2250),
+                "unknown_application",
+            ),
             (
                 program,
                 Kind::Ordinary,
@@ -4000,6 +4019,8 @@ mod budget_tests {
     #[test]
     #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
     fn resident_startup_cutoff_before_spawn_proves_rollback() {
+        resident_startup(StartupCase::BeforeClone);
+        resident_startup(StartupCase::DuringClone);
         resident_startup(StartupCase::BeforeDisplay);
     }
 
@@ -4015,9 +4036,11 @@ mod budget_tests {
         resident_startup(StartupCase::AfterBrowserReady);
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum StartupCase {
         Ready,
+        BeforeClone,
+        DuringClone,
         BeforeDisplay,
         AfterProgramSpawn,
         AfterBrowserReady,
@@ -4067,7 +4090,13 @@ mod budget_tests {
             screen: "640x480x24".into(),
         };
         let operations = [
-            (case != StartupCase::AfterBrowserReady).then(|| {
+            (!matches!(
+                case,
+                StartupCase::AfterBrowserReady
+                    | StartupCase::BeforeClone
+                    | StartupCase::DuringClone
+            ))
+            .then(|| {
                 Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
                     run: token().unwrap(),
                     placement: placement(),
@@ -4099,6 +4128,22 @@ mod budget_tests {
             Service::new(&work).unwrap(),
             Flights::default(),
         ));
+        // Service itself pins its work directory. Compare every descriptor
+        // beneath the fixture root to the live resident before admission.
+        let descriptors = || {
+            let mut paths = Vec::new();
+            for entry in fs::read_dir("/proc/self/fd").unwrap() {
+                match fs::read_link(entry.unwrap().path()) {
+                    Ok(path) if path.starts_with(&root) => paths.push(path),
+                    Ok(_) => (),
+                    Err(error) if error.kind() == ErrorKind::NotFound => (),
+                    Err(error) => panic!("descriptor census: {error}"),
+                }
+            }
+            paths.sort();
+            paths
+        };
+        let baseline = descriptors();
         for (index, op) in operations.into_iter().enumerate() {
             let Some(op) = op else { continue };
             assert!(!socket.exists() && !lock.exists());
@@ -4110,8 +4155,10 @@ mod budget_tests {
             let (cap, age, rollback_seconds) = match case {
                 StartupCase::AfterProgramSpawn => (13, 7, 2),
                 StartupCase::AfterBrowserReady => (18, 6, 5),
+                StartupCase::BeforeClone => (18, 11, 5),
                 _ if index == 0 => (13, 9, 2),
-                _ => (18, 11, 5),
+                // Leave room to reach the copy or display barrier before CDP.
+                _ => (18, 8, 5),
             };
             let calibration = calibrated_budget();
             let began = Instant::now();
@@ -4138,17 +4185,34 @@ mod budget_tests {
             let (record, reached) = mpsc::channel();
             let worker = {
                 let state = state.clone();
+                let work = work.clone();
                 thread::spawn(move || {
                     QUEUE_WAITING.set(Some(waiting));
-                    crate::environment::BEFORE_STARTUP_DISPLAY_SPAWN.with(|hook| {
-                        hook.replace(Some(Box::new(move |deadline, path| {
-                            let cloned = path.join("Default/Preferences").is_file();
-                            record.send((deadline, path.to_owned(), cloned)).unwrap();
-                            if case == StartupCase::BeforeDisplay {
-                                expire_startup(expected_cutoff);
-                            }
+                    if case == StartupCase::DuringClone {
+                        crate::profile::AFTER_OWNED_CHUNK.set(Some(Box::new(move || {
+                            let path = fs::read_dir(work)
+                                .unwrap()
+                                .map(|e| e.unwrap().path())
+                                .find(|p| p.join("Local State").is_file())
+                                .unwrap();
+                            assert_eq!(fs::read(path.join("Local State")).unwrap(), b"{}");
+                            let deadline = crate::authority::open_deadline().unwrap();
+                            record.send((deadline, path, true)).unwrap();
+                            // The transfer has started. Its next check must leave the
+                            // full readiness interval on the original wire clock.
+                            expire_startup(expected_cutoff - Duration::from_secs(3));
                         })));
-                    });
+                    } else {
+                        crate::environment::BEFORE_STARTUP_DISPLAY_SPAWN.with(|hook| {
+                            hook.replace(Some(Box::new(move |deadline, path| {
+                                let cloned = path.join("Default/Preferences").is_file();
+                                record.send((deadline, path.to_owned(), cloned)).unwrap();
+                                if case == StartupCase::BeforeDisplay {
+                                    expire_startup(expected_cutoff);
+                                }
+                            })));
+                        });
+                    }
                     if case == StartupCase::AfterProgramSpawn {
                         crate::environment::AUDISS39_PROGRAM_SPAWNED.replace(Some(Box::new(
                             move |app, display| {
@@ -4180,6 +4244,7 @@ mod budget_tests {
                         fs::read_to_string("/proc/thread-self/children").unwrap(),
                         crate::environment::AUDISS39_STARTUP_SPAWNS.get(),
                         crate::environment::AUDISS39_ROLLBACK_CUTOFF.get(),
+                        crate::authority::AUDISS39_OPEN_CUTOFF.get(),
                         completed_barriers,
                     )
                 })
@@ -4187,23 +4252,23 @@ mod budget_tests {
             send(&mut client, &request, &[], end).unwrap();
             queued.recv_timeout(Duration::from_secs(2)).unwrap();
             thread::sleep(Duration::from_millis(40));
+            let released = Instant::now();
             drop(opening);
             let reply = receive(&mut client, &id, end, None);
             let received_at = Instant::now();
-            let (sent, children, spawns, rollback_cutoff, completed_barriers) =
+            let (sent, children, spawns, rollback_cutoff, admitted_cutoff, completed_barriers) =
                 worker.join().unwrap();
             assert!(
                 completed_barriers,
                 "post-spawn barrier was missed; receive fault: {:?}",
                 reply.as_ref().err()
             );
-            let (startup_end, staging, cloned) = reached.try_recv().unwrap_or_else(|error| {
-                panic!(
-                    "startup barrier was missed ({error}); receive fault: {:?}",
-                    reply.as_ref().err()
-                )
-            });
-            assert_eq!(cloned, index != 0);
+            let barrier = reached.try_recv().ok();
+            let cloned = index != 0;
+            if case == StartupCase::BeforeClone {
+                assert!(released < expected_cutoff);
+                assert!(expected_cutoff - released < Duration::from_secs(3));
+            }
             if expire {
                 if reply.is_ok() || !children.trim().is_empty() {
                     // Recover the fixture even when the negative control wrongly publishes or retains custody.
@@ -4217,7 +4282,12 @@ mod budget_tests {
                     Some(operation_end - Duration::from_millis(250)),
                     "rollback must inherit the cleanup scope"
                 );
-                if case == StartupCase::BeforeDisplay {
+                if matches!(
+                    case,
+                    StartupCase::BeforeDisplay
+                        | StartupCase::BeforeClone
+                        | StartupCase::DuringClone
+                ) {
                     assert_eq!(spawns, 0, "expired startup spawned a process");
                 } else {
                     assert!(
@@ -4226,7 +4296,7 @@ mod budget_tests {
                     );
                 }
                 assert!(children.trim().is_empty(), "{children}");
-                assert!(!staging.exists() && !socket.exists() && !lock.exists());
+                assert!(!socket.exists() && !lock.exists());
                 assert_eq!(
                     (fault.rc, fault.code.as_str()),
                     (2, "deadline"),
@@ -4240,10 +4310,16 @@ mod budget_tests {
                 assert_eq!(report["operation_deadline_ns"], stamp(operation_end));
                 assert_eq!(report["ipc_deadline_ns"], stamp(end));
                 if index == 1 {
-                    let stage = if case == StartupCase::AfterBrowserReady {
-                        "cdp_attach"
-                    } else {
-                        "browser_launch"
+                    let stage = match case {
+                        StartupCase::AfterBrowserReady => "cdp_attach",
+                        StartupCase::BeforeClone | StartupCase::DuringClone => {
+                            assert!(
+                                received_at < expected_cutoff,
+                                "copy exhausted readiness room"
+                            );
+                            "profile_clone"
+                        }
+                        _ => "browser_launch",
                     };
                     assert_eq!(report["stage"], stage);
                     assert_eq!(report["rollback_proved"], true);
@@ -4295,7 +4371,18 @@ mod budget_tests {
                     assert_ne!(crate::x11::start(pid).ok(), group["start_time"].as_u64());
                 }
             }
-            assert!(!staging.exists() && !socket.exists() && !lock.exists());
+            if case == StartupCase::BeforeClone {
+                assert!(
+                    barrier.is_none(),
+                    "insufficient room reached display startup"
+                );
+            } else {
+                let (startup_end, staging, copied) = barrier.expect("startup barrier was missed");
+                assert_eq!(copied, cloned);
+                assert_eq!(startup_end, expected_cutoff);
+                assert!(!staging.exists());
+            }
+            assert!(!socket.exists() && !lock.exists());
             assert!(!fs::read_dir(&work).unwrap().any(|entry| {
                 entry
                     .unwrap()
@@ -4303,9 +4390,17 @@ mod budget_tests {
                     .to_string_lossy()
                     .starts_with("e-")
             }));
-            assert_eq!(startup_end, expected_cutoff);
+            assert_eq!(descriptors(), baseline);
+            assert_eq!(admitted_cutoff, Some(expected_cutoff));
+            eprintln!(
+                "{kind:?} {case:?} release={:?} cutoff={:?} reply={:?} spawns={spawns}",
+                released - began,
+                expected_cutoff - began,
+                received_at - began
+            );
         }
         assert_eq!(fs::read(source.join("Default/Preferences")).unwrap(), b"{}");
+        assert_eq!(fs::read(source.join("Local State")).unwrap(), b"{}");
         fs::remove_dir_all(root).unwrap();
     }
 

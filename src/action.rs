@@ -627,6 +627,14 @@ impl History {
         Ok(())
     }
 }
+// The paired Lab can sample the resident's own syncs and fail the next
+// segment allocation on the executing thread, including through Service.
+#[cfg(test)]
+thread_local! {
+    static SEGMENT_FAULT: std::cell::Cell<Option<rustix::io::Errno>> = const { std::cell::Cell::new(None) };
+    static AFTER_SYNC: std::cell::Cell<fn(&File, u64)> = const { std::cell::Cell::new(|_, _| {}) };
+}
+
 /// Lock the work directory inode, including services started on alternate socket names.
 pub struct Ledger {
     dir: File,
@@ -636,6 +644,13 @@ pub struct Ledger {
     in_flight: Mutex<HashSet<String>>,
     #[cfg(test)]
     before_sync: fn(&File) -> std::io::Result<()>,
+}
+impl Drop for Ledger {
+    // A descriptor inherited by a forked child can outlive close until its
+    // exec, so release the lock on the pinned descriptor, not by last close.
+    fn drop(&mut self) {
+        let _ = flock(&self.dir, FlockOperation::Unlock);
+    }
 }
 impl Ledger {
     pub fn new(path: &Path) -> Result<Self> {
@@ -700,6 +715,13 @@ impl Ledger {
         &self,
         name: &str,
     ) -> Result<Option<T>> {
+        let Some((_, bytes)) = self.read_file(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(unseal(&bytes)?))
+    }
+
+    fn read_file(&self, name: &str) -> Result<Option<(File, Vec<u8>)>> {
         let file = match openat(
             &self.dir,
             name,
@@ -719,16 +741,13 @@ impl Ledger {
                 && m.len() <= MAX_JOURNAL_BYTES as u64,
             "invalid_journal",
         )?;
-        let mut bytes = Vec::new();
-        file.take(MAX_JOURNAL_BYTES as u64 + 1)
+        let mut bytes = Vec::with_capacity(m.len() as usize);
+        (&file)
+            .take(MAX_JOURNAL_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
-        let (sha, history): (String, T) = serde_json::from_slice(&bytes)?;
-        require(
-            bytes.len() as u64 == m.len() && sha == digest(&serde_json::to_vec(&history)?),
-            "corrupt_journal",
-        )?;
+        require(bytes.len() as u64 == m.len(), "corrupt_journal")?;
         self.dir.sync_all()?;
-        Ok(Some(history))
+        Ok(Some((file, bytes)))
     }
     fn reserve_files(&self, count: usize) -> Result<()> {
         let mut available = MAX_FILES;
@@ -742,7 +761,12 @@ impl Ledger {
     fn sync(&self, file: &File) -> Result<()> {
         #[cfg(test)]
         (self.before_sync)(file)?;
-        Ok(file.sync_all()?)
+        #[cfg(test)]
+        let start = std::time::Instant::now();
+        file.sync_all()?;
+        #[cfg(test)]
+        AFTER_SYNC.get()(file, crate::frame::ns(start));
+        Ok(())
     }
     pub fn write(&self, h: &History, create: bool) -> Result<()> {
         let _guard = self.transaction()?;
@@ -761,6 +785,15 @@ impl Ledger {
         stage.discard()?;
         result
     }
+}
+
+fn unseal<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+    let (sha, value): (String, T) = serde_json::from_slice(bytes)?;
+    require(
+        sha == digest(&serde_json::to_vec(&value)?),
+        "corrupt_journal",
+    )?;
+    Ok(value)
 }
 
 fn sealed(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -786,7 +819,7 @@ impl<'a> Stage<'a> {
         let file = File::from(openat(
             &ledger.dir,
             name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             FileMode::RUSR | FileMode::WUSR,
         )?);
         let stage = Self {

@@ -317,6 +317,7 @@ pub(crate) fn open_cleanup_grace(until: Instant) -> Instant {
     DEADLINE
         .get()
         .and_then(|current| current.cleanup_grace_end)
+        .or_else(open_deadline)
         .map_or(until, |end| until.min(end))
 }
 
@@ -992,6 +993,10 @@ struct WatchedWindows {
     raster_trial: Option<Box<RasterTrial>>,
     #[cfg(test)]
     raster_extra: Option<RasterObservation>,
+    #[cfg(test)]
+    canvas: Option<Box<x11::canvas::Canvas>>,
+    #[cfg(test)]
+    canvas_step: Option<(String, u8)>,
     search: Option<run_grounding::SearchDamage>,
     run_region: Option<run_executor::RegionCheck>,
 }
@@ -2152,6 +2157,8 @@ fn drain_pending(
         windows.enroll(x, main)?;
     }
     let mut pending = pending.into_iter();
+    #[cfg(test)]
+    let mut drained = 0;
     loop {
         let event = match pending.next() {
             Some(event) => event,
@@ -2160,8 +2167,30 @@ fn drain_pending(
                 None => break,
             },
         };
+        // The limit bounds a drain. An exact-limit replay over an empty queue
+        // is complete; only a further event loses ordered coverage.
+        #[cfg(test)]
+        if drained >= RASTER_PENDING_LIMIT
+            && let Some(canvas) = &mut windows.canvas
+        {
+            canvas.invalidate("overflow");
+            return Err(Fault::refuse("event_overflow"));
+        }
+        #[cfg(test)]
+        {
+            drained += 1;
+            if event.raw_response_type() & 0x80 != 0
+                && let Some(canvas) = &mut windows.canvas
+            {
+                canvas.invalidate("synthetic");
+            }
+        }
         if event.raw_response_type() & 0x80 != 0 || !observe(&event) {
             continue;
+        }
+        #[cfg(test)]
+        if let Some(canvas) = &mut windows.canvas {
+            canvas.note(&event);
         }
         if let Some(fence) = &mut windows.raster {
             let hit = fence.note(&event);
@@ -2887,6 +2916,9 @@ impl Binding {
             && at.popups.is_empty()
             && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
                 .is_ok_and(|popups| popups.is_empty());
+        let first_paint_pending = targets.is_empty()
+            && at.first_paint_pending
+            && at.world_revision == b.port.owned_world_revision();
         let mut projection = b.port.tab_projection(&at.document, b.key, b.type_text);
         self.browser_publication(id)?;
         authority_live()?;
@@ -2896,6 +2928,9 @@ impl Binding {
         projection["document_id"] = json!(document_id);
         projection["targets"] = json!(targets);
         projection["handoff"] = json!(handoff);
+        if first_paint_pending {
+            projection["first_paint_pending"] = json!(true);
+        }
         Ok(projection)
     }
 
@@ -3335,6 +3370,8 @@ impl Binding {
         }
         if self.activation.is_none() {
             self.refresh()?;
+            #[cfg(test)]
+            tests::interpose(&tests::AFTER_CAPTURE_REFRESH);
         }
         let w = self.w.clone();
         let main = self.main();
@@ -3439,6 +3476,8 @@ impl Binding {
                         Ok::<_, Fault>((before, dialog))
                     })?;
                     let world_revision = b.port.owned_world_revision();
+                    let mut first_paint_pending =
+                        dialog.is_none() && timed("cdp", || b.port.first_paint_pending(&before));
                     let result = timed("observe_capture", || {
                         x11::capture_browser(&self.x, &w, &mut browser_popups)
                     })?;
@@ -3456,12 +3495,14 @@ impl Binding {
                             )?;
                             browser_dialog = Some(dialog);
                         } else {
+                            first_paint_pending =
+                                first_paint_pending && b.port.first_paint_pending(&before);
                             b.port
                                 .check_owned_document(surface.0, surface.1, surface.2, &before)?;
                         }
                         Ok::<_, Fault>(())
                     })?;
-                    owned_document = Some((before, world_revision));
+                    owned_document = Some((before, world_revision, first_paint_pending));
                     Ok(result)
                 }
                 Some(_) => timed("observe_capture", || {
@@ -3598,7 +3639,7 @@ impl Binding {
             publish_ns: ns(t),
         };
         let metadata = serde_json::to_value(&f)?;
-        if let (Some(b), Some((document, world_revision))) =
+        if let (Some(b), Some((document, world_revision, first_paint_pending))) =
             (&mut self.owned_browser, owned_document)
         {
             let document_id = b.document_id(&document)?;
@@ -3609,6 +3650,7 @@ impl Binding {
                 dialog_observed: false,
                 document_id,
                 world_revision,
+                first_paint_pending,
                 popups: browser_popups,
                 fields: None,
             });
@@ -4073,7 +4115,13 @@ impl Binding {
                     )?;
                 }
                 let probe = x11::input_idle(&self.x, focused)?;
+                #[cfg(test)]
+                let canvas_active = dead.canvas.is_some();
                 drain_observing(&self.x, main, (geometry, control, dead), |event| {
+                    #[cfg(test)]
+                    if canvas_active && canvas::own_crossing(event, &probe) {
+                        return false;
+                    }
                     // A probe's own focus notifications must not consume the grant.
                     !matches!(event, Event::FocusIn(e) | Event::FocusOut(e)
                         if matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
@@ -4134,12 +4182,25 @@ impl Binding {
                     )?;
                     let wait_remainder = stage.early
                         && (pixels != proof.before_rgb || !stage.baseline_matches(run_hover)?);
+                    #[cfg(test)]
+                    let wait_remainder = if let Some(canvas) = &mut dead.canvas {
+                        let eligible = canvas.final_check(&self.x, &self.w, *geometry)?;
+                        let expired = stage.until.is_none_or(|end| Instant::now() >= end);
+                        wait_remainder || stage.early && (!eligible || expired)
+                    } else {
+                        wait_remainder
+                    };
                     // The Run hover witness owns its subscription. Replace it
                     // under this grab before pressing, without another motion.
                     if stage.probe.take().is_some()
                         && let Some(hit) = owned_hit.as_ref()
                     {
-                        wake.as_deref_mut().expect("staged raster wake").arm(hit);
+                        let wake = wake.as_deref_mut().expect("staged raster wake");
+                        wake.arm(hit);
+                        #[cfg(test)]
+                        if let Some(canvas) = &mut dead.canvas {
+                            canvas.replace_probe(wake.damage.as_ref());
+                        }
                     }
                     if wait_remainder {
                         stage.early = false;
@@ -4272,6 +4333,20 @@ impl Binding {
                 {
                     wake.arm(hit);
                 }
+                #[cfg(test)]
+                let probe = if let Some(canvas) = &mut dead.canvas {
+                    let mut probe = probe.ok_or_else(|| Fault::refuse("canvas_coverage"))?;
+                    canvas.bind(
+                        &mut probe,
+                        run_hover
+                            .ok_or_else(|| Fault::refuse("stale_probe"))?
+                            .motion,
+                        *geometry,
+                    )?;
+                    Some(probe)
+                } else {
+                    probe
+                };
                 let stage = StagedRasterClick::start(
                     wake,
                     hit.expect("witnessed raster click"),
@@ -4280,6 +4355,10 @@ impl Binding {
                     run_hover,
                     &moved,
                 )?;
+                #[cfg(test)]
+                if let (Some(canvas), Some(probe)) = (&mut dead.canvas, &stage.probe) {
+                    canvas.actual(probe);
+                }
                 return Ok((None, Some(stage)));
             }
             let delivery = recording
@@ -4293,6 +4372,14 @@ impl Binding {
             authority_live()?;
             if let Some(run) = run_hover {
                 run.window.check()?;
+            }
+            #[cfg(test)]
+            if let Some(canvas) = &mut dead.canvas {
+                let stage = staged
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("stale_probe"))?;
+                require(positioned_button == Some(1), "unsupported_button")?;
+                canvas.press(stage.early)?;
             }
             if guard.is_some() {
                 // The private writer owns this credit. Leave room for proof
@@ -4345,6 +4432,13 @@ impl Binding {
                         x11::captured_region(&self.x, &self.w, proof.region)
                     })),
                 );
+                #[cfg(test)]
+                if waited.is_ok()
+                    && stage.early
+                    && let Some(canvas) = &mut self.dead.canvas
+                {
+                    canvas.qualified();
+                }
                 // Replay events consumed by the hover witness even when the wait failed.
                 drain_pending(
                     &self.x,
@@ -5107,7 +5201,10 @@ impl Service {
     }
     fn require_display_available(&self, n: u16) -> Result<()> {
         require(
-            !self.pending.values().any(|p| p.env.owns_display(n)),
+            !self
+                .pending
+                .values()
+                .any(|p| p.env.blocks_display(n, p.remove_staging)),
             "cleanup_pending",
         )
     }
@@ -5226,6 +5323,8 @@ impl Service {
                 ) {
                     Err(e) => {
                         drop(port.take());
+                        let e = open_fault(e);
+                        let _cleanup = open_cleanup_scope();
                         Err((e, owned.rollback()))
                     }
                     Ok((x, w, mut info)) => {
@@ -5241,6 +5340,7 @@ impl Service {
                         match check {
                             Ok(()) => Ok((x, w, info)),
                             Err(e) => {
+                                let e = open_fault(e);
                                 let view_owner = view.owner.take();
                                 let cleanup =
                                     cleanup_failed_open_with(&mut owned, &x, &w, &e, || {
@@ -5353,7 +5453,7 @@ impl Service {
             Ok((x, w, profile, mut info, mut clone)) => {
                 let check = (|| {
                     watch(&x, w.xid)?;
-                    require_child_room(Duration::from_secs(3))?;
+                    require_child_room(crate::cdp::OWNED_READY_ROOM)?;
                     x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?
                         .check()?;
                     let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
@@ -7113,6 +7213,7 @@ struct BrowserPublication {
     dialog_observed: bool,
     document_id: String,
     world_revision: u64,
+    first_paint_pending: bool,
     popups: Vec<x11::SurfaceRect>,
     fields: Option<Vec<BrowserField>>,
 }
@@ -8007,22 +8108,30 @@ impl RasterWake<'_> {
                 let fence = b.dead.raster;
                 let region = !self.moved || dwell.first.is_some();
                 let size = b.dead.raster_trial.as_ref().map(|t| t.mask.size());
+                #[cfg(test)]
+                let canvas = b.dead.canvas.is_some();
                 let mut covered = true;
                 let signal = dwell.wait_damage(
                     wake,
-                    |end, events| match fence {
-                        Some(fence) if region => fence.wait_region(end, events, || {
-                            let event = self.x.poll_for_event()?;
-                            if let (Some(size), Some(e)) = (size, &event) {
-                                covered &= fence.known_extent(e, size);
+                    |end, events| {
+                        #[cfg(test)]
+                        if canvas {
+                            return x11::canvas::wait(self.x, end, events);
+                        }
+                        match fence {
+                            Some(fence) if region => fence.wait_region(end, events, || {
+                                let event = self.x.poll_for_event()?;
+                                if let (Some(size), Some(e)) = (size, &event) {
+                                    covered &= fence.known_extent(e, size);
+                                }
+                                Ok(event)
+                            }),
+                            _ => {
+                                // HoverDamage consumes off-point paint without
+                                // exposing its extent to the region observer.
+                                covered = false;
+                                watch.wait(end, events)
                             }
-                            Ok(event)
-                        }),
-                        _ => {
-                            // HoverDamage consumes off-point paint without
-                            // exposing its extent to the region observer.
-                            covered = false;
-                            watch.wait(end, events)
                         }
                     },
                     |pending| self.replay(b, pending),
@@ -8031,6 +8140,10 @@ impl RasterWake<'_> {
                     b.dead.lose_raster_coverage();
                 }
                 if signal == RasterSignal::Lost {
+                    #[cfg(test)]
+                    if let Some(canvas) = &mut b.dead.canvas {
+                        canvas.invalidate("lost_coverage");
+                    }
                     self.damage = None;
                 }
             } else {
@@ -8043,6 +8156,337 @@ impl RasterWake<'_> {
             Err(error) if error.code == CHILD_DEADLINE => Ok(false),
             other => other.map(|()| Instant::now() < until),
         }
+    }
+}
+
+/// Private, active Run adapter. The ordinary visual executor retains the
+/// grant, XTEST pair, ACK, F/G/J and journal. The extra observer can veto a
+/// proof, never manufacture one. Its lifetime also bounds the generation.
+#[cfg(test)]
+mod canvas {
+    use super::*;
+    use run_grounding::{Grounding, GuardPhase, VisualGuard};
+    use x11::canvas::{Canvas, OBSERVE, PAIRS};
+
+    // Keep the full serial hover and F-to-G stability windows, plus room for
+    // motion, press, capture and the independent final join.
+    const SERIAL_RESERVE: Duration = Duration::from_millis(1200);
+
+    fn probe_room(end: Instant, legs: usize) -> bool {
+        Instant::now() + OBSERVE * (legs as u32) < end
+    }
+
+    pub(super) fn own_crossing(event: &Event, requests: &[u16; 4]) -> bool {
+        matches!(event, Event::EnterNotify(e) | Event::LeaveNotify(e)
+            if matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) && requests[2..].contains(&e.sequence))
+    }
+
+    fn state(b: &mut Binding) -> &mut Canvas {
+        b.dead.canvas.as_deref_mut().unwrap()
+    }
+
+    // A revoked canvas cannot arm. Without a taint the ordinary executor
+    // still owes the step its full serial dwell inside the original deadline.
+    fn disarmed(b: &mut Binding) -> Result<bool> {
+        if state(b).audit.taint.is_some() {
+            Err(Fault::refuse("canvas_coverage"))
+        } else {
+            Ok(false)
+        }
+    }
+
+    // One writer and reader throughout. Never sleep while holding the server
+    // grab. Every interval starts *after* checked motion, landing and capture.
+    fn calibrate(
+        b: &mut Binding,
+        guard: &VisualGuard<'_>,
+        p: &Proposal,
+        hover: RunHover<'_>,
+        watch: &mut x11::HoverDamage<'_>,
+        probe_end: Instant,
+    ) -> Result<bool> {
+        let x = Arc::clone(&b.x);
+        let window = hover.window;
+        let Some(points) = state(b).points(&x)? else {
+            return Ok(false);
+        };
+        let display = b.program.as_ref().unwrap().display.clone();
+        for (i, (enter, point)) in points
+            .into_iter()
+            .flat_map(|(a, b)| [(true, a), (false, b)])
+            .enumerate()
+        {
+            window.check()?;
+            let legs = PAIRS * 2 - i;
+            if !probe_room(probe_end, legs) {
+                return disarmed(b);
+            }
+            // The initial refresh joins the frame. Before each motion the
+            // queued events and the checked grab rejoin that same generation.
+            b.drain()?;
+            let lock_end = probe_end - OBSERVE * legs as u32;
+            let d = match with_child_deadline(lock_end, || deadline_display_lock(&display)) {
+                Err(error) if error.code == CHILD_DEADLINE => return disarmed(b),
+                result => result?,
+            };
+            let armed = x11::grabbed(&x, || {
+                d.idle()?;
+                b.holder.ai()?;
+                let program = b
+                    .program
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("not_program"))?;
+                require((d.revision, d.focus) == program.focus, "stale_focus")?;
+                let owners = program.owners(&x, &b.w)?;
+                let owned = |pid| owners.contains_key(&pid);
+                program.pixels(&x, &b.w, owned)?;
+                x11::unobscured(&x, &b.w)?;
+                let main = b.main();
+                let probe = x11::input_idle(&x, main)?;
+                drain_observing(
+                    &x,
+                    main,
+                    (&mut b.geometry, &mut b.control, &mut b.dead),
+                    |e| {
+                        !own_crossing(e, &probe)
+                            && !matches!(e, Event::FocusIn(f) | Event::FocusOut(f)
+                        if matches!(f.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) && probe.contains(&f.sequence))
+                    },
+                )?;
+                let pointer = x.query_pointer(x11::root(&x))?.reply()?;
+                require(
+                    pointer.same_screen
+                        && u16::from(pointer.mask) == 0
+                        && pointer.child == if enter { 0 } else { main }
+                        && x.query_keymap()?.reply()?.keys == [0; 32],
+                    "input_state_changed",
+                )?;
+                let canvas = b.dead.canvas.as_mut().unwrap();
+                match canvas.identity(&x, &b.w, b.geometry) {
+                    Err(error) if error.code == "canvas_coverage" => return Ok(false),
+                    result => result?,
+                }
+                canvas.sample(&x)?;
+                if !canvas.available() {
+                    // The previous leg ended on paint or changed pixels.
+                    return Ok(false);
+                }
+                require(
+                    b.credits.contains(&p.frame)
+                        && b.grant.as_ref().is_some_and(|(id, epoch)| {
+                            *id == p.frame && *epoch == (b.geometry, b.control)
+                        })
+                        && !b.retired
+                        && !b.uncertain,
+                    "invalid_grant",
+                )?;
+                guard.recheck(&x, &b.w, false, main, owned, GuardPhase::BeforeMotion)?;
+                if let Some(condition) = &b.dead.run_region {
+                    condition.check(&x, &b.w)?;
+                }
+                authority_live()?;
+                if !probe_room(probe_end, legs) {
+                    return Ok(false);
+                }
+                canvas.probe(watch, point, enter, window)?;
+                Ok(true)
+            })?;
+            drop(d);
+            if !armed {
+                return disarmed(b);
+            }
+            tests::interpose(&tests::AFTER_CANVAS_MOTION);
+            b.drain()?;
+            if !probe_room(probe_end, legs) {
+                return disarmed(b);
+            }
+            state(b).start_leg(&x)?;
+            let end = Instant::now() + OBSERVE;
+            if end + OBSERVE * (legs - 1) as u32 >= probe_end {
+                return disarmed(b);
+            }
+            loop {
+                window.check()?;
+                authority_live()?;
+                if !state(b).available() {
+                    return disarmed(b);
+                }
+                let now = Instant::now();
+                if now >= end {
+                    break;
+                }
+                authority_sleep((end - now).min(Duration::from_millis(10)))?;
+                state(b).sample(&x)?;
+                b.drain()?;
+            }
+            window.check()?;
+            tests::interpose(&tests::CANVAS_LEG_END);
+            state(b).sample(&x)?;
+            b.drain()?;
+            if !state(b).available() {
+                return disarmed(b);
+            }
+            state(b).end_leg(&x)?;
+        }
+        Ok(probe_room(probe_end, 0) && state(b).seal())
+    }
+
+    pub(super) fn execute(
+        run: &mut Grounding<'_>,
+        guard: VisualGuard<'_>,
+        p: &Proposal,
+        record: &mut Value,
+        hover: RunHover<'_>,
+    ) -> Result<()> {
+        let b = &mut run.binding;
+        let window = hover.window;
+        let (px, py) = guard.point;
+        let region = p.raster_region()?;
+        let deadline = DEADLINE
+            .get()
+            .map_or(window.deadline(), |d| d.end().min(window.deadline()));
+        let Some(probe_end) = deadline.checked_sub(SERIAL_RESERVE) else {
+            return run.execute_visual(guard, p, record, hover);
+        };
+        if b.owned.is_none()
+            || b.profile.is_some()
+            || b.owned_browser.is_some()
+            || b.browser.is_some()
+            || b.program_edit.is_some()
+            || b.program.as_ref().is_none_or(|program| program.main != b.w)
+            || !px.checked_sub(region.0).is_some_and(|v| v < region.2)
+            || !py.checked_sub(region.1).is_some_and(|v| v < region.3)
+            || !probe_room(probe_end, 2 * PAIRS)
+        {
+            return run.execute_visual(guard, p, record, hover);
+        }
+        window.check()?;
+        b.refresh()?;
+        let frame = run.frame()?;
+        require(
+            frame.frame_id == p.frame
+                && frame.control_epoch == hover.motion.generation
+                && frame.sequence == hover.motion.sequence
+                && p.decision.action.point() == Some(guard.point)
+                && p.decision.action.kind == "click_at",
+            "stale_frame",
+        )?;
+        let b = &mut run.binding;
+        let x = Arc::clone(&b.x);
+        let root = x11::root(&x);
+        let mut masks = WatchRollback {
+            x: &x,
+            outgoing: None,
+            incoming: None,
+        };
+        let watch = x11::grabbed(&x, || {
+            let hit = x11::program_hit(&x, &b.w, px, py, |pid| pid == b.w.pid)?;
+            if x.query_tree(root)?.reply()?.children != [b.w.xid]
+                || !x.query_tree(b.w.xid)?.reply()?.children.is_empty()
+            {
+                return Ok(None);
+            }
+            add_watch(&x, root, x11::canvas::root_mask(), &mut masks.outgoing)?;
+            add_watch(&x, b.w.xid, x11::canvas::mask(), &mut masks.incoming)?;
+            let Some(watch) = x11::HoverDamage::arm(&x, &hit)? else {
+                return Ok(None);
+            };
+            let canvas = match Canvas::new(
+                &x,
+                &watch,
+                &b.w,
+                b.geometry,
+                hover.motion,
+                region,
+                hit.point,
+            ) {
+                Err(error) if error.code == "canvas_coverage" => return Ok(None),
+                result => result?,
+            };
+            b.dead.canvas = Some(Box::new(canvas));
+            Ok(Some(watch))
+        })?;
+        let Some(mut watch) = watch else {
+            drop(masks);
+            return run.execute_visual(guard, p, record, hover);
+        };
+        let calibration = b
+            .drain()
+            .and_then(|_| calibrate(b, &guard, p, hover, &mut watch, probe_end))
+            .and_then(|armed| {
+                if armed {
+                    tests::interpose(&tests::AFTER_CALIBRATION);
+                    if !probe_room(probe_end, 0) {
+                        b.drain()?;
+                        return disarmed(b);
+                    }
+                }
+                Ok(armed)
+            });
+        let moved = state(b).moved;
+        let result = match calibration {
+            Ok(true) => {
+                let terminal = |stamp, step: &StepWindow<'_>| {
+                    step.check()?;
+                    Ok(stamp == hover.motion && step.deadline() == window.deadline())
+                };
+                run.execute_visual(
+                    guard,
+                    p,
+                    record,
+                    RunHover {
+                        terminal: &terminal,
+                        ..hover
+                    },
+                )
+                .and_then(|_| {
+                    x11::grabbed(&x, || {
+                        window.check()?;
+                        let b = &mut run.binding;
+                        // The extra observer vetoes only an accelerated proof.
+                        // A step that kept the serial dwell is the ordinary
+                        // executor's own result.
+                        if state(b).audit.early {
+                            b.dead
+                                .canvas
+                                .as_mut()
+                                .unwrap()
+                                .identity(&b.x, &b.w, b.geometry)?;
+                            b.drain()?;
+                            require(state(b).audit.taint.is_none(), "canvas_tainted")?;
+                        }
+                        Ok(())
+                    })
+                })
+            }
+            Ok(false) => {
+                let mut canvas = b.dead.canvas.take().unwrap();
+                canvas.revoke("uncalibrated");
+                let safe = canvas.audit.taint.is_none();
+                tests::CANVAS_AUDIT.set(Some(canvas.audit));
+                drop(watch);
+                drop(masks);
+                let outcome = if safe {
+                    run.execute_visual(guard, p, record, hover)
+                } else {
+                    Err(Fault::refuse("canvas_coverage"))
+                };
+                if moved {
+                    record["motion"] = json!(true);
+                }
+                return outcome;
+            }
+            Err(error) => Err(error),
+        };
+        let mut canvas = run.binding.dead.canvas.take().unwrap();
+        if result.is_err() {
+            canvas.revoke("interrupted");
+        }
+        tests::CANVAS_AUDIT.set(Some(canvas.audit));
+        if moved {
+            record["motion"] = json!(true);
+        }
+        result
     }
 }
 
@@ -9911,6 +10355,10 @@ impl Visual {
                     }
                     Err(e) => {
                         b.dead.lose_raster_coverage();
+                        #[cfg(test)]
+                        if let Some(canvas) = &mut b.dead.canvas {
+                            canvas.invalidate("lost_capture");
+                        }
                         if e.code == "stale_target"
                             && !b.dead.main_lost
                             && b.program.is_some()
@@ -10109,6 +10557,15 @@ impl Visual {
                         } else {
                             b.dead.lose_raster_coverage();
                         }
+                    }
+                    // F is the first changed capture. The capture has joined
+                    // the events queued ahead of its pixels, so paint noted
+                    // from here on is later than F.
+                    #[cfg(test)]
+                    if let Some(canvas) = &mut b.dead.canvas
+                        && dwell.first.is_some()
+                    {
+                        canvas.anchored = true;
                     }
                     #[cfg(test)]
                     tests::RASTER_PROBE.with_borrow_mut(|observer| {
@@ -10391,6 +10848,11 @@ mod tests {
     type FinalCapture = RefCell<Option<Box<dyn FnOnce(&Binding) -> Option<(Frame, Vec<u8>)>>>>;
     type RasterJoin = RefCell<Option<Box<dyn FnOnce(&RasterTrial, &Frame, Instant)>>>;
     thread_local! {
+        pub(super) static CANVAS_AUDIT: RefCell<Option<x11::canvas::Audit>> = const { RefCell::new(None) };
+        pub(super) static AFTER_CALIBRATION: Interposition = const { RefCell::new(None) };
+        pub(super) static AFTER_CANVAS_MOTION: Interposition = const { RefCell::new(None) };
+        pub(super) static CANVAS_LEG_END: Interposition = const { RefCell::new(None) };
+        pub(super) static AFTER_CAPTURE_REFRESH: Interposition = const { RefCell::new(None) };
         pub(super) static RASTER_LEARNED: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
         pub(super) static RASTER_EVAL_NS: Cell<u64> = const { Cell::new(0) };
         pub(super) static RASTER_JOIN: RasterJoin = const { RefCell::new(None) };
@@ -10980,13 +11442,24 @@ mod tests {
         let mut service = Service::new(&display.work).unwrap();
         let staging = display.work.join("owned");
         fs::create_dir(&staging).unwrap();
-        let env = Owned::new(&staging, display.identity().0).unwrap();
+        let mut env = Owned::new(&staging, display.identity().0).unwrap();
         let path = fs::read_dir(&staging)
             .unwrap()
             .next()
             .unwrap()
             .unwrap()
             .path();
+        // A stalled rollback must not remove the tree after its own allowance.
+        let budget = RequestBudget::current(Kind::Ordinary);
+        let budget =
+            budget.limit(budget.scaled(COMPLETION_RESERVE_SECONDS) + Duration::from_millis(50));
+        with_open_budget(budget, Kind::Ordinary, || {
+            let _cleanup = open_cleanup_scope().unwrap();
+            let end = open_cleanup_end().unwrap();
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+            assert_eq!(env.rollback().unwrap_err().code, "cleanup_unproved");
+            assert!(env.has_custody(true) && path.is_dir());
+        });
         let original = staging.join("held");
         fs::rename(&path, &original).unwrap();
         fs::create_dir(&path).unwrap();
@@ -10998,11 +11471,21 @@ mod tests {
             assert_eq!(failure.code, "cleanup_unproved");
             assert!(service.pending.contains_key("lost") && service.retired.is_empty());
             assert!(path.is_dir() && original.is_dir());
+            assert_eq!(
+                service
+                    .require_display_available(display.identity().0)
+                    .unwrap_err()
+                    .code,
+                "cleanup_pending"
+            );
             fs::remove_dir(&path).unwrap();
             fs::rename(&original, &path).unwrap();
             let receipt = service.close("lost", true, Some(7)).unwrap().0;
             assert_eq!(receipt["display_clean"], true);
             assert!(!path.exists() && service.pending.is_empty());
+            service
+                .require_display_available(display.identity().0)
+                .unwrap();
             assert_eq!(service.close("lost", true, Some(7)).unwrap().0, receipt);
             assert_eq!(authority_live().unwrap_err().code, "deadline");
         });

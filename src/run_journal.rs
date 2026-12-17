@@ -1,6 +1,6 @@
-//! Atomic run snapshots. Only the original admission owns a writer. A reader
+//! Durable run claims. Only the original admission owns a writer. A reader
 //! never obtains a plan, a grant, or a way to resume an interrupted dispatch.
-use super::{Ledger, MAX_ENTRIES, MAX_JOURNAL_BYTES, Stage, sealed, valid_id};
+use super::{Ledger, MAX_ENTRIES, MAX_JOURNAL_BYTES, Stage, sealed, unseal, valid_id};
 use crate::{
     Fault, Result, authority,
     frame::{digest, ns},
@@ -11,9 +11,10 @@ use crate::{
         Predicate, Receipt, Reply, ReplySchema, Request, RunStatus, Step, StepStatus, Timing,
     },
 };
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fs::{FallocateFlags, RenameFlags, fallocate, renameat_with};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::{os::unix::fs::FileExt, time::Instant};
 
 /// All three components come from the authenticated resident, never the request.
 #[derive(Clone, Copy)]
@@ -34,6 +35,8 @@ pub enum Barrier {
     Claim,
     Intent,
     Terminal,
+    /// One physical barrier, indexed by the completed step.
+    TerminalAndIntent,
 }
 
 /// Native timings are separate from the closed v1 reply's millisecond summary.
@@ -105,8 +108,8 @@ impl StepKey {
 }
 
 // An intent cannot express an ACK, a dispatch count or a successful outcome.
-// Those facts only exist in the separately committed receipt.
-#[derive(Serialize, Deserialize)]
+// Those facts only exist in the terminal for this same step.
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
     index: u8,
@@ -128,6 +131,51 @@ struct Record {
 }
 
 impl Record {
+    fn proposal_valid(&self, index: usize, proposal: Option<&str>) -> bool {
+        if self.steps[index].read {
+            proposal.is_none()
+        } else {
+            proposal.is_some_and(valid_id)
+                && self
+                    .receipts
+                    .iter()
+                    .all(|r| r.proposal_id.as_deref() != proposal)
+        }
+    }
+
+    fn check_intent(&self, intent: &Intent) -> Result<()> {
+        require(
+            self.receipts.last().is_none_or(|r| verified(r.status)),
+            "corrupt_journal",
+        )?;
+        self.begin_step(
+            usize::from(intent.index),
+            intent.proposal_id.as_deref(),
+            intent.epoch,
+            intent.sequence,
+        )
+        .map_err(|_| Fault::refuse("corrupt_journal"))?;
+        Ok(())
+    }
+
+    fn begin_step(
+        &self,
+        index: usize,
+        proposal: Option<&str>,
+        epoch: u64,
+        sequence: u64,
+    ) -> Result<Receipt> {
+        require(
+            index == self.receipts.len() && index < self.steps.len(),
+            "invalid_step_index",
+        )?;
+        require(self.proposal_valid(index, proposal), "invalid_proposal")?;
+        let terminal = self.receipt(index, proposal, epoch, sequence)?;
+        // Recovery must fit even if the executor never returns.
+        terminal.encode()?;
+        Ok(terminal)
+    }
+
     fn receipt(
         &self,
         index: usize,
@@ -278,6 +326,199 @@ fn verified(status: StepStatus) -> bool {
     matches!(status, StepStatus::Settled | StepStatus::Passed)
 }
 
+// A run owns one fixed extent: a claim and at most two frames per step.
+// Each frame starts in a fresh block so an interrupted append never has
+// to rewrite the preceding intent. SPJ1 | hex length | [seq,prev,body] |
+// hex SHA-256 of everything through the body | zero padding.
+const MAGIC: &[u8] = b"SPJ1";
+const BLOCK: usize = 4096;
+const SEAL: usize = 64;
+
+struct Segment {
+    image: Vec<u8>,
+    next: usize,
+    tip: String,
+}
+
+fn frame(n: usize, prev: &str, body: impl Serialize) -> Result<(Vec<u8>, String)> {
+    let payload = serde_json::to_vec(&(n, prev, body))?;
+    let mut bytes = format!("SPJ1{:04x}", payload.len()).into_bytes();
+    bytes.extend(payload);
+    let seal = digest(&bytes);
+    bytes.extend_from_slice(seal.as_bytes());
+    Ok((bytes, seal))
+}
+
+fn packet(block: &[u8]) -> Option<(&[u8], &str)> {
+    let len = std::str::from_utf8(block.strip_prefix(MAGIC)?.get(..4)?).ok()?;
+    let end = 8 + usize::from_str_radix(len, 16).ok()?;
+    let seal = std::str::from_utf8(block.get(end..end + SEAL)?).ok()?;
+    (block[end + SEAL..].iter().all(|&b| b == 0) && digest(&block[..end]) == seal)
+        .then(|| (&block[8..end], seal))
+}
+
+fn decode_frame<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    index: usize,
+    tip: &str,
+) -> Result<T> {
+    let (n, prev, body): (usize, &str, T) =
+        serde_json::from_slice(bytes).map_err(|_| Fault::refuse("corrupt_journal"))?;
+    require(n == index && prev == tip, "corrupt_journal")?;
+    Ok(body)
+}
+
+impl Segment {
+    fn prepare(stage: &Stage<'_>, record: &Record) -> Result<Option<Self>> {
+        let count = record.steps.len();
+        let extent = (1 + 2 * count) * BLOCK;
+        let (mut image, tip) = frame(0, "", record)?;
+        if image.len() > BLOCK || extent > MAX_JOURNAL_BYTES {
+            return Ok(None);
+        }
+        // The smaller atomic reservation still exists. Downgrade only here,
+        // before any claim or dispatch, never as a response to a bad journal.
+        let reserve = || {
+            #[cfg(test)]
+            if let Some(fault) = super::SEGMENT_FAULT.take() {
+                return Err(fault);
+            }
+            fallocate(&stage.file, FallocateFlags::KEEP_SIZE, 0, extent as u64)
+        };
+        match reserve() {
+            Ok(()) => {}
+            Err(Errno::NOSPC | Errno::DQUOT | Errno::FBIG) => return Ok(None),
+            Err(error) => return Err(Fault::runtime(error)),
+        }
+        // Stage::install writes the zeros as well as the claim, then syncs
+        // the file and the directory before giving the caller its writer.
+        image.resize(extent, 0);
+        Ok(Some(Self {
+            image,
+            next: 1,
+            tip,
+        }))
+    }
+
+    fn recover(bytes: &[u8]) -> Result<Record> {
+        let (blocks, _) = bytes.as_chunks::<BLOCK>();
+        let (header, mut tip) = blocks
+            .first()
+            .and_then(|block| packet(block))
+            .ok_or_else(|| Fault::refuse("corrupt_journal"))?;
+        let mut record: Record = decode_frame(header, 0, "")?;
+        let count = record.steps.len();
+        require(
+            (1..=MAX_STEPS).contains(&count)
+                && bytes.len() == (1 + 2 * count) * BLOCK
+                && record.intent.is_none()
+                && record.receipts.is_empty()
+                && record.steps.iter().all(|s| s.wait.is_some()),
+            "corrupt_journal",
+        )?;
+        let mut joint_read = false;
+        for (i, block) in blocks.iter().enumerate().skip(1) {
+            let Some((payload, link)) = packet(block) else {
+                // A zero suffix is unused capacity. A torn last terminal
+                // (including a joint write) leaves the prior intent unresolved.
+                // Never skip a hole or infer a new intent from damaged bytes.
+                require(
+                    (block.iter().all(|&b| b == 0) || record.intent.is_some())
+                        && bytes[(i + 1) * BLOCK..].iter().all(|&b| b == 0),
+                    "corrupt_journal",
+                )?;
+                break;
+            };
+            let (terminal, intent): (Option<Receipt>, Option<Intent>) =
+                decode_frame(payload, i, tip)?;
+            require(terminal.is_some() || intent.is_some(), "corrupt_journal")?;
+            let joint = terminal.is_some() && intent.is_some();
+            if let Some(r) = terminal {
+                let old = record
+                    .intent
+                    .take()
+                    .ok_or_else(|| Fault::refuse("corrupt_journal"))?;
+                require(
+                    r.index == old.index
+                        && r.proposal_id == old.proposal_id
+                        && r.epoch[0] == old.epoch
+                        && r.sequence[0] == old.sequence
+                        && intent.as_ref().is_none_or(|next| {
+                            (next.epoch, next.sequence) == (r.epoch[1], r.sequence[1])
+                        }),
+                    "corrupt_journal",
+                )?;
+                record.receipts.push(r);
+            } else if let Some(old) = &record.intent {
+                // A refreshed read may supersede its inert read reservation.
+                // No proposal, including one without a terminal, can be replaced.
+                require(joint_read && old.proposal_id.is_none(), "corrupt_journal")?;
+            }
+            if let Some(next) = &intent {
+                record.check_intent(next)?;
+            }
+            joint_read = joint
+                && intent
+                    .as_ref()
+                    .is_some_and(|next| next.proposal_id.is_none());
+            record.intent = intent;
+            tip = link;
+        }
+        Ok(record)
+    }
+
+    // The writer's image is exactly the validated prefix plus unused zeros.
+    // Recheck the entire bounded extent under the transaction, including
+    // before consuming an intent synced by the previous step.
+    fn check(&self, current: &Stage<'_>, spare: &Stage<'_>) -> Result<()> {
+        current.ledger.check_dir()?;
+        current.check_inode()?;
+        spare.check_inode()?;
+        require(
+            current.file.metadata()?.len() == self.image.len() as u64,
+            "invalid_journal",
+        )?;
+        let mut bytes = vec![0; self.image.len()];
+        current.file.read_exact_at(&mut bytes, 0)?;
+        require(bytes == self.image, "corrupt_journal")
+    }
+
+    fn append(
+        &mut self,
+        current: &Stage<'_>,
+        spare: &Stage<'_>,
+        terminal: Option<&Receipt>,
+        intent: Option<&Intent>,
+    ) -> Result<()> {
+        self.check(current, spare)?;
+        let (bytes, tip) = frame(self.next, &self.tip, (terminal, intent))?;
+        let offset = self.next * BLOCK;
+        // Never spend the last reserved frame on an intent.
+        let required = if intent.is_some() { 2 } else { 1 };
+        require(
+            bytes.len() <= BLOCK && offset + required * BLOCK <= self.image.len(),
+            "journal_capacity",
+        )?;
+        let file = &current.file;
+        self.image[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        file.write_all_at(&bytes, offset as u64)?;
+        if let Err(fault) = current.ledger.sync(file) {
+            // A failed sync can still leave a complete frame in page cache.
+            // Undo only our exact, still named write. A partial write or a
+            // displaced/changed inode belongs to recovery, never to repair.
+            self.check(current, spare)?;
+            file.write_all_at(&[0; BLOCK], offset as u64)
+                .map_err(Fault::cleanup)?;
+            file.sync_all().map_err(Fault::cleanup)?;
+            return Err(fault);
+        }
+        self.check(current, spare)?;
+        self.tip = tip;
+        self.next += 1;
+        Ok(())
+    }
+}
+
 impl Ledger {
     /// Resolve scope and canonical intent in one transaction. Only ENOENT is
     /// absence. A damaged or unreadable record can never grant a new execution.
@@ -302,7 +543,16 @@ impl Ledger {
         let active = self.transaction()?;
         let queue_ms = queued.elapsed().as_millis() as u32;
         self.check_dir()?;
-        if let Some(mut record) = self.read_record::<Record>(&name)? {
+        if let Some((file, bytes)) = self.read_file(&name)? {
+            let mut record: Record = if bytes.starts_with(MAGIC) {
+                let record = Segment::recover(&bytes)?;
+                // A process may have died between pwrite and fsync. Even a
+                // checksum-valid surviving frame must be durable to publish.
+                file.sync_all()?;
+                record
+            } else {
+                unseal(&bytes)?
+            };
             require(
                 record.binding == binding && record.run_id == *id,
                 "unknown_run",
@@ -324,8 +574,8 @@ impl Ledger {
             )?));
         }
         require(!active.contains(&name), "run_fenced")?;
-        // The scratch inode is never replay evidence. Its name alone prevents
-        // a fresh claim if the authoritative snapshot was lost mid-attempt.
+        // The reservation is never replay evidence. Its name prevents a
+        // fresh claim if the authoritative file has been lost.
         let reservation = format!(".stage-{key}");
         self.require_absent(&reservation, "run_fenced")?;
         let Admission::Execute {
@@ -353,16 +603,29 @@ impl Ledger {
         require(reserve <= MAX_JOURNAL_BYTES, "journal_capacity")?;
         self.reserve_files(2)?;
         let mut current = Stage::new(self, reserve)?;
-        let spare = Stage::at(self, reservation, reserve)?;
+        let segment = Segment::prepare(&current, &record)?;
+        // Both formats leave the reservation temporary until Run::drop checks the journal.
+        let spare = Stage::at(
+            self,
+            reservation,
+            if segment.is_some() { 0 } else { reserve },
+        )?;
         let mut timing = Vec::with_capacity(1 + 2 * count);
         timed_sync(&mut timing, Barrier::Claim, None, || {
-            current.install(&name, &header, true)
+            let bytes = segment.as_ref().map_or(&header, |s| &s.image);
+            current.install(&name, bytes, true)?;
+            if let Some(s) = &segment {
+                s.check(&current, &spare)?;
+            }
+            Ok(())
         })?;
         Ok(RunAdmission::Execute(Run {
             plan: Box::new(plan),
             record,
             current,
             spare,
+            segment: segment.map(Box::new),
+            staged: None,
             timing,
             fenced: false,
         }))
@@ -419,6 +682,8 @@ pub struct Run<'a> {
     record: Record,
     current: Stage<'a>,
     spare: Stage<'a>,
+    segment: Option<Box<Segment>>,
+    staged: Option<InFlight<'a>>,
     timing: Vec<JournalTiming>,
     fenced: bool,
 }
@@ -444,8 +709,22 @@ impl Run<'_> {
 
     fn persist(&mut self, barrier: Barrier, index: u8) -> Result<()> {
         timed_sync(&mut self.timing, barrier, Some(index), || {
-            self.spare
-                .replace(&mut self.current, &sealed(&self.record)?)
+            if let Some(segment) = &mut self.segment {
+                let terminal = if barrier == Barrier::Intent {
+                    None
+                } else {
+                    self.record.receipts.last()
+                };
+                segment.append(
+                    &self.current,
+                    &self.spare,
+                    terminal,
+                    self.record.intent.as_ref(),
+                )
+            } else {
+                self.spare
+                    .replace(&mut self.current, &sealed(&self.record)?)
+            }
         })
     }
 
@@ -461,44 +740,72 @@ impl Run<'_> {
         sequence: u64,
         dispatch: impl FnOnce(&Step, &mut Receipt) -> Result<()>,
     ) -> Result<&Receipt> {
+        self.step_with_next(index, proposal, epoch, sequence, None, dispatch)
+    }
+
+    /// A caller that already owns the exact next proposal may reserve it at
+    /// the verified successor's epoch and sequence. A read needs no proposal.
+    /// Neither reservation dispatches or grants authority: the next call must
+    /// supply its live identity and check its guard inside its own callback.
+    pub fn step_with_next(
+        &mut self,
+        index: u8,
+        proposal: Option<&str>,
+        epoch: u64,
+        sequence: u64,
+        next_proposal: Option<&str>,
+        dispatch: impl FnOnce(&Step, &mut Receipt) -> Result<()>,
+    ) -> Result<&Receipt> {
         require(!self.fenced, "run_fenced")?;
         let i = usize::from(index);
-        require(
-            i == self.record.receipts.len() && i < self.plan.steps.len(),
-            "invalid_step_index",
-        )?;
-        require(
-            if self.plan.steps[i].is_read() {
-                proposal.is_none()
-            } else {
-                proposal.is_some_and(valid_id)
-                    && self
-                        .record
-                        .receipts
-                        .iter()
-                        .all(|r| r.proposal_id.as_deref() != proposal)
-            },
-            "invalid_proposal",
-        )?;
-        let mut terminal = self.record.receipt(i, proposal, epoch, sequence)?;
-        // Recovery must always be representable, even if the executor never returns.
-        terminal.encode()?;
+        let mut terminal = self
+            .record
+            .begin_step(i, proposal, epoch, sequence)
+            .inspect_err(|_| {
+                // A malformed activation retires a staged input. Read-only
+                // reservations can still be refreshed without risking delivery.
+                if self
+                    .record
+                    .intent
+                    .as_ref()
+                    .is_some_and(|p| p.proposal_id.is_some())
+                {
+                    self.fenced = true;
+                    self.staged = None;
+                }
+            })?;
         self.fenced = true;
-        self.record.intent = Some(Intent {
+        let intent = Intent {
             index,
             proposal_id: terminal.proposal_id.clone(),
             epoch,
             sequence,
-        });
+        };
         let ledger = self.current.ledger;
-        let mut active = ledger.transaction()?;
-        self.persist(Barrier::Intent, index)?;
-        active.insert(self.current.name.clone());
-        drop(active);
-        let _flight = InFlight {
+        // Drop the flight after the transaction guard on every error or
+        // unwind. Between jointly committed steps it stays with the writer.
+        let flight = self.staged.take().unwrap_or_else(|| InFlight {
             ledger,
             name: self.current.name.clone(),
-        };
+        });
+        let mut active = ledger.transaction()?;
+        if self.record.intent.as_ref() == Some(&intent) {
+            self.segment
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("run_fenced"))?
+                .check(&self.current, &self.spare)?;
+        } else {
+            // A read can be refreshed during preparation. Write its actual
+            // identity separately. Never silently rebind an input proposal.
+            require(
+                self.record.intent.is_none() || self.plan.steps[i].is_read(),
+                "run_fenced",
+            )?;
+            self.record.intent = Some(intent);
+            self.persist(Barrier::Intent, index)?;
+        }
+        active.insert(self.current.name.clone());
+        drop(active);
         dispatch(&self.plan.steps[i], &mut terminal)?;
         require(
             terminal.proposal_id.as_deref() == proposal
@@ -507,10 +814,36 @@ impl Run<'_> {
             "receipt_mismatch",
         )?;
         self.record.check_receipt(i, &terminal)?;
-        self.record.intent = None;
+        let (epoch, sequence) = (terminal.epoch[1], terminal.sequence[1]);
         self.record.receipts.push(terminal);
+        self.record.intent = None;
+        if self.segment.is_some()
+            && i + 1 < self.plan.steps.len()
+            && self.record.proposal_valid(i + 1, next_proposal)
+        {
+            let next = Intent {
+                index: index + 1,
+                proposal_id: next_proposal.map(str::to_owned),
+                epoch,
+                sequence,
+            };
+            if self.record.check_intent(&next).is_ok() {
+                self.record.intent = Some(next);
+            }
+        }
+        let joint = self.record.intent.is_some();
         let _guard = ledger.transaction()?;
-        self.persist(Barrier::Terminal, index)?;
+        self.persist(
+            if joint {
+                Barrier::TerminalAndIntent
+            } else {
+                Barrier::Terminal
+            },
+            index,
+        )?;
+        if joint {
+            self.staged = Some(flight);
+        }
         let committed = &self.record.receipts[i];
         self.fenced = !verified(committed.status);
         Ok(committed)

@@ -50,6 +50,14 @@ pub struct StepTrace {
     pub successor_id: Option<String>,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Evidence {
+    pub frame_sha256: String,
+    pub proof: Value,
+    pub wait: Option<Value>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Profile {
     H1,
@@ -279,6 +287,8 @@ impl RunJob {
             RunAdmission::Rejoin(reply) => return Ok(Report::replay(reply)),
             RunAdmission::Execute(run) => run,
         };
+        #[cfg(test)]
+        RUN_EVIDENCE.with_borrow_mut(|evidence| evidence.clear());
         let mut executor = GuiExecutor {
             owner,
             grounding,
@@ -454,6 +464,16 @@ impl StepTrace {
 fn stamp(b: &Binding, r: &mut Receipt) {
     r.epoch[1] = b.control;
     r.sequence[1] = b.sequence;
+}
+
+fn duration_ms(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
+// Both producers rejoin the native paint proof to a separately captured
+// successor. Measure that bracket without estimating the provider's dwell.
+fn joined_stability_ms(proved_ns: u64) -> u32 {
+    duration_ms(Duration::from_nanos(mono_ns().saturating_sub(proved_ns)))
 }
 
 fn reason(fault: &Fault) -> String {
@@ -639,6 +659,17 @@ impl GuiExecutor<'_, '_> {
 impl StepExecutor for GuiExecutor<'_, '_> {
     fn execute(&mut self, index: u8, step: &Step, window: &mut StepWindow<'_>) -> Result<Receipt> {
         let start = Instant::now();
+        #[cfg(test)]
+        let altered = REWRITE_EXECUTOR_STEP
+            .take()
+            .map(|rewrite| -> Result<Step> {
+                let mut altered = serde_json::from_slice(&serde_json::to_vec(step)?)?;
+                rewrite(&mut altered);
+                Ok(altered)
+            })
+            .transpose()?;
+        #[cfg(test)]
+        let step = altered.as_ref().unwrap_or(step);
         let admitted = self
             .journal
             .plan()
@@ -712,7 +743,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                     }
                 }
                 stamp(run.binding, r);
-                r.elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                r.elapsed_ms = duration_ms(start.elapsed());
                 match result {
                     Ok(value) => {
                         replacement = value;
@@ -780,6 +811,10 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 }
                 &projected
             };
+            #[cfg(test)]
+            if let Some(interpose) = BEFORE_HANDOFF.take() {
+                interpose(self.grounding.binding);
+            }
             match self.grounding.committed(Ok(slot), window) {
                 Ok(()) => {
                     self.slots.push(index);
@@ -899,12 +934,32 @@ impl Attempt<'_, '_> {
                 run.binding.dead.raster_trial =
                     training.and_then(|m| RasterTrial::arm(*m, run.binding, &proposal));
                 trace.input_ns = Some(mono_ns());
+                #[cfg(test)]
+                let result = if run
+                    .binding
+                    .dead
+                    .canvas_step
+                    .as_ref()
+                    .is_some_and(|(digest, index)| *digest == r.plan_digest && *index == r.index)
+                    && matches!(step.action, Command::ClickAt {})
+                    && matches!(step.target, Some(Locator::Point { .. }))
+                {
+                    run.binding.dead.canvas_step = None;
+                    canvas::execute(run, *guard, &proposal, &mut record, hover)
+                } else {
+                    run.execute_visual(*guard, &proposal, &mut record, hover)
+                };
+                #[cfg(not(test))]
                 let result = run.execute_visual(*guard, &proposal, &mut record, hover);
                 let trial = run.binding.dead.raster_trial.take();
                 #[cfg(test)]
                 let extra = run.binding.dead.raster_extra.take();
                 run.binding.dead.run_region = None;
                 r.motion = record["motion"] == true;
+                #[cfg(test)]
+                if let Some(rewrite) = REWRITE_VISUAL_ACK.take() {
+                    rewrite(&mut record["ack"]);
+                }
                 if run.binding.uncertain {
                     r.dispatch_count = None;
                 } else if record["dispatch_count"] == 1 {
@@ -938,9 +993,11 @@ impl Attempt<'_, '_> {
                     r.ack == Some(true) && effect["region_changed"] == true,
                     "unjoined_effect",
                 )?;
-                let witnessed = effect["semantic_readback"] == "atspi";
+                let proved_ns = record["settle_end_mono_ns"]
+                    .as_u64()
+                    .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
                 r.stability_policy = Some("full-region".into());
-                r.stability_ms = Some(if witnessed { 100 } else { 450 });
+                r.stability_ms = Some(joined_stability_ms(proved_ns));
                 trace.visible_sha256 = effect["recapture_region_sha256"]
                     .as_str()
                     .map(str::to_owned);
@@ -987,7 +1044,7 @@ impl Attempt<'_, '_> {
                         } else {
                             delivery.program(step, current, owner)?
                         };
-                        feedback = local;
+                        feedback = Some(local);
                         Ok(proof)
                     });
                 let (proof, local) = match (feedback, result) {
@@ -1000,32 +1057,38 @@ impl Attempt<'_, '_> {
                     {
                         let (proof, local) =
                             nav.recapture(run.binding, window, &mut self.document_frame)?;
-                        (proof, Some(local))
+                        (proof, Some(Feedback::Stable(local)))
                     }
                     (_, Err(e)) => return Err(e),
                     (Some(Feedback::Navigation(_)), Ok(_)) => {
                         return Err(Fault::refuse("unjoined_effect"));
                     }
-                    (Some(Feedback::Stable(v)), Ok(proof)) => (proof, Some(v)),
-                    (None, Ok(proof)) => (proof, None),
+                    (local, Ok(proof)) => (proof, local),
                 };
                 if !step.is_read() {
-                    if let Some(local) = local {
-                        local.join(run.binding, window)?;
-                        signalled = matches!(
-                            local.witnessed,
-                            Witnessed::Control {
-                                signalled: true,
-                                ..
-                            }
-                        );
-                        trace.visible_sha256 = Some(local.digest);
-                    } else {
-                        trace.visible_sha256 = proof["visible_sha256"].as_str().map(str::to_owned);
-                    }
+                    let stability = match local {
+                        Some(Feedback::Stable(local)) => {
+                            local.join(run.binding, window)?;
+                            signalled = matches!(
+                                local.witnessed,
+                                Witnessed::Control {
+                                    signalled: true,
+                                    ..
+                                }
+                            );
+                            trace.visible_sha256 = Some(local.digest);
+                            duration_ms(local.stability)
+                        }
+                        Some(Feedback::JoinedSince(proved_ns)) => {
+                            trace.visible_sha256 =
+                                proof["visible_sha256"].as_str().map(str::to_owned);
+                            joined_stability_ms(proved_ns)
+                        }
+                        _ => return Err(Fault::refuse("unjoined_effect")),
+                    };
                     require(trace.visible_sha256.is_some(), "visible_effect_unproved")?;
                     r.stability_policy = Some("semantic-visible".into());
-                    r.stability_ms = Some(17);
+                    r.stability_ms = Some(stability);
                 }
                 proof
             }
@@ -1057,6 +1120,17 @@ impl Attempt<'_, '_> {
             &frame.sha256,
             &proof,
         ))?));
+        #[cfg(test)]
+        RUN_EVIDENCE.with_borrow_mut(|evidence| {
+            evidence.insert(
+                trace.index,
+                Evidence {
+                    frame_sha256: frame.sha256.clone(),
+                    proof,
+                    wait: None,
+                },
+            );
+        });
         if !step.is_read()
             && let Some(predicate) = &step.wait_until
         {
@@ -1077,11 +1151,17 @@ impl Attempt<'_, '_> {
                     r.wait_outcome = Some("verified".into());
                     r.evidence_digest = Some(frame::digest(&serde_json::to_vec(&(
                         &r.evidence_digest,
-                        state,
+                        &state,
                     ))?));
+                    #[cfg(test)]
+                    RUN_EVIDENCE.with_borrow_mut(|evidence| {
+                        evidence.get_mut(&trace.index).unwrap().wait = Some(state);
+                    });
                 }
                 Err(error) => {
-                    r.wait_outcome = Some("unmet".into());
+                    if matches!(error.code.as_str(), "wait_unmet" | "assertion_failed") {
+                        r.wait_outcome = Some("unmet".into());
+                    }
                     return Err(error);
                 }
             }
@@ -1405,9 +1485,22 @@ type PredicateHook = Box<dyn FnOnce(&mut Binding)>;
 
 #[cfg(test)]
 thread_local! {
+    // Test readback for the latest fresh run on this thread. Replay leaves it intact.
+    pub(super) static RUN_EVIDENCE: RefCell<std::collections::BTreeMap<u8, Evidence>> = const { RefCell::new(std::collections::BTreeMap::new()) };
     pub(super) static AFTER_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    pub(super) static AFTER_BROWSER_EDIT_PROOF: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    pub(super) static AFTER_BROWSER_TRANSITION_ACK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    pub(super) static BEFORE_HANDOFF: RefCell<Option<PredicateHook>> = const { RefCell::new(None) };
+    pub(super) static REWRITE_EXECUTOR_STEP: RefCell<Option<StepHook>> = const { RefCell::new(None) };
     pub(super) static BEFORE_PREDICATE: RefCell<Option<PredicateHook>> = const { RefCell::new(None) };
+    pub(super) static REWRITE_VISUAL_ACK: RefCell<Option<AckHook>> = const { RefCell::new(None) };
+    pub(super) static AFTER_REGION_SAMPLE: RefCell<Option<PredicateHook>> = const { RefCell::new(None) };
+    pub(super) static BEFORE_VISIBLE_RECAPTURE: RefCell<Option<PredicateHook>> = const { RefCell::new(None) };
 }
+#[cfg(test)]
+type AckHook = Box<dyn FnOnce(&mut Value)>;
+#[cfg(test)]
+type StepHook = Box<dyn FnOnce(&mut Step)>;
 
 fn sample(
     b: &mut Binding,
@@ -1429,6 +1522,10 @@ fn sample(
         } => {
             check_document(b)?;
             let bytes = capture(b, *area)?;
+            #[cfg(test)]
+            if let Some(interpose) = AFTER_REGION_SAMPLE.take() {
+                interpose(b);
+            }
             check_document(b)?;
             w.check()?;
             return Ok(frame::digest(&bytes) == *sha256);
@@ -1754,12 +1851,14 @@ enum Witnessed {
 enum Feedback {
     Stable(Visible),
     Navigation(Box<Navigation>),
+    JoinedSince(u64),
 }
 
 struct Visible {
     area: Rect,
     digest: String,
     witnessed: Witnessed,
+    stability: Duration,
 }
 
 impl Visible {
@@ -1803,11 +1902,13 @@ impl Visible {
                 let digest = frame::digest(&after);
                 match &candidate {
                     Some((previous, since)) if *previous == digest => {
-                        if start.saturating_duration_since(*since) >= Duration::from_millis(17) {
+                        let stability = start.saturating_duration_since(*since);
+                        if stability >= Duration::from_millis(17) {
                             return Ok(Self {
                                 area,
                                 digest,
                                 witnessed,
+                                stability,
                             });
                         }
                     }
@@ -1896,6 +1997,10 @@ impl Visible {
                 )?;
             }
         }
+        #[cfg(test)]
+        if let Some(interpose) = BEFORE_VISIBLE_RECAPTURE.take() {
+            interpose(b);
+        }
         require(
             frame::digest(&capture(b, self.area)?) == self.digest,
             "visible_effect_unproved",
@@ -1930,7 +2035,7 @@ pub(super) fn browser_motion(click: bool, attempted: bool, result: &Result<Value
 }
 
 impl Delivery<'_, '_> {
-    fn browser(&mut self, step: &Step, id: &str) -> Result<(Value, Option<Feedback>)> {
+    fn browser(&mut self, step: &Step, id: &str) -> Result<(Value, Feedback)> {
         let input = match &step.action {
             Command::Click {} => BrowserInput::Click {
                 target: id.to_owned(),
@@ -2028,7 +2133,12 @@ impl Delivery<'_, '_> {
             effect["kind"] == expected && effect["visible_sha256"].is_string(),
             "unjoined_effect",
         )?;
-        Ok((effect, None))
+        let proved_ns = mono_ns();
+        #[cfg(test)]
+        if let Some(interpose) = AFTER_BROWSER_EDIT_PROOF.take() {
+            interpose();
+        }
+        Ok((effect, Feedback::JoinedSince(proved_ns)))
     }
 
     fn send_program(
@@ -2065,15 +2175,15 @@ impl Delivery<'_, '_> {
             return Err(Fault::refuse("delivery_uncertain"));
         }
         self.trace.acknowledged(self.r);
+        // The checked write has acknowledged, but the delivery window may have closed.
+        if self.window.check().is_err() {
+            b.uncertain = true;
+            return Err(Fault::refuse("delivery_uncertain"));
+        }
         Ok(baseline)
     }
 
-    fn program(
-        &mut self,
-        step: &Step,
-        id: &str,
-        owner: &Owner,
-    ) -> Result<(Value, Option<Feedback>)> {
+    fn program(&mut self, step: &Step, id: &str, owner: &Owner) -> Result<(Value, Feedback)> {
         let frame = &current(self.b)?.frame_id;
         let edit = self
             .b
@@ -2176,7 +2286,7 @@ impl Delivery<'_, '_> {
             (area, baseline, proof, Witnessed::Editor(Box::new(after)))
         };
         let local = Visible::verify(self.b, area, &baseline, &baseline, witnessed, self.window)?;
-        Ok((proof, Some(Feedback::Stable(local))))
+        Ok((proof, Feedback::Stable(local)))
     }
 }
 
@@ -2330,7 +2440,7 @@ impl Delivery<'_, '_> {
         &mut self,
         step: &Step,
         input: BrowserInput,
-    ) -> Result<(Value, Option<Feedback>)> {
+    ) -> Result<(Value, Feedback)> {
         let b = &mut *self.b;
         let issued = current(b)?;
         let (id, session, host) = (
@@ -2423,6 +2533,14 @@ impl Delivery<'_, '_> {
             return Err(Fault::refuse("delivery_uncertain"));
         }
         self.trace.acknowledged(self.r);
+        #[cfg(test)]
+        if let Some(interpose) = AFTER_BROWSER_TRANSITION_ACK.take() {
+            interpose();
+        }
+        if self.window.check().is_err() {
+            b.uncertain = true;
+            return Err(Fault::refuse("delivery_uncertain"));
+        }
         let effect = ack["effect"].clone();
         if effect["kind"] == "unproved" {
             return Err(Fault::refuse(
@@ -2448,7 +2566,7 @@ impl Delivery<'_, '_> {
                 pressed,
                 readback,
             };
-            return Ok((effect, Some(Feedback::Navigation(Box::new(nav)))));
+            return Ok((effect, Feedback::Navigation(Box::new(nav))));
         }
         require(
             matches!(effect["kind"].as_str(), Some("field_key" | "modal_closed")),
@@ -2456,7 +2574,7 @@ impl Delivery<'_, '_> {
         )?;
         let witness = Witnessed::Browser(Box::new(readback));
         let proof = Visible::verify(b, area, &cold, &pressed, witness, self.window)?;
-        Ok((effect, Some(Feedback::Stable(proof))))
+        Ok((effect, Feedback::Stable(proof)))
     }
 }
 

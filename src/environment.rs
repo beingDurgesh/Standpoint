@@ -1519,7 +1519,11 @@ impl SerialChild {
 }
 
 fn open_cleanup_deadline(until: Instant) -> Instant {
-    open_cleanup_end().map_or(until, |end| until.min(end))
+    // A failed helper may be reaped while construction is still in progress.
+    // Only the rollback scope receives the separate teardown allowance.
+    open_cleanup_end()
+        .or_else(open_deadline)
+        .map_or(until, |end| until.min(end))
 }
 
 fn reap_profile_crashpad(root: &Path) -> Result<()> {
@@ -3105,6 +3109,7 @@ fn seed_name(name: &str) -> bool {
 fn entries(dir: &fs::File) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for e in fd::Dir::read_from(dir)? {
+        authority_live()?;
         let name = e?.file_name().to_string_lossy().into_owned();
         if name != "." && name != ".." {
             names.insert(name);
@@ -3127,6 +3132,7 @@ fn stage_seeds(seeds: &SeedRef, exchange: &fs::File) -> Result<Vec<String>> {
     )?;
     // A FIFO or device in the seed directory must refuse, never block the host.
     let read = |name: &str, cap: u64| -> Result<Vec<u8>> {
+        authority_live()?;
         let flags =
             fd::OFlags::RDONLY | fd::OFlags::NOFOLLOW | fd::OFlags::NONBLOCK | fd::OFlags::CLOEXEC;
         let f = fs::File::from(
@@ -3173,6 +3179,7 @@ fn stage_seeds(seeds: &SeedRef, exchange: &fs::File) -> Result<Vec<String>> {
                 && std::str::from_utf8(&bytes).is_ok(),
             "seed_mismatch",
         )?;
+        authority_live()?;
         let flags = fd::OFlags::RDWR
             | fd::OFlags::CREATE
             | fd::OFlags::EXCL
@@ -4641,6 +4648,10 @@ impl Owned {
     }
 
     pub(crate) fn has_custody(&self, remove_staging: bool) -> bool {
+        self.external_tmp_cleanup_error.is_some() || self.retryable_custody(remove_staging)
+    }
+
+    fn retryable_custody(&self, remove_staging: bool) -> bool {
         !self.children.is_empty()
             || !self.resources.is_empty()
             || self.bound_display
@@ -4651,7 +4662,6 @@ impl Owned {
                 .as_ref()
                 .is_some_and(|proxy| proxy.socket_pending)
             || self.socket_dir.is_some()
-            || self.external_tmp_cleanup_error.is_some()
             || (remove_staging && (!self.staging_removed || self.profile_tmp.is_some()))
             || self
                 .program
@@ -4662,6 +4672,12 @@ impl Owned {
     pub(crate) fn owns_display(&self, n: u16) -> bool {
         let member = self.program.as_ref().is_some_and(|p| p.display.is_some());
         (self.bound_display || member) && self.display == n
+    }
+
+    // The X socket can disappear before the rest of the owned resources.
+    // A saved external cleanup fault alone has nothing left to retry.
+    pub(crate) fn blocks_display(&self, n: u16, remove_staging: bool) -> bool {
+        self.display == n && self.retryable_custody(remove_staging)
     }
 
     /// Launch a program into this instance on a new or joined private display. Membership and
@@ -5085,8 +5101,10 @@ impl Owned {
             // The child is waitable throughout startup. The bus group still
             // owns it if immediate cleanup cannot establish disappearance.
             child.kill().map_err(Fault::cleanup)?;
-            let end = Instant::now() + Duration::from_secs(2);
+            let end = deadline.min(Instant::now() + Duration::from_secs(2));
             while child.try_wait().map_err(Fault::cleanup)?.is_none() {
+                // At expiry the bus group owns the remaining reap in rollback.
+                require(Instant::now() < deadline, "deadline")?;
                 require(Instant::now() < end, "ax_registry_cleanup_timeout")
                     .map_err(Fault::cleanup)?;
                 wait_for_exit_wake(&[], end, Duration::from_millis(5));
@@ -5283,7 +5301,7 @@ impl Owned {
             self.check_staging()?;
             let (clone, report) = p.copy_to(&self.dir, &self.directory, deadline)?;
             self.check_staging()?;
-            let lease = clone.lease()?;
+            let lease = clone.lease_until(deadline)?;
             *p = clone;
             copy = Some(report);
             lease
@@ -5513,7 +5531,7 @@ impl Owned {
             (self.fresh_browser_profile().map_err(prepare_fault)?, None)
         };
         p.check_browser_image(identity)?;
-        let lease = p.lease()?;
+        let lease = p.lease_until(startup.deadline)?;
         let (x, w, info) = self
             .open_profile_until(
                 &mut p,
@@ -5647,8 +5665,7 @@ impl Owned {
         let (pid, start) = match spawned {
             Ok(identity) => identity,
             Err(_) => {
-                self.reap_group(index)?;
-                self.remove_pending_proxy_socket()?;
+                self.retire_failed_proxy(index, deadline)?;
                 return Ok(Route::Failed("proxy_unavailable"));
             }
         };
@@ -5710,8 +5727,7 @@ impl Owned {
                 Ok(Route::Granted)
             }
             Some(reason) => {
-                self.reap_group(index)?;
-                self.remove_pending_proxy_socket()?;
+                self.retire_failed_proxy(index, deadline)?;
                 self.secrets.owner = None;
                 self.secrets.proved = None;
                 if let Ok(mut calls) = self.secrets.calls.lock() {
@@ -5720,6 +5736,16 @@ impl Owned {
                 Ok(Route::Failed(reason))
             }
         }
+    }
+
+    fn retire_failed_proxy(&mut self, index: usize, deadline: Instant) -> Result<()> {
+        // At the launch cutoff leave the group and pending socket to rollback.
+        require(Instant::now() < deadline, "deadline")?;
+        if let Err(error) = self.reap_group(index) {
+            require(Instant::now() < deadline, "deadline")?;
+            return Err(error);
+        }
+        self.remove_pending_proxy_socket()
     }
 
     fn remove_pending_proxy_socket(&mut self) -> Result<()> {
@@ -5778,8 +5804,8 @@ impl Owned {
         // Only a route that stands is asked again. One that failed its check is gone, and its
         // socket with it: nothing is sent to where it listened.
         if self.secrets.granted {
-            let until = Instant::now() + startup_span(4.0);
-            let _ = self.names_behind(open_deadline().map_or(until, |end| until.min(end)));
+            let until = crate::authority::child_deadline(4.0, startup_span(4.0));
+            let _ = self.names_behind(until);
         }
         let secrets = &self.secrets;
         let granted = secrets.granted;
