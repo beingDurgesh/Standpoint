@@ -1244,10 +1244,20 @@ _SECRETS = ("secrets_grant", "session_bus", "scope", "route", "proxy_identity", 
 _SECRETS_REMOVAL = ("proxy", "proxy_lifecycle", "socket_absent", "removal_proved")
 
 
-_BROWSER_CLOSE_PHASES = (("profile_idle_after_notify", "idle"), ("profile_idle_after_owner_term", "idle"),
-                         ("group_term_grace", "exited"))
-_PROGRAM_CLOSE_PHASES = (("program_exit_after_notify", "exited"), ("group_term_grace", "exited"),
-                         ("escapee_term_grace", "exited"))
+_BROWSER_CLOSE_PHASES = (
+    ("cdp_release", ("released",)),
+    ("profile_idle_after_notify", ("idle", "expired")),
+    ("profile_idle_after_owner_term", ("idle", "expired")),
+    ("group_term", ("sent", "absent")),
+    ("group_term_grace", ("exited", "expired")),
+    ("group_reap", ("reaped",)),
+    ("profile_cleanup", ("removed",)),
+)
+_PROGRAM_CLOSE_PHASES = (
+    ("program_exit_after_notify", ("exited", "expired")),
+    ("group_term_grace", ("exited", "expired")),
+    ("escapee_term_grace", ("exited", "expired")),
+)
 # A process name is the kernel comm the native route already reduced to simple characters.
 _PROCESS_NAME = re.compile(r"[A-Za-z0-9 ._-]{1,15}")
 _SURVIVOR_CLASSES = ("leader", "member", "escapee")
@@ -1277,13 +1287,13 @@ def _browser_close_summary(native, host, names=_BROWSER_CLOSE_PHASES, survivors=
     reported = native.get("close_phases")
     if not isinstance(reported, dict):
         reported = {}
-    for name, phase, success in (
-        *((name, reported.get(name), success) for name, success in names),
-        ("resident_exit", host.get("exit_wait"), "exited"),
+    for name, phase, outcomes in (
+        *((name, reported.get(name), outcomes) for name, outcomes in names),
+        ("resident_exit", host.get("exit_wait"), ("exited", "expired")),
     ):
         if isinstance(phase, dict):
             elapsed, outcome = phase.get("elapsed_ns"), phase.get("outcome")
-            if type(elapsed) is int and 0 <= elapsed < 2**64 and outcome in (success, "expired"):
+            if type(elapsed) is int and 0 <= elapsed < 2**64 and outcome in outcomes:
                 phases[name] = {"elapsed_ns": elapsed, "outcome": outcome}
                 if survivors and (killed := _close_survivors(phase.get("survivors"))) is not None:
                     phases[name]["survivors"] = killed

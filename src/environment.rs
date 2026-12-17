@@ -1704,22 +1704,34 @@ struct ClosePhase {
 }
 
 impl ClosePhase {
-    fn waited(started: Instant, reached: bool, success: &'static str) -> Self {
+    fn finished(started: Instant, outcome: &'static str) -> Self {
         Self {
             elapsed_ns: started.elapsed().as_nanos(),
-            outcome: if reached { success } else { "expired" },
+            outcome,
         }
+    }
+
+    fn waited(started: Instant, reached: bool, success: &'static str) -> Self {
+        Self::finished(started, if reached { success } else { "expired" })
     }
 }
 
 #[derive(Default, Serialize)]
 struct BrowserClosePhases {
     #[serde(skip_serializing_if = "Option::is_none")]
+    cdp_release: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     profile_idle_after_notify: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_idle_after_owner_term: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    group_term: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     group_term_grace: Option<GroupTermGrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_reap: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_cleanup: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     program_exit_after_notify: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1772,14 +1784,45 @@ struct TermSurvivor {
 }
 
 fn wait_idle(profile: &Candidate, timeout: Duration) -> ClosePhase {
+    use fd::inotify::{self, CreateFlags, WatchFlags};
+
     let started = Instant::now();
     let end = open_cleanup_grace(started + timeout);
+    if profile.native_idle().is_ok() {
+        return ClosePhase::waited(started, true, "idle");
+    }
+    let mut watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
+        .and_then(|watch| {
+            inotify::add_watch(
+                &watch,
+                &profile.root,
+                WatchFlags::DELETE
+                    | WatchFlags::MOVED_FROM
+                    | WatchFlags::ONLYDIR
+                    | WatchFlags::DONT_FOLLOW,
+            )?;
+            Ok(watch)
+        })
+        .ok();
+    let interval = Duration::from_millis(25);
+    // Recheck after arming the watch to cover any unlink before it was ready.
+    // A directory event only wakes the profile check, which proves singleton absence.
     while profile.native_idle().is_err() {
-        let remaining = end.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let now = Instant::now();
+        if now >= end {
             return ClosePhase::waited(started, false, "idle");
         }
-        thread::sleep(remaining.min(Duration::from_millis(25)));
+        let next = end.min(now + interval);
+        if let Some(handle) = &watch {
+            wait_for_exit_wake(std::slice::from_ref(handle), next, interval);
+            let mut events = [0; 4096];
+            match rustix::io::read(handle, &mut events[..]) {
+                Ok(_) | Err(Errno::AGAIN | Errno::INTR) => (),
+                Err(_) => watch = None,
+            }
+        } else {
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
     }
     ClosePhase::waited(started, true, "idle")
 }
@@ -2504,10 +2547,8 @@ impl Group {
         Ok(members)
     }
 
-    fn close_with_term_grace(
-        &mut self,
-        term_grace: Option<&mut Option<GroupTermGrace>>,
-    ) -> Result<()> {
+    fn close_with_term_grace(&mut self, mut phases: Option<&mut BrowserClosePhases>) -> Result<()> {
+        let reap_started;
         if !self.reaped {
             // The unreaped direct child pins the PGID through the last signal.
             require(
@@ -2525,15 +2566,20 @@ impl Group {
             self.status()?;
             let handle = pidfd_open(self.pgid, PidfdFlags::empty()).ok();
             let signal = |sig| match kill_process_group(self.pgid, sig) {
-                Ok(()) | Err(Errno::SRCH) => Ok(()),
+                Ok(()) => Ok("sent"),
+                Err(Errno::SRCH) => Ok("absent"),
                 Err(e) => Err(Fault::cleanup_io(e)),
             };
-            signal(Signal::TERM)?;
+            let term_started = Instant::now();
+            let term = signal(Signal::TERM)?;
+            if let Some(phases) = phases.as_deref_mut() {
+                phases.group_term = Some(ClosePhase::finished(term_started, term));
+            }
             let started = Instant::now();
             let deadline = open_cleanup_grace(started + Duration::from_secs(2));
             let leader_exited =
                 self.wait_exit(handle.as_ref(), deadline, Duration::from_millis(10))?;
-            if let Some(term_grace) = term_grace {
+            if let Some(phases) = phases.as_deref_mut() {
                 // The leader stays unreaped while survivors get the rest of the grace.
                 // A zombie cannot respond to TERM.
                 let (exited, survivors) = loop {
@@ -2548,13 +2594,18 @@ impl Group {
                     thread::sleep(remaining.min(Duration::from_millis(25)));
                 };
                 // Report this wait; keep the close method across retries.
-                let escalated = !exited || term_grace.as_ref().is_some_and(|phase| phase.escalated);
-                *term_grace = Some(GroupTermGrace {
+                let escalated = !exited
+                    || phases
+                        .group_term_grace
+                        .as_ref()
+                        .is_some_and(|phase| phase.escalated);
+                phases.group_term_grace = Some(GroupTermGrace {
                     timing: ClosePhase::waited(started, exited, "exited"),
                     survivors,
                     escalated,
                 });
             }
+            reap_started = Instant::now();
             // Descendants can outlive a leader that exited during TERM grace.
             signal(Signal::KILL)?;
             if !self.wait_exit(
@@ -2566,6 +2617,8 @@ impl Group {
             }
             self.child.wait().map_err(Fault::cleanup_io)?;
             self.reaped = true;
+        } else {
+            reap_started = Instant::now();
         }
         let until = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
         loop {
@@ -2578,7 +2631,12 @@ impl Group {
                 Err(e) => return Err(Fault::cleanup_io(e)),
             }
             match test_kill_process_group(self.pgid) {
-                Err(Errno::SRCH) => return Ok(()),
+                Err(Errno::SRCH) => {
+                    if let Some(phases) = phases {
+                        phases.group_reap = Some(ClosePhase::finished(reap_started, "reaped"));
+                    }
+                    return Ok(());
+                }
                 Ok(()) if Instant::now() < until => {
                     let handles: Vec<_> = host_children()
                         .unwrap_or_default()
@@ -5815,7 +5873,7 @@ impl Owned {
         let group = &mut self.children[index];
         let app = self.program.as_ref().and_then(|p| p.app);
         if self.profile_child == Some(group.pgid) || app == Some(group.pgid) {
-            group.close_with_term_grace(Some(&mut self.close_phases.group_term_grace))?;
+            group.close_with_term_grace(Some(&mut self.close_phases))?;
         } else {
             group.close()?;
         }
@@ -6071,7 +6129,11 @@ impl Owned {
         } else {
             Ok(false)
         };
+        let release_started = Instant::now();
         after_notify();
+        if self.owned_browser {
+            self.close_phases.cdp_release = Some(ClosePhase::finished(release_started, "released"));
+        }
         self.notified = false;
         if matches!(notification, Ok(true)) {
             let phase = wait_idle(profile, Duration::from_secs(3));
@@ -6180,6 +6242,7 @@ impl Owned {
         if !self.children.is_empty() {
             return Err(first.unwrap());
         }
+        let cleanup_started = Instant::now();
         let proxy_socket_gone = cleanup_proved(self.remove_pending_proxy_socket(), &mut first);
         let helpers_gone = !self.profile_cloned
             || self.staging_removed
@@ -6278,6 +6341,10 @@ impl Owned {
             return Err(e);
         }
         remove_optional_directory(&self.socket_dir)?;
+        if self.owned_browser && self.profile_cloned && self.staging_removed {
+            self.close_phases.profile_cleanup =
+                Some(ClosePhase::finished(cleanup_started, "removed"));
+        }
         let forced = self
             .close_phases
             .group_term_grace

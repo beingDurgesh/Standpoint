@@ -1194,3 +1194,79 @@ impl Reply {
         encode(self, MAX_REPLY_BYTES, "reply_too_large")
     }
 }
+
+/// A Lab operator issues this opaque value locally. Nothing on the Run wire
+/// can deserialize it. Review::qualification commits the review nonce, signer,
+/// skill ID, whole template (including schema and typed slot bounds), scope
+/// and signed evidence. A newly opened review cannot inherit this grant.
+#[cfg(test)]
+pub(crate) mod standing {
+    use super::*;
+    use skills::{Review, Scope};
+    use std::time::{Duration, Instant};
+
+    pub(crate) struct Consent {
+        pub id: String,
+        pub limit: u32,
+        pub expires: Instant,
+        pub qualification: String,
+        audience: String,
+    }
+
+    fn audience(issuer: &str, binding: &str, identity: &str) -> Result<String> {
+        require(valid_id(identity), "consent_scope")?;
+        Ok(digest(&serde_json::to_vec(&(issuer, binding, identity))?))
+    }
+
+    impl Consent {
+        pub fn issue(
+            issuer: &str,
+            binding: &str,
+            identity: &str,
+            review: &Review,
+            scope: &Scope,
+            limit: u32,
+            ttl: Duration,
+        ) -> Result<Self> {
+            require(limit > 0 && !ttl.is_zero(), "consent_bounds")?;
+            let audience = audience(issuer, binding, identity)?;
+            let qualification = review.qualification(scope)?;
+            let issued = Instant::now();
+            let expires = issued
+                .checked_add(ttl)
+                .ok_or_else(|| Fault::refuse("consent_bounds"))?;
+            let id = digest(&serde_json::to_vec(&(
+                "standpoint.lab.consent/v1",
+                crate::token()?,
+                &audience,
+                &qualification,
+                scope,
+                limit,
+                ttl,
+                crate::action::mono_ns(),
+            ))?);
+            Ok(Self {
+                id,
+                limit,
+                expires,
+                qualification,
+                audience,
+            })
+        }
+
+        pub fn authenticate(&self, issuer: &str, binding: &str, identity: &str) -> Result<()> {
+            require(
+                self.audience == audience(issuer, binding, identity)?,
+                "consent_scope",
+            )
+        }
+
+        pub fn check(&self, review: &Review, scope: &Scope) -> Result<()> {
+            require(
+                review.qualification(scope)? == self.qualification,
+                "consent_qualification",
+            )?;
+            require(Instant::now() < self.expires, "consent_expired")
+        }
+    }
+}

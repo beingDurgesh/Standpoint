@@ -27,7 +27,7 @@ use crate::{
     budget::{Kind, RequestBudget},
     cdp::{
         Browser, BrowserField, BrowserInput, BrowserRasterReadback, JavaScriptDialog,
-        OwnedDocument, ProfilePort, Registration, click_fault,
+        OwnedDocument, PaintReadiness, ProfilePort, Registration, click_fault,
     },
     effect::Document,
     environment::{self, Owned},
@@ -2964,10 +2964,8 @@ impl Binding {
             && at.popups.is_empty()
             && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
                 .is_ok_and(|popups| popups.is_empty());
-        // The joined witness proves the captured document was held before its
-        // first paint. Fields can already have layout boxes while the pixels stay
-        // blank, so visual readiness is reported apart from the empty inventory.
-        // A barrier that clears during the capture leaves the pixels unproved.
+        // Layout boxes can precede document or canvas paint. Visual readiness
+        // follows the captured frame independently of the semantic inventory.
         let current = at.world_revision == b.port.owned_world_revision();
         let paint_pending = current && at.paint_pending;
         let first_paint_pending = current && targets.is_empty() && at.first_paint_pending;
@@ -3584,12 +3582,12 @@ impl Binding {
                         Ok::<_, Fault>((before, dialog))
                     })?;
                     let world_revision = b.port.owned_world_revision();
-                    // Paint is sampled before and after the pixels independently.
-                    // A barrier held across the capture is ISS71's strict witness;
-                    // either sample proves the captured pixels unpainted.
-                    let pending_before =
-                        dialog.is_none() && timed("cdp", || b.port.first_paint_pending(&before));
-                    let mut paint = (false, pending_before);
+                    let paint_before = if dialog.is_none() {
+                        timed("cdp", || b.port.first_paint_pending(&before, &w))
+                    } else {
+                        PaintReadiness::default()
+                    };
+                    let mut paint = (false, false);
                     let result = timed("observe_capture", || {
                         x11::capture_browser(&self.x, &w, &mut browser_popups)
                     })?;
@@ -3607,10 +3605,15 @@ impl Binding {
                             )?;
                             browser_dialog = Some(dialog);
                         } else {
-                            let pending_after = b.port.first_paint_pending(&before);
+                            let paint_after = b.port.first_paint_pending(&before, &w);
+                            let (before_held, after_held) =
+                                (paint_before.document_pending, paint_after.document_pending);
                             paint = (
-                                pending_before && pending_after,
-                                pending_before || pending_after,
+                                before_held && after_held,
+                                before_held
+                                    || after_held
+                                    || paint_before.canvas_pending(&result.0, w.width)
+                                    || paint_after.canvas_pending(&result.0, w.width),
                             );
                             b.port
                                 .check_owned_document(surface.0, surface.1, surface.2, &before)?;

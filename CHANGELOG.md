@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.0.28 — 2026-12-17
+
+The delta starts at REL27 Product integration `b692cd880c86112c131476570d5f7ef1ca31b252` (accepted writer `aa04419e4a290d544f491ff08d22413d4efdec7d`, Lab integration receipt `da37446e8204c8e68bd055edef77ff8df46bc21e`) [CITED]. For issue #84, `lab.lock` advances from `67e60c8b53ec88fe60efa35aadca12baa32aa2d0` to Lab integration HEAD `8cf1311a977a85230ad54c09194206d4d90fcc24` [MEASURED], satisfying the [RUNBOOK exact-pair pin rule](docs/RUNBOOK.md#release-qualification). Full installed exact-pair qualification is AUSENTE.
+
+### Bounded MCP runs and internal consent groundwork
+
+- **MU13** [Browser MCP fixtures] Independent canvas `click_at` steps in `standpoint_run` previously stopped at step 0 with `UNPROVED`, `region_change_unproved`, and `verified_prefix=0`. The L3 and L5 cases now each settle 3/3 steps on isolated repaints of the clicked tile [CITED]. Wrong-tile changes, no-ops, delayed hover timers, non-independent MU5 inert clicks and the single-step `standpoint_propose` contrast still return `UNPROVED`. Installed qualification and matched before/after timing are AUSENTE (Product `52e4de0`, Lab receipt `129c861`).
+- **PK1** [Private Run fixtures] Adds scoped standing consent and durable use reservations ahead of Run admission, plus revocation checks after queueing and before each step. Fixtures cover expiry, revocation, restart, replay and the last-use race [CITED]. Standing triggers remain disabled in release builds. Production consent issuance, public MCP wiring and matched before/after measurements are AUSENTE (Product `66fb5ba`, Lab receipt `f71a14b`).
+
+### MCP session close
+
+- **MU11** [Owned Browser close] `standpoint_session_close` can wake on Chrome profile singleton removal events, with the original 25 ms polling interval as a fallback [CITED]. Browser `close_phases` can now report `cdp_release`, `group_term`, `group_reap` and `profile_cleanup`. The ARM64 receipt measured `profile_idle_after_notify` p50 falling from 25.393 to 21.264 ms. Across 5 MCP closes per app, Chrome p50 was 128.448 ms and gedit p50 was 78.547 ms (1.635×), with zero orphans and an idempotent retry [CITED]. The receipt's x86_64 replay is AUSENTE (Product `f5cde9b`, Lab receipt `093bc99`).
+
+### Lab, documentation and inherited packaging
+
+- **MAP27** [Truth maps and projection fixtures] Refreshes the Product and Lab evidence maps, corrects the distinction between signed template and qualification checks, and restores limits for installed Calc and semantic clicks. From MAP26 to MAP27, the Product map went from 7,294 to 7,431 o200k_base tokens (+137) and the Lab map went from 4,037 to 4,163 (+126). The receipt records 16 MCP tools with zero projection drift, 23/23 projection tests and 18/18 tool-map tests [CITED] (Product `30406ca`, Lab receipt `8cf1311`).
+- **WHL1** [Inherited wheel inventory] After planner retirement, the source inventory went from a build failure to an offline wheel build with all 85 tracked paths accounted for (38 wheel-source and 47 source-only) [CITED]. This cut has 93 tracked paths (38 wheel-source and 55 source-only) [MEASURED]. The earlier Product compaction census went from 860,048 to about 766,000 o200k tokens at `6f7b390` [CITED]. A new compaction census and matched before/after build timing are AUSENTE (Product `ecba49f`, Lab receipt `6363d63`).
+
+**Known issue (#56).** ISS56 can return `UNPROVED` for genuine canvas effects without a witness tied to the click. MU13 covers isolated Run repaints, and an external rerun of the original reproduction remains AUSENTE. P9R fixed PERF9's early hover release for multi-frame fades. On the historical X86C cut, paint beginning roughly 325–450 ms after motion could still let an inert visual click report `SETTLED` [CITED]. This cut inherits the AUDP9R fix shipped in `0.0.16` (Product `ad4330b`, Lab receipt `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
+**Linux x86_64 assets.** Published `v0.0.27` includes the x86_64 wheel, installer and checksums [CITED]. Hosted qualification for this cut is AUSENTE. [v0.0.27 assets](https://github.com/oguirado/Standpoint/releases/tag/v0.0.27)
+
 ## 0.0.27 — 2026-12-17
 
 The delta starts at REL26 Product integration `1527c68710fead6fc2bb70a308be5ca5a93cb09c` (accepted writer `6cc4ea3a590d0c206bc1a3363d9d3e27bfd43110`) and Lab receipt `3224283d558040fd4e16067d6490a8318a0fe10c` [CITED]. For issue #84, `lab.lock` moves from `93eb6291fed349eec6e51685186616aa08c6a524` to Lab integration HEAD `67e60c8b53ec88fe60efa35aadca12baa32aa2d0` [MEASURED]. The pin equals Lab HEAD as required by the [RUNBOOK exact-pair rule](docs/RUNBOOK.md#release-qualification). Full installed exact-pair qualification is AUSENTE.

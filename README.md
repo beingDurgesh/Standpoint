@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-Python owns session custody and publishes observations, proposals and verification. Rust binds input and proof through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D publishes `standpoint_run` with `result.run` after identity and negotiation checks. An identity-matched probe startup failure reports `available=false` and a remedy. Run retains a verified prefix for rejoin. Lab supplies the effect and custody witnesses, including fixtures for the public routes and private canaries. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
+Python owns session custody, public observations and verification. Rust binds input and proof through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run` and retains a verified prefix for rejoin. Native Run also has reviewed-template and predecessor checks. The Lab tracks public route evidence, private canaries and their release limits. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
 
 ## Support
 
-Version 0.0.27 bounds native fault details in MCP replies and adds internal Run support for predecessor checks, reviewed templates, and witnessed Browser form steps. Source and fixture checks cover these changes. Full installed qualification is pending. [Release notes](CHANGELOG.md#0027--2026-12-17)
+Version 0.0.28 adds settlement for isolated Browser canvas repaints in bounded MCP runs and reports more detail during owned Chrome teardown. Source and fixture checks cover these changes. Full installed qualification is pending. [Release notes](CHANGELOG.md#0028--2026-12-17)
 
 | Surface | Evidence |
 |---|---|

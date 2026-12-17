@@ -8,7 +8,7 @@ On a dynamic connection, check `tools/list` for `standpoint_run` and read `resul
 
 Select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` with its opaque top-level `context`, a new `run_id`, `steps` and `timeout_ms`. Copy `schema` from `result.run.request` and `evidence_policy` from `result.run.evidence_policy`. Give each input at least the advertised `min_room_ms` for its route. The GUI routes are CDP, AT-SPI and visual. Check [serial eligibility](#provisioned-vm-console) separately after opening a prepared VM. Omit the control-v2 fields `request_id` and `dry_run` in both modes.
 
-For Browser runs, use `result.run.cdp_steps` to match the observed target and expected proof. Activations and Enter use its `activation_min_room_ms`. An acknowledged owned-Browser raster click without click-bound CDP readback can end `UNPROVED` with `region_change_unproved` despite stable paint. Use individual proposals for Browser selects and same-document script-button change proof. Public Run requests refuse `settlement` and `max_in_flight`. [Route evidence](../MAP.md#bounded-runs-over-mcp)
+For Browser runs, use `result.run.cdp_steps` to match the observed target and expected proof. Activations and Enter use its `activation_min_room_ms`. An acknowledged owned-Browser raster click without click-bound CDP readback can end `UNPROVED` with `region_change_unproved` despite stable paint. Use individual proposals for Browser selects and same-document script-button change proof. Public Run requests refuse `skill`, `chain`, `settlement` and `max_in_flight` as reserved fields. [Route evidence](../MAP.md#bounded-runs-over-mcp)
 
 Read the ordered `result.receipts` and `result.verified_prefix`. An `UNPROVED` effect stops prefix advancement. The native clock is in `result.timing`. The enclosing reply carries MCP timing and can provide a verified session `context` for the next observe or close. Observe again before starting a new plan. [Run proof routes and evidence](../MAP.md#bounded-runs-over-mcp)
 
@@ -130,6 +130,8 @@ Send `Ctrl+D` only as the last step at an empty prompt. A verified `guest-serial
 Verify the signed release tag or hosted asset attestation, checksums and runtime manifest before accepting installed evidence. The installed handshake and doctor must identify the tested revision. Use the same revision for the hosted report and smoke artifacts. [Install pins](AGENT_INSTALL.md#bootstrap-once)
 
 For paired qualification, compare `git show HEAD:lab.lock` in Product with `git rev-parse HEAD` in Lab. Exact-release mode requires equality. Run the Lab runner with `--mode exact-release --scope full` against those immutable revisions. Record both commits, lock digests, case IDs, terminal statuses and exact artifact digests. A later Lab log commit needs the serial integration pin update and a fresh qualification run.
+
+For REL27, the Lab release log records the aarch64 wheel/RECORD verification and the MCP build handshake. Use the pinned Lab revision for exact-release results and the later Lab log for integration fixtures. [Release notes](../CHANGELOG.md#0027--2026-12-17) · [Install and release evidence](../MAP.md#promises)
 
 For each issue, record the parent failure or an independently planted contrast, the candidate result and observable effect or refusal, and cleanup. An accepted fixture can substantiate its case and environment. Installed or hosted status requires a receipt for that route and revision. [Open issues](../README.md#support)
 

@@ -20,8 +20,8 @@ DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
 BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
-# A joined native witness proved the captured Browser document unpainted. Its
-# pixels cannot yet support marks, labels or OCR, whatever its semantic targets.
+# A joined native witness found an initial document barrier or a blank canvas.
+# OCR and visual labels wait for a successor frame while semantic targets remain available.
 BROWSER_VISUAL_PENDING = "browser_visual_pending"
 COMPACT_TARGET_LIMIT = 24
 _COMPACT_CALCULATOR_LIMIT = 12

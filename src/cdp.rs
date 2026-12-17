@@ -32,6 +32,7 @@ use x11rb::{
 
 /// Minimum room required at the owned browser readiness boundary.
 pub(crate) const OWNED_READY_ROOM: Duration = Duration::from_secs(3);
+const CANVAS_PAINT_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -651,6 +652,7 @@ struct Port {
     // The `(world_revision, context)` on which a positive paint barrier was
     // witnessed. Clearing the barrier does not prove the pixels painted.
     paint_barrier_world: Option<(u64, i64)>,
+    canvas_paint_world: Option<((u64, i64), CanvasPaint)>,
     // Replies can outlive a modal interruption or a detached batch. Only
     // the exact outstanding ID and its flattened session can be consumed.
     interrupted: HashMap<u64, Option<String>>,
@@ -1179,6 +1181,38 @@ struct OwnedWorld {
     first_paint_seen: bool,
 }
 
+enum CanvasPaint {
+    Unseen,
+    WatchingUntil(Instant),
+    Settled,
+}
+
+#[derive(Default)]
+pub(crate) struct PaintReadiness {
+    pub(crate) document_pending: bool,
+    blank_canvases: Vec<[usize; 4]>,
+}
+
+impl PaintReadiness {
+    pub(crate) fn canvas_pending(&self, rgb: &[u8], width: u16) -> bool {
+        let stride = usize::from(width) * 3;
+        self.blank_canvases.iter().any(|&[x, y, w, h]| {
+            let first = y * stride + x * 3;
+            let Some(color) = rgb.get(first..first + 3) else {
+                return false;
+            };
+            // A transparent backing buffer can belong to a painted compositor layer.
+            // Confirm that the published pixels in the projected canvas are also blank.
+            (y..y + h).all(|row| {
+                let start = row * stride + x * 3;
+                rgb.get(start..start + w * 3).is_some_and(|pixels| {
+                    pixels.as_chunks::<3>().0.iter().all(|pixel| pixel == color)
+                })
+            })
+        })
+    }
+}
+
 const DIALOG_IDENTITY_UNRESOLVED: &str = "js_dialog_identity_unresolved";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1268,6 +1302,7 @@ impl Port {
             owned_world: None,
             world_revision: 0,
             paint_barrier_world: None,
+            canvas_paint_world: None,
             interrupted: HashMap::new(),
             lifecycle: None,
             click_trace: false,
@@ -1400,6 +1435,7 @@ impl Port {
     fn clear_owned_world(&mut self) {
         self.owned_world = None;
         self.paint_barrier_world = None;
+        self.canvas_paint_world = None;
         self.world_revision += 1;
     }
 
@@ -1420,6 +1456,7 @@ impl Port {
         }
         let session = session.to_owned();
         self.paint_barrier_world = None;
+        self.canvas_paint_world = None;
         self.owned_world = None;
         let revision = self.world_revision;
         let context = self.call(
@@ -5021,21 +5058,39 @@ impl ProfilePort {
         Ok(Some(expected))
     }
 
-    pub(crate) fn first_paint_pending(&mut self, doc: &OwnedDocument) -> bool {
-        if !doc.handoff_eligible()
-            || !http_navigation_url(&doc.root.url)
-            || !self.port.owned_world.as_ref().is_some_and(|world| {
-                self.port.session.as_ref() == Some(&world.session)
-                    && world.context == doc.world
-                    && world.root == doc.root
-                    && world.target == doc.target
-                    && !world.first_paint_seen
-            })
-        {
-            return false;
-        }
+    pub(crate) fn first_paint_pending(
+        &mut self,
+        doc: &OwnedDocument,
+        window: &x11::Witness,
+    ) -> PaintReadiness {
+        let mut readiness = PaintReadiness::default();
+        let Some(world) = self.port.owned_world.as_ref().filter(|world| {
+            doc.handoff_eligible()
+                && http_navigation_url(&doc.root.url)
+                && self.port.session.as_ref() == Some(&world.session)
+                && world.context == doc.world
+                && world.root == doc.root
+                && world.target == doc.target
+        }) else {
+            return readiness;
+        };
+        let check_document = !world.first_paint_seen;
         let revision = self.port.world_revision;
-        let barrier = self.port.paint_barrier_world == Some((revision, doc.world));
+        let paint_world = (revision, doc.world);
+        let canvas_paint = match &self.port.canvas_paint_world {
+            Some((world, paint)) if *world == paint_world => paint,
+            _ => &CanvasPaint::Unseen,
+        };
+        let canvas_unseen = matches!(canvas_paint, CanvasPaint::Unseen);
+        let check_canvas = match canvas_paint {
+            CanvasPaint::Unseen => true,
+            CanvasPaint::WatchingUntil(end) => Instant::now() < *end,
+            CanvasPaint::Settled => false,
+        };
+        if !check_document && !check_canvas {
+            return readiness;
+        }
+        let barrier = self.port.paint_barrier_world == Some(paint_world);
         // A matching head stylesheet can block rendering while the document
         // is already interactive. Paint Timing alone is asynchronous and
         // its absence cannot establish that barrier. Active barriers are
@@ -5046,68 +5101,137 @@ impl ProfilePort {
         let sample = self.port.evaluate_in(
             doc.world,
             &format!(
-                r#"((barrier) => {{
-                if (!PerformanceObserver.supportedEntryTypes.includes("paint"))
-                    return null;
-                if (performance.getEntriesByType("paint").some(entry =>
-                    entry.name === "first-paint" || entry.name === "first-contentful-paint"))
-                    return "painted";
-                if (document.contentType !== "text/html")
-                    return null;
-                if (document.readyState !== "complete") {{
-                    // The parser has not yet created a body, so the document
-                    // has no content to paint.
-                    if (document.readyState === "loading" && !document.body &&
-                        document.documentElement instanceof HTMLHtmlElement)
-                        return "pending";
-                    if (!document.head || document.head.children.length > 128)
+                r#"((checkDocument, barrier, checkCanvas) => {{
+                const documentPaint = () => {{
+                    if (!PerformanceObserver.supportedEntryTypes.includes("paint"))
                         return null;
-                    for (const link of document.head.children) {{
-                        if (link instanceof HTMLLinkElement && link.rel.trim().toLowerCase() === "stylesheet" &&
-                            !link.disabled && !link.title && !link.sheet &&
-                            (!link.media || window.matchMedia(link.media).matches) &&
-                            link.hasAttribute("href") && /^https?:/.test(link.href) &&
-                            !performance.getEntriesByName(link.href, "resource").length)
+                    if (performance.getEntriesByType("paint").some(entry =>
+                        entry.name === "first-paint" || entry.name === "first-contentful-paint"))
+                        return "painted";
+                    if (document.contentType !== "text/html")
+                        return null;
+                    if (document.readyState !== "complete") {{
+                        // The parser has not yet created a body, so the document
+                        // has no content to paint.
+                        if (document.readyState === "loading" && !document.body &&
+                            document.documentElement instanceof HTMLHtmlElement)
                             return "pending";
+                        if (!document.head || document.head.children.length > 128)
+                            return null;
+                        for (const link of document.head.children) {{
+                            if (link instanceof HTMLLinkElement && link.rel.trim().toLowerCase() === "stylesheet" &&
+                                !link.disabled && !link.title && !link.sheet &&
+                                (!link.media || window.matchMedia(link.media).matches) &&
+                                link.hasAttribute("href") && /^https?:/.test(link.href) &&
+                                !performance.getEntriesByName(link.href, "resource").length)
+                                return "pending";
+                        }}
                     }}
-                }}
-                // No barrier is active. A body without a witnessed barrier,
-                // even an empty one, is not pending.
-                if (barrier && document.documentElement instanceof HTMLHtmlElement) {{
-                    const body = document.body;
-                    if (!body) return "pending";
-                    const inert = ["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "LINK", "META"];
-                    for (const node of body.childNodes) {{
-                        if (node.nodeType === Node.TEXT_NODE ? node.data.trim().length > 0 :
-                            node.nodeType === Node.ELEMENT_NODE && !inert.includes(node.tagName))
-                            return "pending";
+                    if (barrier && document.documentElement instanceof HTMLHtmlElement) {{
+                        const body = document.body;
+                        if (!body) return "pending";
+                        const inert = ["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "LINK", "META"];
+                        for (const node of body.childNodes) {{
+                            if (node.nodeType === Node.TEXT_NODE ? node.data.trim().length > 0 :
+                                node.nodeType === Node.ELEMENT_NODE && !inert.includes(node.tagName))
+                                return "pending";
+                        }}
                     }}
+                    return null;
+                }};
+                // Snapshot only the backing store. A detached destination preserves the page's
+                // choice of context and avoids intercepting page script or changing its DOM.
+                const canvasPaint = () => {{
+                    if (document.contentType !== "text/html" || typeof OffscreenCanvas !== "function" ||
+                        typeof HTMLCanvasElement.prototype.checkVisibility !== "function")
+                        return {{rects: [], settled: true}};
+                    const canvases = document.getElementsByTagName("canvas");
+                    const rects = [];
+                    for (let i = 0; i < Math.min(canvases.length, 8); i++) {{
+                        const canvas = canvases[i];
+                        if (!canvas.width || !canvas.height || canvas.width * canvas.height > 4_194_304 ||
+                            !canvas.checkVisibility({{opacityProperty: true, visibilityProperty: true,
+                                                     contentVisibilityAuto: true}})) continue;
+                        const rect = canvas.getBoundingClientRect();
+                        if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight ||
+                            Math.abs(rect.width - canvas.offsetWidth) > 1 ||
+                            Math.abs(rect.height - canvas.offsetHeight) > 1) continue;
+                        const style = getComputedStyle(canvas);
+                        const paddingLeft = parseFloat(style.paddingLeft);
+                        const paddingTop = parseFloat(style.paddingTop);
+                        const width = canvas.clientWidth - paddingLeft - parseFloat(style.paddingRight);
+                        const height = canvas.clientHeight - paddingTop - parseFloat(style.paddingBottom);
+                        if (!(width > 0 && height > 0)) continue;
+                        try {{
+                            const ctx = new OffscreenCanvas(64, 64).getContext("2d", {{willReadFrequently: true}});
+                            ctx.drawImage(canvas, 0, 0, 64, 64);
+                            const rgba = ctx.getImageData(0, 0, 64, 64).data;
+                            if (!rgba.some((value, index) => index % 4 === 3 && value !== 0)) {{
+                                rects.push([rect.left + canvas.clientLeft + paddingLeft,
+                                            rect.top + canvas.clientTop + paddingTop, width, height]);
+                            }}
+                        }} catch {{ /* An unreadable canvas supplies no paint witness. */ }}
+                    }}
+                    return {{rects, inner: [innerWidth, innerHeight], settled: document.readyState === "complete"}};
+                }};
+                const documentState = checkDocument ? documentPaint() : null;
+                let canvas = null;
+                if (checkCanvas && documentState !== "pending") {{
+                    try {{ canvas = canvasPaint(); }} catch {{ /* Keep the document witness. */ }}
                 }}
-                return null;
-            }})({barrier})"#
+                return {{document: documentState, canvas}};
+            }})({check_document}, {barrier}, {check_canvas})"#
             ),
         );
-        let Ok(sample) = sample else { return false };
+        let Ok(sample) = sample else { return readiness };
         if self.port.world_revision != revision
             || self.port.generation != doc.root.generation
             || sample.get("exceptionDetails").is_some()
         {
-            return false;
+            return readiness;
         }
-        match sample["result"]["value"].as_str() {
+        let sample = &sample["result"]["value"];
+        let Some(world) = self.port.owned_world.as_mut() else {
+            return readiness;
+        };
+        match sample["document"].as_str() {
             Some("painted") => {
-                if let Some(world) = &mut self.port.owned_world {
-                    world.first_paint_seen = true;
-                }
+                world.first_paint_seen = true;
                 self.port.paint_barrier_world = None;
-                false
             }
             Some("pending") => {
-                self.port.paint_barrier_world = Some((revision, doc.world));
-                true
+                self.port.paint_barrier_world = Some(paint_world);
+                readiness.document_pending = true;
             }
-            _ => false,
+            _ => {}
         }
+        if check_canvas && !readiness.document_pending && canvas_unseen {
+            // A transparent canvas may be permanent. Give the document a finite
+            // window from its first canvas probe, shared by every observe on this world.
+            self.port.canvas_paint_world = Some((
+                paint_world,
+                CanvasPaint::WatchingUntil(Instant::now() + CANVAS_PAINT_WINDOW),
+            ));
+        }
+        let canvas = &sample["canvas"];
+        let Some(rects) = canvas["rects"].as_array() else {
+            return readiness;
+        };
+        if rects.is_empty() && canvas["settled"] == true {
+            self.port.canvas_paint_world = Some((paint_world, CanvasPaint::Settled));
+        }
+        if !rects.is_empty()
+            && let Ok(metrics) = self.port.read_query(ReadQuery::Metrics)
+            && self.port.world_revision == revision
+            && let Ok(viewport) = viewport_with_inner(window, &metrics, &canvas["inner"])
+        {
+            readiness.blank_canvases = rects
+                .iter()
+                .filter_map(|rect| inward_box(finite_box(rect).ok()?, viewport))
+                .map(|rect| rect.map(|value| value as usize))
+                .collect();
+        }
+        readiness
     }
 
     pub(crate) fn owned_dialog_input(

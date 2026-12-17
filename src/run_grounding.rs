@@ -630,9 +630,34 @@ pub(super) struct VisualGuard<'s> {
     cell: GuardCell,
     anchor: Option<GuardCell>,
     matched: Option<(Template, Rect)>,
+    browser_region: Option<BrowserRegion>,
     pub(super) caret: Cell<Option<CaretRegion>>,
     full: Cell<u32>,
     narrow: Cell<u32>,
+}
+
+struct BrowserRegion {
+    outer: Rect,
+    pressed: Cell<Option<(Vec<u8>, u64)>>,
+}
+
+impl BrowserRegion {
+    fn perimeter(&self, plane: Plane<'_>, region: Rect) -> String {
+        let outer = self.outer;
+        let left = ((region.x - outer.x) * 3) as usize;
+        let right = left + (region.w * 3) as usize;
+        let mut border = Vec::new();
+        for y in outer.y..outer.y + outer.h {
+            let row = plane.row(outer.x, y, outer.w);
+            if (region.y..region.y + region.h).contains(&y) {
+                border.extend_from_slice(&row[..left]);
+                border.extend_from_slice(&row[right..]);
+            } else {
+                border.extend_from_slice(row);
+            }
+        }
+        frame::digest(&border)
+    }
 }
 
 impl VisualGuard<'_> {
@@ -693,6 +718,15 @@ impl VisualGuard<'_> {
         phase: GuardPhase,
     ) -> Result<()> {
         self.receiver.check(x, w, self.point, focus, owned)?;
+        if matches!(phase, GuardPhase::AfterHover)
+            && let Some(local) = &self.browser_region
+        {
+            self.narrow.set(self.narrow.get() + 1);
+            let pixels = timed("observe_capture", || {
+                read_pixels(x, w, browser, local.outer)
+            })?;
+            local.pressed.set(Some((pixels, crate::action::mono_ns())));
+        }
         // After motion the receiver may have painted its highlight. Dispatch
         // samples the full pre-button region under this same grab for the
         // remaining hover wait and the second effect baseline.
@@ -801,6 +835,172 @@ impl Scope {
         )?;
         require(live.document == self.document, "rotated_document")
     }
+}
+
+// Anchor a pixel-only click near the checked release, before paint first seen
+// later in the dwell could supply the effect.
+const POINT_PAINT_WINDOW: Duration = Duration::from_millis(150);
+
+fn browser_region_click(
+    b: &mut Binding,
+    p: &Proposal,
+    record: &mut Value,
+    hover: RunHover<'_>,
+    guard: &VisualGuard<'_>,
+    local: &BrowserRegion,
+    (before, pixels, _): &VisualPublication,
+) -> Result<()> {
+    let window = hover.window;
+    let scope = Scope::read(b, &before.frame_id)?;
+    let gesture = Gesture::Click(guard.point.0, guard.point.1);
+    let proof = RasterProof::new(p, before, pixels)?;
+    let display = Arc::clone(&b.x);
+    let mut wake = RasterWake {
+        run_motion: false,
+        x: &display,
+        damage: None,
+        moved: false,
+    };
+    let ack = timed("dispatch_input", || {
+        b.dispatch(
+            &p.frame,
+            &gesture,
+            None,
+            None,
+            Some(RasterDispatch {
+                proof: &proof,
+                wake: &mut wake,
+                hover: Some(hover),
+                guard: Some(guard),
+            }),
+        )
+    });
+    let acknowledged = Instant::now();
+    let ack_ns = crate::action::mono_ns();
+    record["motion"] = json!(wake.run_motion);
+    if ack.is_ok() || b.uncertain {
+        record["dispatch_count"] = json!(1);
+    }
+    record["ack"] = ack?.0;
+    record["dispatch_end_mono_ns"] = json!(ack_ns);
+
+    let unproved = || Fault::refuse("region_change_unproved");
+    let until = window.deadline();
+    let cutoff = (acknowledged + POINT_PAINT_WINDOW).min(until);
+    let region = guard.region;
+    let (pressed, pressed_ns) = local.pressed.take().ok_or_else(unproved)?;
+    let pressed = Plane::new(local.outer, &pressed)?;
+    let press_crop = pressed.copy(region)?;
+    let press_digest = frame::digest(&press_crop);
+    require(
+        pressed_ns <= ack_ns
+            && proof.pre_input_rgb.borrow().as_ref() == Some(&press_crop)
+            && proof.before_rgb == press_crop
+            && record["ack"]["native"] == "checked_xtest"
+            && proof.browser_readback.borrow().is_none(),
+        "region_change_unproved",
+    )?;
+    let perimeter = local.perimeter(pressed, region);
+    let (x, y) = (u32::from(guard.point.0), u32::from(guard.point.1));
+    let (early, paint_ns) = loop {
+        window.check()?;
+        require(Instant::now() < cutoff, "region_change_unproved")?;
+        b.refresh()?;
+        let pixels = x11::grabbed(&b.x, || {
+            require(
+                x11::browser_surface(&b.x, &b.w)?.is_empty(),
+                "unjoined_effect",
+            )?;
+            timed("observe_capture", || {
+                read_pixels(&b.x, &b.w, true, local.outer)
+            })
+        })?;
+        let at_ns = crate::action::mono_ns();
+        require(Instant::now() < cutoff, "region_change_unproved")?;
+        let plane = Plane::new(local.outer, &pixels)?;
+        require(
+            local.perimeter(plane, region) == perimeter,
+            "region_change_unproved",
+        )?;
+        let crop = plane.copy(region)?;
+        if proof.changed(&crop, &gesture, None) && plane.row(x, y, 1) != pressed.row(x, y, 1) {
+            break (crop, at_ns);
+        }
+        require(settle_retry(cutoff)?, "region_change_unproved")?;
+    };
+    let sha256 = frame::digest(&early);
+    b.dead.raster = Some(RasterFence {
+        drawable: b.w.xid,
+        region: proof.region,
+        damage: if wake.damage.is_some() {
+            b.x.extension_information("DAMAGE")?.map(|e| e.first_event)
+        } else {
+            None
+        },
+        dirty: false,
+    });
+    let result = timed("settle_probe", || {
+        let mut dwell = RasterDwell::new(RASTER_STABILITY);
+        loop {
+            window.check()?;
+            dwell.interrupted(&mut b.dead);
+            let started = Instant::now();
+            let (meta, pixels) = b.capture_frame(&p.session, &p.host, false)?;
+            b.grant.take();
+            release(
+                &mut b.credits,
+                meta["frame_id"].as_str().expect("native frame ID"),
+            )?;
+            let after: Frame = serde_json::from_value(meta)?;
+            scope.check(b, &after.frame_id)?;
+            require(joined(before, &after, &record["ack"]), "unjoined_effect")?;
+            if dwell.interrupted(&mut b.dead) {
+                continue;
+            }
+            let browser = b.owned_browser.as_ref().ok_or_else(unproved)?;
+            require(!browser.port.download_triggered(), "download_unproved")?;
+            let at = browser.publication.as_ref().ok_or_else(unproved)?;
+            let plane = Plane::new(extent(after.width, after.height), &pixels)?;
+            let crop = plane.copy(region)?;
+            require(
+                crop == early && local.perimeter(plane, region) == perimeter,
+                "region_change_unproved",
+            )?;
+            let probe = RasterProbe {
+                started,
+                sequence: after.sequence,
+                frame_id: &after.frame_id,
+                document: Some(&at.document_id),
+                rgb: &crop,
+                sha256: &sha256,
+            };
+            if let Some((anchor, _)) =
+                dwell.observe_joined(&proof, &gesture, false, probe, || {
+                    Some((Instant::now(), None))
+                })?
+            {
+                let document = at.document_id.clone();
+                b.x.get_input_focus()?.reply()?;
+                wake.replay(b, Vec::new())?;
+                if dwell.interrupted(&mut b.dead) {
+                    continue;
+                }
+                window.check()?;
+                record["effect"] = json!({
+                    "kind":"browser-region-change","after":after,"region":region,"region_changed":true,
+                    "before_region_sha256":proof.before_sha256,"pressed_region_sha256":press_digest,
+                    "after_region_sha256":anchor.sha256,"after_region_frame_id":anchor.frame_id,
+                    "recapture_region_sha256":sha256,"perimeter_sha256":perimeter,
+                    "document_id":document,"pressed_mono_ns":pressed_ns,"paint_mono_ns":paint_ns,
+                });
+                record["settle_end_mono_ns"] = json!(crate::action::mono_ns());
+                return Ok(());
+            }
+            require(wake.retry(b, &mut dwell, until)?, "region_change_unproved")?;
+        }
+    });
+    b.dead.raster = None;
+    result
 }
 
 fn publication<'a>(b: &'a Binding, id: &str) -> Result<&'a VisualPublication> {
@@ -1108,6 +1308,32 @@ impl<'b> Grounding<'b> {
             self.binding.browser_observe(&pin.frame)?;
             self.trace.field_reads += 1;
         }
+        let point_box = Rect {
+            x: point.0.into(),
+            y: point.1.into(),
+            w: 1,
+            h: 1,
+        };
+        let outer = padded(region, area, 1);
+        let browser_region = (step.independent == Some(true)
+            && matches!(step.action, RunAction::ClickAt {})
+            && matches!(locator, Locator::Point { .. })
+            && contains(region, point_box)
+            && outer != region
+            && self
+                .binding
+                .owned_browser
+                .as_ref()
+                .and_then(|b| b.publication.as_ref()?.fields.as_deref())
+                .is_some_and(|fields| {
+                    !fields
+                        .iter()
+                        .any(|field| x11::covers(field.bounds(), [point.0.into(), point.1.into()]))
+                }))
+        .then(|| BrowserRegion {
+            outer,
+            pressed: Cell::new(None),
+        });
         let guard = VisualGuard {
             pin,
             point,
@@ -1117,6 +1343,7 @@ impl<'b> Grounding<'b> {
             cell,
             anchor,
             matched,
+            browser_region,
             caret: Cell::new(None),
             full: Cell::new(0),
             narrow: Cell::new(0),
@@ -1217,8 +1444,16 @@ impl<'b> Grounding<'b> {
                 .visual
                 .take()
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            let result =
-                visual.execute_grounded(self.binding, p, record, None, Some(hover), Some(&guard));
+            let result = if let Some(local) = &guard.browser_region {
+                visual.publication.as_ref().map_or_else(
+                    || Err(Fault::refuse("stale_frame")),
+                    |before| {
+                        browser_region_click(self.binding, p, record, hover, &guard, local, before)
+                    },
+                )
+            } else {
+                visual.execute_grounded(self.binding, p, record, None, Some(hover), Some(&guard))
+            };
             self.binding.visual = Some(visual);
             self.trace.full += guard.full.get();
             self.trace.narrow += guard.narrow.get();
@@ -1254,6 +1489,13 @@ impl<'b> Grounding<'b> {
             self.capture(hover.window)?;
             let (j, rgb, _) = self.live()?;
             let crop = RasterProof::crop(j, rgb, tuple(guard.region))?;
+            if let Some(local) = &guard.browser_region {
+                let plane = Plane::new(extent(j.width, j.height), rgb)?;
+                require(
+                    effect["perimeter_sha256"] == local.perimeter(plane, guard.region),
+                    "unjoined_effect",
+                )?;
+            }
             require(
                 j.frame_id != anchor
                     && j.frame_id != guard.pin.frame

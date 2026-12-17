@@ -225,7 +225,14 @@ impl RunJob {
         published: Option<Published<'_>>,
         queued: impl FnOnce(Control),
     ) -> Result<Report> {
-        self.execute_inner(bytes, published, queued, None)
+        self.execute_inner(
+            bytes,
+            published,
+            queued,
+            None,
+            #[cfg(test)]
+            None,
+        )
     }
 
     /// The resident supplies the review and authenticated current scope.
@@ -264,7 +271,14 @@ impl RunJob {
         )?;
         review.qualification(scope)?;
         live.observed.context = &context;
-        self.execute_inner(&body, Some(live), queued, Some((review, scope)))
+        self.execute_inner(
+            &body,
+            Some(live),
+            queued,
+            Some((review, scope)),
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn execute_inner(
@@ -273,6 +287,7 @@ impl RunJob {
         published: Option<Published<'_>>,
         queued: impl FnOnce(Control),
         skill: Option<(&Review, &SkillScope)>,
+        #[cfg(test)] trigger: Option<&standing::Gate<'_>>,
     ) -> Result<Report> {
         // A retry never needs an unspent frame, queue slot, or a live writer.
         match self.lookup(bytes) {
@@ -308,6 +323,8 @@ impl RunJob {
         )?;
         let ticket = owner.queue(clock)?;
         let skill_control = skill.map(|_| ticket.control());
+        #[cfg(test)]
+        let trigger_control = trigger.map(|_| ticket.control());
         queued(ticket.control());
         let mut writer = ticket.acquire()?;
         // Never replace an earlier caller deadline with a new per-call budget.
@@ -323,6 +340,11 @@ impl RunJob {
             Err(e) if e.code == "invalid_context" => (),
             Err(e) => return Err(e),
         }
+        #[cfg(test)]
+        let _consent = trigger
+            .zip(trigger_control)
+            .map(|(gate, c)| gate.attach(c))
+            .transpose()?;
         let _registration = skill
             .zip(skill_control)
             .map(|((review, scope), control)| review.attach(scope, control))
@@ -388,6 +410,15 @@ impl RunJob {
         let grounding = with_child_deadline(first.deadline(), || {
             Grounding::begin(&mut b, live.frame_id, &first)
         })?;
+        #[cfg(test)]
+        if let Some(gate) = trigger {
+            gate.reserve(&claim)?;
+            if let Some(interrupt) = standing::AFTER_RESERVE.take() {
+                interrupt()?;
+            }
+            first.check()?;
+            gate.check()?;
+        }
         let journal = match self
             .ledger
             .admit_run(self.scope(), bytes, Some(&live.observed))?
@@ -398,6 +429,8 @@ impl RunJob {
         #[cfg(test)]
         RUN_EVIDENCE.with_borrow_mut(|evidence| evidence.clear());
         let mut executor = GuiExecutor {
+            #[cfg(test)]
+            trigger,
             review,
             owner,
             grounding,
@@ -597,6 +630,8 @@ impl SettlementScheduler for SerialScheduler<'_> {
 }
 
 struct GuiExecutor<'a, 'b> {
+    #[cfg(test)]
+    trigger: Option<&'a standing::Gate<'a>>,
     review: Option<&'a Review>,
     owner: &'a Owner,
     grounding: Grounding<'b>,
@@ -910,6 +945,10 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 let result = with_child_deadline(action.window.deadline(), || {
                     reserve(action.r)?;
                     action.window.check()?;
+                    #[cfg(test)]
+                    if let Some(gate) = self.trigger {
+                        gate.check()?;
+                    }
                     let _send = review.map(Review::handoff).transpose()?;
                     action.perform(run, step, ready?, keep_value)
                 });
@@ -4776,5 +4815,484 @@ impl Source for ControlProbe<'_, '_> {
             Probe::Silent => Probe::Silent,
             Probe::At(end) => Probe::At(end),
         })
+    }
+}
+
+/// Private Lab issuer. A resident owns the operator and its live grants. The
+/// durable book contains only scoped digests and ordinals. Losing a grant or
+/// restarting the reviewer cannot reconstruct authority from the book.
+#[cfg(test)]
+pub mod standing {
+    use super::*;
+    use run_protocol::standing::Consent;
+    use serde::Deserialize;
+    use std::{
+        collections::BTreeMap,
+        fs::{File, OpenOptions},
+        io::{Read, Seek, Write},
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        sync::{Condvar, Mutex},
+    };
+
+    thread_local! {
+        /// One-shot Lab interruption between the two independent syncs.
+        pub static AFTER_RESERVE: std::cell::Cell<Option<fn() -> Result<()>>> = const {std::cell::Cell::new(None)};
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Use {
+        consent: String,
+        plan: String,
+        ordinal: u32,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Book {
+        issuer: String,
+        uses: BTreeMap<String, Use>,
+    }
+
+    impl Book {
+        fn count(&self, consent: &Consent) -> Result<u32> {
+            let count = self
+                .uses
+                .values()
+                .filter(|u| u.consent == consent.id)
+                .count();
+            require(count <= consent.limit as usize, "consent_storage")?;
+            Ok(count as u32)
+        }
+
+        // A torn in-place update invalidates the entire book. Never repair it
+        // from the ordinary journal: reservation can precede journal creation.
+        fn save(&self, file: &mut File) -> Result<()> {
+            let seal = frame::digest(&serde_json::to_vec(self)?);
+            let bytes = serde_json::to_vec(&(self, seal))?;
+            file.rewind()?;
+            file.write_all(&bytes)?;
+            file.set_len(bytes.len() as u64)?;
+            file.sync_all()?;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Audit {
+        pub decision: String,
+        pub ordinal: Option<u32>,
+        pub plan: Option<String>,
+        pub consent: Option<String>,
+        pub qualification: Option<String>,
+        pub claim: Option<String>,
+        pub outcome: Option<String>,
+        pub admission_ns: Option<u128>,
+    }
+
+    pub struct Issuer {
+        path: PathBuf,
+        id: String,
+        inode: (u64, u64),
+        log: Mutex<Vec<Audit>>,
+    }
+
+    fn storage() -> Fault {
+        Fault::refuse("consent_storage")
+    }
+
+    impl Issuer {
+        pub fn create(service: &Service) -> Result<Self> {
+            let path = service.work.join("pk1-uses.json");
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .mode(0o600)
+                .write(true)
+                .open(path)?;
+            Book {
+                issuer: token()?,
+                uses: BTreeMap::new(),
+            }
+            .save(&mut file)?;
+            File::open(&service.work)?.sync_all()?;
+            Self::open(service)
+        }
+
+        pub fn open(service: &Service) -> Result<Self> {
+            let path = service.work.join("pk1-uses.json");
+            let (file, book) = Self::load(&path).map_err(|_| storage())?;
+            let m = file.metadata()?;
+            Ok(Self {
+                path,
+                id: book.issuer,
+                inode: (m.dev(), m.ino()),
+                log: Mutex::default(),
+            })
+        }
+
+        fn load(path: &Path) -> Result<(File, Book)> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(path)?;
+            let m = file.metadata()?;
+            require(
+                m.is_file()
+                    && m.nlink() == 1
+                    && m.mode() & 0o777 == 0o600
+                    && m.uid() == rustix::process::getuid().as_raw(),
+                "consent_storage",
+            )?;
+            file.lock()?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let (book, seal): (Book, String) = serde_json::from_slice(&bytes)?;
+            require(
+                frame::digest(&serde_json::to_vec(&book)?) == seal,
+                "consent_storage",
+            )?;
+            Ok((file, book))
+        }
+
+        fn locked(&self) -> Result<(File, Book)> {
+            let (file, book) = Self::load(&self.path).map_err(|_| storage())?;
+            self.verify(&file)?;
+            require(book.issuer == self.id, "consent_storage")?;
+            Ok((file, book))
+        }
+
+        fn verify(&self, file: &File) -> Result<()> {
+            let m = file.metadata().map_err(|_| storage())?;
+            let p = self.path.symlink_metadata().map_err(|_| storage())?;
+            require(
+                self.inode == (m.dev(), m.ino()) && self.inode == (p.dev(), p.ino()),
+                "consent_storage",
+            )
+        }
+
+        pub fn issue(
+            &self,
+            job: &RunJob,
+            identity: &str,
+            review: &Review,
+            scope: &SkillScope,
+            limit: u32,
+            ttl: Duration,
+        ) -> Result<Grant> {
+            self.locked()?;
+            let consent = Consent::issue(
+                &self.id,
+                &binding(job)?,
+                identity,
+                review,
+                scope,
+                limit,
+                ttl,
+            )?;
+            Ok(Grant {
+                consent,
+                state: Mutex::default(),
+                drained: Condvar::new(),
+            })
+        }
+
+        pub fn used(&self, grant: &Grant) -> Result<u32> {
+            self.locked()?.1.count(&grant.consent)
+        }
+
+        pub fn audit(&self) -> Vec<Audit> {
+            self.log.lock().unwrap().clone()
+        }
+
+        pub fn trigger(
+            &self,
+            job: &RunJob,
+            call: Trigger<'_>,
+            bytes: &[u8],
+            published: Option<Published<'_>>,
+            queued: impl FnOnce(Control),
+        ) -> Result<Report> {
+            let start = Instant::now();
+            let mut audit = Audit {
+                decision: String::new(),
+                ordinal: None,
+                plan: None,
+                claim: None,
+                consent: call.grant.map(|g| g.consent.id.clone()),
+                qualification: call.grant.map(|g| g.consent.qualification.clone()),
+                outcome: None,
+                admission_ns: None,
+            };
+            let result = (|| {
+                let grant = call
+                    .grant
+                    .ok_or_else(|| Fault::refuse("consent_required"))?;
+                let key = binding(job)?;
+                grant.consent.authenticate(&self.id, &key, call.identity)?;
+                let invocation = Invocation::decode(bytes)?;
+                let query = invocation.rejoin()?;
+                let prior = match job.lookup(&query) {
+                    Ok(reply) => Some(reply),
+                    Err(e) if e.code == "unknown_run" => None,
+                    Err(e) => return Err(e),
+                };
+                let original = invocation.context().to_owned();
+                // Only R19 can interpret slots. Re-encode with Run's own
+                // normalization before joining the two durable identities.
+                let (body, context) = call.review.expand(invocation).map_err(|e| {
+                    if prior.is_some() {
+                        Fault::refuse("run_body_changed")
+                    } else {
+                        e
+                    }
+                })?;
+                let request = Request::decode(&body)?;
+                let Request::Execute(plan) = &request else {
+                    return Err(Fault::refuse("invalid_request"));
+                };
+                let canonical = request.encode()?;
+                // This is the exact key of Ledger::admit_run, including the
+                // authenticated principal, incarnation and session.
+                audit.claim = Some(frame::digest(&serde_json::to_vec(&(&key, &plan.run_id))?));
+                audit.plan = Some(frame::digest(&canonical));
+                let gate = Gate {
+                    issuer: self,
+                    grant,
+                    review: call.review,
+                    scope: call.scope,
+                    claim: audit.claim.as_deref().unwrap(),
+                    plan: audit.plan.as_deref().unwrap(),
+                    reservation: std::cell::Cell::new(None),
+                    start,
+                };
+                let run = (|| {
+                    if prior.is_some() {
+                        return job.lookup(&canonical).map(Report::replay);
+                    }
+                    // If the journal appeared between the two reads, use its
+                    // factual replay. Never turn a reservation into a retry.
+                    // Read the ID and count under the same file lock so a
+                    // racing duplicate cannot look like an exhausted new ID.
+                    let (existing, count) = gate.usage()?;
+                    if existing.is_some() {
+                        return job.lookup(&canonical).map(Report::replay).map_err(|e| {
+                            if e.code == "invalid_context" {
+                                Fault::refuse("consent_unresolved")
+                            } else {
+                                e
+                            }
+                        });
+                    }
+                    gate.check()?;
+                    require(count < grant.consent.limit, "consent_exhausted")?;
+                    let mut live = published.ok_or_else(|| Fault::refuse("invalid_context"))?;
+                    require(
+                        original == live.frame_id && original == live.observed.context,
+                        "invalid_context",
+                    )?;
+                    live.observed.context = &context;
+                    // RunClock carries the consent cutoff into every window,
+                    // including the checks before motion and after dwell.
+                    // Review::attach and Grant::revoke interrupt that same
+                    // ticket when qualification or standing consent changes.
+                    live.lease_end = live.lease_end.min(grant.consent.expires);
+                    job.execute_inner(
+                        &canonical,
+                        Some(live),
+                        queued,
+                        Some((call.review, call.scope)),
+                        Some(&gate),
+                    )
+                })();
+                if let Some((ordinal, ns)) = gate.reservation.get() {
+                    audit.ordinal = Some(ordinal);
+                    audit.admission_ns = Some(ns);
+                }
+                let report = run?;
+                if audit.ordinal.is_none() {
+                    require(gate.usage()?.0.is_some(), "consent_unbound")?;
+                    audit.decision = "replay".into();
+                } else {
+                    audit.decision = if grant.revoked() {
+                        "consent_revoked"
+                    } else if Instant::now() >= grant.consent.expires
+                        && report.reply.status != run_protocol::RunStatus::Completed
+                    {
+                        "consent_expired"
+                    } else {
+                        "permit"
+                    }
+                    .into();
+                }
+                if report
+                    .reply
+                    .receipts
+                    .iter()
+                    .any(|r| matches!(r.status, Unproved | Deviated | InputUncertain))
+                {
+                    call.review.quarantine();
+                }
+                audit.outcome = Some(frame::digest(&serde_json::to_vec(&(
+                    report.reply.status,
+                    &report.reply.receipts,
+                ))?));
+                Ok(report)
+            })();
+            if let Err(e) = &result {
+                audit.decision = e.code.clone();
+            }
+            self.log.lock().unwrap().push(audit);
+            result
+        }
+    }
+
+    fn binding(job: &RunJob) -> Result<String> {
+        Ok(frame::digest(&serde_json::to_vec(&[
+            &job.principal,
+            &job.incarnation,
+            &job.session,
+        ])?))
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Trigger<'a> {
+        pub grant: Option<&'a Grant>,
+        pub identity: &'a str,
+        pub review: &'a Review,
+        pub scope: &'a SkillScope,
+    }
+
+    #[derive(Default)]
+    struct State {
+        revoked: bool,
+        active: Option<Control>,
+        spent: u32,
+    }
+
+    pub struct Grant {
+        consent: Consent,
+        state: Mutex<State>,
+        drained: Condvar,
+    }
+
+    impl Grant {
+        // Cancellation shares the reactor's send lock. A native call which
+        // already won the handoff must drain before revocation is acknowledged.
+        pub fn revoke(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.revoked = true;
+            if let Some(control) = &state.active {
+                control.cancel();
+            }
+        }
+
+        fn revoked(&self) -> bool {
+            self.state.lock().is_ok_and(|s| s.revoked)
+        }
+
+        pub fn wait_fenced(&self) {
+            let state = self.state.lock().unwrap();
+            assert!(state.revoked);
+            drop(
+                self.drained
+                    .wait_while(state, |s| s.active.is_some())
+                    .unwrap(),
+            );
+        }
+    }
+
+    pub(super) struct Active<'a>(&'a Grant);
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active = None;
+            self.0.drained.notify_all();
+        }
+    }
+
+    pub(super) struct Gate<'a> {
+        issuer: &'a Issuer,
+        grant: &'a Grant,
+        review: &'a Review,
+        scope: &'a SkillScope,
+        claim: &'a str,
+        plan: &'a str,
+        reservation: std::cell::Cell<Option<(u32, u128)>>,
+        start: Instant,
+    }
+
+    impl Gate<'_> {
+        pub(super) fn check(&self) -> Result<()> {
+            if let Some((ordinal, _)) = self.reservation.get() {
+                require(self.usage()?.0 == Some(ordinal), "consent_storage")?;
+            }
+            let state = self.grant.state.lock().map_err(|_| storage())?;
+            require(!state.revoked, "consent_revoked")?;
+            self.grant.consent.check(self.review, self.scope)
+        }
+
+        pub(super) fn attach(&self, control: Control) -> Result<Active<'_>> {
+            self.check()?;
+            require(
+                self.issuer.used(self.grant)? < self.grant.consent.limit,
+                "consent_exhausted",
+            )?;
+            let mut state = self.grant.state.lock().map_err(|_| storage())?;
+            require(!state.revoked, "consent_revoked")?;
+            require(state.active.is_none(), "consent_busy")?;
+            state.active = Some(control);
+            Ok(Active(self.grant))
+        }
+
+        fn usage(&self) -> Result<(Option<u32>, u32)> {
+            let (_file, book) = self.issuer.locked()?;
+            let count = book.count(&self.grant.consent)?;
+            let state = self.grant.state.lock().map_err(|_| storage())?;
+            require(count >= state.spent, "consent_storage")?;
+            if let Some(row) = book.uses.get(self.claim) {
+                require(row.plan == self.plan, "run_body_changed")?;
+                require(row.consent == self.grant.consent.id, "consent_unbound")?;
+                return Ok((Some(row.ordinal), count));
+            }
+            Ok((None, count))
+        }
+
+        pub(super) fn reserve(&self, claim: &run_protocol::Claim) -> Result<()> {
+            require(
+                self.plan == claim.plan_digest
+                    && self.claim
+                        == frame::digest(&serde_json::to_vec(&(&claim.binding, &claim.run_id))?),
+                "run_body_changed",
+            )?;
+            let (mut file, mut book) = self.issuer.locked()?;
+            let mut state = self.grant.state.lock().map_err(|_| storage())?;
+            require(!state.revoked, "consent_revoked")?;
+            let consent = &self.grant.consent;
+            consent.check(self.review, self.scope)?;
+            require(!book.uses.contains_key(self.claim), "consent_unresolved")?;
+            let count = book.count(consent)?;
+            require(count >= state.spent, "consent_storage")?;
+            require(count < consent.limit, "consent_exhausted")?;
+            let ordinal = count + 1;
+            book.uses.insert(
+                self.claim.into(),
+                Use {
+                    consent: consent.id.clone(),
+                    plan: self.plan.into(),
+                    ordinal,
+                },
+            );
+            // Never refund, including a sync error or a crash before claim.
+            state.spent = ordinal;
+            book.save(&mut file).map_err(|_| storage())?;
+            self.issuer.verify(&file)?;
+            self.reservation
+                .set(Some((ordinal, self.start.elapsed().as_nanos())));
+            Ok(())
+        }
     }
 }
