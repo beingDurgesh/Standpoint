@@ -826,11 +826,7 @@ impl Serial {
 
     pub fn ticket(&self, scope: RunScope<'_>, clock: RunClock) -> Result<Ticket> {
         self.holder(scope)?;
-        self.control.owner.queue(clock).inspect_err(|error| {
-            if error.code == "queue_overflow" {
-                self.control.stop("queue_overflow");
-            }
-        })
+        self.control.owner.queue(clock)
     }
 
     pub fn control(&self) -> SerialControl {
@@ -1392,7 +1388,6 @@ impl Receiver<'_> {
                         | "event_order"
                         | "event_overflow"
                         | "input_uncertain"
-                        | "queue_overflow"
                         | "runtime"
                         | "closed"
                         | "takeover"

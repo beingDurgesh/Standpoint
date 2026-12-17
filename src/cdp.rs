@@ -1350,9 +1350,10 @@ impl Port {
                 }
                 let frame = params["frameId"].as_str().filter(|id| !id.is_empty());
                 let kind = field(params, "/type")?;
+                // A duplicate opening cannot replace the identity of an open modal.
                 require(
                     matches!(kind, "alert" | "confirm" | "prompt" | "beforeunload")
-                        && (frame.is_none() || self.dialog.is_none()),
+                        && self.dialog.is_none(),
                     "invalid_cdp_reply",
                 )?;
                 self.dialog_serial = self
@@ -1950,6 +1951,12 @@ impl Port {
                 continue;
             }
             self.valid = true;
+            // A modal observed while another was handled is still open. Its
+            // unresolved identity cannot settle as a closed dialog; a known
+            // chained modal stays open for the next observation.
+            if handling.is_some() && self.dialog_fence() == Some(DIALOG_IDENTITY_UNRESOLVED) {
+                return Err(Fault::refuse(DIALOG_IDENTITY_UNRESOLVED));
+            }
             require(!detached || retired, "stale_target")?;
             return Ok(res["result"].take());
         }
@@ -2384,6 +2391,7 @@ struct BrowserNode {
 enum BrowserControl {
     Field,
     SingleLine,
+    Select,
     Activate,
 }
 
@@ -2409,7 +2417,10 @@ impl BrowserField {
     }
 
     pub(crate) fn enters(&self) -> bool {
-        self.node.kind == BrowserControl::SingleLine && safe_activation(&self.node.activation)
+        // The focused select offers navigation keys through the same key lane.
+        self.node.kind == BrowserControl::Select
+            || self.node.kind == BrowserControl::SingleLine
+                && safe_activation(&self.node.activation)
     }
 
     pub(crate) fn center(&self) -> [i64; 2] {
@@ -2449,23 +2460,7 @@ pub(crate) fn check_browser_text_surface(
         }),
         "unproved_browser_popup",
     )?;
-    let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
-    let tooltip = x
-        .intern_atom(true, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
-        .reply()?
-        .atom;
-    require(kind != 0 && tooltip != 0, "unproved_browser_popup")?;
-    x11::overlapped(x, w, |id| {
-        let property = x
-            .get_property(false, id, kind, AtomEnum::ATOM, 0, 1)?
-            .reply()?;
-        require(
-            property.bytes_after == 0
-                && property.value32().is_some_and(|atoms| atoms.eq([tooltip])),
-            "unproved_browser_popup",
-        )?;
-        Ok(true)
-    })
+    x11::browser_tooltips(x, w, |_, _| {})
 }
 
 fn safe_activation(activation: &Value) -> bool {
@@ -2491,7 +2486,7 @@ struct FieldValue {
 enum EditRead<'a> {
     Click,
     Type,
-    Focus(Instant),
+    Focus(Instant, Option<u64>),
     Replacement(Instant, &'a (String, usize)),
 }
 
@@ -2501,6 +2496,7 @@ enum FieldBinding {
     Inspect,
     PinClick,
     PinType,
+    AfterTooltip,
     Recheck,
 }
 
@@ -2534,6 +2530,16 @@ trait EditSurface: Copy {
         clipboard: bool,
         pixels: bool,
     ) -> Result<Vec<u8>>;
+    fn guard_type(
+        self,
+        field: &BrowserField,
+        input: &BrowserInput,
+        pixels: bool,
+        _end: Instant,
+        _recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        self.guard(field, input, false, pixels)
+    }
     fn clipboard_vacant(self) -> Result<()>;
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument>;
 }
@@ -2590,6 +2596,90 @@ impl EditSurface for OwnedSurface<'_> {
             }
             Ok(Vec::new())
         })
+    }
+
+    fn guard_type(
+        self,
+        field: &BrowserField,
+        input: &BrowserInput,
+        pixels: bool,
+        end: Instant,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let (_, x, w) = self;
+        let [left, top, right, bottom] = field.bounds();
+        // Reserve time for the CDP field checks and the insert acknowledgement.
+        // Check the latter again after revalidation, while input is still unsent.
+        let recheck_room = Duration::from_millis(250);
+        let insert_room = Duration::from_millis(250);
+        let now = Instant::now();
+        let until = end
+            .checked_sub(recheck_room + insert_room)
+            .unwrap_or(now)
+            .min(now + Duration::from_millis(1500));
+        let popup_fault = |error: Fault| {
+            if error.code == "drawable_obscured" {
+                Fault::refuse("unproved_browser_popup")
+            } else {
+                error
+            }
+        };
+        let mut pending = HashSet::new();
+        enum TypingSurface {
+            Clear(Vec<u8>),
+            Covered,
+            Retired,
+        }
+        loop {
+            let ready = x11::grabbed(x, || {
+                let popups = x11::browser_surface(x, w).map_err(popup_fault)?;
+                if !popups.is_empty() {
+                    x11::browser_tooltips(x, w, |id, [l, t, r, b]| {
+                        if l < right && r > left && t < bottom && b > top {
+                            pending.insert(id);
+                        }
+                    })?;
+                }
+                if pending.is_empty() {
+                    return Ok(TypingSurface::Clear(if pixels {
+                        FeedbackRegion::for_field(field, w, false)?.capture(x, w, &popups)?
+                    } else {
+                        Vec::new()
+                    }));
+                }
+                // Moving or lowering a tooltip does not retire it. Destruction
+                // and unmap both end its lifetime as a visible obstruction.
+                for &id in &pending {
+                    if x11::sibling_reply(id, x.get_window_attributes(id)?.reply())?
+                        .is_some_and(|attrs| attrs.map_state != MapState::UNMAPPED)
+                    {
+                        return Ok(TypingSurface::Covered);
+                    }
+                }
+                Ok(TypingSurface::Retired)
+            })?;
+            // Never sleep or contact Chrome under the X server grab.
+            match ready {
+                TypingSurface::Clear(bytes) => return Ok(bytes),
+                TypingSurface::Retired => {
+                    require(Instant::now() < until, "browser_tooltip_overlap")?;
+                    break;
+                }
+                TypingSurface::Covered => require(
+                    crate::authority::retry_poll(until),
+                    "browser_tooltip_overlap",
+                )?,
+            }
+        }
+        recheck()?;
+        let bytes = self
+            .guard(field, input, false, pixels)
+            .map_err(popup_fault)?;
+        require(
+            Instant::now() + insert_room <= end,
+            "browser_tooltip_overlap",
+        )?;
+        Ok(bytes)
     }
 
     fn clipboard_vacant(self) -> Result<()> {
@@ -2730,16 +2820,22 @@ impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
 struct Delivery<'a, 'b> {
     attempted: &'a mut bool,
     window: Option<&'a mut StepWindow<'b>>,
+    paint: Option<u64>,
     acknowledged: bool,
     pressed: Vec<u8>,
     verified: Option<FieldValue>,
 }
 
 impl<'a, 'b> Delivery<'a, 'b> {
-    fn new(attempted: &'a mut bool, window: Option<&'a mut StepWindow<'b>>) -> Self {
+    fn new(
+        attempted: &'a mut bool,
+        window: Option<&'a mut StepWindow<'b>>,
+        paint: Option<u64>,
+    ) -> Self {
         Self {
             attempted,
             window,
+            paint,
             acknowledged: false,
             pressed: Vec::new(),
             verified: None,
@@ -2748,15 +2844,17 @@ impl<'a, 'b> Delivery<'a, 'b> {
 
     fn click(&mut self, port: &mut Port, point: [i64; 2]) -> Result<()> {
         if let Some(window) = &mut self.window {
-            window.dispatch(
-                Input::Browser,
-                EditTransport {
-                    port,
-                    attempted: self.attempted,
-                    method: "Input.dispatchMouseEvent",
-                    params: Port::click_params(point),
-                },
-            )??;
+            crate::authority::timed("dispatch_input", || {
+                window.dispatch(
+                    Input::Browser,
+                    EditTransport {
+                        port,
+                        attempted: self.attempted,
+                        method: "Input.dispatchMouseEvent",
+                        params: Port::click_params(point),
+                    },
+                )
+            })??;
         } else {
             port.dispatch_click(point, self.attempted)?;
         }
@@ -2767,15 +2865,17 @@ impl<'a, 'b> Delivery<'a, 'b> {
     fn insert(&mut self, port: &mut Port, text: &str) -> Result<()> {
         let params = json!({"text":text});
         if let Some(window) = &mut self.window {
-            window.dispatch(
-                Input::Browser,
-                EditTransport {
-                    port,
-                    attempted: self.attempted,
-                    method: "Input.insertText",
-                    params: [params],
-                },
-            )??;
+            crate::authority::timed("dispatch_input", || {
+                window.dispatch(
+                    Input::Browser,
+                    EditTransport {
+                        port,
+                        attempted: self.attempted,
+                        method: "Input.insertText",
+                        params: [params],
+                    },
+                )
+            })??;
         } else {
             port.input_rpc("Input.insertText", params, true, self.attempted)?;
         }
@@ -2812,6 +2912,27 @@ const WATCH_PAINT: &str = r#"(([l,t,r,b], point, token, timeout) => {
         (a.pending || a.playState === "running") && affects(a.effect?.target));
     if (!quiet()) return false;
     const listeners = new AbortController();
+    // A trusted click can focus the field and synchronously undo that
+    // focus before the first CDP read. Scope the negative witness to the
+    // exact edit pin, which is replaced even on another click of this node.
+    const edit = Symbol.for("standpoint.owned.edit");
+    let click, pin, reverted = false;
+    const options = {capture:true, signal:listeners.signal};
+    addEventListener("click", e => {
+        if (e.isTrusted && e.target === field && document.activeElement === field) {
+            click = e;
+            pin = globalThis[edit];
+            reverted = false;
+        }
+    }, options);
+    addEventListener("blur", e => {
+        if (e.isTrusted && e.target === field && click && click.eventPhase !== Event.NONE)
+            reverted = true;
+    }, options);
+    addEventListener("focus", e => {
+        if (e.isTrusted && e.target === field && click && click.eventPhase !== Event.NONE)
+            reverted = false;
+    }, options);
     let frame, timer;
     const stop = () => {
         listeners.abort();
@@ -2831,10 +2952,16 @@ const WATCH_PAINT: &str = r#"(([l,t,r,b], point, token, timeout) => {
     const started = e => { if (affects(e.target)) stop(); };
     for (const name of ["animationstart", "transitionrun"])
         addEventListener(name, started, {capture:true, signal:listeners.signal});
-    globalThis[key] = {stop, finish: id => {
-        stop();
-        return id === token && quiet();
-    }};
+    globalThis[key] = {
+        stop: id => { if (id === undefined || id === token) stop(); },
+        reverted: (node, id) => id === token && reverted && node === field &&
+            pin === globalThis[edit] && pin?.has(node),
+        finish: id => {
+            if (id !== token) return false;
+            stop();
+            return quiet();
+        }
+    };
     // Aborted edits and lost replies must not leave a permanent observer.
     timer = setTimeout(stop, timeout);
     frame = requestAnimationFrame(sample);
@@ -2889,7 +3016,7 @@ impl FeedbackRegion {
             json!(bounds),
             json!(field.point)
         );
-        Self::check_paint(port, doc, &expression)?;
+        Self::check_paint(port, doc, &expression).inspect_err(|_| Self::stop(port, doc, token))?;
         Ok(token)
     }
 
@@ -2899,6 +3026,16 @@ impl FeedbackRegion {
             answer.get("exceptionDetails").is_none() && answer["result"]["value"] == true,
             "visible_effect_unproved",
         )
+    }
+
+    fn stop(port: &mut Port, doc: &OwnedDocument, token: u64) {
+        // Preserve the original delivery or proof failure. The renderer timer
+        // covers a lost attachment or a deadline that prevents cleanup.
+        if port.valid {
+            let expression =
+                format!(r#"globalThis[Symbol.for("standpoint.owned.paint")]?.stop("{token}")"#);
+            let _ = port.evaluate_in(doc.world, &expression);
+        }
     }
 
     fn finish(port: &mut Port, doc: &OwnedDocument, token: u64) -> Result<()> {
@@ -4706,6 +4843,16 @@ impl ProfilePort {
                 "unproved_browser_popup",
             )
         })?;
+        self.dispatch_tab_input(doc, input, attempted, |this| this.owned_document(p, x, w))
+    }
+
+    fn dispatch_tab_input(
+        &mut self,
+        doc: &OwnedDocument,
+        input: &BrowserInput,
+        attempted: &mut bool,
+        sample: impl FnMut(&mut Self) -> Result<OwnedDocument>,
+    ) -> Result<(Value, OwnedDocument)> {
         let watch = match input {
             BrowserInput::TabUrl { .. } => {
                 self.navigation_lifecycle(doc, NavigationWake::ReplyLoader)
@@ -4729,16 +4876,16 @@ impl ProfilePort {
             _ => None,
         };
         self.with_lifecycle(watch, |this| {
-            this.dispatch_tab_input(surface, doc, input, attempted)
+            this.dispatch_watched_tab_input(doc, input, attempted, sample)
         })
     }
 
-    fn dispatch_tab_input(
+    fn dispatch_watched_tab_input(
         &mut self,
-        (p, x, w): OwnedSurface<'_>,
         doc: &OwnedDocument,
         input: &BrowserInput,
         attempted: &mut bool,
+        mut sample: impl FnMut(&mut Self) -> Result<OwnedDocument>,
     ) -> Result<(Value, OwnedDocument)> {
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let before: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
@@ -4842,8 +4989,9 @@ impl ProfilePort {
         }
 
         let end = self.service_deadline(Duration::from_secs(4));
+        let mut previous_navigation = None;
         loop {
-            match self.owned_document(p, x, w) {
+            match sample(self) {
                 Ok(mut after) => {
                     let tabs = self.port.tabs.as_mut().unwrap();
                     let ids: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
@@ -4856,14 +5004,18 @@ impl ProfilePort {
                         after.root.url,
                         frame["urlFragment"].as_str().unwrap_or("")
                     );
+                    let proves_navigation = navigation.as_deref().is_some_and(|loader| {
+                        ids == before && after.proves_tab_navigation(doc, loader, &actual)
+                    });
                     let effect = if let Some((operation, entry_id)) = history {
                         (ids == before
                             && after.tab_selected
                             && after.same_page(doc)
                             && after.history_entry == Some(entry_id))
                         .then_some(operation)
-                    } else if let Some(loader) = &navigation {
-                        (ids == before && after.proves_tab_navigation(doc, loader, &actual))
+                    } else if navigation.is_some() {
+                        require(Instant::now() < end, "unsettled_browser_input")?;
+                        (proves_navigation && previous_navigation.as_ref() == Some(&after))
                             .then_some("navigate")
                     } else if next.is_none() {
                         (added == 0
@@ -4893,12 +5045,16 @@ impl ProfilePort {
                         }
                         return Ok((proof, after));
                     }
+                    previous_navigation = proves_navigation.then_some(after);
                 }
                 Err(e)
                     if matches!(
                         e.code.as_str(),
                         "rotated_document" | "stale_target" | "foreign_or_failed_reply"
-                    ) => {}
+                    ) =>
+                {
+                    previous_navigation = None
+                }
                 Err(e) => return Err(e),
             }
             require(
@@ -4996,11 +5152,13 @@ impl ProfilePort {
         let (eligible, mut k) = (fields.len(), 0);
         let result = (|| {
             let mut projected = Vec::new();
+            let mut select_room = crate::ipc::result_room() / 3;
             for row in list(&snapshot, "elements")? {
                 let Some(mut node) = fields.remove(field(row, "/id")?) else {
                     continue;
                 };
-                let b = list(row, "box")?;
+                let mut row = row.clone();
+                let b = list(&row, "box")?;
                 let coordinate = |i: usize| b[i].as_i64().ok_or_else(invalid);
                 let bounds = [
                     coordinate(0)?,
@@ -5019,6 +5177,34 @@ impl ProfilePort {
                     if !safe_activation(&node.activation) {
                         continue;
                     }
+                } else if node.kind == BrowserControl::Select {
+                    #[cfg(test)]
+                    {
+                        k += 1;
+                    }
+                    let id = self.resolve_control(doc, node.backend)?;
+                    let projection = self.select_rpc(&id, "project", Value::Null, None)?;
+                    if projection.is_null() {
+                        continue;
+                    }
+                    row["focused"] = projection["focused"].clone();
+                    let mut details = json!({"select":projection["select"]});
+                    let mut bytes = serde_json::to_vec(&details)?.len();
+                    while bytes > select_room {
+                        let options = details["select"]["options"]
+                            .as_array_mut()
+                            .ok_or_else(invalid)?;
+                        if options.pop().is_none() {
+                            break;
+                        }
+                        details["select"]["options_omitted"] = json!(true);
+                        bytes = serde_json::to_vec(&details)?.len();
+                    }
+                    if bytes > select_room {
+                        continue;
+                    }
+                    select_room -= bytes;
+                    row["select"] = details["select"].take();
                 } else if node.kind == BrowserControl::SingleLine && row["focused"] == true {
                     #[cfg(test)]
                     {
@@ -5026,7 +5212,7 @@ impl ProfilePort {
                     }
                     node.activation = self.control_details(doc, node.backend, "enter", point)?;
                 }
-                projected.push(BrowserField::projected(node, point, row.clone()));
+                projected.push(BrowserField::projected(node, point, row));
             }
             let scope = if let [control] = projected.as_slice()
                 && control.node.kind == BrowserControl::SingleLine
@@ -5545,6 +5731,30 @@ impl ProfilePort {
     const CONTROL_DETAILS: &str = r#"function (operation, x, y) {
         if (!this.isConnected || this.ownerDocument !== document ||
             this.matches(":disabled") || !document.hasFocus()) return null;
+        const submitKey = Symbol.for("standpoint.owned.submit");
+        if (operation === "watch_submit") {
+            const form = this.form;
+            if (!form) return false;
+            globalThis[submitKey]?.abort.abort();
+            const abort = new AbortController();
+            const watch = {node:this, form, abort, event:null};
+            globalThis[submitKey] = watch;
+            form.addEventListener("submit", event => {
+                if (event.isTrusted && event.submitter === this && event.target === form) watch.event = event;
+            }, {capture:true, signal:abort.signal});
+            setTimeout(() => {
+                abort.abort();
+                if (globalThis[submitKey] === watch) delete globalThis[submitKey];
+            }, 2000);
+            return true;
+        }
+        if (operation === "read_submit") {
+            const watch = globalThis[submitKey];
+            if (!watch || watch.node !== this) return false;
+            watch.abort.abort();
+            delete globalThis[submitKey];
+            return this.form === watch.form && watch.event?.defaultPrevented === true;
+        }
         if (operation === "hit") {
             for (let node = document.elementFromPoint(x, y); node; node = node.parentElement) {
                 if (node === this) return true;
@@ -5581,7 +5791,9 @@ impl ProfilePort {
         return {kind:"form", url:attr("action") ? submit.formAction : form.action, target,
                 method, encoding:attr("enctype") ? submit.formEnctype : form.enctype,
                 noValidate:form.noValidate || !!(submit && submit.formNoValidate),
-                name:submit && submit.name, value:submit && submit.value};
+                name:submit && submit.name, value:submit && submit.value,
+                nativeSelect:!entering && Array.from(form.elements).some(node =>
+                    node instanceof HTMLSelectElement && !node.multiple && !node.matches(":disabled"))};
     }"#;
 
     fn control_details(
@@ -5607,6 +5819,217 @@ impl ProfilePort {
         Ok(result["result"]["value"].take())
     }
 
+    const SELECT_CONTROL: &str = r#"function (operation, argument) {
+        const key = Symbol.for("standpoint.owned.select");
+        const current = globalThis[key];
+        const ready = this.isConnected && this.ownerDocument === document &&
+            this instanceof HTMLSelectElement && !this.multiple && !this.matches(":disabled");
+        const focused = document.activeElement === this && document.hasFocus();
+        const clip = text => {
+            const last = text.charCodeAt(119);
+            return text.slice(0, text.length > 120 && last >= 0xd800 && last <= 0xdbff ? 119 : 120);
+        };
+        const optionDetails = option => option ? {
+            value: clip(option.value), label: clip(option.label),
+        } : {value:"", label:""};
+        const omitted = option => option && (option.value.length > 120 || option.label.length > 120);
+        if (operation === "project") {
+            if (!ready) return null;
+            const selected = this.options[this.selectedIndex];
+            const options = Array.prototype.slice.call(this.options, 0, 24);
+            return {focused, select:{...optionDetails(selected),
+                options:options.map(option => ({...optionDetails(option), disabled:option.matches(":disabled")})),
+                options_omitted:this.options.length > options.length,
+                text_omitted:!!omitted(selected) || options.some(omitted)}};
+        }
+        if (operation === "read") {
+            if (!current || current.node !== this) return null;
+            current.abort.abort();
+            delete globalThis[key];
+            const selected = this.options[this.selectedIndex];
+            return ready && selected === current.option && selected.value === current.value &&
+                selected.label === current.label && !selected.matches(":disabled") &&
+                current.events.join(",") === "input,change"
+                ? {...optionDetails(selected), events:current.events} : null;
+        }
+        if (!ready || !document.hasFocus()) return "stale_browser_target";
+        if (operation === "focused") return focused;
+        if (operation === "focus") {
+            const hit = document.elementFromPoint(...argument);
+            if (!this.contains(hit)) return "stale_browser_target";
+            if (focused) return "browser_effect_already_present";
+            this.focus({preventScroll:true});
+            return "sent";
+        }
+        if (!focused) return "stale_browser_target";
+        if (operation === "set") {
+            if (!current || current.node !== this || current.index !== this.selectedIndex ||
+                this.options[current.wanted] !== current.option || current.option.value !== current.value ||
+                current.option.label !== current.label || current.option.matches(":disabled")) {
+                return "stale_browser_target";
+            }
+            this.selectedIndex = current.wanted;
+            this.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
+            this.dispatchEvent(new Event("change", {bubbles:true}));
+            return "sent";
+        }
+        const index = this.selectedIndex;
+        let wanted = -1;
+        if (operation === "type") {
+            for (let i = 0; i < this.options.length; i++) {
+                const option = this.options[i];
+                if (option.value !== argument && option.label !== argument) continue;
+                if (wanted !== -1) return "browser_option_ambiguous";
+                wanted = i;
+            }
+        } else {
+            const forward = argument === "ArrowDown" || argument === "Home";
+            const step = forward ? 1 : -1;
+            const start = argument === "Home" ? 0 : argument === "End" ? this.options.length - 1 : index + step;
+            for (let i = start; i >= 0 && i < this.options.length; i += step) {
+                const option = this.options[i];
+                if (option.matches(":disabled") || getComputedStyle(option).display === "none") continue;
+                wanted = i;
+                break;
+            }
+        }
+        if (wanted === -1) return "browser_option_absent";
+        const option = this.options[wanted];
+        if (option.matches(":disabled")) return "browser_option_disabled";
+        if (index === wanted) return "browser_effect_already_present";
+        current?.abort.abort();
+        const abort = new AbortController();
+        const events = [];
+        globalThis[key] = {node:this, index, wanted, option, value:option.value, label:option.label, abort, events};
+        const record = event => {
+            if ((operation === "key" && !event.isTrusted) ||
+                this.options[this.selectedIndex] !== option || events.length > 2) return;
+            events.push(event.type);
+        };
+        const listen = {capture:true, signal:abort.signal};
+        this.addEventListener("input", record, listen);
+        this.addEventListener("change", record, listen);
+        if (operation === "key") {
+            window.addEventListener("keydown", event => {
+                if (event.isTrusted && event.key === argument &&
+                    (event.target !== this || !this.isConnected || this.options[wanted] !== option ||
+                        this.selectedIndex !== index || option.matches(":disabled"))) {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                }
+            }, listen);
+        }
+        setTimeout(() => {
+            abort.abort();
+            if (globalThis[key]?.abort === abort) delete globalThis[key];
+        }, 2000);
+        return "ready";
+    }"#;
+
+    fn select_rpc(
+        &mut self,
+        id: &str,
+        operation: &str,
+        argument: Value,
+        attempted: Option<&mut bool>,
+    ) -> Result<Value> {
+        let params = json!({
+            "objectId":id, "returnByValue":true,
+            "arguments":[{"value":operation},{"value":argument}],
+            "functionDeclaration":Self::SELECT_CONTROL
+        });
+        let mut reply = if let Some(attempted) = attempted {
+            self.port
+                .input_rpc("Runtime.callFunctionOn", params, true, attempted)?
+        } else {
+            self.port.call("Runtime.callFunctionOn", params)?
+        };
+        require(
+            reply.get("exceptionDetails").is_none(),
+            "stale_browser_target",
+        )?;
+        Ok(reply["result"]["value"].take())
+    }
+
+    fn select_input(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        input: &BrowserInput,
+        attempted: &mut bool,
+    ) -> Result<Value> {
+        let result = (|| {
+            surface.check_document(self, doc)?;
+            surface.guard(field, input, false, false)?;
+            let id = self.resolve_control(doc, field.node.backend)?;
+            let (operation, argument, key) = match input {
+                BrowserInput::Click { .. } => ("focus", json!(field.point), None),
+                BrowserInput::Type { text, .. } => {
+                    require(
+                        crate::action::valid_text(text, false),
+                        "invalid_browser_text",
+                    )?;
+                    ("type", json!(text), None)
+                }
+                BrowserInput::Key { keysym, .. } => {
+                    let key = EditorKey::new(&keysym.to_ascii_lowercase())
+                        .filter(|key| matches!(key.key, "ArrowDown" | "ArrowUp" | "Home" | "End"))
+                        .ok_or_else(unsupported_capability)?;
+                    ("key", json!(key.key), Some(key))
+                }
+                _ => return Err(unsupported_capability()),
+            };
+            if operation != "focus" {
+                let ready = self.select_rpc(&id, operation, argument.clone(), None)?;
+                require(ready == "ready", select_refusal(&ready))?;
+            }
+            if let Some(key) = key {
+                self.port.dispatch_key(&key, attempted)?;
+            } else {
+                let operation = if operation == "type" {
+                    "set"
+                } else {
+                    operation
+                };
+                let sent = self.select_rpc(&id, operation, argument, Some(attempted))?;
+                if sent != "sent" {
+                    let status = select_refusal(&sent);
+                    if sent.is_string() {
+                        *attempted = false;
+                    }
+                    return Err(Fault::refuse(status));
+                }
+            }
+            let readback = (|| {
+                let value = self.select_rpc(
+                    &id,
+                    if operation == "focus" {
+                        "focused"
+                    } else {
+                        "read"
+                    },
+                    Value::Null,
+                    None,
+                )?;
+                let effect = if operation == "focus" && value == true {
+                    json!({"kind":"focused_control"})
+                } else if value["events"] == json!(["input", "change"])
+                    && value["label"].is_string()
+                    && value["value"].is_string()
+                {
+                    json!({"kind":"select_value","selected":value})
+                } else {
+                    return Err(Fault::refuse("unsettled_browser_input"));
+                };
+                surface.check_document(self, doc)?;
+                Ok(effect)
+            })();
+            Ok(readback.unwrap_or_else(unproved))
+        })();
+        self.release_controls(result)
+    }
+
     fn field_value(&mut self, doc: &OwnedDocument, control: &BrowserField) -> Result<FieldValue> {
         self.bound_field(doc, control, FieldBinding::Inspect)
     }
@@ -5617,7 +6040,7 @@ impl ProfilePort {
         control: &BrowserField,
         binding: FieldBinding,
     ) -> Result<FieldValue> {
-        serde_json::from_value(self.field_sample(doc, control, false, binding)?)
+        serde_json::from_value(self.field_sample(doc, control, false, binding, None)?)
             .map_err(|_| Fault::refuse("unproved_browser_field"))
     }
 
@@ -5627,6 +6050,7 @@ impl ProfilePort {
         control: &BrowserField,
         join: bool,
         binding: FieldBinding,
+        paint: Option<u64>,
     ) -> Result<Value> {
         let obj =
             self.port
@@ -5635,8 +6059,9 @@ impl ProfilePort {
             "Runtime.callFunctionOn",
             json!({
                 "objectId":id, "returnByValue":true,
-                "arguments":[{"value":join},{"value":control.point},{"value":binding}],
-                "functionDeclaration":r#"function (join, point, binding) {
+                "arguments":[{"value":join},{"value":control.point},{"value":binding},
+                             {"value":paint.map(|token| token.to_string())}],
+                "functionDeclaration":r#"function (join, point, binding, token) {
                 const sample = () => {
                 if (!this.isConnected || this.ownerDocument !== document ||
                     !document.hasFocus() || this.matches(":disabled") || this.readOnly ||
@@ -5658,12 +6083,19 @@ impl ProfilePort {
                 };
                 const key = Symbol.for("standpoint.owned.edit");
                 const landed = globalThis[Symbol.for("standpoint.owned.hover")]?.has(this) === true;
+                const recheck = binding === "recheck" || binding === "after_tooltip";
                 const same = (binding !== "pin_click" || landed) &&
-                    (binding !== "recheck" || globalThis[key]?.has(this) === true);
+                    (!recheck || globalThis[key]?.has(this) === true);
+                if (binding === "after_tooltip") {
+                    if (!same || document.elementFromPoint(...point) !== this) return null;
+                    const {x, y, width, height} = this.getBoundingClientRect();
+                    return {field:sample(), bounds:[x, y, width, height]};
+                }
                 if (same && (binding === "pin_click" || binding === "pin_type"))
                     globalThis[key] = new WeakSet([this]);
                 if (!join) return same ? sample() : null;
                 return {...$visibility, field:sample(), pageFocus:document.hasFocus(), same,
+                    reverted:token !== null && globalThis[Symbol.for("standpoint.owned.paint")]?.reverted(this, token),
                     hit:document.elementFromPoint(...point) === this,
                     landed};
             }"#.replace("$visibility",LIVE_VISIBILITY)
@@ -5694,13 +6126,14 @@ impl ProfilePort {
             return Ok(None);
         }
         self.unemulated(doc, |this| {
-            let binding = match phase {
-                EditRead::Click => FieldBinding::PinClick,
-                EditRead::Type => FieldBinding::PinType,
-                _ => FieldBinding::Recheck,
+            let (binding, paint) = match phase {
+                EditRead::Click => (FieldBinding::PinClick, None),
+                EditRead::Type => (FieldBinding::PinType, None),
+                EditRead::Focus(_, paint) => (FieldBinding::Recheck, paint),
+                EditRead::Replacement(..) => (FieldBinding::Recheck, None),
             };
-            let mut proof = this.field_sample(doc, field, true, binding)?;
-            if let EditRead::Focus(end) | EditRead::Replacement(end, _) = phase {
+            let mut proof = this.field_sample(doc, field, true, binding, paint)?;
+            if let EditRead::Focus(end, _) | EditRead::Replacement(end, _) = phase {
                 require(Instant::now() < end, "unsettled_browser_input")?;
             }
             require(proof["same"] == true, "stale_browser_target")?;
@@ -5719,7 +6152,10 @@ impl ProfilePort {
             )?;
             let value: FieldValue = serde_json::from_value(proof["field"].take())
                 .map_err(|_| Fault::refuse("unproved_browser_field"))?;
-            let focus = matches!(phase, EditRead::Focus(_));
+            let focus = matches!(phase, EditRead::Focus(..));
+            if paint.is_some() && !value.focused && proof["reverted"] == true {
+                return Err(Fault::refuse("browser_focus_reverted"));
+            }
             // Negative probes can only retry. Never publish them, and do
             // not pay for a history/frame inventory on each missed sample.
             if (focus && !value.focused)
@@ -5842,6 +6278,9 @@ impl ProfilePort {
                     && field.covers(i64::from(*a), i64::from(*b))
             }
             _ => false,
+        };
+        let matches_gesture = |field: &&BrowserField| {
+            field.node.kind != BrowserControl::Select && matches_gesture(field)
         };
         let mut candidates = fields.iter().filter(matches_gesture);
         if matches!(gesture, Gesture::VisualText(_)) {
@@ -6226,6 +6665,7 @@ impl ProfilePort {
             !*attempted
                 && doc.tab_selected
                 && field.editable()
+                && field.node.kind != BrowserControl::Select
                 && matches!(
                     input,
                     BrowserInput::Click { .. } | BrowserInput::Type { .. }
@@ -6269,7 +6709,7 @@ impl ProfilePort {
                 }
                 window.prepare_input(Input::Browser)?;
                 let paint = region.watch(&mut this.port, doc, field)?;
-                let mut delivery = Delivery::new(attempted, Some(window));
+                let mut delivery = Delivery::new(attempted, Some(window), Some(paint));
                 let effect =
                     this.deliver_input(surface, doc, field, input, sequence, &mut delivery);
                 let Delivery {
@@ -6278,13 +6718,10 @@ impl ProfilePort {
                     verified,
                     ..
                 } = delivery;
-                if !acknowledged {
-                    return Err(effect
-                        .err()
-                        .unwrap_or_else(|| Fault::refuse("delivery_uncertain")));
-                }
+                let mut finished = false;
                 let proof = (|| {
                     let (mut effect, _) = effect?;
+                    require(acknowledged, "delivery_uncertain")?;
                     if effect["kind"] == "unproved" {
                         return Ok(effect);
                     }
@@ -6310,6 +6747,7 @@ impl ProfilePort {
                     surface.check_document(this, doc)?;
                     window.check()?;
                     FeedbackRegion::finish(&mut this.port, doc, paint)?;
+                    finished = true;
                     // The renderer can undo the paint while the final CDP
                     // queries are in flight. Join the same crop across them.
                     require(
@@ -6320,7 +6758,14 @@ impl ProfilePort {
                     effect["visible_sha256"] = json!(digest);
                     Ok(effect)
                 })();
-                Ok(proof.unwrap_or_else(unproved))
+                if !finished {
+                    FeedbackRegion::stop(&mut this.port, doc, paint);
+                }
+                if acknowledged {
+                    Ok(proof.unwrap_or_else(unproved))
+                } else {
+                    proof
+                }
             })
         })
     }
@@ -6340,7 +6785,34 @@ impl ProfilePort {
             field,
             input,
             generation,
-            &mut Delivery::new(attempted, None),
+            &mut Delivery::new(attempted, None, None),
+        )
+    }
+
+    fn recheck_after_tooltip(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        before: Option<&FieldValue>,
+    ) -> Result<()> {
+        self.owned_deadline();
+        surface.check_document(self, doc)?;
+        let view = self.owned_viewport(doc, surface.witness())?;
+        let hit = self.port.read_query(ReadQuery::Hit(field.point))?;
+        require(
+            hit["frameId"] == doc.root.frame && hit["backendNodeId"] == field.node.backend,
+            "stale_browser_target",
+        )?;
+        let mut sample = self.field_sample(doc, field, false, FieldBinding::AfterTooltip, None)?;
+        let current = serde_json::from_value::<FieldValue>(sample["field"].take())
+            .map_err(|_| Fault::refuse("stale_browser_target"))?;
+        require(
+            Some(&current) == before
+                && inward_box(finite_box(&sample["bounds"])?, view).is_some_and(|bounds| {
+                    json!(bounds) == field.row["box"] && center_in_view(bounds, view) == field.point
+                }),
+            "stale_browser_target",
         )
     }
 
@@ -6353,6 +6825,11 @@ impl ProfilePort {
         generation: u64,
         delivery: &mut Delivery<'_, '_>,
     ) -> Result<(Value, Option<OwnedDocument>)> {
+        if field.node.kind == BrowserControl::Select {
+            return self
+                .select_input(surface, doc, field, input, delivery.attempted)
+                .map(|effect| (effect, None));
+        }
         let confirm = || surface.confirm();
         let sample = match input {
             BrowserInput::Click { .. } if field.editable() => {
@@ -6498,7 +6975,15 @@ impl ProfilePort {
         if !joined {
             surface.check_document(self, doc)?;
         }
-        delivery.pressed = surface.guard(field, input, copy || paste, delivery.window.is_some())?;
+        let pixels = delivery.window.is_some();
+        delivery.pressed = if matches!(input, BrowserInput::Type { .. }) {
+            self.owned_deadline();
+            surface.guard_type(field, input, pixels, self.port.transport.end(), || {
+                self.recheck_after_tooltip(surface, doc, field, before.as_ref())
+            })?
+        } else {
+            surface.guard(field, input, copy || paste, pixels)?
+        };
         if let Some(text) = copied {
             let current = self.field_value(doc, field)?;
             require(Some(&current) == before.as_ref(), "stale_browser_target")?;
@@ -6521,6 +7006,13 @@ impl ProfilePort {
             None
         };
         if matches!(input, BrowserInput::Click { .. }) {
+            let watch_submit = if field.node.activation["nativeSelect"] == true {
+                let capture =
+                    self.control_details(doc, field.node.backend, "watch_submit", field.point);
+                self.release_controls(capture)? == true
+            } else {
+                false
+            };
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
             return self.with_lifecycle(watch, |this| {
@@ -6530,6 +7022,11 @@ impl ProfilePort {
                 let result = if let Some(before) = before.as_ref() {
                     this.editable_click_effect(surface, doc, field, before, delivery)
                         .map(|effect| (effect, None))
+                } else if watch_submit && this.handled_select_submit(surface, doc, field) {
+                    Ok((
+                        json!({"kind":"form_submitted","trusted":true,"default_prevented":true}),
+                        None,
+                    ))
                 } else {
                     surface
                         .successor(this, doc)
@@ -6561,6 +7058,7 @@ impl ProfilePort {
         }
         match input {
             _ if insertion.is_some() => {
+                self.owned_deadline();
                 delivery.insert(&mut self.port, insertion.as_deref().unwrap())?;
             }
             BrowserInput::Key { .. } => {
@@ -6655,6 +7153,18 @@ impl ProfilePort {
         }
     }
 
+    fn handled_select_submit(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+    ) -> bool {
+        let capture = self.control_details(doc, field.node.backend, "read_submit", field.point);
+        self.release_controls(capture)
+            .is_ok_and(|value| value == true)
+            && surface.check_document(self, doc).is_ok()
+    }
+
     fn editable_click_effect(
         &mut self,
         surface: impl EditSurface,
@@ -6676,7 +7186,9 @@ impl ProfilePort {
                 window.check()?;
             }
             let (sample, joined) =
-                match self.fused_field(doc, field, EditRead::Focus(end), || surface.confirm()) {
+                match self.fused_field(doc, field, EditRead::Focus(end, delivery.paint), || {
+                    surface.confirm()
+                }) {
                     Ok(Some(value)) => (Ok(value), true),
                     Ok(None) => {
                         let sample = self
@@ -6930,6 +7442,16 @@ fn rotated_document() -> Fault {
 
 fn unsupported_capability() -> Fault {
     Fault::refuse("unsupported_capability")
+}
+
+fn select_refusal(status: &Value) -> &'static str {
+    match status.as_str() {
+        Some("browser_option_absent") => "browser_option_absent",
+        Some("browser_option_ambiguous") => "browser_option_ambiguous",
+        Some("browser_option_disabled") => "browser_option_disabled",
+        Some("browser_effect_already_present") => "browser_effect_already_present",
+        _ => "stale_browser_target",
+    }
 }
 
 fn unproved(error: Fault) -> Value {
@@ -7325,7 +7847,12 @@ fn element_projection(
             let native = string(strings, &names[i])?.to_ascii_lowercase();
             let attr = |name| attrs[i].get(name).map(String::as_str);
             if !tainted[i] && prop("disabled") != true && attr("disabled").is_none() {
-                let kind = if matches!(r, "textbox" | "searchbox" | "combobox")
+                let kind = if native == "select"
+                    && attr("multiple").is_none()
+                    && matches!(r, "combobox" | "listbox")
+                {
+                    Some(BrowserControl::Select)
+                } else if matches!(r, "textbox" | "searchbox" | "combobox")
                     && prop("readonly") != true
                     && attr("readonly").is_none()
                 {
@@ -9614,6 +10141,10 @@ mod tests {
             watch.event(&event);
             assert!(!watch.take(Some("next")), "{event}");
         }
+        for loader in ["", "old"] {
+            watch.event(&commit("session", "frame", loader, url));
+            assert!(!watch.take(Some(loader)), "{loader:?}");
+        }
         watch.event(&commit("session", "frame", "next", url));
         assert!(!watch.take(None));
         assert!(watch.take(Some("next")));
@@ -9628,9 +10159,8 @@ mod tests {
         assert!(watch.take(Some("next")));
     }
 
-    #[test]
-    fn iss45_redirect_proof_requires_the_selected_tab_root_and_loader() {
-        let before = OwnedDocument {
+    fn blank_owned_tab() -> OwnedDocument {
+        OwnedDocument {
             target: "target".into(),
             window: 1,
             context: "context".into(),
@@ -9647,7 +10177,12 @@ mod tests {
             history_entry: None,
             history_back: None,
             history_forward: None,
-        };
+        }
+    }
+
+    #[test]
+    fn iss45_redirect_proof_requires_the_selected_tab_root_and_loader() {
+        let before = blank_owned_tab();
         let url = "https://example.test/final";
         let mut after = before.clone();
         after.root.loader = "navigation".into();
@@ -9669,6 +10204,151 @@ mod tests {
         assert!(!proves(&unselected));
         assert!(!after.proves_tab_navigation(&before, "navigation", "about:blank"));
         assert!(!after.proves_tab_navigation(&before, "navigation", "https://"));
+    }
+
+    fn scripted_tab_navigation(
+        loader: &str,
+        mut sample: impl FnMut(&mut ProfilePort, &OwnedDocument) -> Result<OwnedDocument>,
+    ) -> Result<(Value, OwnedDocument)> {
+        let url = "https://example.test/requested";
+        let before = blank_owned_tab();
+        let end = Instant::now() + Duration::from_secs(2);
+        let (mut port, mut replies, requests) = duplex_pipe(end);
+        port.owned = true;
+        port.session = Some("session".into());
+        let mut tabs = OwnedTabs::new(&before.context, before.window, &before.target);
+        tabs.targets.push(OwnedTab {
+            id: "sibling".into(),
+            selected: false,
+        });
+        port.tabs = Some(tabs);
+        let mut profile = ProfilePort::new(port, false);
+        let commit = json!({"method":"Page.frameNavigated","sessionId":"session","params":{
+            "frame":{"id":before.root.frame,"loaderId":loader,"url":"https://example.test/final"}
+        }});
+        let reply = json!({"id":1,"sessionId":"session","result":{
+            "frameId":before.root.frame,"loaderId":loader
+        }});
+        write!(replies, "{commit}\0{reply}\0").unwrap();
+
+        let mut attempted = false;
+        let result = profile.dispatch_tab_input(
+            &before,
+            &BrowserInput::TabUrl {
+                target: before.target.clone(),
+                url: url.into(),
+            },
+            &mut attempted,
+            |this| sample(this, &before),
+        );
+        assert!(attempted);
+        assert_eq!(profile.port.seq, 1, "navigation dispatched again");
+        let sent = click_request(&mut BufReader::new(requests), "Page.navigate", None);
+        assert_eq!(
+            sent["params"],
+            json!({"url":url,"frameId":before.root.frame})
+        );
+        assert_eq!(sent["sessionId"], "session");
+        result
+    }
+
+    #[test]
+    fn audiss45_tab_navigation_requires_consecutive_proving_samples() {
+        let mut probes = 0;
+        let (proof, after) = scripted_tab_navigation("next", |this, before| {
+            probes += 1;
+            if probes == 3 {
+                return Err(Fault::refuse("rotated_document"));
+            }
+            if probes > 5 {
+                return Err(Fault::refuse("test_samples_exhausted"));
+            }
+            let mut after = before.clone();
+            after.root.loader = "next".into();
+            after.root.url = "https://example.test/final".into();
+            let fragment = if probes == 1 { "#first" } else { "#part" };
+            after.frames = json!({"frameTree":{"frame":{"urlFragment":fragment}}});
+            if probes == 1 {
+                assert!(matches!(
+                    this.port.lifecycle,
+                    Some(LifecycleWatch::Navigation {
+                        wake: NavigationWake::ReplyLoader,
+                        pending: true,
+                        ..
+                    })
+                ));
+                this.port.lifecycle_retry = Backoff(3);
+            }
+            if probes == 2 {
+                assert!(matches!(
+                    this.port.lifecycle,
+                    Some(LifecycleWatch::Navigation { pending: false, .. })
+                ));
+            }
+            Ok(after)
+        })
+        .unwrap();
+        assert_eq!(probes, 5);
+        assert_eq!(after.root.loader, "next");
+        assert_eq!(
+            proof,
+            json!({"kind":"tab_changed","operation":"navigate","before_count":2,"after_count":2,
+                   "url_sha256":crate::frame::digest(b"https://example.test/final#part")})
+        );
+    }
+
+    #[test]
+    fn audiss45_tab_navigation_refuses_wrong_loader_or_inventory() {
+        for scenario in [
+            "replacement_loader",
+            "rotated_after_first_sample",
+            "extra_tab",
+            "swapped_tab",
+            "old_reply_loader",
+        ] {
+            let mut probes = 0;
+            let reply_loader = if scenario == "old_reply_loader" {
+                "old"
+            } else {
+                "next"
+            };
+            let result = scripted_tab_navigation(reply_loader, |this, before| {
+                probes += 1;
+                let mut after = before.clone();
+                after.root.loader = if scenario == "replacement_loader"
+                    || (scenario == "rotated_after_first_sample" && probes > 1)
+                {
+                    "replacement".into()
+                } else {
+                    reply_loader.into()
+                };
+                after.root.url = "https://example.test/final".into();
+                let tabs = this.port.tabs.as_mut().unwrap();
+                if probes == 1 && scenario == "extra_tab" {
+                    tabs.targets.push(OwnedTab {
+                        id: "new".into(),
+                        selected: false,
+                    });
+                }
+                if scenario == "swapped_tab" {
+                    tabs.targets[1].id = "replacement".into();
+                }
+                if probes == 3 {
+                    this.port.transport.deadline(Instant::now());
+                }
+                Ok(after)
+            });
+            assert_eq!(
+                result.err().map(|fault| fault.code).as_deref(),
+                Some("unsettled_browser_input"),
+                "{scenario}"
+            );
+            assert_eq!(
+                probes,
+                if scenario == "old_reply_loader" { 0 } else { 3 },
+                "{scenario}"
+            );
+        }
     }
 
     #[test]

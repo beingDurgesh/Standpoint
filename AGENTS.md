@@ -6,7 +6,7 @@ Use the [standalone guide](docs/AGENT_INSTALL.md) to install Standpoint, connect
 
 Start with [MAP.md](MAP.md). Trace the public entry point to the code that owns the effect. Keep the CLI and MCP on their shared Rust-backed control path. Declare the files you own before editing, and check `SOURCE_FILES` and `SOURCE_ONLY` in `install/linux/wheel_backend.py` when adding or moving a tracked file.
 
-Use the registered MCP tools for client workflows. `standpoint_run` is unavailable over MCP. Read the internal run contract and its owners when changing run groundwork. [Internal run groundwork](MAP.md#internal-run-groundwork)
+Use live `tools/list` and `standpoint_capabilities` for client workflows. On dynamic MCP Profile D, use `standpoint_run` when discovery also reports `result.run`. The run contract maps each admitted route to its native proof, replay rules and Lab evidence. [Bounded runs over MCP](MAP.md#bounded-runs-over-mcp)
 
 ## Prove the effect
 

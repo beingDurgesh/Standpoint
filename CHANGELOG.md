@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.0.21 — 2026-12-17
+
+The release delta starts at the REL20 Product integration `89aa8f1` and Lab receipt `dc8b893` (accepted writer `d0b8f00`). Full installed exact-pair qualification is AUSENTE.
+
+### MCP behavior
+
+- **BS1** [Source-build and live fixtures] `standpoint_observe` exposes native Browser single-select labels, values, bounded options and omission markers. `standpoint_propose` can focus the select, choose an exact label or value, and navigate options with keys. Invalid options and stale receivers refuse before dispatch. Reverted values remain `UNPROVED`. Trusted submits on forms with native selects can settle when the page prevents the default event. The B2 scripted and single arms advanced from 4/7 to 7/7 verified inputs [CITED]. The `Target.select` observation schema update is AUSENTE (Product `1491c39`, Lab `5c5a1e8`).
+- **BT1** [Live Chrome fixture] Typing waits for an overlapping tooltip owned by the same Chrome process to disappear, then rechecks the focused field before input. Previously the overlap immediately returned `REFUSED` with `unproved_browser_popup` and zero dispatches [CITED]. A transient 300 ms tooltip now yielded `SETTLED` with `poll_wait` [CITED]. A persistent tooltip yielded `REFUSED` with `browser_tooltip_overlap`, `not_sent` and zero dispatches [CITED]. Foreign or untyped popups still refuse before input (Product `00d1224`, Lab `4dc3006`).
+
+### Bounded MCP runs and internal groundwork
+
+- **RS2** [Live fixtures] CDP run edits now attribute input time to `dispatch_input`, detect synchronous focus reversals and clear the associated paint watch when the edit ends. Regular `standpoint_propose` retains its independent focus checks. The Lab live semantic-chain cases reported 180.3/185.1/96.5 verified actions per minute and 32.9–225.6 ms plan `poll_wait` [CITED]. Matched before/after measurements are AUSENTE (Product `63b3c16`, Lab `5a98a1d`).
+
+### Audit fixes
+
+- **AUDISS41** [Fixture/test] Follow-up to OCR2 for residual label work from issue #41. Batched mark OCR sets TSV output explicitly, removing the read of an untracked Tesseract config. Lab wires the vision suite into the overlay and adds deterministic cache capacity and deadline checks. Matched before/after measurements are AUSENTE (Product `bca07ec`, Lab `448b53d`). [#41](https://github.com/oguirado/Standpoint/issues/41)
+- **AUDISS39** [Fixture/test] Session open now shares bounded deadlines across post-spawn rollback phases and retains stage and rollback-proof details in typed refusals. Private tests exercise cutoff before spawn, after spawn and after Browser readiness. Matched before/after measurements are AUSENTE (Product `3d1bacc`, Lab `aa27cdb`). [#39](https://github.com/oguirado/Standpoint/issues/39)
+- **AUDISS45** [Fixture and live Chrome tests] Browser tab URL input now requires two consecutive equal proving document samples [CITED] before settlement. The checks bind the successor to the reply loader and the owned tab and retain uncertain-delivery fencing after input. Matched before/after measurements are AUSENTE (Product `b69359f`, Lab `252ebe9`). [#45](https://github.com/oguirado/Standpoint/issues/45)
+- **AUDISS11** [Fixture and live Program tests] Program observation withholds raster offers when readiness evidence is missing or invalid. Coverage exercises pointer and key offer revocation, drawable-bound fallback and current `UNSUPPORTED_CAPABILITY` and `STALE_FRAME` replies. Matched before/after measurements are AUSENTE (Product `306670c`, Lab `f9e49a4`). [#11](https://github.com/oguirado/Standpoint/issues/11)
+- **AUDHV006** [Fixture/test] An overflowing internal serial run queue rejects only the excess ticket. A proved guest effect stays `SETTLED`, admission resumes when space frees, and genuine reply loss still fences input. Matched before/after measurements are AUSENTE (Product `fc4ba8f`, Lab `d94dcc9`).
+- **AUDHV001** [Fixture/test and paired resident] `standpoint doctor` verifies run-directory ancestry before allocating scratch space, holds the checked directory handles across setup, and returns path-free diagnostics if a directory changes before launch. The Lab receipt records 8/8 parent-red contrasts and 34/34 mutants killed [CITED]. Matched before/after timing is AUSENTE (Product `cb798e5`, Lab `14ddf7b`).
+- **AUDHV007** [Lab fixture/test] Legacy journal replay now has test coverage at both of the exercised step positions and across every supported wait metadata form. The revised tests killed all 22 non-equivalent scoped mutants, including the previously surviving wait-fill mutants [CITED]. Matched before/after measurements are AUSENTE (Lab `ff72ea2`, receipt `42eb273`).
+
+### Measurement, Lab and documentation
+
+- **E2E4** [Lab and live driver] The B2 scripted arm formerly reported 0/7 after proving 4/7 inputs. It now retains the 4/7 proved prefix when Product omits a native select [CITED]. The harness distinguishes Product and model failures, enforces the single-arm action envelope, and retains grouped B2 as `SKIPPED` when native chaining is unavailable. Live Calculator reached 4/4 in every arm [CITED]. Matched before/after throughput is AUSENTE (Lab `0b0f3d5`, receipt `27cee68`).
+- **MAP3** [Documentation and Lab] Updated the maps and agent docs for negotiated MCP runs, installed and fixture evidence, timing provenance and qualification limits. Lab added coordinate checks and refreshed the paired catalogue. The Product map reached 5,822 o200k_base tokens, up 543 from MAP2, with 16 MCP tools and zero projection drift [CITED] (Product `35f43c7`, Lab `8098db2`).
+
+### Inherited packaging and compaction
+
+**WHL1** [Source and Lab fixture] The wheel source inventory was synchronized after planner retirement and has a tracked-file parity test (Product `ecba49f`, Lab `6363d63`). The earlier Product census dropped from 860,048 to approximately 766,000 o200k tokens [MEASURED, snapshot `6f7b390`]. A compaction census for this cut is AUSENTE.
+
+**Known issue (#56).** ISS56 can return `UNPROVED` for a genuine canvas effect when it lacks a witness tied to the click. An external rerun of the original reproduction remains AUSENTE. P9R fixed PERF9's early release for multi-frame hover fades. The X86C-era path could still report `SETTLED` for an inert click when hover paint first appeared more than 325 ms and up to 450 ms after motion [CITED]. AUDP9R shipped in `0.0.16` and is in this cut's ancestry. Its delayed-paint fixtures returned `UNPROVED` (Product `ad4330b`, Lab `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
 ## 0.0.20 — 2026-12-17
 
 The release delta starts at the REL19 Product integration `2f388c0` and Lab receipt `079dfe7` (accepted writer `bff89e2`). Full installed exact-pair qualification is AUSENTE.

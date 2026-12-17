@@ -1,6 +1,9 @@
 use crate::{
     Fault, Result,
-    authority::{authority_live, deadline_display_lock, open_deadline},
+    authority::{
+        authority_live, deadline_display_lock, open_cleanup_end, open_cleanup_grace, open_deadline,
+        with_open_cleanup_grace,
+    },
     budget::{Kind, RequestBudget},
     frame::digest,
     require, token,
@@ -1515,10 +1518,14 @@ impl SerialChild {
     }
 }
 
+fn open_cleanup_deadline(until: Instant) -> Instant {
+    open_cleanup_end().map_or(until, |end| until.min(end))
+}
+
 fn reap_profile_crashpad(root: &Path) -> Result<()> {
     let mut database = OsString::from("--database=");
     database.push(root.join("Crash Reports"));
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
     // Crashpad detaches from Chrome's group and the resident adopts it.
     for pid in host_children()? {
         let proc = PathBuf::from(format!("/proc/{pid}"));
@@ -1801,7 +1808,7 @@ struct TermSurvivor {
 
 fn wait_idle(profile: &crate::profile::Candidate, timeout: Duration) -> ClosePhase {
     let started = Instant::now();
-    let end = started + timeout;
+    let end = open_cleanup_grace(started + timeout);
     while profile.native_idle().is_err() {
         let remaining = end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -2535,7 +2542,7 @@ impl Group {
             };
             signal(Signal::TERM)?;
             let started = Instant::now();
-            let deadline = started + Duration::from_secs(2);
+            let deadline = open_cleanup_grace(started + Duration::from_secs(2));
             let leader_exited =
                 self.wait_exit(handle.as_ref(), deadline, Duration::from_millis(10))?;
             if let Some(term_grace) = term_grace {
@@ -2564,7 +2571,7 @@ impl Group {
             signal(Signal::KILL)?;
             if !self.wait_exit(
                 handle.as_ref(),
-                Instant::now() + Duration::from_secs(2),
+                open_cleanup_deadline(Instant::now() + Duration::from_secs(2)),
                 Duration::from_millis(5),
             )? {
                 return Err(Fault::cleanup("child termination unproved"));
@@ -2572,7 +2579,7 @@ impl Group {
             self.child.wait().map_err(Fault::cleanup)?;
             self.reaped = true;
         }
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
         loop {
             match waitpgid(self.pgid, WaitOptions::NOHANG) {
                 Ok(Some(_)) | Err(Errno::INTR) if Instant::now() < until => continue,
@@ -3022,6 +3029,9 @@ fn check_private_directory(path: &Path, directory: &fs::File) -> Result<()> {
 }
 
 fn remove_private_directory(path: &Path, directory: &fs::File) -> Result<()> {
+    if open_cleanup_end().is_some_and(|end| Instant::now() >= end) {
+        return Err(Fault::cleanup("startup staging cleanup deadline"));
+    }
     check_private_directory(path, directory)?;
     crate::profile::drain_directory(directory).map_err(Fault::cleanup)?;
     check_private_directory(path, directory)?;
@@ -4426,6 +4436,8 @@ impl Owned {
             .process_group(0)
             .spawn()
             .map_err(startup_io)?;
+        #[cfg(test)]
+        AUDISS39_STARTUP_SPAWNS.set(AUDISS39_STARTUP_SPAWNS.get() + 1);
         let pid = child.id();
         let pgid = Pid::from_child(&child);
         self.children.push(Group {
@@ -4839,6 +4851,10 @@ impl Owned {
         c.members.insert(self.dir.clone(), Some(group));
         c.advance();
         drop(c);
+        #[cfg(test)]
+        if let Some(started) = AUDISS39_PROGRAM_SPAWNED.take() {
+            started(pid, server.0);
+        }
         let mut terminal_client = None;
         if let Some((name, bus_pid, address)) = &terminal {
             let (Some(binary), Launch::Argv { argv }) = (&binary, launch) else {
@@ -5166,7 +5182,7 @@ impl Owned {
         let p = self.program.as_mut().unwrap();
         p.exchange.take();
         // Staging stays while an escapee may still use it.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
         loop {
             match census(&p.baseline, &mut p.escaped) {
                 Ok(()) => break,
@@ -5998,7 +6014,7 @@ impl Owned {
             };
         };
         let notification = if !self.profile_cloned || self.check_profile_roots().is_ok() {
-            notify(self, profile)
+            with_open_cleanup_grace(|| notify(self, profile))
         } else {
             Ok(false)
         };
@@ -6016,6 +6032,8 @@ impl Owned {
         }
     }
     pub fn rollback(&mut self) -> Result<Value> {
+        #[cfg(test)]
+        AUDISS39_ROLLBACK_CUTOFF.set(open_cleanup_end());
         if self.program.is_some() {
             return self.close_instance();
         }
@@ -6270,6 +6288,42 @@ pub(crate) mod tests {
         let dir = root.join(format!("sp-program-{}", &token().unwrap()[..16]));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn expired_startup_spawn_guard_refuses_without_a_child() {
+        let _serial = serial();
+        let work = work();
+        let mut owned = Owned::new(&work, 159).unwrap();
+        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_millis(500));
+        let before = AUDISS39_STARTUP_SPAWNS.get();
+        let result = crate::authority::with_open_budget(budget, Kind::Ordinary, || {
+            owned.spawn(&mut Command::new("/usr/bin/true"), Stdio::null(), None)
+        });
+        owned.rollback().unwrap();
+        fs::remove_dir(&work).unwrap();
+        assert_eq!(AUDISS39_STARTUP_SPAWNS.get(), before);
+        assert_eq!(result.unwrap_err().code, "deadline");
+    }
+
+    #[test]
+    fn expired_startup_secrets_probe_never_connects() {
+        let work = work();
+        let mut owned = Owned::new(&work, 159).unwrap();
+        let socket = owned.bus_socket();
+        let bus = UnixListener::bind(&socket).unwrap();
+        bus.set_nonblocking(true).unwrap();
+        owned.secrets.granted = true;
+        let budget = RequestBudget::current(Kind::OwnedOpen).limit(Duration::from_millis(500));
+        let receipt =
+            crate::authority::with_open_budget(budget, Kind::OwnedOpen, || owned.secrets_receipt());
+        let connection = bus.accept();
+        drop(bus);
+        fs::remove_file(socket).unwrap();
+        owned.rollback().unwrap();
+        fs::remove_dir(&work).unwrap();
+        assert_eq!(receipt["secrets_grant"], "scoped_proxy");
+        assert_eq!(connection.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -7650,8 +7704,14 @@ os.waitpid(child, 0)
 type StartupDisplayBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(Instant, &Path)>>>;
 
 #[cfg(test)]
+type StartupProgramBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(u32, u32)>>>;
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_STARTUP_DISPLAY_SPAWN: StartupDisplayBarrier = const { std::cell::RefCell::new(None) };
+    pub(crate) static AUDISS39_STARTUP_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static AUDISS39_PROGRAM_SPAWNED: StartupProgramBarrier = const { std::cell::RefCell::new(None) };
+    pub(crate) static AUDISS39_ROLLBACK_CUTOFF: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static GTE_GROUP_BIRTH_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GTE_CENSUS_READ_ERROR: std::cell::Cell<Option<(u32, Errno)>> = const { std::cell::Cell::new(None) };
     static GTE_PROGRAM_WINDOW: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };

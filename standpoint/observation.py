@@ -129,9 +129,12 @@ class ObservationEvidence:
             return None
 
 
-def public_target(identity, role, name, bounds, *, enabled, focused, editable, source, actions):
-    return {"id": identity, "role": role, "name": name, "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True)),
-            "enabled": enabled, "focused": focused, "editable": editable, "source": source, "actions": actions}
+def public_target(identity, role, name, bounds, *, enabled, focused, editable, source, actions, select=None):
+    row = {"id": identity, "role": role, "name": name, "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True)),
+           "enabled": enabled, "focused": focused, "editable": editable, "source": source, "actions": actions}
+    if select is not None:
+        row["select"] = select
+    return row
 
 
 def _program_witness(frame, meta, *, raster_actions=None):
@@ -143,6 +146,7 @@ def _program_witness(frame, meta, *, raster_actions=None):
         witness = json.loads(read())
         require(witness["frame_id"] == meta["frame_id"], "foreign Program witness")
         ax = program_ax_state(witness)
+        require(ax or "raster_input" not in witness, "missing Program raster readiness")
         if raster_actions is not None and ax.get("reason") != "ax_witness_unavailable":
             raster = witness.get("raster_input")
             if isinstance(raster, dict):
@@ -488,7 +492,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         if "key" in actions:
             effects.append("persisted-program-bytes")
     elif source == "cdp":
-        if "type" in actions:
+        if "type" in actions or any("select" in target and "key" in target["actions"] for target in inventory):
             effects.append("structured-field-value")
         if any(target["editable"] and "click" in target["actions"] for target in inventory):
             effects.append("structured-field-focus")

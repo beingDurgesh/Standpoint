@@ -513,7 +513,46 @@ struct CachedLabelBatch {
     labels: Vec<Option<MarkLabel>>,
 }
 
+impl CachedLabelBatch {
+    fn store(self, cache: &mut VecDeque<Self>) {
+        cache.retain(|entry| entry.key != self.key);
+        if cache.len() == LABEL_BATCH_CACHE_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back(self);
+    }
+}
+
 static LABEL_BATCH_CACHE: Mutex<VecDeque<CachedLabelBatch>> = Mutex::new(VecDeque::new());
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelBatchStage {
+    Lookup,
+    Hit,
+    Store,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LABEL_BATCH_TRACE: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static LABEL_BATCH_EXPIRE_AT: std::cell::Cell<Option<LabelBatchStage>> = const { std::cell::Cell::new(None) };
+}
+
+fn check_label_deadline(deadline: Instant, #[cfg(test)] stage: LabelBatchStage) -> Result<()> {
+    #[cfg(test)]
+    let deadline = {
+        let mut trace = LABEL_BATCH_TRACE.get();
+        trace[stage as usize] += 1;
+        LABEL_BATCH_TRACE.set(trace);
+        if LABEL_BATCH_EXPIRE_AT.get() == Some(stage) {
+            Instant::now()
+        } else {
+            deadline
+        }
+    };
+    remaining(deadline).map(|_| ())
+}
 
 enum OcrMode<'a> {
     Text,
@@ -1684,7 +1723,11 @@ impl Ocr {
         pages: &[LabelPage],
         page_keys: Vec<LabelPageKey>,
     ) -> Result<Vec<Option<MarkLabel>>> {
-        remaining(deadline)?;
+        check_label_deadline(
+            deadline,
+            #[cfg(test)]
+            LabelBatchStage::Lookup,
+        )?;
         let first = &pages[0];
         // The CLI uses one segmentation mode for the batch. Reserve block mode for multiline crops.
         let segmentation = if pages
@@ -1721,7 +1764,11 @@ impl Ocr {
             .map(|batch| batch.labels.clone());
         if let Some(labels) = cached {
             self.check_label_dependencies()?;
-            remaining(deadline)?;
+            check_label_deadline(
+                deadline,
+                #[cfg(test)]
+                LabelBatchStage::Hit,
+            )?;
             return Ok(labels);
         }
 
@@ -1760,12 +1807,12 @@ impl Ocr {
         let mut cache = LABEL_BATCH_CACHE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        remaining(deadline)?;
-        cache.retain(|entry| entry.key != batch.key);
-        if cache.len() == LABEL_BATCH_CACHE_LIMIT {
-            cache.pop_front();
-        }
-        cache.push_back(batch);
+        check_label_deadline(
+            deadline,
+            #[cfg(test)]
+            LabelBatchStage::Store,
+        )?;
+        batch.store(&mut cache);
         Ok(labels)
     }
 
@@ -1790,7 +1837,7 @@ impl Ocr {
             OcrMode::Labels {
                 segmentation,
                 whitelist,
-            } => (segmentation, Some("tsv"), whitelist),
+            } => (segmentation, None, whitelist),
         };
         let mut command = self.binary.command();
         command
@@ -1808,6 +1855,10 @@ impl Ocr {
             ]);
         if let Some(characters) = whitelist {
             command.args(["-c", &format!("tessedit_char_whitelist={characters}")]);
+        }
+        if matches!(mode, OcrMode::Labels { .. }) {
+            // Set the renderer explicitly so cached labels do not depend on a named config file.
+            command.args(["-c", "tessedit_create_tsv=1"]);
         }
         command
             .args(config)

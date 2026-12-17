@@ -1404,7 +1404,7 @@ def _claimed_host_socket(run_dir, temp_root):
 
 @contextmanager
 def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None, sock=None,
-                temp_root=None):
+                temp_root=None, doctor_fds=None):
     """Run this run's private standpoint-host; yield a client pinned to its socket and process."""
     if temp_root is None:
         temp_root = _temporary_root()
@@ -1413,7 +1413,7 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
     if sock is None:
         with _private_socket_path(run_dir / HOST_SOCKET_RELATIVE, temp_root=temp_root) as sock, _owned_host(
                 run_dir, runtime=runtime, display_reservation=display_reservation, evidence=evidence,
-                vm_viewer=vm_viewer, sock=sock, temp_root=temp_root) as host:
+                vm_viewer=vm_viewer, sock=sock, temp_root=temp_root, doctor_fds=doctor_fds) as host:
             yield host
         return
     if runtime is None:
@@ -1425,7 +1425,8 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
         binary = runtime.host.path
 
     work = run_dir / "host"
-    os.mkdir(work, 0o700)
+    write_dir = run_dir if doctor_fds is None else Path(f"/proc/self/fd/{doctor_fds[1]}")
+    os.mkdir(write_dir / work.name, 0o700)
     if evidence is not None:
         evidence.update(work=_resource_path(work), socket_path=str(sock))
     # An assigned measurement run enrolls the host through its existing grants input.
@@ -1445,7 +1446,7 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
                                              library_dirs=list(map(str, pins.runtime.library_dirs)),
                                              data_dirs=list(map(str, pins.runtime.data_dirs)))))
 
-    with (run_dir / "standpoint-host.log").open("xb") as log:
+    with (write_dir / "standpoint-host.log").open("xb") as log:
         command = [binary, "--socket", sock, "--work-dir", work, "--owner-pid", str(os.getpid())]
         stdin = subprocess.DEVNULL
         if display_reservation is not None:
@@ -1455,6 +1456,11 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
             command.extend(("--viewer", pins.path, "--viewer-sha256", pins.sha256,
                             "--viewer-origin", pins.origin_record, "--viewer-origin-sha256", pins.origin_sha256,
                             "--viewer-display", seat.name, "--viewer-xauthority", seat.auth, "--viewer-bus", bus))
+        if doctor_fds is not None:
+            runs_fd, run_fd = doctor_fds
+            with _doctor_directory_errors():
+                _require_same_directory(run_dir.parent, runs_fd)
+                _require_same_directory(run_dir, run_fd)
         proc = subprocess.Popen(command, env=env, stdin=stdin, stdout=log, stderr=subprocess.STDOUT)
     try:
         if evidence is not None:
@@ -2066,6 +2072,25 @@ def _resident_doctor(directory):
     return status
 
 
+@contextmanager
+def _doctor_directory_errors():
+    try:
+        yield
+    except _UnsafeDirectoryAncestor as exc:
+        raise WireError(
+            f"unsafe runs directory ancestor (mode={exc.error_detail['mode']}). "
+            "Choose a runs directory with trusted ancestors or make the affected ancestor "
+            "owner-only (mode 0700).") from exc
+    except LaunchPrerequisiteError as exc:
+        mode = exc.error_detail.get("mode")
+        problem = "runs directory unavailable" if mode is None else f"unsafe runs directory (mode={mode})"
+        raise WireError(f"{problem}. {exc.error_detail['next_action']}") from exc
+    except OSError as exc:
+        raise WireError("runs directory unavailable. Check directory access and ownership.") from exc
+    except WireError as exc:
+        raise WireError("runs directory changed. Provide an existing owner-only directory.") from exc
+
+
 def _doctor(_args, root, runs):
     from standpoint.control import _host_calibration
 
@@ -2077,18 +2102,25 @@ def _doctor(_args, root, runs):
         scope = "installed_release"
         runtime = _admit_native_runtime(root, _host_binary())
         extension = runtime.extension
-    with tempfile.TemporaryDirectory(prefix="doctor-", dir=runs) as scratch:
-        run = Path(scratch)
-        if len(os.fsencode(run / HOST_SOCKET_RELATIVE)) <= UNIX_SOCKET_PATH_LIMIT:
-            try:
-                with _directory_fd(runs):
-                    pass
-            except _UnsafeDirectoryAncestor as exc:
-                raise WireError(
-                    f"unsafe runs directory ancestor (mode={exc.error_detail['mode']}). "
-                    "Choose a runs directory with trusted ancestors or make the affected ancestor "
-                    "owner-only (mode 0700).") from exc
-        with _owned_host(run, runtime=runtime):
+    prefix = "doctor-"
+    # TemporaryDirectory appends eight characters. Check the socket route before allocating scratch.
+    candidate = runs / f"{prefix}XXXXXXXX" / HOST_SOCKET_RELATIVE
+    with ExitStack() as scratch_paths:
+        doctor_fds = None
+        if len(os.fsencode(candidate)) <= UNIX_SOCKET_PATH_LIMIT:
+            with _doctor_directory_errors():
+                runs_fd = scratch_paths.enter_context(_directory_fd(runs))
+                # Keep allocation and cleanup attached to the checked directory even if it is renamed.
+                scratch = scratch_paths.enter_context(
+                    tempfile.TemporaryDirectory(prefix=prefix, dir=f"/proc/self/fd/{runs_fd}"))
+                run = runs / Path(scratch).name
+                run_fd = os.open(scratch, DIRECTORY_FLAGS)
+                scratch_paths.callback(os.close, run_fd)
+                _require_private_mode(run, os.fstat(run_fd))
+                doctor_fds = (runs_fd, run_fd)
+        else:
+            run = Path(scratch_paths.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=runs)))
+        with _owned_host(run, runtime=runtime, doctor_fds=doctor_fds):
             pass
     capabilities = {tool: shutil.which(tool, path=os.defpath) is not None
                     for tool in dict.fromkeys(("git", "tesseract", *VIEWER_TOOLS, *GRAPHICAL_VM_TOOLS))}

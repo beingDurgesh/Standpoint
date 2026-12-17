@@ -3172,6 +3172,33 @@ pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
     Ok(popups)
 }
 
+// browser_surface has already checked override-redirect, XRes client and
+// PID (including children), and focus in the browser tree under this grab.
+pub(crate) fn browser_tooltips(
+    x: &X,
+    w: &Witness,
+    mut visit: impl FnMut(u32, SurfaceRect),
+) -> Result<()> {
+    let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+    let tooltip = x
+        .intern_atom(true, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
+        .reply()?
+        .atom;
+    require(kind != 0 && tooltip != 0, "unproved_browser_popup")?;
+    intersections(x, w, |id, rect| {
+        let property = x
+            .get_property(false, id, kind, AtomEnum::ATOM, 0, 1)?
+            .reply()?;
+        require(
+            property.bytes_after == 0
+                && property.value32().is_some_and(|atoms| atoms.eq([tooltip])),
+            "unproved_browser_popup",
+        )?;
+        visit(id, rect);
+        Ok(true)
+    })
+}
+
 pub(crate) fn capture_browser(
     x: &X,
     w: &Witness,

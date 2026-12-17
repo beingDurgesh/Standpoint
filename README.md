@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Lab holds integration fixtures and qualification evidence. Profile D advertises `standpoint_run` when the selected installation matches the tool map and native run capabilities. [Architecture and evidence](MAP.md)
+The Python control layer manages session custody and exposes observation, proposal and verification tools. Rust binds input and proof to owned applications through CDP, AT-SPI, X11 or a provisioned guest console. Lab holds paired fixtures, independent effect witnesses and qualification evidence. Dynamic MCP Profile D advertises `standpoint_run` when the installed build, tool map and authenticated native run branch agree. Run receipts expose the verified prefix for replay-safe recovery. [Architecture and evidence](MAP.md)
 
 ## Support
 
-Version 0.0.20 preserves proved MCP outcomes when successor views time out, supports opaque proposal replay and close recovery, and aligns Program action offers with receiver readiness. Fixture tests cover these changes. Full installed qualification for this release is pending. [Release notes](CHANGELOG.md#0020--2026-12-17)
+Version 0.0.21 adds MCP observation and input for native Browser select controls, improves typing when a Chrome tooltip briefly covers the focused field, and strengthens verification of tab navigation and Program visual actions. Source-build and fixture tests cover these changes. Full installed qualification for this release is pending. [Release notes](CHANGELOG.md#0021--2026-12-17)
 
 | Surface | Evidence |
 |---|---|

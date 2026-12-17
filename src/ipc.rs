@@ -2700,7 +2700,24 @@ fn handle_queued<'a>(
 ) -> Result<()> {
     let operation_end = budget.operation_deadline();
     let end = budget.ipc_deadline();
-    let operation_fault = |error| budget.annotate(error, "operation");
+    let operation_fault = |error: Fault| {
+        if error.code == "deadline"
+            && matches!(req.op.as_str(), "open_program" | "open_owned_browser")
+            && let Ok(Value::Object(mut attempt)) = serde_json::from_str(&error.detail)
+            && attempt.contains_key("stage")
+            && let Ok(report) = budget.report(None, Some("operation"))
+            && let Ok(Value::Object(report)) = serde_json::to_value(report)
+        {
+            // The caller needs both the admitted budget and the launch/rollback proof.
+            attempt.extend(report);
+            Fault {
+                detail: Value::Object(attempt).to_string(),
+                ..error
+            }
+        } else {
+            budget.annotate(error, "operation")
+        }
+    };
     let queue_refusal = |error| Err(budget.annotate(error, "queue"));
     let send_reply = |s: &mut UnixStream, result| reply(s, &req.request_id, result, end);
     let respond = |s, result: Result<_>| send_reply(s, result.map_err(operation_fault));
@@ -3882,18 +3899,136 @@ mod budget_tests {
     }
 
     #[test]
+    fn resident_startup_dispatch_preserves_live_refusals() {
+        let work = std::env::temp_dir().join(token().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let state = Arc::new(StateCell::new(
+            Service::new(&work).unwrap(),
+            Flights::default(),
+        ));
+        let placement = || crate::authority::Placement::New {
+            display: ":159".into(),
+            screen: "640x480x24".into(),
+        };
+        let program = Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
+            run: token().unwrap(),
+            placement: placement(),
+            launch: crate::environment::Launch::Argv {
+                argv: vec!["relative".into()],
+            },
+            seeds: None,
+            executable_identity: None,
+        }));
+        // Family admission refuses this request before an executable or X11 is needed.
+        let browser = Operation::OpenOwnedBrowser(Box::new(
+            serde_json::from_value(json!({
+                "run": token().unwrap(),
+                "placement": placement(),
+                "browser_family": "unsupported",
+                "executable_identity":{"path":"/unused","dev":0,"ino":0,"bytes":0,"ctime":[0,0]},
+                "profile_mode":"fresh",
+                "initial_url":"about:blank",
+                "requested_capabilities":["observe"],
+            }))
+            .unwrap(),
+        ));
+        for (op, kind, reserve, code) in [
+            (
+                program,
+                Kind::Ordinary,
+                Duration::from_millis(2250),
+                "invalid_arguments",
+            ),
+            (
+                browser,
+                Kind::OwnedOpen,
+                Duration::from_millis(5250),
+                "unsupported_browser_family",
+            ),
+        ] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let id = token().unwrap();
+            let ingress = Instant::now();
+            let ingress_ns = crate::action::mono_ns();
+            let age = Duration::from_millis(200);
+            let calibration = calibrated_budget();
+            let sent = RequestBudget::at(
+                ingress - age,
+                ingress_ns - age.as_nanos() as u64,
+                calibration,
+                kind,
+            )
+            .limit(Duration::from_secs(10));
+            let mut request = envelope(&op, &id).unwrap();
+            put_budget(&mut request, &sent).unwrap();
+            let admitted = sent.wire().unwrap().admit(
+                ingress,
+                ingress_ns,
+                RequestBudget::at(ingress, ingress_ns, calibration, kind),
+            );
+            let end = sent.ipc_deadline();
+            send(&mut client, &request, &[], end).unwrap();
+            handle_at(
+                server,
+                state.clone(),
+                Arc::default(),
+                ingress,
+                ingress_ns,
+                calibration,
+            )
+            .unwrap();
+            let fault = receive(&mut client, &id, end, None).err().unwrap();
+            assert_eq!(
+                (fault.rc, fault.code.as_str(), fault.detail.as_str()),
+                (2, code, code)
+            );
+            assert_eq!(
+                crate::authority::AUDISS39_OPEN_CUTOFF.take(),
+                Some(admitted.operation_deadline() - reserve),
+            );
+        }
+        assert!(fs::read_dir(&work).unwrap().next().is_none());
+        fs::remove_dir(&work).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
     fn resident_startup_inherits_wire_deadline_and_closes() {
-        resident_startup(false);
+        resident_startup(StartupCase::Ready);
     }
 
     #[test]
     #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
     fn resident_startup_cutoff_before_spawn_proves_rollback() {
-        resident_startup(true);
+        resident_startup(StartupCase::BeforeDisplay);
     }
 
-    fn resident_startup(expire: bool) {
+    #[test]
+    #[ignore = "requires installed Xvfb and xmessage on a private display"]
+    fn resident_startup_cutoff_after_spawn_proves_rollback() {
+        resident_startup(StartupCase::AfterProgramSpawn);
+    }
+
+    #[test]
+    #[ignore = "requires installed Xvfb and Chrome on a private display"]
+    fn resident_startup_cutoff_after_browser_ready_proves_rollback() {
+        resident_startup(StartupCase::AfterBrowserReady);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StartupCase {
+        Ready,
+        BeforeDisplay,
+        AfterProgramSpawn,
+        AfterBrowserReady,
+    }
+
+    fn expire_startup(cutoff: Instant) {
+        thread::sleep(cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(10));
+    }
+
+    fn resident_startup(case: StartupCase) {
+        let expire = case != StartupCase::Ready;
         rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).unwrap();
         let root = std::env::temp_dir().join(&token().unwrap()[..16]);
         let work = root.join("work");
@@ -3932,42 +4067,52 @@ mod budget_tests {
             screen: "640x480x24".into(),
         };
         let operations = [
-            Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
-                run: token().unwrap(),
-                placement: placement(),
-                launch: crate::environment::Launch::Argv {
-                    argv: vec![crate::x11::tests::XMESSAGE.into(), "ISS39".into()],
-                },
-                seeds: None,
-                executable_identity: None,
-            })),
-            Operation::OpenOwnedBrowser(Box::new(crate::authority::OwnedBrowserOpen {
-                run: token().unwrap(),
-                placement: placement(),
-                executable_identity: crate::profile::browser_identity("google-chrome").unwrap(),
-                browser_family: "chrome".into(),
-                profile_mode: "private_clone".into(),
-                source_profile_identity: None,
-                secrets_bus: None,
-                secrets_access: Some(false),
-                user_data_dir: Some(source.clone()),
-                profile_label: Some("Default".into()),
-                initial_url: "about:blank".into(),
-                requested_capabilities: vec!["observe".into()],
-            })),
+            (case != StartupCase::AfterBrowserReady).then(|| {
+                Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
+                    run: token().unwrap(),
+                    placement: placement(),
+                    launch: crate::environment::Launch::Argv {
+                        argv: vec![crate::x11::tests::XMESSAGE.into(), "ISS39".into()],
+                    },
+                    seeds: None,
+                    executable_identity: None,
+                }))
+            }),
+            (case != StartupCase::AfterProgramSpawn).then(|| {
+                Operation::OpenOwnedBrowser(Box::new(crate::authority::OwnedBrowserOpen {
+                    run: token().unwrap(),
+                    placement: placement(),
+                    executable_identity: crate::profile::browser_identity("google-chrome").unwrap(),
+                    browser_family: "chrome".into(),
+                    profile_mode: "private_clone".into(),
+                    source_profile_identity: None,
+                    secrets_bus: None,
+                    secrets_access: Some(false),
+                    user_data_dir: Some(source.clone()),
+                    profile_label: Some("Default".into()),
+                    initial_url: "about:blank".into(),
+                    requested_capabilities: vec!["observe".into()],
+                }))
+            }),
         ];
         let state = Arc::new(StateCell::new(
             Service::new(&work).unwrap(),
             Flights::default(),
         ));
         for (index, op) in operations.into_iter().enumerate() {
+            let Some(op) = op else { continue };
             assert!(!socket.exists() && !lock.exists());
             let opening = state.lock().unwrap();
             let (mut client, server) = UnixStream::pair().unwrap();
             let id = token().unwrap();
             let mut request = envelope(&op, &id).unwrap();
             let kind = request_kind(request["op"].as_str());
-            let (cap, age, rollback_seconds) = if index == 0 { (13, 9, 2) } else { (18, 11, 5) };
+            let (cap, age, rollback_seconds) = match case {
+                StartupCase::AfterProgramSpawn => (13, 7, 2),
+                StartupCase::AfterBrowserReady => (18, 6, 5),
+                _ if index == 0 => (13, 9, 2),
+                _ => (18, 11, 5),
+            };
             let calibration = calibrated_budget();
             let began = Instant::now();
             let began_ns = crate::action::mono_ns();
@@ -3999,31 +4144,87 @@ mod budget_tests {
                         hook.replace(Some(Box::new(move |deadline, path| {
                             let cloned = path.join("Default/Preferences").is_file();
                             record.send((deadline, path.to_owned(), cloned)).unwrap();
-                            if expire {
-                                thread::sleep(
-                                    expected_cutoff.saturating_duration_since(Instant::now())
-                                        + Duration::from_millis(10),
-                                );
+                            if case == StartupCase::BeforeDisplay {
+                                expire_startup(expected_cutoff);
                             }
                         })));
                     });
-                    handle_at(server, state, Arc::default(), began, began_ns, calibration).unwrap();
-                    fs::read_to_string("/proc/thread-self/children").unwrap()
+                    if case == StartupCase::AfterProgramSpawn {
+                        crate::environment::AUDISS39_PROGRAM_SPAWNED.replace(Some(Box::new(
+                            move |app, display| {
+                                use rustix::process::{Pid, Signal, kill_process};
+                                // Stopped processes cannot handle TERM. Rollback must still reap both groups.
+                                for pid in [app, display] {
+                                    kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::STOP)
+                                        .unwrap();
+                                }
+                                expire_startup(expected_cutoff);
+                            },
+                        )));
+                    }
+                    if case == StartupCase::AfterBrowserReady {
+                        crate::authority::AUDISS39_BROWSER_READY.replace(Some(Box::new(
+                            move || {
+                                expire_startup(expected_cutoff);
+                            },
+                        )));
+                    }
+                    let result =
+                        handle_at(server, state, Arc::default(), began, began_ns, calibration);
+                    let completed_barriers = crate::environment::AUDISS39_PROGRAM_SPAWNED
+                        .take()
+                        .is_none()
+                        && crate::authority::AUDISS39_BROWSER_READY.take().is_none();
+                    (
+                        result,
+                        fs::read_to_string("/proc/thread-self/children").unwrap(),
+                        crate::environment::AUDISS39_STARTUP_SPAWNS.get(),
+                        crate::environment::AUDISS39_ROLLBACK_CUTOFF.get(),
+                        completed_barriers,
+                    )
                 })
             };
             send(&mut client, &request, &[], end).unwrap();
             queued.recv_timeout(Duration::from_secs(2)).unwrap();
             thread::sleep(Duration::from_millis(40));
             drop(opening);
-            let (startup_end, staging, cloned) = reached
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .unwrap();
             let reply = receive(&mut client, &id, end, None);
             let received_at = Instant::now();
-            let children = worker.join().unwrap();
+            let (sent, children, spawns, rollback_cutoff, completed_barriers) =
+                worker.join().unwrap();
+            assert!(
+                completed_barriers,
+                "post-spawn barrier was missed; receive fault: {:?}",
+                reply.as_ref().err()
+            );
+            let (startup_end, staging, cloned) = reached.try_recv().unwrap_or_else(|error| {
+                panic!(
+                    "startup barrier was missed ({error}); receive fault: {:?}",
+                    reply.as_ref().err()
+                )
+            });
             assert_eq!(cloned, index != 0);
             if expire {
+                if reply.is_ok() || !children.trim().is_empty() {
+                    // Recover the fixture even when the negative control wrongly publishes or retains custody.
+                    crate::x11::deadline(Instant::now() + Duration::from_secs(12));
+                    state.lock().unwrap().0.shutdown().unwrap();
+                }
                 let fault = reply.err().expect("expired open allocated a session");
+                assert!(sent.is_ok(), "wire receive: {fault:?}, send: {sent:?}");
+                assert_eq!(
+                    rollback_cutoff,
+                    Some(operation_end - Duration::from_millis(250)),
+                    "rollback must inherit the cleanup scope"
+                );
+                if case == StartupCase::BeforeDisplay {
+                    assert_eq!(spawns, 0, "expired startup spawned a process");
+                } else {
+                    assert!(
+                        spawns >= 2,
+                        "the rollback did not exercise live child groups"
+                    );
+                }
                 assert!(children.trim().is_empty(), "{children}");
                 assert!(!staging.exists() && !socket.exists() && !lock.exists());
                 assert_eq!(
@@ -4038,12 +4239,22 @@ mod budget_tests {
                 assert_eq!(report["started_ns"], origin);
                 assert_eq!(report["operation_deadline_ns"], stamp(operation_end));
                 assert_eq!(report["ipc_deadline_ns"], stamp(end));
+                if index == 1 {
+                    let stage = if case == StartupCase::AfterBrowserReady {
+                        "cdp_attach"
+                    } else {
+                        "browser_launch"
+                    };
+                    assert_eq!(report["stage"], stage);
+                    assert_eq!(report["rollback_proved"], true);
+                }
                 assert!(
                     received_at < operation_end,
                     "rollback used the reply reserve"
                 );
                 assert!(received_at < end);
             } else {
+                sent.unwrap();
                 let opened = reply.unwrap().result;
                 assert_eq!(opened["mode"], "owned");
                 assert!(socket.exists());

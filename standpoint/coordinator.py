@@ -146,7 +146,11 @@ def _with_error_detail(reply, supplied=None):
     delivery = reply["result"].get("delivery") or {}
     detail.setdefault("stage", reply["op"])
     fallback = _reason(delivery.get("reason"), code.lower())
-    detail["reason"] = _reason(detail.get("reason"), fallback)
+    reason = detail.get("reason")
+    named_option = (code == "REFUSED" and detail["stage"] == "browser_input"
+                    and fallback in _BROWSER_OPTION_REFUSALS and isinstance(reason, str)
+                    and re.fullmatch(rf'{fallback} "(?:[^"\\\x00-\x1f]|\\[a-z"\\0-9])*"', reason))
+    detail["reason"] = reason if named_option else _reason(reason, fallback)
     action = _NEXT_ACTION.get(code) or (remedy(code) or {}).get("next_action", "inspect_session")
     if code == "UNPROVED" and "next_context" in reply["result"]:
         action = "observe"
@@ -782,6 +786,8 @@ _STALE = {"stale_frame", "rotated_document", "foreign_target", "foreign_frame", 
           "stale_focus", "focus_mismatch", "target_mismatch", "unsupported_browser_url"}
 _BROWSER_INPUT_STALE = _STALE | {"stale_target", "drawable_obscured", "drawable_clipped", "foreign_drawable",
                                  "stale_geometry", "stale_process"}
+_BROWSER_SELECT_KEYS = {"down", "up", "home", "end"}
+_BROWSER_OPTION_REFUSALS = {"browser_option_absent", "browser_option_ambiguous", "browser_option_disabled"}
 _CLICK_READ_REFUSAL = re.compile(
     r"cdp_read_failed_pre_(?:doc|project|hover|reproject|input)"
     r"_(?:mouse_move|wait|call|eval|group|hit|node|dom|ax|frames|history|layout|world|focus"
@@ -1337,7 +1343,8 @@ class OwnedBrowser:
                 wire.sha256(projection["document_id"]), "foreign Chrome publication")
         targets = tuple(public_target(row["id"], row["role"], row["name"], row["box"], enabled=row["enabled"],
                                       focused=row["focused"], editable=row["editable"], source="cdp",
-                                      actions=row["actions"]) for row in projection["targets"])
+                                      actions=row["actions"], select=row.get("select"))
+                        for row in projection["targets"])
         if projection.get("modal") is True:
             require(len(targets) == 1 and targets[0]["role"] == "dialog" and targets[0]["focused"]
                     and targets[0]["name"] in _DIALOG_KINDS
@@ -1366,11 +1373,18 @@ class OwnedBrowser:
             return "navigate", dict(kind="tab_url", target=observation.document_id, url=action["text"])
         return None
 
+    @staticmethod
+    def select_key(observation, keysym):
+        return keysym in _BROWSER_SELECT_KEYS and any(
+            row["focused"] and "select" in row and "key" in row["actions"] for row in observation.targets)
+
     def execute(self, observation, decision, images, cancellation, tab_command=None):
         action = decision["action"]
         kind = action["kind"]
         modal = getattr(observation, "browser_modal", False)
         keysym = (action.get("keysym") or "").lower()
+        select_key = False
+        native_select = False
         if tab_command is not None:
             operation, native_action = tab_command
             tabs = getattr(observation, "browser_tabs", None) or {}
@@ -1380,19 +1394,22 @@ class OwnedBrowser:
             if decision["expectation"]["kind"] != "state_change" or kind not in {"click", "type", "key"}:
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
             allowed_keys = {"return", "enter", "escape"} if modal else {"return", "enter"}
-            if (modal and kind != "key") or (kind == "key" and keysym not in allowed_keys):
+            select_key = not modal and kind == "key" and self.select_key(observation, keysym)
+            if (modal and kind != "key") or (kind == "key" and keysym not in allowed_keys and not select_key):
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
             targets = [row for row in observation.targets if kind in row["actions"] and
                        (row["id"] == action["element_id"] if kind == "click" else row["focused"])
+                       and (kind != "key" or ("select" in row) == select_key)
                        and (not modal or row["role"] == "dialog"
                             and action.get("element_id") in (None, row["id"]))]
             if len(targets) != 1:
                 raise BrowserActionRefused("STALE_FRAME")
+            native_select = "select" in targets[0]
             native_action = {"kind": kind, "target": targets[0]["id"]}
             if kind == "type":
                 native_action["text"] = action["text"]
             elif kind == "key":
-                native_action["keysym"] = "Escape" if keysym == "escape" else "Enter"
+                native_action["keysym"] = keysym if select_key else "Escape" if keysym == "escape" else "Enter"
         frame_id = observation.metadata["frame_id"]
         if cancellation.is_set():
             raise BrowserActionRefused("CANCELLED")
@@ -1403,7 +1420,8 @@ class OwnedBrowser:
             prepress = _native_click_prepress(exc) if kind == "click" else None
             if code == "custody_unavailable":
                 raise BrowserActionRefused("CANCELLED") from exc
-            if (code in {"unproved_browser_popup", "js_dialog_open"} and _is_native_refusal(exc)
+            if (code in {"unproved_browser_popup", "browser_tooltip_overlap", "js_dialog_open"}
+                    and _is_native_refusal(exc)
                     and (exc.detail == f"{code}_pre_input" or
                          kind == "type" and code == exc.detail == "unproved_browser_popup")):
                 # The current resident labels these only before its input RPC.
@@ -1411,6 +1429,11 @@ class OwnedBrowser:
                 raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code) from exc
             if code == "cdp_read_failed" and prepress:
                 raise BrowserActionRefused("REFUSED", reason=prepress, delivery_reason=prepress) from exc
+            if native_select and _is_native_refusal(exc) and (
+                    code in _BROWSER_OPTION_REFUSALS or code == "browser_effect_already_present"):
+                option = action.get("text")
+                reason = f"{code} {json.dumps(option[:120])}" if option else code
+                raise BrowserActionRefused("REFUSED", reason=reason, delivery_reason=code) from exc
             if code in _BROWSER_INPUT_STALE:
                 reason = "stale_target" if code in {"stale_target", "stale_browser_target"} else prepress
                 raise BrowserActionRefused("STALE_FRAME", reason=reason,
@@ -1451,10 +1474,19 @@ class OwnedBrowser:
                   and effect["dialog"] in _DIALOG_KINDS):
                 browser_dialog = effect["dialog"]
                 browser_effect = ("structured-modal-opened", native_action["target"])
-            elif not modal and kind == "type" and effect.get("kind") == "field_value" and wire.sha256(effect.get("sha256")):
+            elif (not modal and not native_select and kind == "type" and effect.get("kind") == "field_value"
+                  and wire.sha256(effect.get("sha256"))):
+                browser_effect = ("structured-field-value", native_action["target"])
+            elif (native_select and (kind == "type" or select_key)
+                  and effect.get("kind") == "select_value" and isinstance(selected := effect.get("selected"), dict)
+                  and selected.get("events") == ["input", "change"]
+                  and isinstance(selected.get("value"), str) and isinstance(selected.get("label"), str)):
                 browser_effect = ("structured-field-value", native_action["target"])
             elif kind == "click" and effect.get("kind") == "focused_control":
                 browser_effect = ("structured-field-focus", native_action["target"])
+            elif (kind == "click" and effect.get("kind") == "form_submitted"
+                  and effect.get("trusted") is True and effect.get("default_prevented") is True):
+                browser_effect = ("form-submitted", native_action["target"])
             elif kind == "click" and effect.get("kind") == "unproved":
                 reason = effect.get("diagnostic")
                 if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
@@ -2797,7 +2829,8 @@ class SessionActor:
             return False
         if self.browser is not None and kind == "key":
             allowed = {"return", "enter", "escape"} if modal else {"return", "enter"}
-            return (action["keysym"] or "").lower() in allowed
+            keysym = (action["keysym"] or "").lower()
+            return keysym in allowed or (not modal and OwnedBrowser.select_key(observed, keysym))
         if kind == "select_window":
             return self.kind == "program" and observed.windows is not None
         if kind not in RASTER_ACTIONS:

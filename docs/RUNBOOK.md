@@ -6,7 +6,7 @@ Start the installed entry point with `mcp` and no task argument. Keep the same s
 
 On a dynamic connection, check `tools/list` for `standpoint_run` and read `result.run` from `standpoint_capabilities`. If the native branch is unavailable or the installed build or map differs, use `standpoint_propose` and `standpoint_wait_verify` for individual actions.
 
-For an owned Browser or Program, select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` with its opaque top-level `context`, a new `run_id`, `steps` and `timeout_ms`. Copy `schema` from `result.run.request` and `evidence_policy` from `result.run.evidence_policy`. Give each input at least the advertised `min_room_ms` for its route. Omit the control-v2 fields `request_id` and `dry_run` in both modes.
+For an owned Browser or Program, select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` with its opaque top-level `context`, a new `run_id`, `steps` and `timeout_ms`. Copy `schema` from `result.run.request` and `evidence_policy` from `result.run.evidence_policy`. Give each input at least the advertised `min_room_ms` for its route. The installed run policy exposes CDP, AT-SPI and visual GUI routes. Use observe, propose and wait for prepared serial sessions. Omit the control-v2 fields `request_id` and `dry_run` in both modes.
 
 Read the ordered `result.receipts` and `result.verified_prefix`. The native clock is in `result.timing`. The enclosing reply carries MCP timing and can provide a verified session `context` for the next observe or close. Observe again before starting a new plan.
 
@@ -35,7 +35,7 @@ Call `standpoint_observe` again if the successor is omitted, its target is missi
 
 `UNPROVED` calls for independent readback before choosing the next action. A successor view can be available even when the effect is unproved. A genuine Browser canvas effect can yield `UNPROVED` when the action lacks an input-bound witness. An external rerun of the original reproduction remains pending. [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
 
-After `CLEANUP_UNPROVED`, repeat `standpoint_session_close` on the same connection with the same opaque context and a fresh `request_id`. Replaying the original ID retrieves its recorded outcome. After `CLOSED`, the token can still recover a retained close reply under its original ID, and its cleanup authority is retired.
+After `CLEANUP_UNPROVED`, repeat `standpoint_session_close` on the same connection with the same opaque context and a fresh `request_id`. Replaying the original ID retrieves its recorded outcome. After `CLOSED`, the token can still recover a retained close reply under its original ID, and its cleanup authority is retired. A proved owned Browser close can report `close_method` as `graceful` or `group_drain` and `close_phases` for waits that ran. Each reported phase carries `elapsed_ns` and `outcome`. EOF evidence comes from process exit and the on-disk custody receipt. [Close ownership](../MAP.md#promises)
 
 For OCR, request `include: ["ocr"]` on observe. For the ready observation, use `ready_include: ["ocr"]` on open. Set `ocr_languages` on either call when needed. Use returned text and validated line boxes as observation data. Inspect OCR availability on the installed host. [Observation evidence](../MAP.md#promises)
 
@@ -47,7 +47,7 @@ The optional `timing` object in the first text item of a `tools/call` reply foll
 
 `admit` covers request decoding and transport validation. `dispatch` covers registry and coordinator activity outside the native spans. When the current response joins to native records, stages can identify `launch`, `observe_capture`, `atspi`, `cdp`, `dispatch_input` and `settle_probe`. The stage name fixes its kind. Only `queue_wait`, `poll_wait` and `settle_wait` have kind `wait`. Other blocking activity, including OCR and internal subcalls, falls within its enclosing work stage. `project` covers reply projection and `serialize` covers text and any image content. The v1 inventory stays frozen. Adding a stage requires v2.
 
-For `ACCEPTED`, `HOLD` and replayed replies, `total_ms` measures that individual call. Client-side polling and elapsed time from a prior call are outside its interval. Sort stages whose `kind` is `wait` by `ms` to compare observed waits across calls. Preserve the operation, terminal status and requested observation features with each sample. [Reply schema](../contracts/control-v2.schema.json)
+For `ACCEPTED`, `HOLD` and replayed replies, `total_ms` measures that individual call. Client-side polling and elapsed time from a prior call are outside its interval. Sort stages whose `kind` is `wait` by `ms` to compare observed waits across calls. Preserve the operation, terminal status and requested observation features with each sample. Browser proposals requesting a successor can also report `dispatch_breakdown.successor_projection` for non-native successor work. Lab TIM2/TIM3 measurements join the install receipt, release build identity and MCP build revision before comparing samples. [Reply schema](../contracts/control-v2.schema.json)
 
 ## Refusals and stalled calls
 

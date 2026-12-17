@@ -58,11 +58,21 @@ struct AuthorityDeadline {
     child_end: Option<Instant>,
     scale_children: bool,
     startup_cleanup_end: Option<Instant>,
+    cleanup_grace_end: Option<Instant>,
 }
 
 thread_local! {
     static DEADLINE: Cell<Option<AuthorityDeadline>> = const { Cell::new(None) };
     static TIMING: RefCell<Option<NativeTiming>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+type StartupBrowserBarrier = RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AUDISS39_OPEN_CUTOFF: Cell<Option<Instant>> = const { Cell::new(None) };
+    pub(crate) static AUDISS39_BROWSER_READY: StartupBrowserBarrier = const { RefCell::new(None) };
 }
 
 #[derive(Default, Serialize)]
@@ -177,6 +187,7 @@ impl AuthorityDeadline {
             child_end: None,
             scale_children,
             startup_cleanup_end: None,
+            cleanup_grace_end: None,
         }
     }
 
@@ -258,6 +269,8 @@ pub(crate) fn with_open_budget<T>(
         ..parent.limit(cutoff)
     }
     .enter_open(budget.operation_deadline());
+    #[cfg(test)]
+    AUDISS39_OPEN_CUTOFF.set(open_deadline());
     work()
 }
 
@@ -268,7 +281,10 @@ pub(crate) fn open_deadline() -> Option<Instant> {
 
 fn open_fault(error: Fault) -> Fault {
     if error.rc != 3 && open_deadline().is_some_and(|end| Instant::now() >= end) {
-        Fault::refuse("deadline")
+        Fault {
+            detail: error.detail,
+            ..Fault::refuse("deadline")
+        }
     } else {
         error
     }
@@ -276,15 +292,40 @@ fn open_fault(error: Fault) -> Fault {
 
 fn open_cleanup_scope() -> Option<OpenDeadlineGuard> {
     let current = DEADLINE.get()?;
+    let end = current.startup_cleanup_end?;
+    // Share one grace period across notification, TERM and all owned groups.
+    // Leave the rest of the reserve for forced exits, reaping and removal proof.
+    let grace_end = current.work_end + end.saturating_duration_since(current.work_end) / 2;
     Some(
         AuthorityDeadline {
-            work_end: current.startup_cleanup_end?,
+            work_end: end,
             child_end: None,
             startup_cleanup_end: None,
+            cleanup_grace_end: Some(grace_end),
             ..current
         }
         .enter_open(current.end()),
     )
+}
+
+pub(crate) fn open_cleanup_end() -> Option<Instant> {
+    let current = DEADLINE.get()?;
+    current.cleanup_grace_end.map(|_| current.end())
+}
+
+pub(crate) fn open_cleanup_grace(until: Instant) -> Instant {
+    DEADLINE
+        .get()
+        .and_then(|current| current.cleanup_grace_end)
+        .map_or(until, |end| until.min(end))
+}
+
+pub(crate) fn with_open_cleanup_grace<T>(work: impl FnOnce() -> T) -> T {
+    let _scope = DEADLINE.get().and_then(|current| {
+        let end = current.cleanup_grace_end?;
+        Some(current.limit_child(end).enter_open(current.end()))
+    });
+    work()
 }
 
 pub(crate) fn authority_live() -> Result<()> {
@@ -1422,21 +1463,7 @@ impl ProgramPublication {
     fn raster_input(&self, main: u32) -> Value {
         let (pointer, key, text) = match self.raster_snapshot(main, true) {
             Ok(None) => (true, true, true),
-            Ok(Some(snapshot)) => {
-                let pointer = !ProgramEdit::ambiguous_editable(snapshot);
-                // Key and text gestures both resolve the focused target.
-                let target =
-                    ProgramEdit::raster_target(snapshot, &Gesture::VisualText(String::new()));
-                let key = target
-                    .as_ref()
-                    .is_ok_and(|target| target.is_some() || pointer);
-                let editable = match target {
-                    Ok(Some(ProgramTarget::Editable(edit))) => Some(edit),
-                    _ => None,
-                };
-                let text = key && ProgramEdit::raster_text_receiver(&self.drawable, main, editable);
-                (pointer, key, text)
-            }
+            Ok(Some(snapshot)) => ProgramEdit::joined_raster_input(snapshot, &self.drawable, main),
             Err(_) => (false, false, false),
         };
         json!({"pointer": pointer, "key": key, "text": text})
@@ -1558,6 +1585,25 @@ impl ProgramEdit {
 
     fn raster_text_receiver(w: &Witness, main: u32, editable: Option<&Editable>) -> bool {
         !Self::expects_editor(w, main) || editable.is_some_and(|edit| edit.focused)
+    }
+
+    fn joined_raster_input(
+        snapshot: &ProgramSnapshot,
+        drawable: &Witness,
+        main: u32,
+    ) -> (bool, bool, bool) {
+        let pointer = !Self::ambiguous_editable(snapshot);
+        // Key and text gestures both resolve the focused target.
+        let target = Self::raster_target(snapshot, &Gesture::VisualText(String::new()));
+        let key = target
+            .as_ref()
+            .is_ok_and(|target| target.is_some() || pointer);
+        let editable = match target {
+            Ok(Some(ProgramTarget::Editable(edit))) => Some(edit),
+            _ => None,
+        };
+        let text = key && Self::raster_text_receiver(drawable, main, editable);
+        (pointer, key, text)
     }
 
     fn ambiguous_editable(snapshot: &ProgramSnapshot) -> bool {
@@ -3079,7 +3125,7 @@ impl Binding {
             if fault.rc == 2
                 && matches!(
                     fault.code.as_str(),
-                    "unproved_browser_popup" | "js_dialog_open"
+                    "unproved_browser_popup" | "browser_tooltip_overlap" | "js_dialog_open"
                 )
             {
                 fault.detail = format!("{}_pre_input", fault.code);
@@ -5327,6 +5373,10 @@ impl Service {
                         info["clone"] = copy.clone();
                     }
                     info["secrets"] = owned.secrets_receipt();
+                    #[cfg(test)]
+                    if let Some(ready) = AUDISS39_BROWSER_READY.take() {
+                        ready();
+                    }
                     if open_deadline().is_some() {
                         authority_live()?;
                     }
@@ -10817,11 +10867,68 @@ mod tests {
     }
 
     #[test]
+    fn authority_open_fault_preserves_staged_and_cleanup_detail() {
+        let budget = RequestBudget::current(Kind::OwnedOpen).limit(Duration::from_millis(500));
+        x11::deadline(budget.operation_deadline());
+        with_open_budget(budget, Kind::OwnedOpen, || {
+            let staged = environment::browser_open_stage(
+                Fault::refuse("profile_clone_timeout"),
+                "profile_clone",
+                None,
+            );
+            let detail = staged.detail.clone();
+            let expired = open_fault(staged);
+            assert_eq!((expired.rc, expired.code.as_str()), (2, "deadline"));
+            assert_eq!(expired.detail, detail);
+
+            let cleanup = Fault::cleanup("owned group still running");
+            let expired = open_fault(cleanup.clone());
+            assert_eq!(
+                (expired.rc, expired.code, expired.detail),
+                (cleanup.rc, cleanup.code, cleanup.detail)
+            );
+        });
+    }
+
+    #[test]
+    fn authority_open_child_budget_uses_admitted_scale() {
+        let calibration = crate::budget::Calibration::from_load(
+            None,
+            None,
+            crate::budget::CpuCapacity {
+                affinity_cpus: None,
+                quota_cpus: None,
+                effective_cpus: None,
+            },
+        );
+        let budget = RequestBudget::start(calibration, Kind::Ordinary);
+        with_open_budget(budget, Kind::Ordinary, || {
+            let original = Duration::from_millis(500);
+            let scaled = budget.scaled(0.5);
+            assert!(scaled > original);
+            let before = Instant::now();
+            let end = child_deadline(0.5, original);
+            assert!(end >= before + scaled && end <= Instant::now() + scaled);
+        });
+    }
+
+    #[test]
     fn authority_open_cleanup_restores_x11_and_authority_deadlines() {
         let display = TestDisplay::new();
         let actor = display.connect();
         let Binding { x, w, owned, .. } = program_fixture(&display, &actor);
         let mut owned = owned.unwrap();
+        let short = RequestBudget::current(Kind::Ordinary).limit(Duration::from_millis(500));
+        let startup_probe = display.connect();
+        x11::deadline(short.operation_deadline());
+        with_open_budget(short, Kind::Ordinary, || {
+            assert!(open_deadline().unwrap() <= Instant::now());
+            assert!(
+                startup_probe.sync().is_err(),
+                "X11 must use the expired startup cutoff"
+            );
+        });
+
         let budget = RequestBudget::current(Kind::OwnedOpen).limit(Duration::from_secs(7));
         let operation_end = budget.operation_deadline();
         let cleanup_end = operation_end - budget.scaled(COMPLETION_RESERVE_SECONDS);
@@ -10902,6 +11009,44 @@ mod tests {
     }
 
     #[test]
+    fn program_ax_joined_raster_without_focused_receiver() {
+        let mut drawable = Witness {
+            xid: 2,
+            pid: 3,
+            start_time: 4,
+            executable: "gedit".into(),
+            class: String::new(),
+            parent: 1,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            depth: 24,
+            visual: 5,
+        };
+        for (reason, editor, expected) in [
+            ("ax_ambiguous_editable", true, (false, false, false)),
+            ("ax_ambiguous_editable", false, (false, false, false)),
+            ("ax_tree_incomplete", true, (true, true, false)),
+            ("ax_tree_incomplete", false, (true, true, true)),
+        ] {
+            drawable
+                .executable
+                .set_file_name(if editor { "gedit" } else { "fixture" });
+            let snapshot = ProgramSnapshot {
+                editable: Err(reason.into()),
+                targets: Vec::new(),
+                click_budget_omitted: false,
+            };
+            assert_eq!(
+                ProgramEdit::joined_raster_input(&snapshot, &drawable, drawable.xid),
+                expected,
+                "{reason}, editor={editor}"
+            );
+        }
+    }
+
+    #[test]
     fn program_ax_pending_does_not_issue_targets_and_reader_fault_survives() {
         let f = RasterFixture::new();
         let init = Fault {
@@ -10961,6 +11106,28 @@ mod tests {
         let observed = f.binding.lock().unwrap().program_editable(id).unwrap().0;
         assert_eq!(observed["ax_readiness"], "unavailable");
         assert_eq!(observed["reason"], init.code);
+
+        let mut b = f.binding.lock().unwrap();
+        let mut other = b.w.clone();
+        other.parent = other.parent.wrapping_add(1);
+        b.program_edit.as_mut().unwrap().publication = Some(ProgramPublication {
+            frame: id.into(),
+            drawable: other,
+            ax: ProgramAx::Pending(Fault::refuse(APP_UNREGISTERED)),
+        });
+        let blocked = b.program_editable(id).unwrap().0;
+        assert_eq!(blocked["reason"], "ax_bridge_unavailable");
+        assert_eq!(
+            blocked["raster_input"],
+            json!({"pointer":false,"key":false,"text":false})
+        );
+        b.program_edit = None;
+        let fallback = b.program_editable(id).unwrap().0;
+        assert_eq!(fallback["reason"], "ax_bridge_unavailable");
+        assert_eq!(
+            fallback["raster_input"],
+            json!({"pointer":true,"key":true,"text":true})
+        );
     }
 
     #[test]
@@ -11233,6 +11400,63 @@ Gtk.main()
     }
 
     #[test]
+    fn program_ax_unregistered_raster_requires_a_matching_recheck() {
+        let f = RasterFixture::new();
+        let frame = f.frame();
+        let id = frame["frame_id"].as_str().unwrap();
+        let unregistered = Fault::refuse(APP_UNREGISTERED);
+        {
+            let mut b = f.binding.lock().unwrap();
+            b.program_edit = Some(ProgramEdit {
+                reader: Err(unregistered.clone()),
+                startup_read: false,
+                raster_access: None,
+                publication: Some(ProgramPublication {
+                    frame: id.into(),
+                    drawable: b.w.clone(),
+                    ax: ProgramAx::Pending(unregistered),
+                }),
+                history: None,
+            });
+        }
+        let mut copy = f.proposal(&frame, "unregistered-copy", "copy", json!({}));
+        copy["decision"]["expectation"] = json!({"kind":"state_change","region":null});
+        let refused = f.run(&copy, false).unwrap();
+        assert_eq!(refused["terminal"]["reason"], APP_UNREGISTERED, "{refused}");
+        assert_eq!(refused["terminal"]["dispatch_count"], 0, "{refused}");
+        assert!(raster_events(&f.actor).is_empty());
+
+        {
+            let mut b = f.binding.lock().unwrap();
+            b.program_edit.as_mut().unwrap().reader = Err(Fault::refuse("ax_bus_unavailable"));
+        }
+        let changed = f.run(&f.click(&frame, "changed-reader"), false).unwrap();
+        assert_eq!(
+            changed["terminal"]["reason"], "ax_bus_unavailable",
+            "{changed}"
+        );
+        assert_eq!(changed["terminal"]["dispatch_count"], 0, "{changed}");
+        assert!(raster_events(&f.actor).is_empty());
+
+        f.binding
+            .lock()
+            .unwrap()
+            .program_edit
+            .as_mut()
+            .unwrap()
+            .reader = Err(Fault::refuse(APP_UNREGISTERED));
+        let clicked = f
+            .run(&f.click(&frame, "unregistered-click"), false)
+            .unwrap();
+        assert_eq!(clicked["terminal"]["status"], "unproved", "{clicked}");
+        assert_eq!(clicked["terminal"]["dispatch_count"], 1, "{clicked}");
+        assert!(matches!(
+            raster_events(&f.actor).as_slice(),
+            [Event::ButtonPress(_), Event::ButtonRelease(_)]
+        ));
+    }
+
+    #[test]
     fn authority_program_read_refuses_before_raster_delivery_or_publication() {
         let f = RasterFixture::new();
         let frame = f.frame();
@@ -11431,22 +11655,27 @@ Gtk.main()
 
     #[test]
     fn gtcx_browser_pre_input_faults_keep_provenance_only_before_dispatch() {
-        let display = TestDisplay::new();
-        let actor = display.connect();
-        let mut binding = program_fixture(&display, &actor);
-        for (code, click) in [("unproved_browser_popup", false), ("js_dialog_open", true)] {
+        for (code, click) in [
+            ("unproved_browser_popup", false),
+            ("browser_tooltip_overlap", false),
+            ("js_dialog_open", true),
+        ] {
+            let display = TestDisplay::new();
+            let actor = display.connect();
+            let mut binding = program_fixture(&display, &actor);
             let fault = binding
                 .finish_browser_input(Err(Fault::refuse(code)), false, click, "pre_doc")
                 .unwrap_err();
             assert_eq!(fault.code, code);
             assert_eq!(fault.detail, format!("{code}_pre_input"));
             assert!(!binding.uncertain);
+
+            let fault = binding
+                .finish_browser_input(Err(Fault::refuse(code)), true, false, "pre_doc")
+                .unwrap_err();
+            assert_eq!(fault.code, "delivery_uncertain");
+            assert!(binding.uncertain);
         }
-        let fault = binding
-            .finish_browser_input(Err(Fault::refuse("js_dialog_open")), true, false, "pre_doc")
-            .unwrap_err();
-        assert_eq!(fault.code, "delivery_uncertain");
-        assert!(binding.uncertain);
     }
 
     #[test]
