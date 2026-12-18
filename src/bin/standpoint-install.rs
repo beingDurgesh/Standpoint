@@ -2535,7 +2535,6 @@ fn distro_python_binds_dpkg_identity_path_and_bytes() {
     };
     let foreign = if arch == "amd64" { "arm64" } else { "amd64" };
     let Ok(python) = open_python(Path::new(DISTRO_PYTHON)) else {
-        eprintln!("{DISTRO_PYTHON} AUSENTE");
         return;
     };
     let row = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
@@ -2587,7 +2586,6 @@ fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
         return;
     };
     let Ok(python) = open_python(Path::new(DISTRO_PYTHON)) else {
-        eprintln!("{DISTRO_PYTHON} AUSENTE");
         return;
     };
     let work = env::temp_dir();
@@ -2716,7 +2714,6 @@ fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
 fn abi3_release_admits_trusted_newer_cpython() {
     use std::os::unix::fs::PermissionsExt;
     let Ok(python) = open_python(&fs::canonicalize("/usr/bin/python3").unwrap()) else {
-        eprintln!("/usr/bin/python3 AUSENTE");
         return;
     };
     let work = env::temp_dir();
@@ -2850,7 +2847,6 @@ fn abi3_release_admits_trusted_newer_cpython() {
 fn abi3_admission_parity_and_abi_refusals() {
     use std::os::unix::fs::PermissionsExt;
     let Ok(python) = open_python(&fs::canonicalize("/usr/bin/python3").unwrap()) else {
-        eprintln!("/usr/bin/python3 AUSENTE");
         return;
     };
     let work = env::temp_dir();

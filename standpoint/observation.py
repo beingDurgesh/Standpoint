@@ -28,7 +28,9 @@ _COMPACT_CALCULATOR_LIMIT = 12
 _COMPACT_EDITABLE_PROGRAM_LIMIT = 12
 _CALCULATOR_KEYPAD = frozenset("0123456789+=")
 _OCR_UNAVAILABLE = {"ocr_unavailable", "ocr_binary_unavailable", "ocr_data_unavailable"}
-_OCR_LIMITATIONS = _OCR_UNAVAILABLE | {"ocr_label_limit", "ocr_timeout"}
+_OCR_LIMITATIONS = _OCR_UNAVAILABLE | {"ocr_label_limit", "ocr_no_text", "ocr_timeout"}
+_OCR_BLOCK_AMBIGUOUS = "ocr_block_ambiguous"
+_OCR_MARK_TEXT_LIMIT = 128  # Match the native crop label bound.
 
 _NS_PER_SECOND = 1_000_000_000
 
@@ -319,11 +321,15 @@ def _ocr(frame, meta, text, options):
         return {"status": "unavailable" if reason in _OCR_UNAVAILABLE else "failed"}, reason
 
 
-def _box_iou(a, b):
+def _box_intersection(a, b):
     left, top = max(a["x"], b["x"]), max(a["y"], b["y"])
     right = min(a["x"] + a["w"], b["x"] + b["w"])
     bottom = min(a["y"] + a["h"], b["y"] + b["h"])
-    intersection = max(0, right - left) * max(0, bottom - top)
+    return max(0, right - left) * max(0, bottom - top)
+
+
+def _box_iou(a, b):
+    intersection = _box_intersection(a, b)
     return intersection / (a["w"] * a["h"] + b["w"] * b["h"] - intersection) if intersection else 0
 
 
@@ -364,10 +370,46 @@ def _visual_targets(frame, meta, semantic_boxes):
     return targets, limits, geometry
 
 
+def _join_ocr_blocks(selected, geometry, blocks):
+    matches = {identity: [] for identity in selected}
+    mark_boxes = [(identity, dict(zip(("x", "y", "w", "h"), bounds, strict=True))) for identity, bounds in geometry]
+    for block in blocks:
+        box = block["box"]
+        block_area = box["w"] * box["h"]
+        overlaps = [(identity, mark_box, 4 * area >= 3 * block_area) for identity, mark_box in mark_boxes
+                    if (area := _box_intersection(box, mark_box))]
+        covering_boxes = [mark_box for _, mark_box, covers_text in overlaps if covers_text]
+        # A substantial overlap can enclose smaller marks made from the same glyphs.
+        candidates = [
+            (identity, covers_text) for identity, mark_box, covers_text in overlaps
+            if covers_text or not any(
+                _box_intersection(mark_box, outer) == mark_box["w"] * mark_box["h"]
+                for outer in covering_boxes
+            )
+        ]
+        for identity, covers_text in candidates:
+            if identity in matches:
+                matches[identity].append((block, covers_text, len(candidates)))
+    reasons = set()
+    for identity, candidates in matches.items():
+        if not candidates:
+            continue
+        row = selected[identity]
+        block, covers_text, mark_count = candidates[0]
+        if len(candidates) != 1 or mark_count != 1:
+            row["label_reason"] = _OCR_BLOCK_AMBIGUOUS
+            reasons.add(_OCR_BLOCK_AMBIGUOUS)
+            continue
+        if covers_text and len(block["text"]) <= _OCR_MARK_TEXT_LIMIT:
+            row["name"] = block["text"]
+    return reasons
+
+
 def _label_retained_marks(frame, meta, rows, geometry, limits, options):
-    selected = {row["id"]: row for row in rows if row["source"] == "visual"}
+    selected = {row["id"]: row for row in rows if row["source"] == "visual" and not row["name"]}
+    reasons = set()
     if not selected:
-        return set()
+        return reasons
     indices = [index for index, (identity, _) in enumerate(geometry) if identity in selected]
     try:
         label = getattr(frame, "_label_marks", None)
@@ -381,18 +423,30 @@ def _label_retained_marks(frame, meta, rows, geometry, limits, options):
             name = label["text"] if label.get("trusted") is False else ""
             updates.append((selected[mark["id"]], name, mark.get("label_reason")))
         ocr = inventory.get("ocr") or {}
-        reasons = {reason for _, _, reason in updates} | {ocr.get("code"), ocr.get("reason")}
-        if ocr.get("status") == "unavailable" or reasons & _OCR_UNAVAILABLE:
-            reasons.add("ocr_unavailable")
+        crop_reasons = {reason for _, _, reason in updates} | {ocr.get("code"), ocr.get("reason")}
+        unavailable = None
+        if ocr.get("status") == "unavailable":
+            unavailable = next((code for code in (ocr.get("reason"), ocr.get("code")) if code in _OCR_UNAVAILABLE),
+                               "ocr_unavailable")
+            crop_reasons.add(unavailable)
+        if crop_reasons & _OCR_UNAVAILABLE:
+            crop_reasons.add("ocr_unavailable")
         for row, name, reason in updates:
             row["name"] = name
+            if not name and reason is None:
+                reason = unavailable
             if reason:
-                row["label_reason"] = reason
-        return reasons & _OCR_LIMITATIONS
+                row.setdefault("label_reason", reason)
+        reasons.update(crop_reasons & _OCR_LIMITATIONS)
     except (AttributeError, OSError, ValueError, KeyError, TypeError) as error:
         reason = _ocr_failure(error)
-        reasons = {"ocr_unavailable", reason} if reason in _OCR_UNAVAILABLE else {reason}
-        return reasons & _OCR_LIMITATIONS
+        if reason in _OCR_UNAVAILABLE:
+            reasons.add("ocr_unavailable")
+            for row in selected.values():
+                row.setdefault("label_reason", reason)
+        if reason in _OCR_LIMITATIONS:
+            reasons.add(reason)
+    return reasons
 
 
 def _target_order(row, calculator):
@@ -457,13 +511,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     # Visual marks belong to the compact inventory. The full form keeps its AX rows.
     scan_marks = compact and "click_at" in raster_actions
     labels_on_request = source in {"cdp", "atspi"} and bool(targets) and not {"labels", "ocr"} & include
-    # Labels and OCR read the frame. Neither spawns on a frame proved blank.
-    label_marks = scan_marks and not labels_on_request and not visual_pending
-    skip_ocr = visual_pending and "ocr" in include and ocr_text is None
-    ocr_options = {} if ocr_languages is None else {"languages": ocr_languages}
-    if ocr_expires_ns is not None and (label_marks or ("ocr" in include and ocr_text is None and not skip_ocr)):
-        if budget := getattr(frame, "ocr_budget", None):
-            ocr_options["budget"] = budget(ocr_expires_ns)
     if scan_marks:
         with _dispatch_span("marks", enabled=kind == "program"):
             semantic_boxes = [target["box"] for target in targets if target["actions"]]
@@ -484,18 +531,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         raster_actions.clear()
         visual = []
         mark_limits = None
-    ocr, reason = (_ocr(frame, meta, ocr_text, ocr_options) if "ocr" in include and not skip_ocr
-                   else ({"status": "omitted"}, None))
-    if "status" in image and (not compact or image["status"] != "omitted"):
-        limitations.append("image_" + image["status"])
-    if ocr["status"] != "available" and (not compact or "ocr" in include):
-        limitations.append("ocr_" + ocr["status"])
-    ocr_limit_index = len(limitations)
-    structure = {"source": "none"}
-    if "structure" not in include:
-        limitations.append("structure_omitted")
-    elif source == "none":
-        limitations.append("structure_unavailable")
     compact_targets = targets
     if visual:
         visual_boxes = [mark["box"] for mark in visual]
@@ -517,12 +552,48 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             inventory = inventory[:limit]
             if mark_limits is not None:
                 mark_limits["limit"] = min(mark_limits["limit"], limit)
+    retained_marks = sum(row["source"] == "visual" for row in inventory) if mark_limits is not None else 0
+    # Labels and OCR read the frame. Neither spawns on a frame proved blank.
+    label_marks = retained_marks > 0 and not labels_on_request and not visual_pending
+    read_ocr = "ocr" in include and (not visual_pending or ocr_text is not None)
+    read_label_blocks = (label_marks and "labels" in include and ocr_text is None
+                         and callable(getattr(frame, "ocr_blocks", None)))
+    ocr_options = {} if ocr_languages is None else {"languages": ocr_languages}
+    if ocr_expires_ns is not None and (label_marks or (read_ocr and ocr_text is None)):
+        if budget := getattr(frame, "ocr_budget", None):
+            ocr_options["budget"] = budget(ocr_expires_ns)
+    ocr, reason = {"status": "omitted"}, None
+    if read_ocr or read_label_blocks:
+        with _dispatch_span("marks", enabled=kind == "program" and not read_ocr):
+            ocr, reason = _ocr(frame, meta, ocr_text, ocr_options)
+    if "status" in image and (not compact or image["status"] != "omitted"):
+        limitations.append("image_" + image["status"])
+    if ocr["status"] != "available" and (not compact or "ocr" in include):
+        limitations.append("ocr_" + ocr["status"])
+    if kind == "browser":
+        limitations.extend(
+            f"unproved_browser_popup:{target['id']}"
+            for target in inventory
+            if target["source"] == "cdp" and target["id"].startswith("datalist-")
+        )
     ocr_reasons = set()
-    if label_marks and visual:
+    if label_marks:
         with _dispatch_span("marks", enabled=kind == "program"):
-            ocr_reasons = _label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options)
+            if reason in _OCR_UNAVAILABLE:
+                for row in inventory:
+                    if row["source"] == "visual" and not row["name"]:
+                        row.setdefault("label_reason", reason)
+                ocr_reasons.update(("ocr_unavailable", reason))
+            else:
+                if blocks := ocr.get("blocks"):
+                    selected = {row["id"]: row for row in inventory if row["source"] == "visual"}
+                    ocr_reasons.update(_join_ocr_blocks(selected, geometry, blocks))
+                ocr_reasons.update(_label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options))
+                if not read_ocr and ocr["status"] == "failed" and any(
+                    row["source"] == "visual" and not row["name"] for row in inventory
+                ):
+                    ocr_reasons.add("ocr_failed")
     if mark_limits is not None:
-        retained_marks = sum(row["source"] == "visual" for row in inventory)
         if labels_on_request and retained_marks:
             mark_limits["labels"] = "on_request"
             ocr_reasons.add("mark_labels_on_request")
@@ -530,12 +601,17 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         mark_limits["truncated"] |= not mark_limits["scan_complete"] or mark_limits["omitted"] > 0
     if reason in _OCR_LIMITATIONS:
         ocr_reasons.add(reason)
-    limitations[ocr_limit_index:ocr_limit_index] = sorted(ocr_reasons.difference(limitations))
+    limitations.extend(sorted(ocr_reasons.difference(limitations)))
+    if "structure" not in include:
+        limitations.append("structure_omitted")
+    elif source == "none":
+        limitations.append("structure_unavailable")
     if retained_targets is not None:
         retained_targets.extend(inventory)
     if compact and "targets" not in include:
         inventory = [dict(row, name=row["name"][:64]) for row in inventory]
     inventory_sha = digest(json_bytes(inventory))
+    structure = {"source": "none"}
     if "structure" in include and source != "none":
         structure = {"source": source}
         structure.update({"inventory_sha256": inventory_sha} if compact else {"nodes": list(targets)})
@@ -585,7 +661,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                   "sha256": meta["sha256"], "coordinate_space": "guest" if kind == "vm" else "surface"},
         "surface": {"kind": kind, "mode": {"browser": "private_profile", "vm": "guest_viewer"}.get(kind, "owned"),
                     "window_id": str(meta["xid"]), "modal": modal},
-        "capabilities": {"image": "sha256" in image, "ocr": ocr["status"] == "available",
+        "capabilities": {"image": "sha256" in image, "ocr": "ocr" in include and ocr["status"] == "available",
                          "cdp": structure["source"] == "cdp" or any(t["source"] == "cdp" for t in inventory),
                          "atspi": structure["source"] == "atspi" or any(t["source"] == "atspi" for t in inventory),
                          "input": input_available,

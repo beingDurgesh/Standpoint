@@ -8,13 +8,15 @@ use crate::{
     require,
     run_protocol::{
         self, Admission, Expect, MAX_RECEIPT_BYTES, MAX_REPLY_BYTES, MAX_STEPS, Observation, Plan,
-        Predicate, Receipt, Reply, ReplySchema, Request, RunStatus, Step, StepStatus, Timing,
+        Predicate, Receipt, Reply, ReplySchema, Request, Return, RunStatus, Step, StepStatus,
+        Timing,
     },
+    run_reactor::{InputCheck, record_input_checks},
 };
 use rustix::fs::{FallocateFlags, RenameFlags, fallocate, renameat_with};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
-use std::{os::unix::fs::FileExt, time::Instant};
+use std::{io::Write, os::unix::fs::FileExt, time::Instant};
 
 /// All three components come from the authenticated resident, never the request.
 #[derive(Clone, Copy)]
@@ -45,6 +47,67 @@ pub struct JournalTiming {
     pub barrier: Barrier,
     pub index: Option<u8>,
     pub journal_sync_ns: u64,
+}
+
+#[derive(Serialize)]
+struct StepChecks {
+    index: u8,
+    checks: Vec<InputCheck>,
+}
+
+/// A private timing row for the existing resident log. It carries no grant
+/// or input payload and is separate from the durable receipt and reply codecs.
+#[derive(Serialize)]
+pub(crate) struct ReceiptTiming {
+    run_id_sha256: String,
+    plan_digest: String,
+    admission_ns: u64,
+    requested_return: Return,
+    effective_return: &'static str,
+    min_room_ms: Vec<Option<u32>>,
+    refused_index: Option<usize>,
+    steps: Vec<StepChecks>,
+}
+
+impl ReceiptTiming {
+    pub(crate) fn new(
+        plan: &Plan,
+        plan_digest: String,
+        admission_ns: u64,
+        min_room_ms: Vec<Option<u32>>,
+    ) -> Self {
+        Self {
+            run_id_sha256: digest(plan.run_id.as_bytes()),
+            plan_digest,
+            admission_ns,
+            requested_return: plan.projection,
+            // Record::reply renders one shared shape for both modes. A
+            // refusal also supplies no projection evidence.
+            effective_return: "unknown",
+            min_room_ms,
+            refused_index: None,
+            steps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn refuse(mut self, index: usize) {
+        self.refused_index = Some(index);
+        self.write();
+    }
+
+    fn write(&self) {
+        let stderr = std::io::stderr();
+        // The launcher already redirects resident logs. Avoid blocking on a
+        // reader when this code runs inside an embedded or serial MCP host.
+        if !rustix::fs::fstat(&stderr).is_ok_and(|stat| {
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+        }) {
+            return;
+        }
+        if let Ok(row) = serde_json::to_string(self) {
+            let _ = writeln!(stderr.lock(), "standpoint.run.join/v1 {row}");
+        }
+    }
 }
 
 fn timed_sync(
@@ -633,6 +696,12 @@ impl Ledger {
             }
             Ok(())
         })?;
+        let receipt_timing = ReceiptTiming::new(
+            &plan,
+            record.plan_digest.clone(),
+            claim.admission_ns,
+            claim.min_room_ms,
+        );
         Ok(RunAdmission::Execute(Run {
             plan: Box::new(plan),
             record,
@@ -641,6 +710,7 @@ impl Ledger {
             segment: segment.map(Box::new),
             staged: None,
             timing,
+            receipt_timing: Box::new(receipt_timing),
             fenced: false,
         }))
     }
@@ -699,6 +769,7 @@ pub struct Run<'a> {
     segment: Option<Box<Segment>>,
     staged: Option<InFlight<'a>>,
     timing: Vec<JournalTiming>,
+    receipt_timing: Box<ReceiptTiming>,
     fenced: bool,
 }
 
@@ -709,6 +780,7 @@ impl Drop for Run<'_> {
         if self.current.check_inode().is_err() {
             self.spare.temporary = false;
         }
+        self.receipt_timing.write();
     }
 }
 
@@ -771,7 +843,12 @@ impl<'a> Run<'a> {
         dispatch: impl FnOnce(&Step, &mut Receipt) -> Result<()>,
     ) -> Result<&Receipt> {
         let (mut terminal, flight) = self.begin(index, proposal, epoch, sequence)?;
-        dispatch(&self.plan.steps[usize::from(index)], &mut terminal)?;
+        let (outcome, checks) =
+            record_input_checks(|| dispatch(&self.plan.steps[usize::from(index)], &mut terminal));
+        if !checks.is_empty() {
+            self.receipt_timing.steps.push(StepChecks { index, checks });
+        }
+        outcome?;
         self.finish(terminal, next_proposal, flight)
     }
 

@@ -8,7 +8,7 @@ Python owns session custody, public observations and verification. Rust binds in
 
 ## Support
 
-Version 0.0.28 adds settlement for isolated Browser canvas repaints in bounded MCP runs and reports more detail during owned Chrome teardown. Source and fixture checks cover these changes. Full installed qualification is pending. [Release notes](CHANGELOG.md#0028--2026-12-17)
+Version 0.0.29 improves native Browser datalist handling, gedit insert verification, OCR labels for visual marks, and graphical VM recovery. Full installed qualification is pending. [Release notes](CHANGELOG.md#0029--2026-12-18)
 
 | Surface | Evidence |
 |---|---|

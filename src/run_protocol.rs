@@ -3,7 +3,7 @@
 //! claim, including on rejoin. Nothing here issues grants or input.
 use crate::{
     Fault, Result,
-    action::{valid_id, valid_text},
+    action::{mono_ns, run_journal::ReceiptTiming, valid_id, valid_text},
     frame::digest,
     native::digest_form,
     require,
@@ -612,7 +612,7 @@ impl Step {
         }
     }
 
-    fn check(&self, frame: &Observation<'_>, index: usize, run_ms: u32) -> Result<()> {
+    fn check(&self, frame: &Observation<'_>, index: usize, run_ms: u32) -> Result<Option<u32>> {
         require(self.timeout_ms <= run_ms, "invalid_timeout")?;
         if let Some(predicate) = &self.precondition {
             predicate.check(frame, index, self.timeout_ms, false)?;
@@ -621,7 +621,7 @@ impl Step {
             predicate.check(frame, index, self.timeout_ms, true)?;
         }
         if self.is_read() {
-            return Ok(());
+            return Ok(None);
         }
         let (Some(target), Some(expect)) = (&self.target, &self.expect) else {
             return Err(Fault::refuse("invalid_input_step"));
@@ -670,14 +670,12 @@ impl Step {
             ),
             "unsupported_expectation",
         )?;
-        // This is an upper bound at admission. The owner must recheck actual
-        // remaining time and receiver-specific costs before each dispatch.
-        let minimum = frame
+        frame
             .capabilities
             .min_room_ms
             .get(&route)
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        require(self.timeout_ms >= *minimum, "deadline")
+            .map(|&minimum| Some(minimum))
+            .ok_or_else(|| Fault::refuse("unsupported"))
     }
 }
 
@@ -687,7 +685,7 @@ pub enum RequestSchema {
     V1,
 }
 
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Return {
     #[default]
@@ -803,6 +801,8 @@ pub struct Claim {
     pub binding: String,
     pub run_id: String,
     pub plan_digest: String,
+    pub(crate) admission_ns: u64,
+    pub(crate) min_room_ms: Vec<Option<u32>>,
     evidence_policy: String,
     steps: Vec<StepClaim>,
 }
@@ -870,9 +870,20 @@ pub fn admit(
         plan.evidence_policy == frame.capabilities.evidence_policy,
         "invalid_policy",
     )?;
+    let admission_ns = mono_ns();
+    let mut min_room_ms = Vec::with_capacity(plan.steps.len());
     let mut steps = Vec::with_capacity(plan.steps.len());
     for (index, step) in plan.steps.iter().enumerate() {
-        step.check(frame, index, plan.timeout_ms)?;
+        let minimum = step.check(frame, index, plan.timeout_ms)?;
+        min_room_ms.push(minimum);
+        // The declared timeout bounds the available room. The input gate
+        // checks the actual remainder and the receiver-specific minimum.
+        if minimum.is_some_and(|minimum| step.timeout_ms < minimum) {
+            if let Ok(bytes) = request.encode() {
+                ReceiptTiming::new(plan, digest(&bytes), admission_ns, min_room_ms).refuse(index);
+            }
+            return Err(Fault::refuse("deadline"));
+        }
         steps.push(StepClaim {
             action_digest: step.action_digest()?,
             expectation_digest: step.expectation_digest()?,
@@ -884,6 +895,8 @@ pub fn admit(
         binding: binding.into(),
         run_id: plan.run_id.clone(),
         plan_digest: digest(&request.encode()?),
+        admission_ns,
+        min_room_ms,
         evidence_policy: plan.evidence_policy.clone(),
         steps,
     };

@@ -18,6 +18,7 @@ from select import POLLIN, poll
 import shutil
 import sqlite3
 import stat
+import sys
 from threading import Event, Lock, RLock, Thread, Timer, get_ident
 import time
 from types import SimpleNamespace
@@ -47,8 +48,8 @@ from standpoint.protocol import (
 from standpoint.observation import (
     BROWSER_FIRST_PAINT_PENDING, BROWSER_VISUAL_PENDING, DESCRIPTION_LIMIT, POINTER_ACTIONS, RASTER_ACTIONS,
     SCHEMA as OBSERVATION_SCHEMA, ObservationEvidence,
-    compact_browser_tabs, observation_expiry, observation_remaining_ns, program_editable, public_observation,
-    public_target, _program_witness,
+    compact_browser_tabs, observation_expiry, observation_remaining_ns, public_observation,
+    public_target, _edit_witness, _program_witness, _read_program_witness,
 )
 from standpoint.discovery import BrowserInventory, InvalidCursor, PreparedVmInventory, ProgramInventory, _account_root
 from standpoint.prepared_vm import (
@@ -702,6 +703,7 @@ class Proposal:
     recovery: tuple | None = None
     scale: float | None = None
     deadline: float | None = None
+    rejoined_dispatch_count: int | None = None
     # Private V1 shadow state. None of it reaches a reply or a closed proposal.
     feedback: object = None
     sample: _ShadowSample | None = None
@@ -2184,10 +2186,11 @@ class SessionActor:
                 and wire.positive(status.get("control_epoch")), "foreign native status")
         return status
 
-    def _browser_input_fence(self, status):
-        # Native capture still checks the underlying holder's read authority.
-        return (self.browser is not None and self.input_fenced and status.get("holder") == "fenced"
-                and status.get("input_fenced") is True)
+    def _native_input_fence(self, status):
+        # ViewStatus supplies this witness only for an underlying AI holder.
+        # A bare "fenced" can instead mean takeover or lost custody.
+        return (self.input_fenced and (self.browser is not None or self.kind == "program")
+                and status.get("holder") == "fenced" and status.get("input_fenced") is True)
 
     def _native_custody(self):
         try:
@@ -2195,13 +2198,13 @@ class SessionActor:
         except (ValueError, OSError):
             status = {}
         holder = status.get("holder")
-        browser_input_fence = self._browser_input_fence(status)
+        input_fence = self._native_input_fence(status)
         transition = status.get("human_return")
-        if (holder in {"human", "fenced"} and not browser_input_fence or isinstance(transition, dict)
+        if (holder in {"human", "fenced"} and not input_fence or isinstance(transition, dict)
                 and wire.positive(transition.get("take_epoch"))
                 and transition["take_epoch"] > self.lease.control_epoch):
             self.authority_revoked = True
-        if self.authority_revoked or (holder != "ai" and not browser_input_fence):
+        if self.authority_revoked or (holder != "ai" and not input_fence):
             self._retire_observation()
             self.state = "HUMAN" if holder == "human" else "HOLD"
         return status
@@ -2210,13 +2213,13 @@ class SessionActor:
         if self.closing.is_set() or self.stopping.is_set() or self.lease is None:
             return False
         status = self._native_custody()
-        holder_is_ai = status.get("holder") == "ai"
+        holder_is_ai = status.get("holder") == "ai" and status.get("input_fenced", False) is False
         if (follow_program_focus and self.kind == "program" and "program_windows" in status
                 and holder_is_ai and not self.authority_revoked and not self.input_fenced
                 and status["control_epoch"] > self.lease.control_epoch):
             self._advance_control_lease(status["control_epoch"])
         current_lease = holder_is_ai and status["control_epoch"] == self.lease.control_epoch
-        fenced_read = read_only and self.input_fenced and (holder_is_ai or self._browser_input_fence(status))
+        fenced_read = read_only and self.input_fenced and (holder_is_ai or self._native_input_fence(status))
         if not self.authority_revoked and (current_lease or fenced_read):
             if not self.input_fenced:
                 self.state = "AGENT"
@@ -2228,19 +2231,36 @@ class SessionActor:
             self.state = "HOLD"
         return False
 
+    def _owns_fence(self, proposal):
+        return (self.input_fenced and self.lease is not None and proposal is not None and self.proposal is proposal
+                and self.proposals.get(proposal.identity) is proposal and proposal.outcome is not None
+                and self.lease.admits({"context": proposal.context}, self.principal)
+                and proposal.metadata["control_epoch"] == self.lease.control_epoch
+                and proposal.outcome.result.get("proposal_id") == proposal.identity
+                and proposal.outcome.result.get("observation_id") == proposal.observation_id
+                and proposal.outcome.result.get("decision_sha256") == proposal.supplied.sha256)
+
     def resume(self):
         status = self._native_custody()
         returned = status.get("human_return")
-        if (status.get("holder") != "ai" or not isinstance(returned, dict)
+        if (self.closing.is_set() or self.stopping.is_set() or status.get("holder") != "ai"
+                or status.get("input_fenced", False) is not False or not isinstance(returned, dict)
                 or not wire.positive(returned.get("take_epoch")) or not wire.positive(returned.get("control_epoch"))
                 or returned["take_epoch"] <= self.lease.control_epoch
                 or returned["take_epoch"] + 1 != returned["control_epoch"]
                 or returned["control_epoch"] != status["control_epoch"]):
             return _no_lease("human_return_unproved", "await_return")
         if self.input_fenced:
-            delivery = self.proposal.outcome.result.get("delivery", {}) if self.proposal else {}
-            if delivery.get("status") not in {"delivered", "not_sent"}:
+            if not self._owns_fence(self.proposal):
                 return Outcome(False, "INPUT_UNCERTAIN")
+            delivery = self.proposal.outcome.result.get("delivery", {})
+            count = delivery.get("dispatch_count")
+            if type(count) is not int or (delivery.get("status"), count) not in (("delivered", 1), ("not_sent", 0)):
+                return Outcome(False, "INPUT_UNCERTAIN")
+            # A take cannot occupy the epoch consumed by the original dispatch.
+            if (delivery["status"] == "delivered" and self.kind != "vm"
+                    and returned["take_epoch"] <= self.lease.control_epoch + 1):
+                return _no_lease("human_return_unproved", "await_return")
         self._retire_observation()
         self.prior_close_lease = None
         self.lease = replace(self.lease, control_epoch=status["control_epoch"],
@@ -2267,8 +2287,22 @@ class SessionActor:
 
     pending_verification = staticmethod(_pending_verification)
 
-    def _terminal(self, proposal, settled):
-        original, body = proposal.metadata, settled.native_body
+    def _native_digest(self, proposal, body):
+        original = proposal.metadata
+        frame = original["frame_id"]
+        if self.kind == "vm":
+            run = getattr(self.allocation, "run_id_native", None)
+            require(isinstance(run, str) and bool(run.strip()), "missing native VM run")
+            decision = proposal.supplied.decision
+            expected = {"run": run, "proposal_id": proposal.identity,
+                        "host": original["host"], "session": original["session"], "frame": frame,
+                        "target": original["guest"]["target"],
+                        "decision": dict(decision, observation=frame)}
+            require(body == expected, "foreign native VM proposal")
+            proposal_digest = getattr(sys.modules.get("standpoint.cli"), "_proposal_digest", _proposal_digest)
+            return proposal_digest(json_bytes(expected).decode(), "editor")
+        run = getattr(self.allocation, "run_id", None)
+        require(isinstance(run, str) and bool(run.strip()), "missing native run")
         decision = proposal.native_decision or proposal.supplied.decision
         action = decision["action"]
         bound_save = (action["kind"] == "key" and (action["keysym"] or "").lower() == "ctrl+s"
@@ -2277,20 +2311,59 @@ class SessionActor:
             target = "edit-" + original["frame_id"]
             require(action["element_id"] in (None, target), "foreign issued editable")
             action = dict(action, element_id=target)
-        frame = original["frame_id"]
-        expected = {"run": self.allocation.run_id, "proposal_id": proposal.identity,
+        expected = {"run": run, "proposal_id": proposal.identity,
                     "host": original["host"], "session": original["session"], "frame": frame, "target": frame,
                     "decision": dict(decision, observation=frame, action=action)}
         if (self.kind == "program" and getattr(self.allocation, "program_documents", None) is not None
                 and _save_as_enter_focus(proposal.window, decision)):
             expected["focus_program"] = "main"
         require(body == expected, "foreign native proposal")
-        reply = settled.native_reply
+        return _proposal_digest(json_bytes(expected).decode(), "visual")
+
+    @staticmethod
+    def _issued_frame(before, original):
+        return (isinstance(before, dict)
+                and all(type(before.get(key)) is type(original[key]) and before[key] == original[key]
+                        for key in _FRAME_KEYS))
+
+    def _issued_before(self, before, proposal):
+        original = proposal.metadata
+        if self.kind != "vm":
+            return self._issued_frame(before, original)
+        if not isinstance(before, dict):
+            return False
+        region = proposal.supplied.decision["expectation"]["region"]
+        box = [region[key] for key in ("x", "y", "w", "h")]
+        generation = original["guest"]["layout"]["generation"]
+        got_region = before.get("region")
+        return (isinstance(got_region, list) and len(got_region) == 4
+                and all(type(a) is int and a == b for a, b in zip(got_region, box, strict=True))
+                and type(before.get("generation")) is type(generation) and before["generation"] == generation
+                and isinstance(before.get("sha256"), str) and wire.sha256(before["sha256"])
+                and before["sha256"] == original.get("guest_prior_sha256"))
+
+    def _validate_native_terminal(self, proposal, body, sha, reply):
+        require(isinstance(reply, dict) and isinstance(reply.get("terminal"), dict), "invalid proposal terminal")
+        action = body["decision"]["action"]
         visual = self.kind == "program" or action["kind"] in RASTER_ACTIONS
-        checked = program_reply(reply, action) if visual and reply is not None else reply
-        sha = _proposal_digest(json_bytes(expected).decode(), "visual")
-        validate_proposal_reply(checked, expected, expected_digest=sha)
-        return reply["terminal"]
+        checked = program_reply(reply, action) if visual else reply
+        validate_proposal_reply(checked, body, expected_digest=sha)
+        terminal = reply["terminal"]
+        if terminal["status"] == "refused":
+            require(type(terminal["dispatch_count"]) is int and terminal["dispatch_count"] == 0
+                    and isinstance(terminal.get("reason"), str) and bool(terminal["reason"].strip())
+                    and terminal.get("ack") is None and terminal.get("effect") is None
+                    and ("before" not in terminal or self._issued_before(terminal["before"], proposal)),
+                    "contradictory refusal")
+        elif terminal["status"] == "unknown":
+            require("before" not in terminal or self._issued_before(terminal["before"], proposal),
+                    "foreign attempt before")
+        return terminal
+
+    def _terminal(self, proposal, settled):
+        body = settled.native_body
+        sha = self._native_digest(proposal, body)
+        return self._validate_native_terminal(proposal, body, sha, settled.native_reply)
 
     @staticmethod
     def _follows(frame, original, previous, epoch):
@@ -2341,28 +2414,33 @@ class SessionActor:
                     retain(meta["frame_id"])
                     frame = None
                 return meta, controls
-            edit, _ = program_editable(frame, meta)
+            raw, witness, reason, _ = _read_program_witness(frame, meta)
+            edit, _ = _edit_witness(witness, reason, meta)
+            if document is None and raw is not None and "insert_readback" in raw:
+                edit = dict(edit or {}, insert_readback=raw["insert_readback"])
             return meta, edit
         finally:
             if frame is not None:
                 cancel_native_frame(self.session, frame, meta)
 
     @staticmethod
+    def _bound_program_edit(edit, meta):
+        return (isinstance(edit, dict) and edit.get("status") == "available" and edit.get("frame_id") == meta["frame_id"]
+                and edit.get("element_id") == "edit-" + meta["frame_id"]
+                and edit.get("enabled") is True and edit.get("visible") is True and edit.get("focused") is True
+                and "selection" in edit and edit["selection"] is None
+                and box_in_bounds(edit.get("bounds"), meta["width"], meta["height"])
+                and type(edit.get("caret")) is int
+                and isinstance(edit.get("text"), str) and len(edit["text"]) <= 4096
+                and 0 <= edit["caret"] <= len(edit["text"]))
+
+    @staticmethod
     def _proves_program_insert(action, original, native_effect, first, after, last):
         native = native_effect.get("editable")
         if native_effect.get("kind") != "visible-buffer-insert" or not all(
-                isinstance(edit, dict) for edit in (first, native, last)):
+                SessionActor._bound_program_edit(edit, meta)
+                for edit, meta in ((first, original), (native, native_effect["after"]), (last, after))):
             return False
-        for edit, meta in ((first, original), (native, native_effect["after"]), (last, after)):
-            if not (edit.get("status") == "available" and edit.get("frame_id") == meta["frame_id"]
-                    and edit.get("element_id") == "edit-" + meta["frame_id"]
-                    and edit.get("enabled") is True and edit.get("visible") is True and edit.get("focused") is True
-                    and "selection" in edit and edit["selection"] is None
-                    and box_in_bounds(edit.get("bounds"), meta["width"], meta["height"])
-                    and type(edit.get("caret")) is int
-                    and isinstance(edit.get("text"), str) and len(edit["text"]) <= 4096
-                    and 0 <= edit["caret"] <= len(edit["text"])):
-                return False
         # Native proof binds the same editable across the insert. A scrollbar can
         # resize it, so compare bounds between the two successor reads.
         if last["bounds"] != native["bounds"]:
@@ -2371,29 +2449,67 @@ class SessionActor:
         return (exact_edit(first["text"], native["text"], (caret, caret), action["text"])
                 and last["text"] == native["text"] and last["caret"] == native["caret"] == caret + len(action["text"]))
 
+    @staticmethod
+    def _program_insert_sample_reason(sample, frame, expected, caret, receiver=None):
+        if not isinstance(sample, dict) or sample.get("frame_id") != frame:
+            return "ax_edit_readback_unavailable"
+        if sample.get("reason") == "ax_edit_receiver_changed":
+            return "ax_edit_receiver_changed"
+        if "reason" in sample or not wire.sha256(sample.get("receiver_sha256")):
+            return "ax_edit_readback_unavailable"
+        if receiver is not None and sample["receiver_sha256"] != receiver:
+            return "ax_edit_receiver_changed"
+        if sample.get("value_sha256") != expected:
+            return "ax_edit_value_mismatch"
+        if type(sample.get("caret")) is not int or sample["caret"] != caret:
+            return "ax_edit_caret_mismatch"
+        return None
+
     def _program_insert_effect(self, proposal, settled, native_effect, epoch):
         native_after = native_effect["after"]
         native_frame = native_after["frame_id"]
-        native_edit = native_effect.get("editable")
-        if not (native_effect.get("kind") == "visible-buffer-insert" and isinstance(native_edit, dict)
-                and native_edit.get("status") == "available" and native_edit.get("frame_id") == native_frame
-                and native_edit.get("element_id") == "edit-" + native_frame):
-            return None, False
+        scoped = "insert_readback" in native_effect
+        kind = native_effect.get("kind")
+        if scoped:
+            native = native_effect["insert_readback"]
+            if not (kind in {"visible-buffer-insert", "program-insert-readback"}
+                    and isinstance(native, dict) and native.get("frame_id") == native_frame):
+                return None, None
+        else:
+            native_edit = native_effect.get("editable")
+            if not (kind == "visible-buffer-insert" and isinstance(native_edit, dict)
+                    and native_edit.get("status") == "available" and native_edit.get("frame_id") == native_frame
+                    and native_edit.get("element_id") == "edit-" + native_frame):
+                return None, None
 
         after, edit = self._probe_program(proposal)
         # A successor from another drawable or control epoch invalidates recovery.
         if not all(type(after.get(key)) is type(native_after[key]) and after[key] == native_after[key]
                    for key in (*_DRAWABLE_KEYS, "control_epoch")):
-            return None, False
+            return None, None
 
         original, issued = proposal.metadata, settled.issued_editable
         action = proposal.supplied.decision["action"]
-        if not (self._follows(after, original, native_after, epoch)
-                and self._proves_program_insert(action, original, native_effect, issued, after, edit)):
-            # Delivery is bound. The independent readback could not prove the edit.
-            return None, True
+        follows = self._follows(after, original, native_after, epoch)
+        if scoped:
+            if not follows or not self._bound_program_edit(issued, original):
+                return None, "ax_edit_readback_unavailable"
+            text, caret = issued["text"], issued["caret"]
+            value = text[:caret] + action["text"] + text[caret:]
+            expected = sha256(value.encode()).hexdigest()
+            caret += len(action["text"])
+            reason = self._program_insert_sample_reason(native, native_frame, expected, caret)
+            if reason is not None or kind != "visible-buffer-insert":
+                return None, reason or "ax_edit_readback_unavailable"
+            independent = edit.get("insert_readback") if isinstance(edit, dict) else None
+            reason = self._program_insert_sample_reason(independent, after["frame_id"], expected, caret,
+                                                        native["receiver_sha256"])
+            if reason is not None:
+                return None, reason
+        elif not (follows and self._proves_program_insert(action, original, native_effect, issued, after, edit)):
+            return None, "independent_effect_unproved"
         return _EffectProof("visible-buffer-insert", "type", issued["element_id"],
-                            original["frame_id"], after["frame_id"]), False
+                            original["frame_id"], after["frame_id"]), None
 
     def _program_click_effect(self, proposal, settled, previous, epoch):
         original = proposal.metadata
@@ -2638,7 +2754,8 @@ class SessionActor:
     def _current_authority(self, epoch):
         status = self._native_custody()
         return (not self.closing.is_set() and not self.stopping.is_set()
-                and not self.authority_revoked and status.get("holder") == "ai" and status["control_epoch"] == epoch)
+                and not self.authority_revoked and status.get("holder") == "ai"
+                and status.get("input_fenced", False) is False and status["control_epoch"] == epoch)
 
     def _receiver_successor(self, action, region, original, joined):
         """Check a native join of a disappearing named receiver against the click.
@@ -2861,19 +2978,26 @@ class SessionActor:
         keysym = (action["keysym"] or "").lower()
         controls = settled.program_controls
         modal = self.kind == "program" and controls is not None and controls.dialog and keysym in {"return", "escape"}
-        if ((terminal["status"] != "settled" and not (modal or raster and terminal["status"] == "unproved"))
-                or terminal["dispatch_count"] != 1):
+        edit_unproved = (self.kind == "program" and action["kind"] == "type"
+                         and terminal["status"] == "unknown" and terminal.get("reason") == "ax_edit_unproved")
+        check_ack = (terminal["status"] == "settled" or modal or edit_unproved
+                     or raster and terminal["status"] == "unproved")
+        if not check_ack or terminal["dispatch_count"] != 1:
             return self._verification(proposal, delivery_evidence(terminal))
         before, ack = terminal.get("before"), terminal.get("ack")
-        joined = (isinstance(before, dict) and isinstance(ack, dict)
-                  and all(type(before.get(key)) is type(original[key]) and before[key] == original[key]
-                          for key in _FRAME_KEYS)
+        joined = (self._issued_frame(before, original) and isinstance(ack, dict)
                   and ack.get("frame_id") == original["frame_id"]
                   and wire.positive(ack.get("control_epoch")) and ack["control_epoch"] == epoch + 1
                   and (self._raster_ack(action, ack) if raster else
                        ack.get("native") == "checked_xtest" and type(ack.get("strokes")) is int
                        and ack["strokes"] == _visual_strokes(settled.native_body["decision"]["action"])))
         delivery = delivery_evidence(terminal, joined=joined)
+        if edit_unproved:
+            # The checked input ACK precedes the AX poll. Its timeout proves
+            # neither an edit nor a fresh grant, even when delivery is known.
+            if joined:
+                delivery["status"] = "delivered"
+            return self._verification(proposal, delivery)
         if terminal["status"] == "unproved":
             return self._verification(proposal, delivery)
         if modal:
@@ -2924,13 +3048,13 @@ class SessionActor:
             return self._verification(proposal, delivery)
         region_changed = (native_after is not None and native_effect.get("region_changed") is True
                           and native_after["sha256"] != original["sha256"])
-        proof, goal, readback_unproved = None, "not_evaluated", False
+        proof, goal, readback_reason = None, "not_evaluated", None
         try:
             if settled.control_epoch == epoch + 1 and self._current_authority(epoch + 1):
                 if raster:
                     proof = self._raster_effect(proposal, native_effect, epoch + 1)
                 elif self.kind == "program" and action["kind"] == "type":
-                    proof, readback_unproved = self._program_insert_effect(proposal, settled, native_effect, epoch + 1)
+                    proof, readback_reason = self._program_insert_effect(proposal, settled, native_effect, epoch + 1)
                 else:
                     proof, goal = self._independent_effect(proposal, settled, native_effect, epoch + 1)
                 if proof is not None and not self._current_authority(epoch + 1):
@@ -2939,8 +3063,10 @@ class SessionActor:
             proof, goal = None, "not_evaluated"
         result = self._verification(proposal, delivery, proof=proof, goal=goal,
                                     region_changed=region_changed and not raster)
-        if readback_unproved:
+        if readback_reason is not None:
             result["status"] = "unproved"
+            if readback_reason != "independent_effect_unproved":
+                result["delivery"]["reason"] = readback_reason
         if proof is not None and raster and self.kind == "program":
             fallback = native_effect.get("ax_fallback")
             if fallback in ("ax_deadline", "ax_tree_incomplete", "ax_spreadsheet_editor_unavailable",
@@ -3680,6 +3806,11 @@ class SessionActor:
         result.update(next_context=_context(self.lease), next_action="observe")
         return True
 
+    def _uncertain_input(self, result, evidence):
+        reason = result["delivery"].get("reason")
+        detail = {"stage": f"{self.kind}_input", "reason": reason} if reason else None
+        return Outcome(True, "INPUT_UNCERTAIN", result, evidence, detail)
+
     def _unproved(self, proposal, result, evidence):
         action = proposal.supplied.decision["action"]
         if self.kind == "browser":
@@ -3687,7 +3818,8 @@ class SessionActor:
             observe = reason in _BROWSER_OBSERVE_RETRY | _BROWSER_ATTACHMENT_LOST | _BROWSER_OBSERVE_STALE
             stage = "browser_observe" if observe and proposal.native_decision is None else "browser_input"
             return Outcome(False, "UNPROVED", result, evidence, dict(stage=stage, reason=reason))
-        detail = (self._program_detail(action, "independent_effect_unproved", stage="program_effect")
+        reason = result["delivery"].get("reason") if action["kind"] == "type" else None
+        detail = (self._program_detail(action, _reason(reason, "independent_effect_unproved"), stage="program_effect")
                   if self.kind == "program" else None)
         return Outcome(False, "UNPROVED", result, evidence, detail)
 
@@ -3998,9 +4130,7 @@ class SessionActor:
             elif browser_raster or cdp:
                 proposal.outcome = self._browser_input_failure("INPUT_UNCERTAIN", result, evidence)
             else:
-                reason = result["delivery"].get("reason")
-                detail = {"stage": f"{self.kind}_input", "reason": reason} if reason else None
-                proposal.outcome = Outcome(True, "INPUT_UNCERTAIN", result, evidence, detail)
+                proposal.outcome = self._uncertain_input(result, evidence)
             return proposal.outcome
         return Outcome(False, "UNCERTAIN_OUTCOME")
 
@@ -4067,7 +4197,45 @@ class SessionActor:
             return self._with_view(proposal.outcome, successor or (), request)
         return proposal.outcome
 
+    def _rejoin_lease_admits(self, proposal):
+        if not self.input_fenced or self.lease is None or proposal is None:
+            return False
+        if self.kind != "vm" or self.principal is not None:
+            return self._owns_fence(proposal)
+        outcome = getattr(proposal, "outcome", None)
+        context = getattr(proposal, "context", None)
+        if ((self.proposal is not None and self.proposal is not proposal)
+                or self.proposals.get(proposal.identity) is not proposal
+                or outcome is None or not isinstance(outcome.result, Mapping)
+                or not isinstance(context, Mapping) or not all(key in context for key in BOUND)
+                or not self.lease.admits({"context": context},
+                                         LaneIdentity(self.lease.holder_kind, self.lease.holder))
+                or ("observation_id" in context and context["observation_id"] != proposal.observation_id)
+                or not isinstance(proposal.metadata, Mapping)
+                or proposal.metadata.get("control_epoch") != self.lease.control_epoch):
+            return False
+        return all(key not in outcome.result or outcome.result[key] == expected for key, expected in (
+            ("proposal_id", proposal.identity),
+            ("observation_id", proposal.observation_id),
+            ("decision_sha256", proposal.supplied.sha256),
+        ))
+
     def _rejoin(self, proposal):
+        if proposal is None:
+            return
+        outcome = getattr(proposal, "outcome", None)
+        detached = (self.kind == "vm" and self.principal is None and self.lease is None
+                    and outcome is None and (self.proposal is None or self.proposal is proposal)
+                    and (not self.proposals or self.proposals.get(proposal.identity) is proposal))
+        if not detached:
+            if not self._rejoin_lease_admits(proposal):
+                return
+            original = outcome.result.get("delivery")
+            if not isinstance(original, Mapping) or original.get("status") != "unknown":
+                return
+        else:
+            original = None
+        initial_lease = self.lease
         recover = getattr(self.allocation, "rejoin_proposal", None)
         if recover is None:
             return
@@ -4076,16 +4244,33 @@ class SessionActor:
             if claim is None:
                 return
             body, sha = claim
+            # Only query the native journal for the exact body admitted on this lease.
+            if not wire.sha256(sha) or sha != self._native_digest(proposal, body):
+                return
             reply = recover(body)
-            action = body["decision"]["action"]
-            raster = action["kind"] in RASTER_ACTIONS
-            validated = program_reply(reply, action) if self.kind == "program" or raster else reply
-            validate_proposal_reply(validated, body, expected_digest=sha)
+            terminal = self._validate_native_terminal(proposal, body, sha, reply)
+            raster = body["decision"]["action"]["kind"] in RASTER_ACTIONS
+            # Recovery may fill a missing count, never erase a known attempt.
+            known_counts = [count for count in (
+                original.get("dispatch_count") if original is not None else None,
+                getattr(proposal, "rejoined_dispatch_count", None),
+            ) if count is not None]
+            if any(type(count) is not int or terminal["dispatch_count"] != count for count in known_counts):
+                return
             original_epoch = proposal.metadata["control_epoch"]
             # Graphical guest proposals keep the endpoint's control epoch.
             epoch = original_epoch if self.kind == "vm" else original_epoch + 1
-            result = self._settlement(proposal, Settlement(epoch, native_body=body, native_reply=reply))
+            if detached:
+                joined = (terminal["status"] == "settled" and terminal["dispatch_count"] == 1
+                          and self._issued_before(terminal.get("before"), proposal))
+                result = self._verification(proposal, delivery_evidence(terminal, joined=joined))
+            else:
+                result = self._settlement(proposal, Settlement(epoch, native_body=body, native_reply=reply))
             if result["delivery"]["status"] == "unknown":
+                count = result["delivery"].get("dispatch_count")
+                if (type(count) is int and count == 1
+                        and ("before" not in terminal or self._issued_before(terminal["before"], proposal))):
+                    proposal.rejoined_dispatch_count = count
                 return
         except (OSError, ValueError, KeyError, TypeError):
             return
@@ -4093,8 +4278,11 @@ class SessionActor:
         code = {"refused": "REFUSED", "settled": "SETTLED"}.get(result["status"], "INPUT_UNCERTAIN")
         evidence = self._native_evidence(reply)
         browser_raster = self.kind == "browser" and raster
-        if code != "SETTLED" and self._delivered_unproved(proposal, result):
-            advanced = self._advance_unproved(proposal, result)
+        lease_live = (not detached and self.lease is initial_lease
+                      and self._rejoin_lease_admits(proposal)
+                      and self.lease.control_epoch == original_epoch)
+        if not detached and code != "SETTLED" and self._delivered_unproved(proposal, result):
+            advanced = lease_live and self._advance_unproved(proposal, result)
             if browser_raster:
                 result["status"] = "unproved"
                 if not advanced:
@@ -4106,19 +4294,22 @@ class SessionActor:
         if code == "REFUSED" and result["delivery"]["status"] == "not_sent":
             if browser_raster and result["delivery"].get("reason") in _NATIVE_CANCEL_REASONS:
                 code = "CANCELLED"
-            if (self.input_fenced and self.proposal is proposal and self.lease.control_epoch == original_epoch
-                    and self._current_authority(original_epoch)):
+            if lease_live and self._current_authority(original_epoch):
                 self._retire_observation()
                 self.input_fenced = self.input_uncertain = False
                 self.state = "AGENT"
-        if code == "SETTLED" and self.lease.control_epoch == original_epoch and self._current_authority(epoch):
+        if code == "SETTLED" and lease_live and self._current_authority(epoch):
+            self._retire_observation()
             self.input_fenced = self.input_uncertain = False
             self.state = "AGENT"
             self._advance_control_lease(epoch)
             result["next_context"] = _context(self.lease)
-        proposal.outcome = (self._browser_input_failure(code, result, evidence)
-                            if browser_raster and code != "SETTLED"
-                            else Outcome(True, code, result, evidence))
+        if browser_raster and code != "SETTLED":
+            proposal.outcome = self._browser_input_failure(code, result, evidence)
+        elif code == "INPUT_UNCERTAIN":
+            proposal.outcome = self._uncertain_input(result, evidence)
+        else:
+            proposal.outcome = Outcome(True, code, result, evidence)
 
     def verify(self, request):
         proposal = self.proposals[request["args"]["proposal_id"]]
@@ -4188,8 +4379,10 @@ class SessionActor:
                     try:
                         status = self._status()
                     except (ValueError, OSError):
+                        self._retire_observation()
                         return False
-                    if ((status["holder"] != "ai" and not self._browser_input_fence(status))
+                    holder_is_ai = status.get("holder") == "ai" and status.get("input_fenced", False) is False
+                    if ((not holder_is_ai and not self._native_input_fence(status))
                             or status["control_epoch"] != current.metadata["control_epoch"]):
                         self._retire_observation()
                         return False
@@ -5228,7 +5421,7 @@ class TransportCoordinator(Dispatcher):
             if actor.closing.is_set() or self.stopping.is_set():
                 return actor.lease_refusal(request)
             live_lease = actor.lease
-            if (holder in {"human", "fenced"} and not actor._browser_input_fence(status)
+            if (holder in {"human", "fenced"} and not actor._native_input_fence(status)
                     or wire.positive(take_epoch) and take_epoch > live_lease.control_epoch):
                 actor.authority_revoked = True
                 actor.state = "HUMAN" if holder == "human" else "HOLD"

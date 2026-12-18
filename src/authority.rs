@@ -1523,12 +1523,19 @@ enum ProgramTarget<'a> {
     Click(&'a ClickTarget),
 }
 
+struct ProgramInsertReceiver {
+    drawable: Witness,
+    control_epoch: u64,
+    receiver: raster_ax::Receiver,
+}
+
 struct ProgramEdit {
     reader: Result<ProgramReader>,
     startup_read: bool,
     raster_access: Option<raster_ax::Access>,
     publication: Option<ProgramPublication>,
     history: Option<ProgramEditHistory>,
+    last_insert: Option<ProgramInsertReceiver>,
 }
 
 impl ProgramEdit {
@@ -5567,13 +5574,13 @@ impl Binding {
 
     fn program_editable(&mut self, frame: &str) -> Result<Output> {
         self.holder.ai()?;
-        self.program_window(frame)?;
+        let (window, _) = self.program_window(frame)?;
         require(
             self.grant.as_ref().is_some_and(|(id, _)| id == frame),
             "stale_frame",
         )?;
         x11::unobscured(&self.x, &self.w)?;
-        let view = self
+        let mut view = self
             .program_edit
             .as_ref()
             .and_then(|edit| edit.view(frame, &self.w, self.main()))
@@ -5583,7 +5590,47 @@ impl Binding {
                 "ax_readiness":"unavailable","reason":"ax_bridge_unavailable",
                 "raster_input":{"pointer":raster,"key":raster,"text":raster}})
             });
+        if let Some(edit) = &self.program_edit
+            && let Some(insert) = &edit.last_insert
+            && insert.drawable == self.w
+            && insert.control_epoch == self.control
+            && let Some(access) = &edit.raster_access
+        {
+            let title = x11::title(&self.x, self.w.xid)?;
+            let readback = access.insert_readback(&self.w, &title, &insert.receiver);
+            let witness =
+                raster_ax::insert_witness(frame, Some(&insert.receiver), readback.as_ref());
+            require(
+                self.program_window(frame)?.0 == window
+                    && self.grant.as_ref().is_some_and(|(id, _)| id == frame)
+                    && x11::title(&self.x, self.w.xid)? == title,
+                "stale_frame",
+            )?;
+            x11::unobscured(&self.x, &self.w)?;
+            authority_live()?;
+            view["insert_readback"] = witness;
+            if serde_json::to_vec(&view)?.len() > crate::ipc::result_room() {
+                view.as_object_mut().unwrap().remove("insert_readback");
+            }
+        }
         Ok(json_output(view))
+    }
+
+    fn recheck_program_insert(
+        &mut self,
+        source: &Witness,
+        epochs: (u64, u64),
+        revision: Option<u64>,
+    ) -> Result<()> {
+        self.refresh()?;
+        self.holder.ai()?;
+        require(
+            &self.w == source
+                && (self.geometry, self.control) == epochs
+                && revision == self.program.as_ref().map(|p| p.focus.0),
+            "unjoined_effect",
+        )?;
+        x11::unobscured(&self.x, &self.w)
     }
 }
 struct Live {
@@ -6146,6 +6193,7 @@ impl Service {
                 raster_access,
                 publication: None,
                 history: None,
+                last_insert: None,
             };
             edit.opening().project(&mut info);
             edit
@@ -7197,6 +7245,13 @@ fn bound_editable_reply(reply: &mut Value) -> Result<()> {
     if reply["terminal"]["effect"].get("editable").is_some()
         && serde_json::to_vec(reply)?.len() > crate::ipc::result_room()
     {
+        let effect = reply["terminal"]["effect"].as_object_mut().unwrap();
+        if effect.contains_key("insert_readback") {
+            effect.remove("editable");
+            if serde_json::to_vec(reply)?.len() <= crate::ipc::result_room() {
+                return Ok(());
+            }
+        }
         let count = reply["terminal"]["dispatch_count"].take();
         reply["terminal"] =
             json!({"status":"unknown","dispatch_count":count,"reason":"ax_text_extent"});
@@ -8008,6 +8063,7 @@ mod raster_ax {
         ipc,
     };
     use atspi_common::{CoordType, ObjectRefOwned, Role, State, StateSet};
+    use serde_json::{Value, json};
     use std::{
         collections::{HashMap, VecDeque},
         path::PathBuf,
@@ -8053,6 +8109,19 @@ mod raster_ax {
         pub(super) view: RasterTargetView,
     }
 
+    pub(super) struct InsertReadback {
+        pub(super) editable: super::RasterEditable,
+        bounds: atspi::run_ax::Bounds,
+    }
+
+    impl InsertReadback {
+        pub(super) fn editable_view(&self, frame: &str) -> Value {
+            json!({"status":"available","frame_id":frame,"element_id":super::Editable::element_id(frame),
+                "bounds":self.bounds,"enabled":true,"visible":true,"focused":true,
+                "text":self.editable.text,"caret":self.editable.caret,"selection":null})
+        }
+    }
+
     impl Receiver {
         pub(super) fn same_object(&self, after: &Self) -> bool {
             self.identity == after.identity && self.view.same_widget(&after.view)
@@ -8080,6 +8149,34 @@ mod raster_ax {
                 ]
                 .into_iter()
                 .any(|state| self.states.contains(state) != after.states.contains(state))
+        }
+    }
+
+    pub(super) fn insert_witness(
+        frame_id: &str,
+        receiver: Option<&Receiver>,
+        sample: std::result::Result<&InsertReadback, &Fault>,
+    ) -> Value {
+        match (receiver, sample) {
+            (Some(receiver), Ok(sample)) => {
+                let id = &receiver.identity;
+                let identity = json!([
+                    id.bus,
+                    id.registry,
+                    id.app,
+                    id.window,
+                    id.path,
+                    id.role as u32
+                ]);
+                json!({"frame_id":frame_id,
+                    "receiver_sha256":super::frame::digest(identity.to_string().as_bytes()),
+                    "value_sha256":super::frame::digest(sample.editable.text.as_bytes()),
+                    "caret":sample.editable.caret})
+            }
+            (_, Err(error)) if error.code == CHANGED => {
+                json!({"frame_id":frame_id,"reason":"ax_edit_receiver_changed"})
+            }
+            _ => json!({"frame_id":frame_id,"reason":"ax_edit_readback_unavailable"}),
         }
     }
 
@@ -8315,6 +8412,115 @@ mod raster_ax {
                 self.readback = Some(self.run_reader()?);
             }
             self.readback.as_mut().unwrap().readback(scope, kind, end)
+        }
+
+        /// Read the issued gedit Text object even when the last glyph is off-screen.
+        pub(super) fn insert_readback(
+            &self,
+            w: &Witness,
+            window_title: &str,
+            receiver: &Receiver,
+        ) -> Result<InsertReadback> {
+            const TEXT: &str = "org.a11y.atspi.Text";
+            const LIMIT: i32 = 4096;
+            let end = super::child_deadline(1.5, super::PROGRAM_READ_BUDGET);
+            atspi::bounded_for(
+                &self.runtime,
+                end.saturating_duration_since(Instant::now()),
+                async {
+                    let (bus, id, registry) = self.connection().await?;
+                    let issued = &receiver.identity;
+                    let (app, path) = (issued.app.as_str(), issued.path.as_str());
+                    require(id == issued.bus && registry == issued.registry, CHANGED)?;
+                    atspi::identity(&bus, &id, app, w.pid).await?;
+                    require(
+                        Self::window(&bus, app, w, window_title).await? == issued.window,
+                        CHANGED,
+                    )?;
+                    let check_receiver = || async {
+                        let (_, role, states, _) =
+                            verify_editable(&bus, app, &issued.window, path).await?;
+                        require(
+                            role == issued.role && states.contains(State::Focused),
+                            CHANGED,
+                        )
+                    };
+                    let connection = &bus;
+                    let number = |name| async move {
+                        let value: OwnedValue = call(
+                            connection,
+                            app,
+                            path,
+                            "org.freedesktop.DBus.Properties",
+                            "Get",
+                            &(TEXT, name),
+                        )
+                        .await?;
+                        i32::try_from(value).map_err(Fault::runtime)
+                    };
+                    let position = || async {
+                        let selections: i32 =
+                            call(&bus, app, path, TEXT, "GetNSelections", &()).await?;
+                        Ok::<_, Fault>((
+                            number("CharacterCount").await?,
+                            number("CaretOffset").await?,
+                            selections,
+                        ))
+                    };
+                    check_receiver().await?;
+                    let (count, caret, selections) = position().await?;
+                    require(
+                        (0..=LIMIT).contains(&count)
+                            && (0..=count).contains(&caret)
+                            && selections == 0,
+                        "ax_edit_readback_unavailable",
+                    )?;
+                    let text: String = call(&bus, app, path, TEXT, "GetText", &(0, count)).await?;
+                    require(
+                        text.len() <= count as usize * 4
+                            && text.chars().count() == count as usize
+                            && position().await? == (count, caret, selections),
+                        "ax_edit_readback_unavailable",
+                    )?;
+                    check_receiver().await?;
+                    let (x, y, width, height) =
+                        atspi::component_extents(&bus, app, path, CoordType::Screen).await?;
+                    let x = x
+                        .checked_sub(i32::from(w.x))
+                        .ok_or_else(|| Fault::refuse(CHANGED))?;
+                    let y = y
+                        .checked_sub(i32::from(w.y))
+                        .ok_or_else(|| Fault::refuse(CHANGED))?;
+                    require(
+                        x >= 0
+                            && y >= 0
+                            && width > 0
+                            && height > 0
+                            && width <= i32::from(w.width) - x
+                            && height <= i32::from(w.height) - y,
+                        CHANGED,
+                    )?;
+                    atspi::identity(&bus, &id, app, w.pid).await?;
+                    let owner: String =
+                        call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
+                    require(
+                        owner == registry
+                            && x11::start(w.pid)? == w.start_time
+                            && x11::start(self.bus.0)? == self.bus.1,
+                        CHANGED,
+                    )?;
+                    self.image
+                        .witness(self.registry.0, self.registry.1, CHANGED)?;
+                    Ok(InsertReadback {
+                        editable: super::RasterEditable {
+                            text,
+                            caret: caret as usize,
+                            selection: None,
+                        },
+                        bounds: (x, y, width, height),
+                    })
+                },
+            )
         }
 
         async fn connection(&self) -> Result<(Connection, String, String)> {
@@ -11856,6 +12062,7 @@ impl Visual {
         } else {
             None
         };
+        let gedit_insert = a.kind == "type" && ProgramEdit::expects_editor(&source, b.main());
         let x = Arc::clone(&b.x);
         let mut wake = RasterWake {
             run_motion: false,
@@ -11955,6 +12162,7 @@ impl Visual {
         let until = child_deadline(4.0, Duration::from_secs(legacy_cap));
         let until = hover.map_or(until, |run| until.min(run.window.deadline()));
         let mut polls = 0;
+        let mut insert_unproved = None;
         let program_caret = b.program.is_some() && matches!(gesture, Gesture::Chord(_));
         let ax_fallback = raster.as_ref().and_then(|proof| proof.ax_fallback.get());
         let visual_program_click = raster
@@ -12428,6 +12636,56 @@ impl Visual {
                     continue;
                 }
                 if let Some(issued) = editable.as_ref().filter(|_| !save) {
+                    if gedit_insert {
+                        let epochs = (f.geometry_epoch, f.control_epoch);
+                        let title = x11::title(&b.x, b.w.xid)?;
+                        let readback = match (
+                            b.program_edit
+                                .as_ref()
+                                .and_then(|edit| edit.raster_access.as_ref()),
+                            semantic_edit.as_ref(),
+                        ) {
+                            (Some(access), Some(receiver)) => {
+                                access.insert_readback(&b.w, &title, receiver)
+                            }
+                            _ => Err(Fault::refuse("ax_edit_readback_unavailable")),
+                        };
+                        b.recheck_program_insert(&source, epochs, revision)?;
+                        let readback = if x11::title(&b.x, b.w.xid)? == title {
+                            readback
+                        } else {
+                            Err(Fault::refuse("ax_edit_readback_unavailable"))
+                        };
+                        record["effect"]["insert_readback"] = raster_ax::insert_witness(
+                            &f.frame_id,
+                            semantic_edit.as_ref(),
+                            readback.as_ref(),
+                        );
+                        let before: RasterEditable = serde_json::from_value(issued.view(""))?;
+                        if let (Ok(after), Some(receiver)) = (readback, semantic_edit.as_ref())
+                            && before.proves_replacement(
+                                &after.editable,
+                                a.text.as_deref().unwrap_or_default(),
+                            )
+                        {
+                            record["effect"]["kind"] = json!("visible-buffer-insert");
+                            record["effect"]["editable"] = after.editable_view(&f.frame_id);
+                            b.program_edit.as_mut().unwrap().last_insert =
+                                Some(ProgramInsertReceiver {
+                                    drawable: b.w.clone(),
+                                    control_epoch: b.control,
+                                    receiver: receiver.clone(),
+                                });
+                        } else {
+                            // gedit can consume the acknowledged X events across several polls.
+                            record["effect"]["kind"] = json!("program-insert-readback");
+                            insert_unproved = Some((epochs, record["effect"].clone()));
+                            if settle_retry(until)? {
+                                continue;
+                            }
+                            return Err(Fault::refuse(CHILD_DEADLINE));
+                        }
+                    }
                     if let Some(edit) = b.program_edit.as_mut()
                         && let Some(view) = edit
                             .publication
@@ -12456,6 +12714,10 @@ impl Visual {
                         authority_live()?;
                         return Ok(None);
                     }
+                    if gedit_insert {
+                        authority_live()?;
+                        return Ok(None);
+                    }
                     require(settle_retry(until)?, "ax_edit_unproved")?;
                     continue;
                 }
@@ -12475,7 +12737,11 @@ impl Visual {
         };
         let effect = match effect {
             Err(error) if error.code == CHILD_DEADLINE => {
-                if raster.is_some() {
+                if let Some((epochs, abstention)) = insert_unproved {
+                    b.recheck_program_insert(&source, epochs, revision)?;
+                    record["effect"] = abstention;
+                    Ok(None)
+                } else if raster.is_some() {
                     record["status"] = json!("unproved");
                     record["reason"] = json!("region_change_unproved");
                     Ok(None)
@@ -12776,6 +13042,15 @@ mod tests {
         let room = crate::ipc::result_room();
         let mut oversized = reply("\"".repeat(room / 2));
         assert!(serde_json::to_vec(&oversized).unwrap().len() > room);
+        let mut scoped = oversized.clone();
+        let witness = json!({"frame_id":"next","receiver_sha256":"a".repeat(64),
+                             "value_sha256":"b".repeat(64),"caret":42});
+        scoped["terminal"]["effect"]["insert_readback"] = witness.clone();
+        bound_editable_reply(&mut scoped).unwrap();
+        assert!(serde_json::to_vec(&scoped).unwrap().len() <= room);
+        assert_eq!(scoped["terminal"]["effect"]["insert_readback"], witness);
+        assert!(scoped["terminal"]["effect"].get("editable").is_none());
+        assert_eq!(scoped["terminal"]["dispatch_count"], 1);
         bound_editable_reply(&mut oversized).unwrap();
         assert!(serde_json::to_vec(&oversized).unwrap().len() <= room);
         assert_eq!(
@@ -13296,6 +13571,7 @@ mod tests {
             publication: None,
             raster_access: None,
             history: None,
+            last_insert: None,
             startup_read: true,
         };
         let mut opening = json!({});
@@ -13488,6 +13764,7 @@ Gtk.main()
                 raster_access: None,
                 publication: None,
                 history: None,
+                last_insert: None,
             };
             let mut view = |sample, drawable: &Witness| {
                 editor.publication = Some(ProgramPublication {
@@ -13634,6 +13911,7 @@ Gtk.main()
             publication: None,
             raster_access: None,
             history: None,
+            last_insert: None,
             startup_read: true,
         });
         let frame = f.frame();
@@ -13681,6 +13959,7 @@ Gtk.main()
                     ax: ProgramAx::Pending(unregistered),
                 }),
                 history: None,
+                last_insert: None,
             });
         }
         let mut copy = f.proposal(&frame, "unregistered-copy", "copy", json!({}));
@@ -13740,6 +14019,7 @@ Gtk.main()
             publication: None,
             raster_access: None,
             history: None,
+            last_insert: None,
             startup_read: true,
         });
         let before = frame["sequence"].as_u64().unwrap();

@@ -8,7 +8,9 @@ use crate::{
     require,
     run_protocol::{Plan, Receipt, Step, Timing},
 };
+use serde::Serialize;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread::{self, ThreadId},
@@ -84,6 +86,31 @@ impl Input {
             Self::Navigation => 9,
         })
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct InputCheck {
+    handoff: bool,
+    remaining_room_ns: u64,
+    route_room_ns: u64,
+    reason: Option<String>,
+}
+
+thread_local! {
+    static INPUT_CHECKS: RefCell<Option<Vec<InputCheck>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn record_input_checks<T>(work: impl FnOnce() -> T) -> (T, Vec<InputCheck>) {
+    struct Restore(Option<Vec<InputCheck>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INPUT_CHECKS.replace(self.0.take());
+        }
+    }
+
+    let _scope = Restore(INPUT_CHECKS.replace(Some(Vec::new())));
+    let result = work();
+    (result, INPUT_CHECKS.take().unwrap_or_default())
 }
 
 /// Includes the active writer. No unbounded queue of events or control work.
@@ -620,7 +647,31 @@ impl<'writer> StepWindow<'writer> {
         }
     }
 
-    fn check_input(&self, state: &mut State, kind: Input) -> Result<()> {
+    fn check_input(&self, state: &mut State, kind: Input, handoff: bool) -> Result<()> {
+        let room = kind.room();
+        let mut remaining = None;
+        let result = self.input_ready(state).and_then(|()| {
+            let now = Instant::now();
+            let available = self.end.saturating_duration_since(now);
+            remaining = Some(available);
+            require(now < self.end && available >= room, "deadline")
+        });
+        INPUT_CHECKS.with_borrow_mut(|checks| {
+            if let Some(checks) = checks {
+                let remaining =
+                    remaining.unwrap_or_else(|| self.end.saturating_duration_since(Instant::now()));
+                checks.push(InputCheck {
+                    handoff,
+                    remaining_room_ns: remaining.as_nanos() as u64,
+                    route_room_ns: room.as_nanos() as u64,
+                    reason: result.as_ref().err().map(|error| error.code.clone()),
+                });
+            }
+        });
+        result
+    }
+
+    fn input_ready(&self, state: &mut State) -> Result<()> {
         let status = self.control.check(state, self.end);
         if let Some((topology, _)) = self.ready
             && state.topology != topology
@@ -634,15 +685,13 @@ impl<'writer> StepWindow<'writer> {
         require(
             self.ready == Some((state.topology, state.revision)),
             "stale_probe",
-        )?;
-        let now = Instant::now();
-        require(now < self.end && self.end - now >= kind.room(), "deadline")
+        )
     }
 
     /// Reserve this step for a transport without authorizing a write.
     /// Sending rechecks the observation and time remaining after setup.
     pub fn prepare_input(&mut self, kind: Input) -> Result<PendingInput<'_, 'writer>> {
-        self.check_input(&mut self.control.owner.lock(), kind)?;
+        self.check_input(&mut self.control.owner.lock(), kind, false)?;
         Ok(PendingInput { window: self, kind })
     }
 
@@ -704,7 +753,7 @@ impl PendingInput<'_, '_> {
     pub fn send<T>(self, transport: impl InputTransport<T>) -> Result<T> {
         // Unlike dispatch, the caller may have held this step since preparation.
         self.window
-            .check_input(&mut self.window.control.owner.lock(), self.kind)?;
+            .check_input(&mut self.window.control.owner.lock(), self.kind, false)?;
         self.handoff(transport)
     }
 
@@ -719,7 +768,7 @@ impl PendingInput<'_, '_> {
         let mut state = owner.lock();
         let status = window.callback_status(&mut state, &prepared);
         // Check reader continuity even if cancellation won during setup.
-        status.and(window.check_input(&mut state, self.kind))?;
+        status.and(window.check_input(&mut state, self.kind, true))?;
         let mut ready = prepared?;
         window.dispatched = true;
         state.phase = Phase::Sending;

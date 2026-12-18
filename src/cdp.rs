@@ -2711,6 +2711,17 @@ impl BrowserField {
         self.node.kind != BrowserControl::Activate
     }
 
+    fn matches_run_target(&self, frame_id: &str, target: &str) -> bool {
+        if self.row["id"] != target {
+            return false;
+        }
+        let id = node_id(frame_id, self.node.backend);
+        match target.strip_prefix("datalist-") {
+            Some(suffix) => self.node.kind == BrowserControl::SingleLine && suffix == id,
+            None => target == id,
+        }
+    }
+
     /// A link or form activation, the only one a run proves as a document change.
     pub(crate) fn navigates(&self) -> bool {
         matches!(self.node.activation["kind"].as_str(), Some("link" | "form"))
@@ -6012,7 +6023,7 @@ impl ProfilePort {
             let mut projected = Vec::new();
             let mut select_room = crate::ipc::result_room() / 3;
             for row in list(&snapshot, "elements")? {
-                let Some(mut node) = fields.remove(field(row, "/id")?) else {
+                let Some((mut node, has_list_attribute)) = fields.remove(field(row, "/id")?) else {
                     continue;
                 };
                 let mut row = row.clone();
@@ -6069,6 +6080,17 @@ impl ProfilePort {
                         k += 1;
                     }
                     node.activation = self.control_details(doc, node.backend, "enter", point)?;
+                }
+                if has_list_attribute {
+                    #[cfg(test)]
+                    {
+                        k += 1;
+                    }
+                    if self.control_details(doc, node.backend, "datalist", point)? == true {
+                        // The target ID carries the marker through the public observation shape.
+                        let id = field(&row, "/id")?;
+                        row["id"] = json!(format!("datalist-{id}"));
+                    }
                 }
                 projected.push(BrowserField::projected(node, point, row));
             }
@@ -6595,7 +6617,11 @@ impl ProfilePort {
 
     const CONTROL_DETAILS: &str = r#"function (operation, x, y) {
         if (!this.isConnected || this.ownerDocument !== document ||
-            this.matches(":disabled") || !document.hasFocus()) return null;
+            this.matches(":disabled")) return null;
+        if (operation === "datalist") {
+            return this instanceof HTMLInputElement && this.list instanceof HTMLDataListElement;
+        }
+        if (!document.hasFocus()) return null;
         const submitKey = Symbol.for("standpoint.owned.submit");
         if (operation === "watch_submit") {
             const form = this.form;
@@ -7564,8 +7590,7 @@ impl ProfilePort {
             "unsupported_capability",
         )?;
         require(
-            field.row["id"] == input.target()
-                && input.target() == node_id(frame_id, field.node.backend),
+            field.matches_run_target(frame_id, input.target()),
             "stale_browser_target",
         )?;
         let click = matches!(input, BrowserInput::Click { .. });
@@ -8835,7 +8860,7 @@ fn element_projection(
     (ax, snapshot, (vw, vh, cx, cy)): (&Value, &Value, Viewport),
     (text_of, text_container): (Option<&str>, Option<&str>),
     room: usize,
-    mut owned_fields: Option<&mut HashMap<String, BrowserNode>>,
+    mut owned_fields: Option<&mut HashMap<String, (BrowserNode, bool)>>,
 ) -> Result<Value> {
     let strings = list(snapshot, "strings")?;
     let documents = list(snapshot, "documents")?;
@@ -9072,15 +9097,15 @@ fn element_projection(
                     None
                 };
                 if let Some(kind) = kind {
-                    fields.insert(
-                        id.clone(),
-                        BrowserNode {
-                            backend: backend[i],
-                            kind,
-                            name: name.to_owned(),
-                            activation: Value::Null,
-                        },
-                    );
+                    let has_list_attribute = kind == BrowserControl::SingleLine
+                        && attr("list").is_some_and(|id| !id.is_empty());
+                    let node = BrowserNode {
+                        backend: backend[i],
+                        kind,
+                        name: name.to_owned(),
+                        activation: Value::Null,
+                    };
+                    fields.insert(id.clone(), (node, has_list_attribute));
                 }
             }
         }
@@ -13920,6 +13945,90 @@ mod tests {
         .unwrap();
         assert_ne!(narrower["elements"], json!(first));
         assert_eq!(narrower["elements"][0]["box"], json!([5, 86, 10, 10]));
+    }
+
+    #[test]
+    fn mu16_only_native_text_inputs_with_list_are_datalist_candidates() {
+        let cases = [
+            ("INPUT", vec![("type", "text"), ("list", "Cities")], true),
+            ("INPUT", vec![("aria-controls", "Cities")], false),
+            ("INPUT", vec![("list", "")], false),
+            ("TEXTAREA", vec![("list", "Cities")], false),
+            ("SELECT", vec![("list", "Cities")], false),
+        ];
+        let mut nodes = golden()[..3].to_vec();
+        for (i, (tag, attrs, _)) in cases.iter().enumerate() {
+            nodes.push((
+                2,
+                tag,
+                attrs.clone(),
+                shown([0.0, i as f64 * 32.0, 100.0, 32.0]),
+                ax("combobox", tag, &[]),
+            ));
+        }
+        let (tree, dom) = page(&nodes);
+        let mut fields = HashMap::new();
+        element_projection(
+            window(),
+            7,
+            (&tree, &dom, (1272.0, 809.0, 4.0, 87.0)),
+            (None, None),
+            crate::ipc::result_room(),
+            Some(&mut fields),
+        )
+        .unwrap();
+        for (i, (_, _, expected)) in cases.iter().enumerate() {
+            let id = node_id("4194305", 103 + i as i64);
+            let (_, has_list_attribute) = fields[&id];
+            assert_eq!(has_list_attribute, *expected);
+        }
+    }
+
+    #[test]
+    fn mu16_run_edit_binds_native_datalist_target_ids() {
+        let frame_id = "issued-frame";
+        let backend = 101;
+        let id = node_id(frame_id, backend);
+        let datalist_id = format!("datalist-{id}");
+        let field = |id: &str, backend, kind| {
+            BrowserField::projected(
+                BrowserNode {
+                    backend,
+                    name: "Fixture search".into(),
+                    kind,
+                    activation: Value::Null,
+                },
+                [0, 0],
+                json!({"id": id}),
+            )
+        };
+
+        let ordinary = field(&id, backend, BrowserControl::SingleLine);
+        let datalist = field(&datalist_id, backend, BrowserControl::SingleLine);
+        assert!(ordinary.matches_run_target(frame_id, &id));
+        assert!(datalist.matches_run_target(frame_id, &datalist_id));
+        assert!(!datalist.matches_run_target("foreign-frame", &datalist_id));
+        assert!(
+            !field(&datalist_id, backend + 1, BrowserControl::SingleLine)
+                .matches_run_target(frame_id, &datalist_id)
+        );
+        assert!(!ordinary.matches_run_target(frame_id, &datalist_id));
+        assert!(!datalist.matches_run_target(frame_id, &id));
+
+        let repeated_prefix = format!("datalist-{datalist_id}");
+        assert!(
+            !field(&repeated_prefix, backend, BrowserControl::SingleLine)
+                .matches_run_target(frame_id, &repeated_prefix)
+        );
+
+        for kind in [
+            BrowserControl::Field,
+            BrowserControl::Select,
+            BrowserControl::Activate,
+        ] {
+            assert!(field(&id, backend, kind).matches_run_target(frame_id, &id));
+            assert!(!field(&datalist_id, backend, kind).matches_run_target(frame_id, &datalist_id));
+        }
     }
 
     #[test]
