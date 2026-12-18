@@ -86,7 +86,7 @@ def _calibration_probe(round_):
 
 def _host_calibration():
     fallback = dict(status="uncalibrated", reason="incomplete_native_calibration", scale=2.0,
-                    probe_ms=None, reference_id=None)
+                    probe_ms=None, reference_id=None, raw_max_ratio=None, saturated=None)
     try:
         from standpoint._native import RequestBudget
     except ImportError:
@@ -107,11 +107,19 @@ def _host_calibration():
     scale = calibration.get("scale")
     if (status == "calibrated" and reason is None and type(scale) in (int, float) and 1.0 <= scale <= 2.0
             and valid_probe and valid_reference):
-        public = dict(status=status, reason=reason, scale=scale, probe_ms=probe_ms, reference_id=reference_id)
+        public = fallback | dict(status=status, reason=reason, scale=scale, probe_ms=probe_ms,
+                                 reference_id=reference_id)
         observed = _calibration_probe(calibration.get("observed"))
         reference = _calibration_probe(calibration.get("reference"))
         if observed is not None and reference is not None:
             public.update(observed=observed, reference=reference)
+            ratio = max(observed[field] / reference[field] for field in observed)
+            raw_max_ratio = ratio if 0 < ratio <= float_info.max else None
+            native_ratio, saturated = calibration.get("raw_max_ratio"), calibration.get("saturated")
+            if ("raw_max_ratio" in calibration and (native_ratio is None or type(native_ratio) in (int, float))
+                    and native_ratio == raw_max_ratio and type(saturated) is bool
+                    and saturated == (ratio > 2.0) and scale == min(2.0, max(1.0, ratio))):
+                public.update(raw_max_ratio=raw_max_ratio, saturated=saturated)
         return public
     return fallback
 

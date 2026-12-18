@@ -58,8 +58,8 @@ from standpoint.prepared_vm import (
 from standpoint.program import (
     LaunchUnavailable, ParentDeadline, ProgramActionRefused, ProgramControls, _EDITOR_STARTUP_SECONDS,
     _PROGRAM_REFUSALS, _RESIDENT_PROGRAM_REFUSALS,
-    _editor_startup_limitation, _dispatch_span, _dispatch_trace, _editor_startup_unready, _process_stat,
-    _save_as_enter_focus, _save_delta,
+    _editor_startup_limitation, _dispatch_span, _dispatch_trace, _editor_startup_unready, _focused_filename,
+    _process_stat, _save_as_enter_focus, _save_as_window, _save_delta,
     _execute_edit, bounded_child, open_program, program_interaction,
     program_reply, program_window, program_window_key, select_program_window,
 )
@@ -1795,6 +1795,8 @@ class OwnedBrowser:
         self.handoff = False
         self.first_paint_pending = False
         self.paint_pending = False
+        self.download_targets = frozenset()
+        self.download_blocked = False
         self.profile = {"profile_id": binding["profile_id"], "profile_mode": binding["profile_mode"]}
         # The native receipt field of the keyring route's end, when the browser has a route receipt.
         self.removal = None
@@ -1824,14 +1826,20 @@ class OwnedBrowser:
         self.handoff = False
         self.first_paint_pending = False
         self.paint_pending = False
+        self.download_targets = frozenset()
+        self.download_blocked = False
         projection = json.loads(self.session.browser_observe(frame["frame_id"]))
         require(projection["publication"] == frame["frame_id"] and
                 projection["sequence"] == frame["sequence"] and
                 wire.sha256(projection["document_id"]), "foreign Chrome publication")
+        rows = projection["targets"]
+        self.download_targets = frozenset(row["id"] for row in rows
+                                          if row.get("blocked_reason") == "download_unproved")
+        self.download_blocked = bool(self.download_targets)
         targets = tuple(public_target(row["id"], row["role"], row["name"], row["box"], enabled=row["enabled"],
                                       focused=row["focused"], editable=row["editable"], source="cdp",
-                                      actions=row["actions"], select=row.get("select"))
-                        for row in projection["targets"])
+                                      actions=row["actions"] if row["enabled"] else [], select=row.get("select"))
+                        for row in rows)
         if projection.get("modal") is True:
             require(len(targets) == 1 and targets[0]["role"] == "dialog" and targets[0]["focused"]
                     and targets[0]["name"] in _DIALOG_KINDS
@@ -1886,6 +1894,8 @@ class OwnedBrowser:
             select_key = not modal and kind == "key" and self.select_key(observation, keysym)
             if (modal and kind != "key") or (kind == "key" and keysym not in allowed_keys and not select_key):
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
+            if kind == "click" and action["element_id"] in getattr(observation, "download_targets", ()):
+                raise BrowserActionRefused("REFUSED", reason="download_unproved", delivery_reason="download_unproved")
             targets = [row for row in observation.targets if kind in row["actions"] and
                        (row["id"] == action["element_id"] if kind == "click" else row["focused"])
                        and (kind != "key" or ("select" in row) == select_key)
@@ -1911,6 +1921,8 @@ class OwnedBrowser:
             prepress = _native_click_prepress(exc) if kind == "click" else None
             if code == "custody_unavailable":
                 raise BrowserActionRefused("CANCELLED") from exc
+            if code == "download_unproved":
+                raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code) from exc
             if code == "deadline" and _browser_deadline_before_send(exc):
                 raise BrowserActionRefused("REFUSED", reason=code, delivery_reason=code,
                                            next_action="observe") from exc
@@ -2511,6 +2523,25 @@ class SessionActor:
         return _EffectProof("visible-buffer-insert", "type", issued["element_id"],
                             original["frame_id"], after["frame_id"]), None
 
+    def _save_as_insert_effect(self, proposal, settled, epoch):
+        original = proposal.metadata
+        issued = settled.program_controls
+        meta, current = self._probe_program(proposal, readback=self.allocation.program_readback)
+        if (not self._follows(meta, original, original, epoch) or current is None
+                or (current.application, current.window, current.focus) !=
+                (issued.application, issued.window, issued.focus)):
+            return None
+        before, after = _focused_filename(issued), _focused_filename(current)
+        text = settled.native_body["decision"]["action"]["text"]
+        if before is None or after is None or after == before or len(after) > len(before) + len(text):
+            return None
+        # The chooser reports the same focused entry and its value, without a caret offset.
+        prefix = len(os.path.commonprefix((before, after)))
+        suffix = len(os.path.commonprefix((before[::-1], after[::-1])))
+        if after.find(text, max(0, len(after) - len(text) - suffix), prefix + len(text)) >= 0:
+            return _EffectProof("visible-buffer-insert", "type", "edit-" + original["frame_id"],
+                                original["frame_id"], meta["frame_id"])
+
     def _program_click_effect(self, proposal, settled, previous, epoch):
         original = proposal.metadata
         readback = self.allocation.program_readback
@@ -2974,23 +3005,26 @@ class SessionActor:
         terminal = self._terminal(proposal, settled)
         epoch = original["control_epoch"]
         action = proposal.supplied.decision["action"]
+        native_action = settled.native_body["decision"]["action"]
+        controls = settled.program_controls
+        filename_edit = (self.kind == "program" and action["kind"] == "type"
+                         and native_action["kind"] == "type_visible")
         raster = action["kind"] in RASTER_ACTIONS
         keysym = (action["keysym"] or "").lower()
-        controls = settled.program_controls
         modal = self.kind == "program" and controls is not None and controls.dialog and keysym in {"return", "escape"}
         edit_unproved = (self.kind == "program" and action["kind"] == "type"
                          and terminal["status"] == "unknown" and terminal.get("reason") == "ax_edit_unproved")
         check_ack = (terminal["status"] == "settled" or modal or edit_unproved
-                     or raster and terminal["status"] == "unproved")
+                     or (raster or filename_edit) and terminal["status"] == "unproved")
         if not check_ack or terminal["dispatch_count"] != 1:
             return self._verification(proposal, delivery_evidence(terminal))
         before, ack = terminal.get("before"), terminal.get("ack")
         joined = (self._issued_frame(before, original) and isinstance(ack, dict)
                   and ack.get("frame_id") == original["frame_id"]
                   and wire.positive(ack.get("control_epoch")) and ack["control_epoch"] == epoch + 1
-                  and (self._raster_ack(action, ack) if raster else
+                  and (self._raster_ack(native_action, ack) if raster or filename_edit else
                        ack.get("native") == "checked_xtest" and type(ack.get("strokes")) is int
-                       and ack["strokes"] == _visual_strokes(settled.native_body["decision"]["action"])))
+                       and ack["strokes"] == _visual_strokes(native_action)))
         delivery = delivery_evidence(terminal, joined=joined)
         if edit_unproved:
             # The checked input ACK precedes the AX poll. Its timeout proves
@@ -2998,7 +3032,7 @@ class SessionActor:
             if joined:
                 delivery["status"] = "delivered"
             return self._verification(proposal, delivery)
-        if terminal["status"] == "unproved":
+        if terminal["status"] == "unproved" and not filename_edit:
             return self._verification(proposal, delivery)
         if modal:
             if joined and settled.control_epoch == epoch + 1:
@@ -3040,10 +3074,10 @@ class SessionActor:
                     if time.monotonic() >= deadline:
                         break
             return self._verification(proposal, delivery)
-        native_effect = terminal.get("effect", {})
+        native_effect = terminal.get("effect") or {}
         native_after = native_effect.get("after")
         bound_click = self.kind == "program" and settled.program_target is not None
-        if not joined or not (bound_click and native_after is None
+        if not joined or not (filename_edit or bound_click and native_after is None
                               or self._follows(native_after, original, original, epoch + 1)):
             return self._verification(proposal, delivery)
         region_changed = (native_after is not None and native_effect.get("region_changed") is True
@@ -3051,7 +3085,13 @@ class SessionActor:
         proof, goal, readback_reason = None, "not_evaluated", None
         try:
             if settled.control_epoch == epoch + 1 and self._current_authority(epoch + 1):
-                if raster:
+                if filename_edit:
+                    readback_reason = "independent_effect_unproved"
+                    if controls is not None:
+                        proof = self._save_as_insert_effect(proposal, settled, epoch + 1)
+                        if proof is not None:
+                            readback_reason = None
+                elif raster:
                     proof = self._raster_effect(proposal, native_effect, epoch + 1)
                 elif self.kind == "program" and action["kind"] == "type":
                     proof, readback_reason = self._program_insert_effect(proposal, settled, native_effect, epoch + 1)
@@ -3062,7 +3102,7 @@ class SessionActor:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             proof, goal = None, "not_evaluated"
         result = self._verification(proposal, delivery, proof=proof, goal=goal,
-                                    region_changed=region_changed and not raster)
+                                    region_changed=region_changed and not (raster or filename_edit))
         if readback_reason is not None:
             result["status"] = "unproved"
             if readback_reason != "independent_effect_unproved":
@@ -3163,7 +3203,8 @@ class SessionActor:
         context = _context(self.lease)
         profile = self.browser.profile if self.browser else {}
         if self.kind == "program":
-            profile = ax
+            native_windows = status.get("program_windows")
+            profile = ax if native_windows is None else ax | {"windows": native_windows["windows"]}
         if limitation is not None:
             self.ready_views = True
             profile = profile | {"limitations": [limitation]}
@@ -3180,6 +3221,8 @@ class SessionActor:
             return viewed
         result = {key: value for key, value in viewed.result.items() if key not in ax}
         result.update(program_ax_state(observation))
+        if "windows" in observation:
+            result["windows"] = observation["windows"]
         if limitation and "type" in observation["capabilities"]["actions"]:
             result["state"] = self.state
             result.pop("limitations")
@@ -3603,6 +3646,8 @@ class SessionActor:
                     paint_pending = getattr(self.browser, "paint_pending", False)
                     if browser_modal:
                         limitations.append("js_dialog_open")
+                    if getattr(self.browser, "download_blocked", False) is True:
+                        limitations.append("download_unproved")
                     source = "cdp"
                 except ValueError as error:
                     if retained is not None:
@@ -3631,11 +3676,14 @@ class SessionActor:
                     native_ax = {}
                 # The native frame has already scoped this read. A second tree walk can
                 # make Calc enumerate the virtual sheet and block the following proposal.
-                if (isinstance(native_ax, dict) and native_ax.get("frame_id") == metadata["frame_id"]
-                        and native_ax.get("ax_scope") in ("spreadsheet", "window")):
+                scoped_ax = (isinstance(native_ax, dict) and native_ax.get("frame_id") == metadata["frame_id"]
+                             and native_ax.get("ax_scope") in ("spreadsheet", "window"))
+                documents = getattr(self.allocation, "program_documents", None)
+                chooser = documents is not None and _save_as_window(window)
+                if scoped_ax:
                     # Projection immediately follows the scoped read on this publication.
                     projection_frame = _ScopedProgramProjection(frame, witness)
-                else:
+                if not scoped_ax or chooser:
                     scale = getattr(request, "scale", None)
                     if scale is None and program_deadline is None:
                         controls = readback.read(window)
@@ -3644,6 +3692,21 @@ class SessionActor:
                         if program_deadline is not None:
                             read_deadline = min(program_deadline, read_deadline)
                         controls = readback.read(window, deadline=read_deadline)
+                if chooser and controls is not None and program_input:
+                    width, height, frame_id = (metadata[k] for k in ("width", "height", "frame_id"))
+                    if controls.entry is not None and box_in_bounds(controls.entry_box, width, height):
+                        focused = _focused_filename(controls) is not None
+                        raster_input = native_ax.get("raster_input") if isinstance(native_ax, dict) else None
+                        can_type = (focused and isinstance(native_ax, dict) and native_ax.get("frame_id") == frame_id
+                                    and program_ax_state(native_ax).get("ax_readiness") == "ready"
+                                    and isinstance(raster_input, dict) and raster_input.get("text") is True)
+                        targets = (public_target("edit-" + frame_id, "textbox", controls.entry[1], controls.entry_box,
+                                                 enabled=True, focused=focused, editable=True, source="atspi",
+                                                 actions=["type"] if can_type else []),)
+                    if controls.folder == documents.path.parent and box_in_bounds(controls.documents_box, width, height):
+                        targets += (public_target("documents-" + frame_id, "row", documents.path.name,
+                                                  controls.documents_box, enabled=True, focused=False,
+                                                  editable=False, source="atspi", actions=[]),)
 
             def click_filter(target):
                 return controls is not None and controls.click_refusal(target, calculator=readback.calculator) is None
@@ -3697,6 +3760,17 @@ class SessionActor:
                             result["limitations"].remove("input_unavailable")
             if controls is not None:
                 caps = result["capabilities"]
+                if chooser and targets:
+                    # The native AX projection has already included its click targets.
+                    caps["atspi"] = True
+                    if "type" in caps["actions"] and "visible-buffer-insert" not in caps["effects"]:
+                        caps["effects"].insert(0, "visible-buffer-insert")
+                    if "structure_unavailable" in result["limitations"]:
+                        structure = {"source": "atspi"}
+                        structure.update({"inventory_sha256": result["inventory_sha256"]} if compact
+                                         else {"nodes": list(targets)})
+                        result["structure"] = structure
+                        result["limitations"].remove("structure_unavailable")
                 if controls.focus is not None and result.get("ax_readiness", "ready") == "ready":
                     caps["input"] = True
                     caps["actions"] = sorted(set(caps["actions"]) | {"key"})
@@ -3743,6 +3817,8 @@ class SessionActor:
                 self.observation.program_raster_actions = frozenset(raster_actions)
             self.observation.browser_tabs = browser_tabs if browser_input else None
             self.observation.browser_modal = browser_modal
+            if source == "cdp" and (download_targets := getattr(self.browser, "download_targets", None)):
+                self.observation.download_targets = download_targets.intersection(row["id"] for row in retained_targets)
             if windows is not None and self.lease != self.published_lease:
                 result["next_context"] = _context(self.lease)
             return Outcome(True, "OK", result, evidence, expires_ns=self.observation.expires_ns)
@@ -3923,7 +3999,7 @@ class SessionActor:
             execute = partial(self._execute_serial, request)
         if not cdp and not callable(execute):
             return Outcome(False, "UNSUPPORTED_CAPABILITY")
-        native_decision = None
+        native_decision = filename = None
         if raster:
             try:
                 x, y = self._raster_point(observed, action["x"], action["y"], action["element_id"], region,
@@ -3931,6 +4007,16 @@ class SessionActor:
             except InvalidRequest:
                 return Outcome(False, "UNSUPPORTED_CAPABILITY")
             native_decision = dict(decision, action=dict(action, x=x, y=y, element_id=None))
+        elif (action["kind"] == "type" and self.kind == "program" and _save_as_window(observed.window)
+              and getattr(self.allocation, "program_documents", None) is not None):
+            filename = next((row for row in observed.targets if row["editable"] and "type" in row["actions"]), None)
+            if filename is not None:
+                try:
+                    text = visual_text(action["text"], "/action/text")
+                except InvalidRequest:
+                    return Outcome(False, "UNSUPPORTED_CAPABILITY")
+                native_decision = dict(decision, action=dict(action, kind="type_visible", text=text),
+                                       expectation={"kind": "changed_region", "region": filename["box"]})
         call = getattr(request, "mcp_call", None)
         cancellation = DispatchCancellation(lambda: self._current_authority(observed.metadata["control_epoch"]),
                                             call, request_scoped=(browser_raster or serial_run) and call is not None)
@@ -3984,6 +4070,8 @@ class SessionActor:
                 else:
                     settled = execute(observed, deepcopy(native_decision or supplied.decision),
                                       proposal.identity, cancellation)
+                    if filename is not None:
+                        settled = replace(settled, program_controls=observed.program_controls)
                 # Copy the private observer's cold crop while the original frame is held.
                 proposal.feedback = self._click_feedback(observed, settled, action)
             finally:
@@ -4022,7 +4110,7 @@ class SessionActor:
                     cancelled = call is not None and result["delivery"].get("reason") in _NATIVE_CANCEL_REASONS
                     code = "CANCELLED" if cancelled else "REFUSED"
                     proposal.outcome = self._browser_input_failure(code, result, evidence)
-                elif self.kind == "program" and settled.program_controls is not None:
+                elif self.kind == "program" and settled.program_controls is not None and filename is None:
                     detail = self._program_detail(supplied.decision["action"], result["delivery"]["reason"])
                     proposal.outcome = Outcome(False, "UNSUPPORTED_CAPABILITY", result, evidence, detail)
                 else:
@@ -5012,6 +5100,9 @@ class TransportCoordinator(Dispatcher):
         region = action.get("region")
         if not actor._observation_allows(observed, action, region):
             return False
+        if kind == "click" and action["target"] in getattr(observed, "download_targets", ()):
+            # Let the actor record the refusal for this published target.
+            return
         if kind not in RASTER_ACTIONS:
             return super()._check_action(context, action)
         if kind == "key_visible" and action["keysym"].lower() in _WINDOW_SHORTCUTS:

@@ -7,6 +7,8 @@ import io
 import json
 from pathlib import Path
 import re
+import runpy
+import shutil
 import stat
 import os
 import sys
@@ -392,3 +394,77 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None, 
             pass
         os.link(draft, directory / filename)
     return filename
+
+
+def pin_offline_release(source, source_sha256, wheelhouse, out):
+    """Resolve and bundle a release's dependency wheels for the running CPython."""
+    release = runpy.run_path(str(Path(__file__).with_name("release.py")))
+    manifest_name = "runtime-manifest.json"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(source / manifest_name, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("invalid release manifest")
+        contents = stream.read((4 << 20) + 1)
+    if len(contents) > 4 << 20 or sha256(contents).hexdigest() != source_sha256:
+        raise ValueError("release_pin_mismatch")
+    base = json.loads(contents)
+    if (not isinstance(base, dict) or not isinstance(base.get("abi"), dict)
+            or not isinstance(base.get("wheel"), dict)):
+        raise ValueError("invalid release manifest")
+    wheel = f"{DIST}-{wheel_tag()}.whl"
+    if (base["schema"] != "standpoint.native-release/v1" or base["arch"] != os.uname().machine
+            or base["wheel"]["filename"] != wheel or abi3_release(base["abi"]) is None):
+        raise ValueError("expected an abi3 release for this version and architecture")
+
+    def copy_artifact(origin, target, pin):
+        release["_check_file_row"](pin, origin.name)
+        fault = f"artifact_drift: {origin.name}"
+        release["_check_artifact"](origin, pin, fault)
+        shutil.copy2(origin, target, follow_symlinks=False)
+        release["_check_artifact"](target, pin, fault)
+        target.chmod(pin["mode"])
+
+    installer, helper = "standpoint-install", "standpoint-viewer"
+    with TemporaryDirectory(dir=out.parent) as scratch:
+        staged = Path(scratch) / "release"
+        staged.mkdir(mode=0o700)
+        for name, pin in ((wheel, base["wheel"]["row"]), (installer, base["installer"]), (helper, base["helper"])):
+            copy_artifact(source / name, staged / name, pin)
+        try:
+            manifest = release["manifest"](staged, staged / wheel, staged / installer, staged / helper,
+                                           wheelhouse, base["revision"])
+        except subprocess.CalledProcessError:
+            raise ValueError(f"offline wheelhouse does not resolve for {interpreter_tag()}") from None
+        bundled = staged / "wheelhouse"
+        bundled.mkdir(mode=0o700)
+        resolved = json.loads(manifest.read_bytes())
+        for entry in resolved["dependencies"]:
+            name = entry["filename"]
+            copy_artifact(wheelhouse / name, bundled / name, entry["row"])
+        out.mkdir(mode=0o700)
+        try:
+            staged.replace(out)
+        except OSError:
+            out.rmdir()
+            raise
+    return out / manifest_name
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Bundle an offline release for the CPython running this command.")
+    parser.add_argument("--release", required=True, type=Path)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--wheelhouse", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    os.environ["PIP_CONFIG_FILE"] = os.devnull
+    try:
+        manifest = pin_offline_release(args.release, args.manifest_sha256, args.wheelhouse, args.out.absolute())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"standpoint wheelhouse: {error}\n")
+    contents = manifest.read_bytes()
+    print(json.dumps(dict(manifest=str(manifest), manifest_sha256=sha256(contents).hexdigest(),
+                          installer_sha256=json.loads(contents)["installer"]["sha256"],
+                          wheelhouse=str(manifest.parent / "wheelhouse"))))

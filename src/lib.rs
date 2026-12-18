@@ -160,6 +160,7 @@ pub mod budget {
     pub const MAX_TIMEOUT_MS: u32 = 30_000;
     const WAKEUP: Duration = Duration::from_millis(1);
     const PROBE_LIMIT: Duration = Duration::from_millis(150);
+    const MAX_SCALE: f64 = 2.0;
 
     // GB10 CPUs 16–19 under the campaign timing lock, 24 rounds of 16 samples each.
     // Use the median across rounds for each metric. SHA-256 timing depends on optimization.
@@ -405,6 +406,10 @@ pub mod budget {
         pub probe_ms: Option<f64>,
         pub reference_id: Option<&'static str>,
         scale: f64,
+        /// The largest observed/reference ratio before clamping, when representable.
+        pub raw_max_ratio: Option<f64>,
+        /// Whether a valid probe pair exceeded the budget ceiling.
+        pub saturated: Option<bool>,
         pub cpu: CpuCapacity,
         pub reference: Option<ProbeRound>,
         pub observed: Option<ProbeRound>,
@@ -426,6 +431,13 @@ pub mod budget {
             let valid = reference
                 .and_then(ProbeRound::positive)
                 .zip(observed.and_then(ProbeRound::positive));
+            let max_ratio = valid.map(|(reference, actual)| {
+                actual
+                    .into_iter()
+                    .zip(reference)
+                    .map(|(actual, reference)| actual / reference)
+                    .fold(0.0, f64::max)
+            });
             let reason = if reference.is_none() {
                 Some("missing_load_reference")
             } else if reference.and_then(ProbeRound::positive).is_none() {
@@ -445,14 +457,9 @@ pub mod budget {
                 reason,
                 probe_ms: None,
                 reference_id: None,
-                scale: valid.map_or(2.0, |(reference, actual)| {
-                    actual
-                        .into_iter()
-                        .zip(reference)
-                        .map(|(actual, reference)| actual / reference)
-                        .fold(1.0, f64::max)
-                        .min(2.0)
-                }),
+                scale: max_ratio.map_or(MAX_SCALE, |ratio| ratio.clamp(1.0, MAX_SCALE)),
+                raw_max_ratio: max_ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0),
+                saturated: max_ratio.map(|ratio| ratio > MAX_SCALE),
                 cpu,
                 reference,
                 observed,
@@ -848,6 +855,63 @@ pub mod budget {
             let failed = Calibration::from_load(Some(reference), None, cpu);
             assert_eq!((failed.status, failed.scale), ("uncalibrated", 2.0));
             assert_eq!(failed.reason, Some("incomplete_load_probe"));
+        }
+
+        #[test]
+        fn load_report_distinguishes_saturation_from_fallback() {
+            let reference = summarize([[100; SAMPLE_COUNT]; 3]);
+            let tail = ProbeRound {
+                wakeup_p90_ns: Some(1200.0),
+                ..reference
+            };
+            let rtt = ProbeRound {
+                rtt_p50_ns: Some(1700.0),
+                ..reference
+            };
+            let fast = summarize([[50; SAMPLE_COUNT]; 3]);
+            let ceiling = summarize([[200; SAMPLE_COUNT]; 3]);
+            for (observed, raw_max_ratio, saturated, scale) in [
+                (None, None, None, 2.0),
+                (Some(fast), Some(0.5), Some(false), 1.0),
+                (Some(ceiling), Some(2.0), Some(false), 2.0),
+                (Some(tail), Some(12.0), Some(true), 2.0),
+                (Some(rtt), Some(17.0), Some(true), 2.0),
+            ] {
+                let calibration = Calibration::from_load(
+                    Some(reference),
+                    observed,
+                    CpuCapacity::from_limits(None, None),
+                );
+                let budget = RequestBudget::start(calibration, Kind::Ordinary);
+                let report = budget.report(None, None).unwrap();
+                if observed.is_none() {
+                    assert_eq!(calibration.status, "uncalibrated");
+                    assert_eq!(calibration.reason, Some("incomplete_load_probe"));
+                } else {
+                    assert_eq!(calibration.status, "calibrated");
+                }
+                assert_eq!(calibration.scale(), scale);
+                assert_eq!(
+                    [
+                        report.operation_deadline_ns - report.started_ns,
+                        report.ipc_deadline_ns - report.started_ns,
+                        report.response_deadline_ns - report.started_ns,
+                    ],
+                    [12.0, 13.0, 15.0].map(|seconds| {
+                        Duration::from_secs_f64(seconds * scale).as_nanos() as u64
+                    })
+                );
+                let json = serde_json::to_value(report).unwrap();
+                let published = &json["calibration"];
+                assert_eq!(
+                    published.get("raw_max_ratio"),
+                    Some(&serde_json::json!(raw_max_ratio))
+                );
+                assert_eq!(
+                    published.get("saturated"),
+                    Some(&serde_json::json!(saturated))
+                );
+            }
         }
 
         #[test]

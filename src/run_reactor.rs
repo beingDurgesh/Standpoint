@@ -6,7 +6,7 @@ use crate::{
     authority::timed,
     budget::RequestBudget,
     require,
-    run_protocol::{Plan, Receipt, Step, Timing},
+    run_protocol::{Action, Expect, Plan, Receipt, Step, Timing},
 };
 use serde::Serialize;
 use std::{
@@ -389,6 +389,10 @@ impl Writer {
             control,
             end,
             read: step.is_read(),
+            browser_click: matches!(step.action, Action::Click {})
+                && matches!(step.expect, Some(Expect::State {}))
+                && step.wait_until.is_none(),
+            browser_checked: false,
             ready: None,
             dispatched: false,
         })
@@ -517,6 +521,8 @@ pub struct StepWindow<'a> {
     control: &'a Control,
     end: Instant,
     read: bool,
+    browser_click: bool,
+    browser_checked: bool,
     ready: Option<(u64, u64)>,
     dispatched: bool,
 }
@@ -584,6 +590,7 @@ impl<'writer> StepWindow<'writer> {
 
     pub fn observe<S: Source + ?Sized>(&mut self, source: &mut S) -> Result<S::Output> {
         self.ready = None;
+        self.browser_checked = false;
         let topology = self.arm(source)?;
         self.observe_armed(source, topology).inspect_err(|_| {
             // An interruption can skip the watermark checks. Preserve its
@@ -647,8 +654,7 @@ impl<'writer> StepWindow<'writer> {
         }
     }
 
-    fn check_input(&self, state: &mut State, kind: Input, handoff: bool) -> Result<()> {
-        let room = kind.room();
+    fn check_input(&self, state: &mut State, room: Duration, handoff: bool) -> Result<()> {
         let mut remaining = None;
         let result = self.input_ready(state).and_then(|()| {
             let now = Instant::now();
@@ -691,8 +697,18 @@ impl<'writer> StepWindow<'writer> {
     /// Reserve this step for a transport without authorizing a write.
     /// Sending rechecks the observation and time remaining after setup.
     pub fn prepare_input(&mut self, kind: Input) -> Result<PendingInput<'_, 'writer>> {
-        self.check_input(&mut self.control.owner.lock(), kind, false)?;
-        Ok(PendingInput { window: self, kind })
+        // HV042 measured the warm CDP focus click through successor proof.
+        // Admit at full room, then allow up to 500 ms of that budget for
+        // hover setup on this probe. Each pending write keeps its own floor.
+        let click = self.browser_click && matches!(kind, Input::Browser);
+        let room = if click && self.browser_checked {
+            Duration::from_millis(3500)
+        } else {
+            kind.room()
+        };
+        self.check_input(&mut self.control.owner.lock(), room, false)?;
+        self.browser_checked = click;
+        Ok(PendingInput { window: self, room })
     }
 
     /// A plain closure is the immediate, nonblocking write. Use
@@ -744,7 +760,7 @@ impl<T, F: FnOnce(Instant) -> Result<T>> InputTransport<T> for F {
 /// Exclusive borrow of the original observation and absolute step deadline.
 pub struct PendingInput<'step, 'writer> {
     window: &'step mut StepWindow<'writer>,
-    kind: Input,
+    room: Duration,
 }
 
 impl PendingInput<'_, '_> {
@@ -753,7 +769,7 @@ impl PendingInput<'_, '_> {
     pub fn send<T>(self, transport: impl InputTransport<T>) -> Result<T> {
         // Unlike dispatch, the caller may have held this step since preparation.
         self.window
-            .check_input(&mut self.window.control.owner.lock(), self.kind, false)?;
+            .check_input(&mut self.window.control.owner.lock(), self.room, false)?;
         self.handoff(transport)
     }
 
@@ -768,7 +784,7 @@ impl PendingInput<'_, '_> {
         let mut state = owner.lock();
         let status = window.callback_status(&mut state, &prepared);
         // Check reader continuity even if cancellation won during setup.
-        status.and(window.check_input(&mut state, self.kind, true))?;
+        status.and(window.check_input(&mut state, self.room, true))?;
         let mut ready = prepared?;
         window.dispatched = true;
         state.phase = Phase::Sending;

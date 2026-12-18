@@ -243,11 +243,14 @@ class ProgramDocuments:
     def destination(self, folder, value):
         from standpoint.computer_use import _program_filename
 
-        if folder != self.path or "/" in value:
+        parent, _, name = value.rpartition("/")
+        if not value.startswith("/") and folder is not None:
+            parent = os.path.join(folder, parent) if parent else str(folder)
+        if parent != str(self.path):
             raise SaveAsUnproved("save_as_outside_document_directory")
-        if not _program_filename(value):
+        if not _program_filename(name):
             raise SaveAsUnproved("save_as_invalid_filename")
-        return value
+        return name
 
     @contextmanager
     def watch(self, name, *, original=None):
@@ -533,7 +536,7 @@ class ProgramReadback:
         kind = "controls"
         if self.question:
             kind = "question"
-        elif self.editor and window.dialog and window.title == "Save As":
+        elif self.editor and _save_as_window(window):
             kind = "save_as"
         request = dict(drawable=window.drawable, main=window.main, title=window.title,
                        root_origin=window.root_origin, size=window.size, parent=window.parent,
@@ -697,9 +700,19 @@ def _wait_for_save(probe, session, epoch):
                 raise SaveAsUnproved("save_as_custody_unproved")
 
 
+def _save_as_window(window):
+    return window is not None and window.dialog and window.title == "Save As"
+
+
+def _focused_filename(controls):
+    if controls.entry is not None and controls.focus == (controls.application, controls.entry[0]):
+        return controls.entry[1]
+    return None
+
+
 def _save_as_enter_focus(window, decision):
     action = decision["action"]
-    return (window is not None and window.dialog and window.title == "Save As"
+    return (_save_as_window(window)
             and action["kind"] == "key" and (action["keysym"] or "").lower() == "enter"
             and action["element_id"] is None
             and decision["expectation"] == {"kind": "state_change", "region": None})
@@ -724,7 +737,7 @@ class _GeditSaveAs:
                     and window.title.lstrip("*").startswith("Untitled Document "))):
                 return "open", None, None
             return None, None, None
-        if window.title != "Save As":
+        if not _save_as_window(window):
             return None, None, None
         if kind == "key" and key == "escape":
             return "cancel", None, None
@@ -738,12 +751,12 @@ class _GeditSaveAs:
                 return "edit", None, controls
         if kind == "click_at" and self._hit(action, controls.entry_box):
             return "edit", None, controls
-        entry = controls.entry
-        if entry is None or controls.focus != (controls.application, entry[0]):
+        filename = _focused_filename(controls)
+        if filename is None:
             raise ProgramActionRefused("UNPROVED", "save_as_filename_focus_unproved")
         if kind == "key" and key in {"return", "enter"}:
             try:
-                return "save", self.documents.destination(controls.folder, entry[1]), controls
+                return "save", self.documents.destination(controls.folder, filename), controls
             except SaveAsUnproved as error:
                 raise ProgramActionRefused("UNPROVED", str(error)) from error
         if (kind == "type_visible" and "\n" not in action["text"]

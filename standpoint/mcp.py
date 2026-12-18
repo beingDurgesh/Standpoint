@@ -2,8 +2,11 @@
 
 from base64 import b64encode
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import copy_context
 from copy import deepcopy
+from dataclasses import replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -21,6 +24,7 @@ from standpoint.control import (
     _hold, _opaque_proposal_refusal, _past_result, _reply as control_reply, _with_hold_detail, canonical,
     decode_message, project_reply_remedy, stdio_lines,
 )
+from standpoint.effects import delivery_evidence
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
 from standpoint.program import _dispatch_trace
 from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, validate
@@ -34,6 +38,7 @@ _NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
 _DISPATCH_COMPONENTS = ("program_readback", "discarded_capture", "marks", "successor_projection")
 _MAX_PENDING = 16
 _MAX_OVERFLOW_REPLIES = _MAX_PENDING
+_CANCEL_REPLY_GRACE_NS = 100_000_000
 _TIMED_TOOLS = {
     "standpoint_session_open", "standpoint_observe", "standpoint_propose",
     "standpoint_wait_verify", "standpoint_session_close", "standpoint_session_resume", RUN_TOOL,
@@ -95,6 +100,15 @@ def _transport_error(message_id, reason):
     return _reply(message_id, error={"code": -32000, "message": "Request refused", "data": {"reason": reason}})
 
 
+class _ProposalHandoff(Exception):
+    """Return the admitted owner to MCP before the coordinator starts its response wait."""
+
+    def __init__(self, owner, actor, ready):
+        self.owner = owner
+        self.actor = actor
+        self.ready = ready
+
+
 class _Call:
     """One RPC's clock and interrupt handoff, scoped to its lane and typed id."""
 
@@ -105,6 +119,7 @@ class _Call:
         name = params.get("name") if isinstance(params, dict) else None
         self.drain_on_eof = isinstance(name, str) and name in _EOF_QUERIES
         arguments = params.get("arguments") if isinstance(name, str) and name in _TIMED_TOOLS else None
+        self.is_proposal = name == "standpoint_propose" and isinstance(arguments, dict)
         timeout = arguments.get("timeout_ms") if isinstance(arguments, dict) else None
         # A zero-duration legacy wait is a poll.
         self.deadline_ns = ingress_ns + timeout * 1_000_000 if type(timeout) is int and 0 < timeout <= 30_000 else None
@@ -115,6 +130,11 @@ class _Call:
         self._bound = False
         self._finished = False
         self._owner = None
+        self.proposal_request = None
+        self._accepted_claim = None
+        self.notify_writer = None
+        self.proposal_handoff = None
+        self._proposal_changed = Condition(self._lock)
 
     def __deepcopy__(self, _memo):
         # The coordinator copies the normalized request before submitting it.
@@ -168,6 +188,7 @@ class _Call:
                 return None
             self.interrupted_ns = when
             self._reason = reason
+            self._proposal_changed.notify_all()
             if self._control is not None:
                 return self._wake(self._control, reason)
 
@@ -176,12 +197,38 @@ class _Call:
         # control or send input. Completion can race callback registration.
         with self._lock:
             self._owner = owner
+            self._accepted_claim = self.proposal_request
         owner.add_done_callback(self._owner_done)
+        if self.notify_writer is not None:
+            self.notify_writer()
+        if self.proposal_handoff is not None:
+            self.proposal_handoff(owner)
+
+    def cancellation(self):
+        with self._lock:
+            if self._reason == "cancelled":
+                return self.interrupted_ns, self._accepted_claim
+        return None, None
 
     def _owner_done(self, _future):
         with self._lock:
             self._owner = None
             self._control = None
+            self._proposal_changed.notify_all()
+
+    def wait_for_proposal(self, owner, deadline):
+        """Return whether cancellation shortened this response wait."""
+        deadline_ns = round(deadline * 1e9)
+        with self._proposal_changed:
+            while not owner.done():
+                cutoff_ns = deadline_ns
+                if self._reason == "cancelled":
+                    cutoff_ns = min(cutoff_ns, self.interrupted_ns + _CANCEL_REPLY_GRACE_NS)
+                remaining_ns = cutoff_ns - monotonic_ns()
+                if remaining_ns <= 0:
+                    return cutoff_ns < deadline_ns
+                self._proposal_changed.wait(remaining_ns / 1e9)
+        return False
 
     def finish(self):
         with self._lock:
@@ -266,7 +313,10 @@ class _Ingress:
             return
         with self.changed:
             call = self.calls.get(key)
-            wake = call.interrupt("cancelled", when) if call is not None else None
+            if call is None:
+                return
+            wake = call.interrupt("cancelled", when)
+            self.changed.notify_all()
         if wake is not None:
             wake()
 
@@ -352,30 +402,73 @@ class _Ingress:
             with self.changed:
                 del self.calls[key]
 
+    def notify_writer(self, _future=None):
+        with self.changed:
+            self.changed.notify_all()
+
+    def _take_cancelled_proposal(self):
+        for index, (key, _, _, call) in enumerate(self.pending):
+            if call is not None and call.is_proposal and call.cancellation()[0] is not None:
+                del self.pending[index]
+                self.changed.notify_all()
+                return key, call
+
+    def wait_for_response(self, response, call):
+        with self.changed:
+            while not response.done():
+                if call is not None and call.is_proposal:
+                    cancelled_ns, claim = call.cancellation()
+                    if cancelled_ns is not None and claim is None and response.cancel():
+                        # The dispatch pool had yet to start this request.
+                        break
+                if (queued := self._take_cancelled_proposal()) is not None:
+                    return queued
+                self.changed.wait()
+
 
 def _serve(control, source, sink, *, identity, cancelled):
     identity = control.identity if identity is None else identity
     endpoint = _McpSession(control, identity)
     ingress = _Ingress(source, sink, cancelled)
-    ingress.reader.start()
-    try:
-        for key, message, refusal, call in ingress:
-            owner = None
-            try:
-                encoded = endpoint.response(key, message, refusal, call)
+    with ThreadPoolExecutor(max_workers=_MAX_PENDING, thread_name_prefix="standpoint-mcp-dispatch") as pool:
+        ingress.reader.start()
+        try:
+            for key, message, refusal, call in ingress:
+                if ingress.batch or not endpoint.initialized or refusal is not None:
+                    encoded = endpoint.response(key, message, refusal, call)
+                    _send_response(ingress, sink, key, call, encoded)
+                    continue
                 if call is not None:
-                    owner = call.finish()
-                _write_reply(sink, encoded)
-            finally:
-                ingress.release(key, owner)
-    finally:
-        ingress.stop.set()
-        # In particular, a failed write of ACCEPTED disconnects the still-live
-        # owner immediately, without waiting for the reader's next poll.
-        ingress.disconnect()
-        ingress.reader.join()
+                    call.notify_writer = ingress.notify_writer
+                response = pool.submit(copy_context().run, endpoint.response, key, message, refusal, call)
+                response.add_done_callback(ingress.notify_writer)
+                _send_live_response(ingress, sink, key, call, response)
+        finally:
+            ingress.stop.set()
+            # Wake still-live owners before joining either transport worker.
+            ingress.disconnect()
+            ingress.reader.join()
     if ingress.error is not None:
         raise ingress.error
+
+
+def _send_live_response(ingress, sink, key, call, response):
+    while True:
+        queued = ingress.wait_for_response(response, call)
+        if queued is not None:
+            cancelled_key, cancelled_call = queued
+            encoded = _transport_error(cancelled_key[1], "cancelled")
+            _send_response(ingress, sink, cancelled_key, cancelled_call, encoded)
+        else:
+            encoded = _transport_error(key[1], "cancelled") if response.cancelled() else response.result()
+            _send_response(ingress, sink, key, call, encoded)
+            return
+
+
+def _send_response(ingress, sink, key, call, encoded):
+    owner = call.finish() if call is not None else None
+    _write_reply(sink, encoded)
+    ingress.release(key, owner)
 
 
 def _new_call(started, message):
@@ -658,12 +751,91 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
             request.mcp_call = call
     elif reason is not None:
         return _interrupted_reply(request, digest(canonical(request)), reason)
-    reply = _with_hold_detail(dispatcher._dispatch(request, identity))
+    if op == PROPOSE and call is not None and getattr(request, "mcp_call", None) is call:
+        # Only follow() confirms that this submission owns the durable claim.
+        call.proposal_request = request["request_id"], sha
+        reply = _dispatch_proposal(dispatcher, request, identity, sha, call)
+    else:
+        reply = dispatcher._dispatch(request, identity)
+    reply = _with_hold_detail(reply)
     if resolved is not None and not dynamic_opaque and saved is None:
         with dispatcher._contexts_lock:
             if scope == dispatcher._context_scope:
                 dispatcher.requests.remember_context(scope, request["request_id"], resolved, sha=sha)
     return dispatcher._finish_context(request, reply, identity, publish=True)
+
+
+def _dispatch_proposal(dispatcher, request, identity, sha, call):
+    from standpoint.coordinator import TransportCoordinator, _with_error_detail
+
+    if not isinstance(dispatcher, TransportCoordinator):
+        return dispatcher._dispatch(request, identity)
+
+    request_id = request["request_id"]
+
+    def handoff(owner):
+        # follow() runs with the coordinator lock held, after the owner has
+        # been registered in both maps. Capture it before those entries can retire.
+        raise _ProposalHandoff(owner, dispatcher.flights[request_id], dispatcher.proposal_ready[request_id])
+
+    call.proposal_handoff = handoff
+    try:
+        return dispatcher._dispatch(request, identity)
+    except _ProposalHandoff as admitted:
+        # dispatch_mcp_call still pins this reply. Only the RPC waiter moves here.
+        reply = _wait_proposal_reply(dispatcher, request, sha, call, admitted)
+        return _with_error_detail(reply)
+    finally:
+        call.proposal_handoff = None
+
+
+def _wait_proposal_reply(dispatcher, request, sha, call, admitted):
+    owner, actor, ready = admitted.owner, admitted.actor, admitted.ready
+    shortened = call.wait_for_proposal(owner, ready.deadline)
+    try:
+        reply = owner.result(timeout=0)
+    except TimeoutError:
+        reply = None
+    with dispatcher.lock:
+        if reply is None:
+            if request["request_id"] not in dispatcher.flights:
+                reply = dispatcher._recorded_reply(request, sha)
+            else:
+                reply = dispatcher._accepted(request, sha, actor)
+                if not shortened or reply["code"] != "ACCEPTED":
+                    return reply
+                settled = _settled_cancelled_proposal(dispatcher, actor, request, sha, ready)
+                if settled is None:
+                    return reply
+                reply = settled
+        return dispatcher._publish_context(actor, request, sha, reply)
+
+
+def _settled_cancelled_proposal(dispatcher, actor, request, sha, ready):
+    # Apply the coordinator's settled fallback at the earlier RPC cutoff.
+    # The owner's original deadline still governs delivery and view cleanup.
+    request_id = request["request_id"]
+    with actor.view_lock:
+        proposal = actor.proposal
+        if proposal is None or proposal.request_id != request_id or ready.is_set():
+            return None
+        outcome = proposal.outcome
+        if outcome is None or outcome.code not in {"SETTLED", "UNPROVED"}:
+            return None
+        delivery = outcome.result.get("delivery") or delivery_evidence(None)
+        if delivery.get("status") != "delivered":
+            return None
+        view = actor.successor_view
+        if view is not None and view.request_id == request_id:
+            view.abandoned = True
+            outcome = view.fallback
+        elif "next_context" in outcome.result:
+            outcome = replace(outcome, result=outcome.result | {"next_action": "observe"})
+        if (actor.closing.is_set() or dispatcher.stopping.is_set()) and "next_context" in outcome.result:
+            outcome = replace(outcome, result=_past_result(outcome.result))
+        reply = dispatcher._record(request, sha, outcome)
+        ready.set()
+        return reply
 
 
 def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call=None):
@@ -719,6 +891,11 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
     if (reply.get("code") == "NO_LEASE" and isinstance(detail := reply.get("error_detail"), dict)
             and isinstance(action := detail.get("next_action"), str) and action):
         reply["next_action"] = action
+    return _encode_tool_reply(message_id, reply, image, started=started, admitted=admitted,
+                              dispatched=dispatched, call=call, spans=spans, dispatch_spans=dispatch_spans)
+
+
+def _encode_tool_reply(message_id, reply, image, *, started, admitted, dispatched, call, spans=(), dispatch_spans=()):
     projected = monotonic_ns()
     text = json_bytes(json_bytes(reply).decode())
     prefix = b'{"jsonrpc":"2.0","id":' + json_bytes(message_id) + b',"result":{"isError":'

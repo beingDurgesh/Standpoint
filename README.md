@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-Python owns session custody, public observations and verification. Rust binds input and proof through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run` and retains a verified prefix for rejoin. Native Run also has reviewed-template and predecessor checks. The Lab tracks public route evidence, private canaries and their release limits. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
+Python owns session custody, observation projection and MCP recovery. Rust binds input and effect proof through CDP, AT-SPI, X11 or a provisioned guest console. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run` for bounded plans and retains a verified prefix for rejoin. Clients discover eligible GUI routes and prepared serial sessions from that live response. The Lab tracks public-route fixtures, native reviewed templates, private canaries and release evidence. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
 
 ## Support
 
-Version 0.0.29 improves native Browser datalist handling, gedit insert verification, OCR labels for visual marks, and graphical VM recovery. Full installed qualification is pending. [Release notes](CHANGELOG.md#0029--2026-12-18)
+Version 0.0.30 improves MCP cancellation replies, Browser download refusals, gedit Save As and overlapping Program windows. Full installed qualification is pending. [Release notes](CHANGELOG.md#0030--2026-12-18)
 
 | Surface | Evidence |
 |---|---|

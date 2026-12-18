@@ -2688,6 +2688,7 @@ enum BrowserControl {
     SingleLine,
     Select,
     Activate,
+    Download,
 }
 
 fn check_click_point(sample: &Value, [x, y]: [i64; 2], [sx, sy]: [i64; 2]) -> Result<()> {
@@ -2701,14 +2702,29 @@ fn check_click_point(sample: &Value, [x, y]: [i64; 2], [sx, sy]: [i64; 2]) -> Re
 }
 
 impl BrowserField {
-    fn projected(node: BrowserNode, point: [i64; 2], mut row: Value) -> Self {
-        row["enabled"] = json!(true);
-        row["editable"] = json!(node.kind != BrowserControl::Activate);
-        Self { node, point, row }
+    fn projected(node: BrowserNode, point: [i64; 2], row: Value) -> Self {
+        let download = node.kind == BrowserControl::Download;
+        let mut field = Self { node, point, row };
+        field.row["enabled"] = json!(!download);
+        field.row["editable"] = json!(field.editable());
+        if download {
+            field.row["blocked_reason"] = json!("download_unproved");
+        }
+        field
     }
 
     pub(crate) fn editable(&self) -> bool {
-        self.node.kind != BrowserControl::Activate
+        matches!(
+            self.node.kind,
+            BrowserControl::Field | BrowserControl::SingleLine | BrowserControl::Select
+        )
+    }
+
+    fn refuse_download(&self) -> Result<()> {
+        require(
+            self.node.kind != BrowserControl::Download,
+            "download_unproved",
+        )
     }
 
     fn matches_run_target(&self, frame_id: &str, target: &str) -> bool {
@@ -4113,6 +4129,7 @@ pub(crate) struct ProfilePort {
     deferred_h1: Option<h1::Cleanup>,
     deferred_c1: Option<String>,
     scope: Option<FieldScope>,
+    download_anchors: Option<(u64, u64)>,
 }
 
 impl HoverQualifier for ProfilePort {
@@ -4393,6 +4410,7 @@ impl ProfilePort {
             deferred_h1: None,
             deferred_c1: None,
             scope: None,
+            download_anchors: None,
         }
     }
     pub(crate) fn invalidate(&mut self) {
@@ -4401,6 +4419,7 @@ impl ProfilePort {
     }
     pub(crate) fn clear_owned_world(&mut self) {
         self.scope = None;
+        self.download_anchors = None;
         if let Some(hover) = self.pending_hover.take() {
             self.deferred_hover_release = Some(hover.session);
         }
@@ -6009,6 +6028,7 @@ impl ProfilePort {
         let view = self.owned_viewport(doc, w)?;
         let window = json!({"id":frame_id,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
         let mut fields = HashMap::new();
+        let mut has_download = false;
         let snapshot = element_projection(
             window,
             sequence,
@@ -6016,6 +6036,7 @@ impl ProfilePort {
             (None, None),
             crate::ipc::result_room() / 2,
             Some(&mut fields),
+            Some(&mut has_download),
         )?;
         #[cfg(test)]
         let (eligible, mut k) = (fields.len(), 0);
@@ -6095,6 +6116,7 @@ impl ProfilePort {
                 projected.push(BrowserField::projected(node, point, row));
             }
             let scope = if let [control] = projected.as_slice()
+                && !has_download
                 && control.node.kind == BrowserControl::SingleLine
                 && control.row["role"] == "textbox"
                 && control.row["container"].is_null()
@@ -6129,6 +6151,7 @@ impl ProfilePort {
                 "eligible":eligible,"projected":fields.len(),"truncated":snapshot["truncated"]}));
         }
         self.scope = scope;
+        self.download_anchors = has_download.then_some((doc.root.generation, revision));
         Ok(fields)
     }
 
@@ -6320,6 +6343,7 @@ impl ProfilePort {
         control: &BrowserField,
         motion: impl FnOnce() -> Result<x11::HoverMotion>,
     ) -> Result<()> {
+        control.refuse_download()?;
         let motion = self.begin_hover(doc, w, control, None, |_| motion())?;
         self.finish_hover(control, motion, None)
     }
@@ -7131,6 +7155,76 @@ impl ProfilePort {
         require(result["result"]["value"] == true, "foreign_frame")
     }
 
+    fn refuse_raster_download(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        gesture: &Gesture,
+    ) -> Result<()> {
+        let points = match gesture {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                Some(((*x, *y), None))
+            }
+            Gesture::Pointer(PointerAction::Drag(start, end)) => Some((*start, Some(*end))),
+            Gesture::Chord(keys) if matches!(keys.last(), Some(0xff0d | 0xff8d)) => None,
+            Gesture::VisualText(text) if text.contains('\n') => None,
+            _ => return Ok(()),
+        };
+        let (start, end) = if let Some((start, end)) = points {
+            let (width, height, left, top) = self.owned_viewport(doc, w)?;
+            let local = |(x, y)| [f64::from(x) - left, f64::from(y) - top];
+            let (start, end) = (local(start), end.map(local));
+            if std::iter::once(start)
+                .chain(end)
+                .any(|[x, y]| x < 0.0 || y < 0.0 || x >= width || y >= height)
+            {
+                return Ok(());
+            }
+            (Some(start), end)
+        } else {
+            (None, None)
+        };
+        // The live hit also covers descendants and links omitted from the AX inventory.
+        let expression = format!(
+            r#"((start, end) => {{
+                if (start === null && !document.hasFocus()) return false;
+                const getter = (type, key) => Object.getOwnPropertyDescriptor(type, key).get;
+                const shadow = getter(Element.prototype, "shadowRoot");
+                const slot = getter(Element.prototype, "assignedSlot");
+                const parent = getter(Node.prototype, "parentElement");
+                const host = getter(ShadowRoot.prototype, "host");
+                const up = node => {{
+                    const container = slot.call(node) || parent.call(node);
+                    if (container) return container;
+                    const root = Node.prototype.getRootNode.call(node);
+                    return root instanceof ShadowRoot ? host.call(root) : null;
+                }};
+                const anchorAt = point => {{
+                    const pick = root => point === null ? root.activeElement : root.elementFromPoint(...point);
+                    let node = pick(document);
+                    for (let root; node && (root = shadow.call(node));) {{
+                        const inner = pick(root);
+                        if (!inner || inner === node) break;
+                        node = inner;
+                    }}
+                    for (; node; node = up(node)) {{
+                        if (Element.prototype.matches.call(node, "a[href][download]")) return node;
+                    }}
+                    return null;
+                }};
+                const anchor = anchorAt(start);
+                return anchor !== null && (end === null || anchor === anchorAt(end));
+            }})({}, {})"#,
+            json!(start),
+            json!(end),
+        );
+        let reply = self.port.evaluate_in(doc.world, &expression)?;
+        let download = reply["result"]["value"]
+            .as_bool()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        require(!download, "download_unproved")
+    }
+
     pub(crate) fn prepare_raster_readback(
         &mut self,
         doc: &OwnedDocument,
@@ -7188,6 +7282,14 @@ impl ProfilePort {
                     },
                 }));
         }
+        if self.download_anchors == Some((doc.root.generation, self.port.world_revision))
+            || fields
+                .iter()
+                .chain(issued.into_iter().flatten())
+                .any(|field| field.node.kind == BrowserControl::Download)
+        {
+            self.refuse_raster_download(doc, w, gesture)?;
+        }
         let matches_gesture = |field: &&BrowserField| match gesture {
             Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
                 field.covers(i64::from(*x), i64::from(*y))
@@ -7203,7 +7305,10 @@ impl ProfilePort {
             _ => false,
         };
         let matches_gesture = |field: &&BrowserField| {
-            field.node.kind != BrowserControl::Select && matches_gesture(field)
+            !matches!(
+                field.node.kind,
+                BrowserControl::Select | BrowserControl::Download
+            ) && matches_gesture(field)
         };
         let mut candidates = fields.iter().filter(matches_gesture);
         if matches!(gesture, Gesture::VisualText(_)) {
@@ -7822,6 +7927,7 @@ impl ProfilePort {
         generation: u64,
         delivery: &mut Delivery<'_, '_>,
     ) -> Result<(Value, Option<OwnedDocument>)> {
+        field.refuse_download()?;
         if field.node.kind == BrowserControl::Select {
             return self
                 .select_input(surface, doc, field, input, delivery.attempted)
@@ -8774,6 +8880,7 @@ fn project_elements(
         (text_of, text_container),
         room,
         None,
+        None,
     )
 }
 
@@ -8861,6 +8968,7 @@ fn element_projection(
     (text_of, text_container): (Option<&str>, Option<&str>),
     room: usize,
     mut owned_fields: Option<&mut HashMap<String, (BrowserNode, bool)>>,
+    has_download: Option<&mut bool>,
 ) -> Result<Value> {
     let strings = list(snapshot, "strings")?;
     let documents = list(snapshot, "documents")?;
@@ -8939,13 +9047,21 @@ fn element_projection(
         .map(|v| v.iter().filter_map(Value::as_i64).collect())
         .unwrap_or_default();
     let mut skipped_frames = documents.len() - 1;
+    let mut download_anchor = false;
     for (i, name) in names.iter().enumerate() {
         let name = string(strings, name)?;
+        download_anchor |= has_download.is_some()
+            && name.eq_ignore_ascii_case("a")
+            && attrs[i].contains_key("href")
+            && attrs[i].contains_key("download");
         if (name.eq_ignore_ascii_case("iframe") || name.eq_ignore_ascii_case("frame"))
             && !captured.contains(&(i as i64))
         {
             skipped_frames += 1;
         }
+    }
+    if let Some(has_download) = has_download {
+        *has_download = download_anchor;
     }
 
     let layout = &doc["layout"];
@@ -9062,8 +9178,11 @@ fn element_projection(
         if let Some(fields) = owned_fields.as_deref_mut() {
             let native = string(strings, &names[i])?.to_ascii_lowercase();
             let attr = |name| attrs[i].get(name).map(String::as_str);
-            if !tainted[i] && prop("disabled") != true && attr("disabled").is_none() {
-                let kind = if native == "select"
+            let download = native == "a" && attr("href").is_some() && attr("download").is_some();
+            if !tainted[i] && (download || prop("disabled") != true && attr("disabled").is_none()) {
+                let kind = if download {
+                    Some(BrowserControl::Download)
+                } else if native == "select"
                     && attr("multiple").is_none()
                     && matches!(r, "combobox" | "listbox")
                 {
@@ -9086,7 +9205,7 @@ fn element_projection(
                     }
                 } else if !name.trim().is_empty()
                     && match (r, native.as_str()) {
-                        ("link", "a") => attr("href").is_some() && attr("download").is_none(),
+                        ("link", "a") => attr("href").is_some(),
                         ("button", "button") => attr("type") != Some("reset"),
                         ("button", "input") => attr("type") == Some("submit"),
                         _ => false,
@@ -12549,6 +12668,120 @@ mod tests {
     }
 
     #[test]
+    fn raster_download_refuses_before_readback_on_live_hit() {
+        let (doc, w, _) = hover_fixture();
+        for (gesture, args, hit, refusal) in [
+            (
+                Gesture::Click(104, 191),
+                Some("([100.0,100.0], null)"),
+                json!(true),
+                Some("download_unproved"),
+            ),
+            (
+                Gesture::Pointer(PointerAction::DoubleClick((104, 191))),
+                Some("([100.0,100.0], null)"),
+                Value::Null,
+                Some("stale_browser_target"),
+            ),
+            (
+                Gesture::Chord(vec![0xff0d]),
+                Some("(null, null)"),
+                json!(true),
+                Some("download_unproved"),
+            ),
+            (
+                Gesture::VisualText("\n".into()),
+                Some("(null, null)"),
+                json!(true),
+                Some("download_unproved"),
+            ),
+            (Gesture::VisualText("text".into()), None, Value::Null, None),
+            (
+                Gesture::Pointer(PointerAction::Drag((104, 191), (105, 191))),
+                Some("([100.0,100.0], [101.0,100.0])"),
+                json!(true),
+                Some("download_unproved"),
+            ),
+            (
+                Gesture::Pointer(PointerAction::Drag((104, 191), (204, 191))),
+                Some("([100.0,100.0], [200.0,100.0])"),
+                json!(false),
+                None,
+            ),
+        ] {
+            let budget = Duration::from_secs(2);
+            let (mut port, mut replies, requests) = duplex_pipe(Instant::now() + budget);
+            port.owned = true;
+            port.session = Some("session".into());
+            port.generation = doc.root.generation;
+            requests.set_read_timeout(Some(budget)).unwrap();
+            let mut profile = ProfilePort::new(port, false);
+            profile.download_anchors = Some((doc.root.generation, profile.port.world_revision));
+            let world = doc.world;
+            let peer = std::thread::spawn(move || {
+                let mut requests = BufReader::new(requests);
+                if args.is_some_and(|args| args.starts_with("([")) {
+                    let layout = click_request(&mut requests, "Page.getLayoutMetrics", None);
+                    click_ack(&mut replies, &layout, metrics(792.0, 505.0, 1.0));
+                    let inner = click_request(&mut requests, "Runtime.evaluate", None);
+                    click_ack(&mut replies, &inner, json!({"result":{"value":[792,505]}}));
+                }
+                let receiver = click_request(&mut requests, "Runtime.evaluate", None);
+                assert_eq!(receiver["params"]["contextId"], world);
+                let script = receiver["params"]["expression"].as_str().unwrap();
+                let hit =
+                    if let Some(args) = args {
+                        assert!(script.contains(
+                            "Element.prototype.matches.call(node, \"a[href][download]\")"
+                        ));
+                        assert!(script.ends_with(args));
+                        hit
+                    } else {
+                        assert!(
+                            script.contains("fencedframe"),
+                            "only the text frame check runs"
+                        );
+                        json!(true)
+                    };
+                click_ack(&mut replies, &receiver, json!({"result":{"value":hit}}));
+            });
+            let result =
+                profile.prepare_raster_readback(&doc, &w, &[], None, &gesture, (94, 181, 20, 20));
+            peer.join().unwrap();
+            match refusal {
+                Some(code) => assert!(matches!(result, Err(error) if error.code == code)),
+                None => assert!(matches!(result, Ok(None))),
+            }
+        }
+    }
+
+    #[test]
+    fn raster_download_skips_probe_without_document_witness() {
+        let (doc, w, _) = hover_fixture();
+        let (mut port, replies, _requests) = duplex_pipe(Instant::now() + Duration::from_secs(2));
+        port.owned = true;
+        port.session = Some("session".into());
+        port.generation = doc.root.generation;
+        let mut profile = ProfilePort::new(port, false);
+        drop(replies);
+        let seq = profile.port.seq;
+        profile.port.world_revision = 2;
+        for witness in [None, Some((doc.root.generation, 1)), Some((0, 2))] {
+            profile.download_anchors = witness;
+            let result = profile.prepare_raster_readback(
+                &doc,
+                &w,
+                &[],
+                None,
+                &Gesture::Click(104, 191),
+                (94, 181, 20, 20),
+            );
+            assert_eq!(profile.port.seq, seq, "an inert click needs no CDP reads");
+            assert!(matches!(result, Ok(None)));
+        }
+    }
+
+    #[test]
     fn x86g_fresh_renderer_launch_preserves_disabled_features() {
         for (fresh, translate) in [(true, true), (true, false), (false, true), (false, false)] {
             for owned in [false, true] {
@@ -13776,6 +14009,132 @@ mod tests {
     }
 
     #[test]
+    fn download_anchor_presence_survives_projection_filtering() {
+        let link = || ax("link", "Save", &[]);
+        for (layout, ax_node, truncate, has_href) in [
+            (None, link(), false, true),
+            (shown([0.0, 0.0, 10.0, 10.0]), ignored(), false, true),
+            (
+                shown([0.0, 0.0, 10.0, 10.0]),
+                ax("link", "Save", &[("protected", json!(true))]),
+                false,
+                true,
+            ),
+            (shown([0.0, 0.0, 10.0, 10.0]), link(), true, true),
+            (None, link(), false, false),
+        ] {
+            let mut nodes = golden()[..3].to_vec();
+            if truncate {
+                nodes.extend(std::iter::repeat_n(
+                    (
+                        2,
+                        "BUTTON",
+                        vec![],
+                        shown([0.0, 0.0, 20.0, 20.0]),
+                        ax("button", "Other", &[]),
+                    ),
+                    ROW_CAP,
+                ));
+            }
+            let id = node_id("4194305", 100 + nodes.len() as i64);
+            let mut attrs = vec![("download", "")];
+            if has_href {
+                attrs.push(("href", "/dl"));
+            }
+            nodes.push((2, "A", attrs, layout, ax_node));
+            let (tree, dom) = page(&nodes);
+            let mut has_download = !has_href;
+            let projection = element_projection(
+                window(),
+                7,
+                (&tree, &dom, (1272.0, 809.0, 4.0, 87.0)),
+                (None, None),
+                usize::MAX,
+                None,
+                Some(&mut has_download),
+            )
+            .unwrap();
+            assert!(
+                !list(&projection, "elements")
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == id)
+            );
+            assert_eq!(projection["truncated"], truncate);
+            assert_eq!(has_download, has_href);
+        }
+    }
+
+    #[test]
+    fn download_targets_are_read_only_in_owned_projection() {
+        let mut nodes = golden()[..3].to_vec();
+        nodes.extend([
+            (
+                2,
+                "A",
+                vec![("href", "/dl"), ("download", "")],
+                shown([0.0, 0.0, 20.0, 10.0]),
+                ax("link", "Save", &[]),
+            ),
+            (
+                2,
+                "A",
+                vec![("href", "/dl"), ("download", "asset.txt")],
+                shown([0.0, 20.0, 20.0, 10.0]),
+                ax("button", "", &[]),
+            ),
+            (
+                2,
+                "A",
+                vec![("href", "/next")],
+                shown([0.0, 40.0, 20.0, 10.0]),
+                ax("link", "Next", &[]),
+            ),
+            (
+                2,
+                "A",
+                vec![("download", "")],
+                shown([0.0, 60.0, 20.0, 10.0]),
+                ax("link", "Placeholder", &[]),
+            ),
+        ]);
+        let (tree, dom) = page(&nodes);
+        let window = window();
+        let id = |index| node_id(window["id"].as_str().unwrap(), index);
+        let mut fields = HashMap::new();
+        let projected = element_projection(
+            window.clone(),
+            7,
+            (&tree, &dom, (1272.0, 809.0, 4.0, 87.0)),
+            (None, None),
+            crate::ipc::result_room(),
+            Some(&mut fields),
+            None,
+        )
+        .unwrap();
+        let mut row = |index| {
+            let id = id(index);
+            let row = projected["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            BrowserField::projected(fields.remove(&id).unwrap().0, [0, 0], row.clone())
+        };
+        for index in [103, 104] {
+            let download = row(index);
+            assert_eq!(download.row["blocked_reason"], "download_unproved");
+            assert_eq!(download.row["enabled"], false);
+            assert!(!download.editable());
+        }
+        let next = row(105);
+        assert_eq!(next.row["enabled"], true);
+        assert!(next.row.get("blocked_reason").is_none());
+        assert!(fields.is_empty());
+    }
+
+    #[test]
     fn elements_maps_golden() {
         let room = crate::ipc::result_room();
         let out = project(&golden(), (None, None), room).unwrap();
@@ -13975,6 +14334,7 @@ mod tests {
             (None, None),
             crate::ipc::result_room(),
             Some(&mut fields),
+            None,
         )
         .unwrap();
         for (i, (_, _, expected)) in cases.iter().enumerate() {

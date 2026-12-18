@@ -4930,7 +4930,10 @@ impl Owned {
                         return Ok(None);
                     };
                     let w = x11::witness_with(&x, id, window_pid, x11::start(window_pid)?, false)?;
-                    if !member(window_pid, group) || !x11::primary(&x, id)? {
+                    if !member(window_pid, group)
+                        || binary.is_some() && !x11::descends_from(window_pid, (pid, start))
+                        || !x11::primary(&x, id)?
+                    {
                         return Ok(Some(None));
                     }
                     if let Some(binary) = &binary {
@@ -4963,7 +4966,7 @@ impl Owned {
                     Err(e) => Err(e),
                 }
             })?;
-            let focus = if binary.is_none() {
+            let focus = if binary.is_none() || found.len() > 1 {
                 let focus = x.get_input_focus()?.reply()?.focus;
                 (focus > 1 && focus != x11::root(&x))
                     .then(|| x11::top(&x, focus).ok())
@@ -4971,7 +4974,16 @@ impl Owned {
             } else {
                 None
             };
-            match select_main(found, focus) {
+            let primary = if binary.is_some() && found.len() > 1 {
+                // Prefer an already-focused launch window, then use XID order on a neutral display.
+                found
+                    .iter()
+                    .min_by_key(|w| (Some(w.xid) != focus, w.xid))
+                    .map(|w| w.xid)
+            } else {
+                focus
+            };
+            match select_main(found, primary) {
                 Ok(Some(w)) if Instant::now() < until => break w,
                 last if !retry_poll(until) => {
                     last?;
@@ -6998,6 +7010,231 @@ pub(crate) mod tests {
                 "no free private display"
             );
         }
+    }
+
+    fn mu18_service(test: impl FnOnce(u16, &mut crate::authority::Service)) {
+        let _serial = serial();
+        let (display, _reservation) = natp_display();
+        let work = work();
+        let mut service = crate::authority::Service::new(&work).unwrap();
+        x11::deadline(Instant::now() + FIXTURE_READY);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test(display, &mut service);
+        }));
+        x11::deadline(Instant::now() + FIXTURE_READY);
+        service.shutdown().unwrap();
+        fs::remove_dir_all(work).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn mu18_open(display: u16, argv: &[&str]) -> crate::authority::Operation {
+        use crate::authority::{Operation, Placement, ProgramOpen};
+
+        let argv = argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
+        Operation::OpenProgram(Box::new(ProgramOpen {
+            run: "mu18".into(),
+            placement: Placement::New {
+                display: format!(":{display}"),
+                screen: "640x480x24".into(),
+            },
+            executable_identity: Some(resolve_program(&argv).unwrap()),
+            launch: Launch::Argv { argv },
+            seeds: None,
+        }))
+    }
+
+    #[test]
+    fn mu18_pinned_open_excludes_foreign_primaries() {
+        use std::{cell::OnceCell, rc::Rc};
+
+        mu18_service(|display, service| {
+            let foreign = Rc::new(OnceCell::new());
+            let keep_alive = foreign.clone();
+            AUDISS39_PROGRAM_SPAWNED.set(Some(Box::new(move |app, server| {
+                assert_ne!(app, std::process::id());
+                let staging = fs::read_link(format!("/proc/{server}/cwd")).unwrap();
+                let auth = x11::cookie(&staging.join("Xauthority"), display).unwrap();
+                let actor = x11::connect(display, &auth, Some(server)).unwrap();
+                let root = x11::root(&actor);
+                for at in [10, 160] {
+                    let id = x11::tests::window(&actor, root, at, WindowClass::INPUT_OUTPUT);
+                    assert!(x11::primary(&actor, id).unwrap());
+                    assert_eq!(
+                        x11::client_pid(&actor, id).unwrap(),
+                        Some(std::process::id())
+                    );
+                }
+                assert!(keep_alive.set(actor).is_ok());
+            })));
+            GTE_PROGRAM_WINDOW.set(Some(Duration::from_millis(900)));
+            let result = service.request(mu18_open(display, &["/bin/sleep", "30"]));
+            assert!(foreign.get().is_some());
+            assert_eq!(
+                result.err().expect("foreign windows bound").code,
+                "window_unproved"
+            );
+        });
+    }
+
+    #[test]
+    fn mu18_pinned_open_selects_overlapping_owned_windows() {
+        use crate::authority::{Operation, Service};
+
+        // Map both clients atomically so the first open scan sees the overlap.
+        let fixture = r#"
+from ctypes import CDLL, c_ulong, c_void_p
+from time import sleep
+
+x = CDLL('libX11.so.6')
+x.XOpenDisplay.restype = c_void_p
+x.XDefaultRootWindow.restype = c_ulong
+x.XCreateSimpleWindow.restype = c_ulong
+display = c_void_p(x.XOpenDisplay(None))
+assert display.value
+root = c_ulong(x.XDefaultRootWindow(display))
+x.XGrabServer(display)
+for at, name in [(10, b'primary'), (45, b'sibling')]:
+    win = c_ulong(x.XCreateSimpleWindow(display, root, at, at, 120, 120, 0, 0, 0x224466))
+    x.XStoreName(display, win, name)
+    x.XMapWindow(display, win)
+x.XUngrabServer(display)
+x.XSync(display, 0)
+sleep(30)
+"#;
+        mu18_service(|display, service| {
+            GTE_PROGRAM_WINDOW.set(Some(Duration::from_secs(2)));
+            let (opened, _) = service
+                .request(mu18_open(display, &["/usr/bin/python3", "-IBc", fixture]))
+                .unwrap();
+            let session = opened["session"].as_str().unwrap().to_owned();
+            let primary = opened["binding"]["xid"].as_u64().unwrap() as u32;
+            let pid = opened["binding"]["pid"].as_u64().unwrap() as u32;
+            let server = opened["xvfb_pid"].as_u64().unwrap() as u32;
+            let auth =
+                x11::cookie(Path::new(opened["xauthority"].as_str().unwrap()), display).unwrap();
+            let actor = x11::connect(display, &auth, Some(server)).unwrap();
+            let root = x11::root(&actor);
+            let sibling = actor
+                .query_tree(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .children
+                .into_iter()
+                .find(|&id| id != primary && x11::client_pid(&actor, id).unwrap() == Some(pid))
+                .unwrap();
+            let status = || Operation::ViewStatus {
+                session: session.clone(),
+            };
+            let capture = |service: &mut Service| {
+                x11::deadline(Instant::now() + FIXTURE_READY);
+                service.request(Operation::Capture {
+                    session: session.clone(),
+                })
+            };
+            let key = |frame: &str, chord: &str| Operation::Key {
+                session: session.clone(),
+                frame: frame.into(),
+                chord: chord.into(),
+            };
+            let key_receivers = || {
+                actor.get_input_focus().unwrap().reply().unwrap();
+                let mut receivers = Vec::new();
+                while let Some(event) = actor.poll_for_event().unwrap() {
+                    if let Event::KeyPress(event) = event {
+                        receivers.push(event.event);
+                    }
+                }
+                receivers
+            };
+            let first = json!({"index":0,"title":"primary","focused":true});
+            let second = json!({"index":1,"title":"sibling","focused":false});
+            assert_eq!(
+                service.request(status()).unwrap().0["program_windows"]["windows"],
+                json!([first, second])
+            );
+
+            let (frame, _) = capture(service).unwrap();
+            assert_eq!(frame["xid"], primary);
+            let frame = frame["frame_id"].as_str().unwrap();
+            let cover = x11::tests::window(&actor, root, 70, WindowClass::INPUT_OUTPUT);
+            assert_eq!(
+                x11::client_pid(&actor, cover).unwrap(),
+                Some(std::process::id())
+            );
+            for id in [primary, sibling, cover] {
+                actor
+                    .change_window_attributes(
+                        id,
+                        &ChangeWindowAttributesAux::new()
+                            .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+                    )
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            }
+            assert_eq!(
+                service
+                    .request(key(frame, "ctrl+n"))
+                    .err()
+                    .expect("covered input sent")
+                    .code,
+                "drawable_obscured"
+            );
+            assert!(key_receivers().is_empty(), "covered key was delivered");
+            service.release_credit(&session, frame.into()).unwrap()().unwrap();
+            assert_eq!(
+                capture(service)
+                    .err()
+                    .expect("covered capture accepted")
+                    .code,
+                "drawable_obscured"
+            );
+            assert_eq!(
+                service.request(status()).unwrap().0["program_windows"]["windows"],
+                json!([first, second])
+            );
+            actor.destroy_window(cover).unwrap().check().unwrap();
+
+            let (frame, _) = capture(service).unwrap();
+            let id = frame["frame_id"].as_str().unwrap();
+            service.release_credit(&session, id.into()).unwrap()().unwrap();
+            actor
+                .set_input_focus(InputFocus::PARENT, sibling, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+            assert_eq!(
+                service
+                    .request(key(id, "ctrl+n"))
+                    .err()
+                    .expect("sibling input sent")
+                    .code,
+                "invalid_grant"
+            );
+            assert_eq!(
+                actor.get_input_focus().unwrap().reply().unwrap().focus,
+                primary
+            );
+            assert!(key_receivers().is_empty(), "refused key was delivered");
+
+            let (frame, _) = capture(service).unwrap();
+            let id = frame["frame_id"].as_str().unwrap();
+            let (selected, _) = service.request(key(id, "select_window:1")).unwrap();
+            assert_eq!(selected["focus"], sibling);
+            assert_eq!(
+                actor.get_input_focus().unwrap().reply().unwrap().focus,
+                sibling
+            );
+            service.release_credit(&session, id.into()).unwrap()().unwrap();
+            let (frame, _) = capture(service).unwrap();
+            assert_eq!(frame["xid"], sibling);
+            let id = frame["frame_id"].as_str().unwrap();
+            service.request(key(id, "ctrl+n")).unwrap();
+            assert_eq!(key_receivers(), [sibling, sibling]);
+        });
     }
 
     #[test]

@@ -14,11 +14,13 @@ if [ "${1-}" = native ]; then
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import re
 import secrets
 import signal
 import stat
+import subprocess
 import sys
 
 # An LSM such as the Ubuntu 26.04 AppArmor "bwrap" profile can deny executing a
@@ -33,10 +35,114 @@ class Refusal(Exception):
     pass
 
 
+def executable_elf(fd):
+    header = os.pread(fd, 64, 0)
+    machine = {"aarch64": 183, "x86_64": 62}.get(os.uname().machine)
+    return (len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
+            and int.from_bytes(header[16:18], "little") in (2, 3)
+            and int.from_bytes(header[18:20], "little") == machine
+            and any(header[24:32]))
+
+
 def digest(fd):
     with os.fdopen(os.dup(fd), "rb") as copy:
         copy.seek(0)
         return hashlib.file_digest(copy, "sha256").hexdigest()
+
+
+WHEEL_TAG_PROBE = """
+import contextlib, ensurepip, json, pathlib, sys, sysconfig
+minor, platform = sys.argv[1:]
+if (sys.implementation.name != "cpython" or sys.platform != "linux" or sys.abiflags
+        or sys.version_info[:2] < (3, int(minor)) or sys.version_info.major != 3
+        or sysconfig.get_platform().replace("-", "_").replace(".", "_") != platform):
+    sys.exit(1)
+with contextlib.ExitStack() as held:
+    if hasattr(ensurepip, "_get_pip_whl_path_ctx"):
+        seed = held.enter_context(ensurepip._get_pip_whl_path_ctx())
+    else:
+        package = ensurepip._get_packages()["pip"]
+        seed = package.wheel_path or pathlib.Path(ensurepip.__file__).with_name("_bundled") / package.wheel_name
+    sys.path.insert(0, str(seed))
+    from pip._internal.models.wheel import Wheel
+    from pip._internal.utils.compatibility_tags import get_supported
+    tags = get_supported()
+    python = f"cp3{sys.version_info.minor}"
+    print(json.dumps([f"{python}-{python}-{platform}", [Wheel(name).supported(tags) for name in json.load(sys.stdin)]]))
+"""
+
+
+def check_dependencies(args, installer_pin, installer_size):
+    # Native admission stays authoritative. This preflight only diagnoses pinned
+    # dependency names for an abi3 release and a trusted, supported interpreter.
+    if len(args) != 11 or args[0] != "install":
+        return
+    options = dict(zip(args[1::2], args[2::2], strict=True))
+    paths = {"--prefix", "--manifest", "--python", "--wheelhouse"}
+    if options.keys() != paths | {"--manifest-sha256"} or not all(os.path.isabs(options[key]) for key in paths):
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    wh_fd = None
+    try:
+        with os.fdopen(os.open(options["--manifest"], flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return
+            data = stream.read((4 << 20) + 1)
+        if len(data) > 4 << 20 or hashlib.sha256(data).hexdigest() != options["--manifest-sha256"]:
+            return
+        release = json.loads(data)
+        arch = os.uname().machine
+        abi = release["abi"]
+        tag = abi["tag"]
+        minimum = re.fullmatch(rf"cp3([0-9]{{1,3}})-abi3-linux_{arch}", tag)
+        installer = release["installer"]
+        if (release["schema"] != "standpoint.native-release/v1" or release["arch"] != arch
+                or installer["sha256"] != installer_pin
+                or type(installer["bytes"]) is not int or installer["bytes"] != installer_size
+                or minimum is None or int(minimum[1]) < 12
+                or abi["soabi"] != "abi3" or abi["ext_suffix"] != ".abi3.so"):
+            return
+        wheel = release["wheel"]["filename"]
+        if not re.fullmatch(rf"standpoint-[A-Za-z0-9_.-]+-{re.escape(tag)}\.whl", wheel):
+            return
+        names = [entry["filename"] for entry in release["dependencies"]]
+        if (not names or not all(re.fullmatch(r"[a-zA-Z0-9_.-]+\.whl", name) for name in names)
+                or len(set(names)) != len(names) or wheel in names):
+            return
+        wheelhouse = options["--wheelhouse"]
+        if os.path.basename(wheelhouse) in ("", ".", ".."):
+            return
+        wh_fd = os.open(wheelhouse, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        python = os.path.realpath(options["--python"])
+        with os.fdopen(os.open(python, flags), "rb") as stream:
+            fd = stream.fileno()
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o7022
+                    or info.st_uid not in (0, os.geteuid()) or not executable_elf(fd)):
+                return
+            pinned = release["interpreter"]
+            if info.st_size != pinned["bytes"] and digest(fd) == pinned["sha256"]:
+                return
+            probe = subprocess.run(
+                [python, "-IBS", "-c", WHEEL_TAG_PROBE, minimum[1], f"linux_{arch}"],
+                executable=f"/proc/self/fd/{fd}", pass_fds=(fd,), timeout=15, cwd="/",
+                env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"}, text=True,
+                input=json.dumps(names), capture_output=True, check=True,
+            )
+        tag, supported = json.loads(probe.stdout)
+        for name, compatible in zip(names, supported, strict=True):
+            need = f"requires a wheel compatible with {tag}. Pin the offline wheelhouse for this interpreter."
+            if not compatible:
+                raise Refusal(f"dependency_wheel_incompatible: {name}: {need}")
+            try:
+                os.lstat(name, dir_fd=wh_fd)
+            except FileNotFoundError:
+                raise Refusal(f"artifact_unavailable: {name}: missing from the offline wheelhouse, {need}") from None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return
+    finally:
+        if wh_fd is not None:
+            os.close(wh_fd)
 
 
 def private_dir():
@@ -227,13 +333,9 @@ try:
                 fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
     if digest(fd) != pin:
         raise ValueError("bootstrap digest mismatch")
-    header = os.pread(fd, 64, 0)
-    machine = {"aarch64": 183, "x86_64": 62}.get(os.uname().machine)
-    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
-            or int.from_bytes(header[16:18], "little") not in (2, 3)
-            or int.from_bytes(header[18:20], "little") != machine
-            or not any(header[24:32])):
+    if not executable_elf(fd):
         raise ValueError("bootstrap ELF architecture or role mismatch")
+    check_dependencies(sys.argv[6:], pin, size)
     argv = [source, *sys.argv[6:]]
     try:
         os.execve(fd, argv, os.environ)
