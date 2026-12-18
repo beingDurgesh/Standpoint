@@ -1436,6 +1436,7 @@ fn joined_after(before: &Frame, after: &Frame, ack: &Value, later: u64) -> bool 
         && drawable(before) == drawable(after)
 }
 struct Binding {
+    receiver: Option<Box<custody::Receiver>>,
     raster_history: RasterHistory,
     // Passive facts of the legacy semantic Program click being dispatched.
     click_feedback: Option<crate::cdp::ClickFeedback>,
@@ -1603,6 +1604,7 @@ struct ProgramInsertReceiver {
     drawable: Witness,
     control_epoch: u64,
     receiver: raster_ax::Receiver,
+    editable: RasterEditable,
 }
 
 struct ProgramEdit {
@@ -1694,7 +1696,16 @@ impl ProgramEdit {
         if startup {
             self.startup_read = false;
         }
-        let mut sample = timed("atspi", || reader.probe(w, title, modal, mode, budget))?;
+        // A clipped buffer is publishable only if the live read repeats the
+        // exact focused value and caret from the acknowledged insert.
+        let insert = self
+            .last_insert
+            .as_ref()
+            .filter(|insert| &insert.drawable == w)
+            .map(|insert| insert.receiver.insert_scope(&insert.editable));
+        let mut sample = timed("atspi", || {
+            reader.probe_with_insert(w, title, modal, mode, budget, insert)
+        })?;
         // A successful window join can still lack a single-document editable witness.
         if multiple
             && !modal
@@ -2564,6 +2575,7 @@ impl Binding {
         Self {
             raster_history: RasterHistory::default(),
             click_feedback: None,
+            receiver: None,
             program: None,
             program_edit: None,
             program_readback: None,
@@ -2611,6 +2623,7 @@ impl Binding {
         self.browser.take();
         self.ax.take();
         self.viewer.take();
+        self.receiver.take();
         self.revoke();
     }
     fn revoke(&mut self) {
@@ -2628,6 +2641,9 @@ impl Binding {
         }
         if let Some(viewer) = &mut self.viewer {
             viewer.revoke();
+        }
+        if let Some(receiver) = &mut self.receiver {
+            receiver.revoke();
         }
         if let Some(ax) = &mut self.ax {
             ax.revoke();
@@ -6430,6 +6446,9 @@ impl Service {
             info["provider"] = json!(agreement);
             b.provider = Some(agreement);
         }
+        if browser.is_none() && ax.is_none() && b.provider.is_none() && b.viewer.is_none() {
+            b.receiver = custody::Receiver::take(&format!(":{n}"), &xauthority, &b)?;
+        }
         b.browser = browser;
         b.ax = ax;
         Ok(self.publish(n, b, info, id))
@@ -6706,6 +6725,9 @@ impl Service {
                 let mut status = json!({"host":self.incarnation,"session":session,"holder":b.holder_name(),"control_epoch":b.control,
                  "frames":b.view_releases+u64::from(b.view_credit.is_some()),"charged_bytes":b.view_bytes,
                  "peak_charged_bytes":b.view_peak,"released":b.view_releases});
+                if b.receiver.is_some() {
+                    status["receiver"] = b.receiver_status().inspect_err(|_| b.uncertain = true)?;
+                }
                 if b.uncertain && matches!(b.holder, Holder::Ai) {
                     status["input_fenced"] = json!(true);
                 }
@@ -6750,6 +6772,11 @@ impl Service {
                 frame,
                 chord,
             } => {
+                if matches!(chord.as_str(), "Up" | "Down") {
+                    let mut b = self.binding(&session)?;
+                    require(b.receiver.is_some(), "unsupported_chord")?;
+                    return b.receiver_key(&frame, chord == "Down");
+                }
                 // Session.key also carries Program window selection over the existing binding.
                 if let Some(index) = chord.strip_prefix("select_window:") {
                     let index = index
@@ -6775,6 +6802,9 @@ impl Service {
             Close { .. } | Detach { .. } => unreachable!(),
             Cancel { session, frame } => {
                 let mut b = self.binding(&session)?;
+                if let Some(receiver) = &mut b.receiver {
+                    return receiver.cancel(&frame);
+                }
                 require(
                     b.grant.as_ref().is_some_and(|(id, _)| id == &frame),
                     "already_terminal",
@@ -8211,6 +8241,17 @@ mod raster_ax {
     }
 
     impl Receiver {
+        pub(super) fn insert_scope<'a>(
+            &'a self,
+            edit: &'a super::RasterEditable,
+        ) -> atspi::InsertScope<'a> {
+            let id = &self.identity;
+            atspi::InsertScope {
+                receiver: (&id.registry, &id.app, &id.window, &id.path),
+                value: (&edit.text, edit.caret),
+            }
+        }
+
         pub(super) fn same_object(&self, after: &Self) -> bool {
             self.identity == after.identity && self.view.same_widget(&after.view)
         }
@@ -8240,6 +8281,19 @@ mod raster_ax {
         }
     }
 
+    pub(super) fn insert_receiver_changed(code: &str) -> bool {
+        matches!(
+            code,
+            CHANGED
+                | "ax_bus_mismatch"
+                | "ax_owner_mismatch"
+                | "ax_peer_mismatch"
+                | "ax_registry_mismatch"
+                | "ax_ambiguous_window"
+                | "stale_process"
+        )
+    }
+
     pub(super) fn insert_witness(
         frame_id: &str,
         receiver: Option<&Receiver>,
@@ -8261,7 +8315,7 @@ mod raster_ax {
                     "value_sha256":super::frame::digest(sample.editable.text.as_bytes()),
                     "caret":sample.editable.caret})
             }
-            (_, Err(error)) if error.code == CHANGED => {
+            (_, Err(error)) if insert_receiver_changed(&error.code) => {
                 json!({"frame_id":frame_id,"reason":"ax_edit_receiver_changed"})
             }
             _ => json!({"frame_id":frame_id,"reason":"ax_edit_readback_unavailable"}),
@@ -8557,10 +8611,9 @@ mod raster_ax {
                     };
                     check_receiver().await?;
                     let (count, caret, selections) = position().await?;
+                    require(selections == 0, CHANGED)?;
                     require(
-                        (0..=LIMIT).contains(&count)
-                            && (0..=count).contains(&caret)
-                            && selections == 0,
+                        (0..=LIMIT).contains(&count) && (0..=count).contains(&caret),
                         "ax_edit_readback_unavailable",
                     )?;
                     let text: String = call(&bus, app, path, TEXT, "GetText", &(0, count)).await?;
@@ -12724,8 +12777,11 @@ impl Visual {
                     continue;
                 }
                 if let Some(issued) = editable.as_ref().filter(|_| !save) {
+                    let text = a.text.as_deref().unwrap_or_default();
+                    let epochs = (f.geometry_epoch, f.control_epoch);
+                    let mut proved = false;
+                    let mut insert_receiver = None;
                     if gedit_insert {
-                        let epochs = (f.geometry_epoch, f.control_epoch);
                         let title = x11::title(&b.x, b.w.xid)?;
                         let readback = match (
                             b.program_edit
@@ -12744,34 +12800,28 @@ impl Visual {
                         } else {
                             Err(Fault::refuse("ax_edit_readback_unavailable"))
                         };
-                        record["effect"]["insert_readback"] = raster_ax::insert_witness(
-                            &f.frame_id,
-                            semantic_edit.as_ref(),
-                            readback.as_ref(),
-                        );
-                        let before: RasterEditable = serde_json::from_value(issued.view(""))?;
-                        if let (Ok(after), Some(receiver)) = (readback, semantic_edit.as_ref())
-                            && before.proves_replacement(
-                                &after.editable,
-                                a.text.as_deref().unwrap_or_default(),
-                            )
+                        if let Err(error) = &readback
+                            && raster_ax::insert_receiver_changed(&error.code)
                         {
-                            record["effect"]["kind"] = json!("visible-buffer-insert");
+                            return Err(Fault::refuse("ax_edit_receiver_changed"));
+                        }
+                        if let (Ok(after), Some(receiver)) = (readback, semantic_edit.as_ref())
+                            && issued.insert_progress(
+                                &after.editable.text,
+                                after.editable.caret,
+                                text,
+                            )?
+                        {
+                            record["effect"]["insert_readback"] =
+                                raster_ax::insert_witness(&f.frame_id, Some(receiver), Ok(&after));
                             record["effect"]["editable"] = after.editable_view(&f.frame_id);
-                            b.program_edit.as_mut().unwrap().last_insert =
-                                Some(ProgramInsertReceiver {
-                                    drawable: b.w.clone(),
-                                    control_epoch: b.control,
-                                    receiver: receiver.clone(),
-                                });
-                        } else {
-                            // gedit can consume the acknowledged X events across several polls.
-                            record["effect"]["kind"] = json!("program-insert-readback");
-                            insert_unproved = Some((epochs, record["effect"].clone()));
-                            if settle_retry(until)? {
-                                continue;
-                            }
-                            return Err(Fault::refuse(CHILD_DEADLINE));
+                            insert_receiver = Some(ProgramInsertReceiver {
+                                drawable: b.w.clone(),
+                                control_epoch: b.control,
+                                receiver: receiver.clone(),
+                                editable: after.editable,
+                            });
+                            proved = true;
                         }
                     }
                     if let Some(edit) = b.program_edit.as_mut()
@@ -12779,34 +12829,61 @@ impl Visual {
                             .publication
                             .as_ref()
                             .filter(|view| view.frame == f.frame_id && view.drawable == b.w)
-                        && let Ok(snapshot) = view.snapshot()
-                        && let Ok(after) = &snapshot.editable
-                        && issued.proves_insert(after, a.text.as_deref().unwrap_or_default())
                     {
-                        record["effect"]["kind"] = json!("visible-buffer-insert");
-                        record["effect"]["editable"] = after.view(&f.frame_id);
-                        edit.history = semantic_edit.as_ref().and_then(|prior| {
-                            let access = edit.raster_access.as_ref()?;
-                            let title = x11::title(&b.x, b.w.xid).ok()?;
-                            let target =
-                                RasterTargetView::from(ProgramTarget::Editable(after), snapshot)
-                                    .ok()?;
-                            let receiver = access
-                                .receiver(&b.w, &title, &target, Some(after.object()), &gesture)
-                                .ok()?;
-                            if !prior.same_object(&receiver) {
-                                return None;
+                        match view.ax.sample() {
+                            Ok(sample) => {
+                                if let Some(after) = sample.insert_candidate(issued)?
+                                    && issued.check_insert(after, text)?
+                                    && (!gedit_insert || proved)
+                                {
+                                    record["effect"]["editable"] = after.view(&f.frame_id);
+                                    edit.history = semantic_edit.as_ref().and_then(|prior| {
+                                        let access = edit.raster_access.as_ref()?;
+                                        let title = x11::title(&b.x, b.w.xid).ok()?;
+                                        let target = RasterTargetView::from(
+                                            ProgramTarget::Editable(after),
+                                            &sample.snapshot,
+                                        )
+                                        .ok()?;
+                                        let receiver = access
+                                            .receiver(
+                                                &b.w,
+                                                &title,
+                                                &target,
+                                                Some(after.object()),
+                                                &gesture,
+                                            )
+                                            .ok()?;
+                                        if !prior.same_object(&receiver) {
+                                            return None;
+                                        }
+                                        ProgramEditHistory::from_edit(receiver, issued, after)
+                                    });
+                                    proved = true;
+                                }
                             }
-                            ProgramEditHistory::from_edit(receiver, issued, after)
-                        });
+                            Err(error) if raster_ax::insert_receiver_changed(&error.code) => {
+                                return Err(Fault::refuse("ax_edit_receiver_changed"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if proved {
+                        b.recheck_program_insert(&source, epochs, revision)?;
                         authority_live()?;
+                        if let Some(receiver) = insert_receiver {
+                            b.program_edit.as_mut().unwrap().last_insert = Some(receiver);
+                        }
+                        record["effect"]["kind"] = json!("visible-buffer-insert");
                         return Ok(None);
                     }
-                    if gedit_insert {
-                        authority_live()?;
-                        return Ok(None);
-                    }
-                    require(settle_retry(until)?, "ax_edit_unproved")?;
+                    // This is the Program adapter's joined delivery with an
+                    // unverified effect. Preserve it across the child cutoff.
+                    record["effect"]["kind"] = json!("program-insert-readback");
+                    record["effect"]["insert_readback"] =
+                        json!({"frame_id":f.frame_id,"reason":"ax_edit_readback_unavailable"});
+                    insert_unproved = Some((epochs, record["effect"].clone()));
+                    require(settle_retry(until)?, CHILD_DEADLINE)?;
                     continue;
                 }
                 if changed || expected.is_none() || !settle_retry(until)? {
@@ -13643,6 +13720,23 @@ mod tests {
                 ProgramEdit::joined_raster_input(&snapshot, &drawable, drawable.xid),
                 expected,
                 "{reason}, editor={editor}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_insert_join_classifies_receiver_loss() {
+        for (reason, changed) in [
+            (crate::atspi::AX_DEADLINE, false),
+            ("ax_receiver_changed", false),
+            ("ax_target_changed", true),
+        ] {
+            let ax = ProgramAx::failed(Fault::refuse(reason));
+            let error = ax.sample().err().unwrap();
+            assert_eq!(
+                raster_ax::insert_receiver_changed(&error.code),
+                changed,
+                "{reason}"
             );
         }
     }

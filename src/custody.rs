@@ -444,3 +444,373 @@ impl Editor {
         Ok((saved, expected, proof))
     }
 }
+
+// A dedicated resident may receive one operator selection at startup. The
+// tool request carries only its public id. Ordinary attachments have no pin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    id: String,
+    display: String,
+    xauthority: PathBuf,
+    pid: u32,
+    start_time: u64,
+    executable: PathBuf,
+    xid: u32,
+    expires_ns: u64,
+    tab: Option<crate::cdp::TabLink>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    ctime_ns: i128,
+    sha256: String,
+}
+
+impl Pin {
+    fn check(&self) -> Result<Vec<u8>> {
+        use std::{
+            fs::OpenOptions,
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        require(self.path.is_absolute(), "receiver_revoked")?;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(&self.path)
+            .map_err(|_| Fault::refuse("receiver_revoked"))?;
+        let m = f.metadata()?;
+        require(
+            m.is_file()
+                && m.nlink() == 1
+                && m.mode() & 0o077 == 0
+                && m.uid() == rustix::process::getuid().as_raw()
+                && m.dev() == self.dev
+                && m.ino() == self.ino
+                && i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec())
+                    == self.ctime_ns,
+            "receiver_revoked",
+        )?;
+        let mut bytes = Vec::new();
+        f.take(4097).read_to_end(&mut bytes)?;
+        require(
+            bytes.len() <= 4096 && frame::digest(&bytes) == self.sha256,
+            "receiver_revoked",
+        )?;
+        Ok(bytes)
+    }
+}
+
+pub(super) struct Receiver {
+    pin: Pin,
+    id: String,
+    expires: u64,
+    target: Witness,
+    tab: Option<crate::cdp::LinkedTab>,
+    issued: Option<(String, u32, u64)>,
+    // Drop releases the seat even on resident loss. Serialize across transports.
+    _seat: std::os::unix::net::UnixDatagram,
+}
+
+impl Receiver {
+    pub(super) fn take(display: &str, auth: &Path, b: &Binding) -> Result<Option<Box<Self>>> {
+        use std::io::Read;
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixDatagram},
+        };
+        // Never consult a file in a borrowed application's directory. Only
+        // the launching operator can pass the private resident this descriptor.
+        if std::fs::read_link("/proc/self/fd/0").as_deref().ok()
+            != Some(Path::new("/memfd:standpoint-receiver (deleted)"))
+        {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(16385)
+            .read_to_end(&mut bytes)?;
+        require(bytes.len() <= 16384, "invalid_receiver")?;
+        let pin: Pin = serde_json::from_slice(&bytes)?;
+        let s: Selection = serde_json::from_slice(&pin.check()?)?;
+        let w = &b.w;
+        let now = crate::action::mono_ns();
+        require(
+            s.display == display
+                && s.xauthority == auth
+                && s.xauthority.is_absolute()
+                && s.executable.is_absolute()
+                && s.pid == w.pid
+                && s.start_time == w.start_time
+                && s.xid == w.xid
+                && s.executable == w.executable
+                && s.id.len() == 32
+                && s.id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+                && s.expires_ns > now
+                && s.expires_ns - now <= 300_000_000_000,
+            "invalid_receiver",
+        )?;
+        let addr =
+            SocketAddr::from_abstract_name(format!("standpoint.receiver.{display}").as_bytes())?;
+        let seat =
+            UnixDatagram::bind_addr(&addr).map_err(|_| Fault::refuse("shared_input_receiver"))?;
+        validate_target(&b.x, w)?;
+        let tab = s.tab.map(|link| link.open(w, &s.id)).transpose()?;
+        let mut receiver = Self {
+            pin,
+            id: s.id,
+            expires: s.expires_ns,
+            target: w.clone(),
+            tab,
+            issued: None,
+            _seat: seat,
+        };
+        receiver.index(&b.x)?;
+        Ok(Some(Box::new(receiver)))
+    }
+
+    fn live(&self) -> Result<()> {
+        self.pin.check()?;
+        require(crate::action::mono_ns() < self.expires, "receiver_expired")?;
+        authority_live()
+    }
+
+    fn check_title(x: &X, xid: u32) -> Result<()> {
+        let title = x11::title(x, xid)?.to_lowercase();
+        require(
+            ![
+                "sign in",
+                "sign-in",
+                "log in",
+                "login",
+                "password",
+                "challenge",
+                "captcha",
+                "verification code",
+                "verify you are human",
+                "human verification",
+                "not a robot",
+                "two-factor",
+                "2fa",
+                "security check",
+                "passcode",
+                "iniciar sesión",
+                "iniciar sesion",
+                "contraseña",
+                "contrasena",
+                "verificación humana",
+                "verifica que eres humano",
+            ]
+            .iter()
+            .any(|marker| title.contains(marker)),
+            "receiver_unavailable",
+        )
+    }
+
+    fn window(&self, x: &X) -> Result<u32> {
+        validate_target(x, &self.target)?;
+        require(
+            x11::transient(x, self.target.xid)?.is_none() && neutral(x)?,
+            "receiver_busy",
+        )?;
+        Self::check_title(x, self.target.xid)?;
+        let property = x.intern_atom(true, b"_STANDPOINT_SELECTION")?.reply()?.atom;
+        require(property != 0, "receiver_unavailable")?;
+        let value = x
+            .get_property(false, self.target.xid, property, AtomEnum::STRING, 0, 16)?
+            .reply()?;
+        require(
+            value.format == 8 && value.bytes_after == 0,
+            "receiver_unavailable",
+        )?;
+        std::str::from_utf8(&value.value)
+            .ok()
+            .and_then(|v| v.strip_prefix(&self.id)?.strip_prefix(':')?.parse().ok())
+            .ok_or_else(|| Fault::refuse("receiver_unavailable"))
+    }
+
+    fn index(&mut self, x: &X) -> Result<u32> {
+        self.live()?;
+        if let Some(tab) = &mut self.tab {
+            validate_target(x, &self.target)?;
+            require(
+                neutral(x)? && x11::transient(x, self.target.xid)?.is_none(),
+                "receiver_busy",
+            )?;
+            Self::check_title(x, self.target.xid)?;
+            tab.index()
+        } else {
+            self.window(x)
+        }
+    }
+
+    pub(super) fn status(&mut self, x: &X, epoch: u64) -> Result<Value> {
+        let index = self.index(x)?;
+        if self
+            .issued
+            .as_ref()
+            .is_none_or(|(_, i, e)| (*i, *e) != (index, epoch))
+        {
+            self.issued = Some((token()?, index, epoch));
+        }
+        let kind = if self.tab.is_some() {
+            "browser"
+        } else {
+            "program"
+        };
+        Ok(
+            json!({"id":self.id,"kind":kind,"index":index,"expires_ns":self.expires,
+            "frame_id":self.issued.as_ref().unwrap().0,"xid":self.target.xid}),
+        )
+    }
+
+    // Send to the exact client. XTEST could be redirected by a focus or grab change.
+    fn send(&self, x: &X, before: u32, down: bool, attempted: &mut bool) -> Result<()> {
+        let setup = x.setup();
+        let first = setup.min_keycode;
+        let map = x
+            .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
+            .reply()?;
+        let sym = if down { 0xff54 } else { 0xff52 };
+        require(map.keysyms_per_keycode != 0, "unsupported_key")?;
+        let code = map
+            .keysyms
+            .chunks(usize::from(map.keysyms_per_keycode))
+            .position(|row| row[0] == sym)
+            .ok_or_else(|| Fault::refuse("unsupported_key"))?;
+        x11::grabbed(x, || {
+            require(self.window(x)? == before, "stale_frame")?;
+            let id = self.target.xid;
+            require(x11::focus(x, id)? == id, "focus_mismatch")?;
+            self.live()?;
+            *attempted = true;
+            for (ty, mask) in [
+                (KEY_PRESS_EVENT, EventMask::KEY_PRESS),
+                (KEY_RELEASE_EVENT, EventMask::KEY_RELEASE),
+            ] {
+                x.send_event(
+                    false,
+                    id,
+                    mask,
+                    KeyPressEvent {
+                        response_type: ty,
+                        detail: first + code as u8,
+                        sequence: 0,
+                        time: 0,
+                        root: x11::root(x),
+                        event: id,
+                        child: 0,
+                        root_x: 0,
+                        root_y: 0,
+                        event_x: 0,
+                        event_y: 0,
+                        state: KeyButMask::default(),
+                        same_screen: true,
+                    },
+                )?
+                .check()?;
+            }
+            Ok(())
+        })
+    }
+
+    fn step(
+        &mut self,
+        x: &X,
+        epoch: u64,
+        frame: &str,
+        down: bool,
+        attempted: &mut bool,
+    ) -> Result<(u32, u32)> {
+        let (id, before, at) = self
+            .issued
+            .take()
+            .ok_or_else(|| Fault::refuse("invalid_grant"))?;
+        require(
+            id == frame && at == epoch && self.index(x)? == before,
+            "stale_frame",
+        )?;
+        let after = before
+            .checked_add_signed(if down { 1 } else { -1 })
+            .ok_or_else(|| Fault::refuse("selection_limit"))?;
+        self.live()?;
+        if let Some(tab) = &mut self.tab {
+            tab.select(before, after, attempted)?;
+        } else {
+            self.send(x, before, down, attempted)?;
+        }
+        let end = child_deadline(0.5, Duration::from_millis(500));
+        loop {
+            let current = self.index(x)?;
+            if current == after {
+                return Ok((before, after));
+            }
+            require(
+                current == before && Instant::now() < end,
+                "receiver_unproved",
+            )?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Binding {
+    pub(super) fn receiver_status(&mut self) -> Result<Value> {
+        self.holder.ai()?;
+        self.refresh()?;
+        require(!self.uncertain && self.geometry == 1, "receiver_revoked")?;
+        self.receiver
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("borrowed_read_only"))?
+            .status(&self.x, self.control)
+    }
+
+    pub(super) fn receiver_key(&mut self, frame: &str, down: bool) -> Result<Output> {
+        self.holder.ai()?;
+        self.refresh()?;
+        require(!self.uncertain && self.geometry == 1, "receiver_revoked")?;
+        let receiver = self
+            .receiver
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("borrowed_read_only"))?;
+        let mut attempted = false;
+        let result = receiver.step(&self.x, self.control, frame, down, &mut attempted);
+        if attempted {
+            self.control += 1;
+        }
+        match result {
+            Ok((before, after)) => Ok(json_output(
+                json!({"frame_id":frame,"before":before,"after":after,
+                "control_epoch":self.control,"id":receiver.id}),
+            )),
+            Err(_) if attempted => {
+                self.uncertain = true;
+                Err(Fault::runtime("delivery_uncertain"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Receiver {
+    pub(super) fn revoke(&mut self) {
+        self.issued = None;
+    }
+
+    pub(super) fn cancel(&mut self, frame: &str) -> Result<Output> {
+        require(
+            self.issued.as_ref().is_some_and(|(id, _, _)| id == frame),
+            "already_terminal",
+        )?;
+        self.issued = None;
+        Ok(json_output(json!({"cancelled":frame})))
+    }
+}

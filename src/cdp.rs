@@ -2702,6 +2702,25 @@ fn check_click_point(sample: &Value, [x, y]: [i64; 2], [sx, sy]: [i64; 2]) -> Re
 }
 
 impl BrowserField {
+    pub(crate) fn backend(&self) -> i64 {
+        self.node.backend
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_select() -> Self {
+        Self::projected(
+            BrowserNode {
+                backend: 7,
+                name: "Delivery slot".into(),
+                kind: BrowserControl::Select,
+                activation: Value::Null,
+            },
+            [40, 40],
+            json!({"id":"slot","name":"Delivery slot","role":"combobox","box":[20,20,40,40],
+                   "focused":false,"select":{"value":"morning"}}),
+        )
+    }
+
     fn projected(node: BrowserNode, point: [i64; 2], row: Value) -> Self {
         let download = node.kind == BrowserControl::Download;
         let mut field = Self { node, point, row };
@@ -2820,12 +2839,13 @@ impl BrowserField {
 /// current node before dispatch; anything else stays a stale target.
 pub(crate) fn current_control<'a>(
     published: &BrowserField,
-    current: &'a [BrowserField],
+    current: impl IntoIterator<Item = &'a BrowserField, IntoIter: Clone>,
 ) -> Result<(&'a BrowserField, bool)> {
-    if let Some(exact) = current.iter().find(|field| *field == published) {
+    let current = current.into_iter();
+    if let Some(exact) = current.clone().find(|field| *field == published) {
         return Ok((exact, false));
     }
-    let mut matches = current.iter().filter(|field| {
+    let mut matches = current.filter(|field| {
         field.row["focused"] == published.row["focused"] && published.same_control(field)
     });
     match (matches.next(), matches.next()) {
@@ -7790,6 +7810,7 @@ impl ProfilePort {
                         "visible_effect_unproved",
                     )?;
                     window.check()?;
+                    effect["backend"] = json!(successor.as_ref().unwrap_or(field).backend());
                     effect["visible_sha256"] = json!(digest);
                     Ok(effect)
                 })();
@@ -14672,5 +14693,137 @@ mod tests {
         // focused node that replaced it on focus keeps its identity.
         let unfocused = submit(7, false, "form", search);
         assert!(unfocused.same_control(&submit(9, true, "form", "https://example.test/elsewhere")));
+    }
+}
+
+/// A linked tab is never enrolled in OwnedTabs. The existing renderer owns
+/// authentication and the operator names one already loaded document.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TabLink {
+    port: u16,
+    browser_id: String,
+    target: String,
+    loader: String,
+}
+
+pub(crate) struct LinkedTab {
+    port: Port,
+    document: Document,
+    object: String,
+    id: String,
+}
+
+impl TabLink {
+    pub(crate) fn open(self, w: &x11::Witness, id: &str) -> Result<LinkedTab> {
+        require(
+            self.target.len() == 32 && self.target.bytes().all(|c| c.is_ascii_hexdigit()),
+            "foreign_target",
+        )?;
+        let mut port = Port::socket(
+            self.port,
+            &self.browser_id,
+            w,
+            child_deadline(2., Duration::from_secs(2)),
+        )?;
+        port.bind_target(&self.target, true)?;
+        let document = port.root_document(true)?;
+        require(
+            document.loader == self.loader && document.frame == self.target,
+            "foreign_target",
+        )?;
+        let context = port.call(
+            "Page.createIsolatedWorld",
+            json!({"frameId":document.frame}),
+        )?;
+        let world = context["executionContextId"]
+            .as_i64()
+            .ok_or_else(invalid_cdp_reply)?;
+        // Retain a remote object, not a selector which could silently rebind.
+        let result = port.call(
+            "Runtime.evaluate",
+            json!({"contextId":world,
+            "expression":"document.querySelector('select[data-standpoint]')"}),
+        )?;
+        let object = field(&result, "/result/objectId")?.to_owned();
+        Ok(LinkedTab {
+            port,
+            document,
+            object,
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl LinkedTab {
+    pub(crate) fn index(&mut self) -> Result<u32> {
+        self.port
+            .transport
+            .deadline(child_deadline(1., Duration::from_secs(1)));
+        require(
+            self.port.root_document(true)? == self.document,
+            "rotated_document",
+        )?;
+        self.selection(None)?
+            .ok_or_else(|| Fault::refuse("receiver_unavailable"))
+    }
+
+    pub(crate) fn select(&mut self, before: u32, after: u32, attempted: &mut bool) -> Result<()> {
+        self.port
+            .transport
+            .deadline(child_deadline(1., Duration::from_secs(1)));
+        require(
+            self.port.root_document(true)? == self.document,
+            "rotated_document",
+        )?;
+        *attempted = true;
+        let Some(index) = self.selection(Some((before, after)))? else {
+            // The original isolated world explicitly declined before mutation.
+            *attempted = false;
+            return Err(Fault::refuse("receiver_unavailable"));
+        };
+        require(index == after, "receiver_unproved")
+    }
+
+    fn selection(&mut self, step: Option<(u32, u32)>) -> Result<Option<u32>> {
+        // Validate and mutate in one task on the original node. Never read a
+        // value, label, storage item or form field from the page.
+        const SELECT: &str = r#"function(id, step) {
+            const prompt = /sign[ -]?in|log[ -]?in|captcha|challenge|password|verification code|verify you are human|human verification|not a robot|two[ -]?factor|2fa|one[ -]?time (?:code|passcode|password)|passcode|security check|iniciar sesi[oó]n|contrase[nñ]a|verificaci[oó]n humana|verifica que eres humano/i;
+            const valid = () => this.isConnected && this.ownerDocument === document &&
+              this.dataset.standpoint === id && !this.matches(':disabled') && !this.multiple &&
+              document.querySelectorAll('select').length === 1 && document.hasFocus() &&
+              !document.hidden && document.readyState === 'complete' && !!document.body &&
+              !document.querySelector('input,textarea,form,iframe,dialog,[role=dialog],[role=alertdialog],[contenteditable],[autocomplete],[data-challenge],[data-captcha]') &&
+              !prompt.test(document.title+' '+location.pathname) && !prompt.test(document.body.innerText) &&
+              this.checkVisibility({opacityProperty:true,visibilityProperty:true});
+            const r = this.getBoundingClientRect();
+            if (!valid() || document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)!==this) return false;
+            if (step) {
+                const [before,after] = step;
+                if (this.selectedIndex!==before || !this.options[after] || this.options[after].matches(':disabled')) return false;
+                this.selectedIndex = after;
+                this.dispatchEvent(new Event('input',{bubbles:true}));
+                if (!valid() || this.selectedIndex!==after) return null;
+                this.dispatchEvent(new Event('change',{bubbles:true}));
+            }
+            return valid() ? this.selectedIndex : null;
+        }"#;
+        let reply = self.port.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": self.object, "functionDeclaration": SELECT,
+                "arguments": [{"value": self.id}, {"value": step}], "returnByValue": true
+            }),
+        )?;
+        let value = &reply["result"]["value"];
+        if value == false {
+            return Ok(None);
+        }
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| Fault::refuse("receiver_unavailable"))
     }
 }

@@ -1784,45 +1784,15 @@ struct TermSurvivor {
 }
 
 fn wait_idle(profile: &Candidate, timeout: Duration) -> ClosePhase {
-    use fd::inotify::{self, CreateFlags, WatchFlags};
-
     let started = Instant::now();
     let end = open_cleanup_grace(started + timeout);
-    if profile.native_idle().is_ok() {
-        return ClosePhase::waited(started, true, "idle");
-    }
-    let mut watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
-        .and_then(|watch| {
-            inotify::add_watch(
-                &watch,
-                &profile.root,
-                WatchFlags::DELETE
-                    | WatchFlags::MOVED_FROM
-                    | WatchFlags::ONLYDIR
-                    | WatchFlags::DONT_FOLLOW,
-            )?;
-            Ok(watch)
-        })
-        .ok();
-    let interval = Duration::from_millis(25);
-    // Recheck after arming the watch to cover any unlink before it was ready.
-    // A directory event only wakes the profile check, which proves singleton absence.
     while profile.native_idle().is_err() {
-        let now = Instant::now();
-        if now >= end {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return ClosePhase::waited(started, false, "idle");
         }
-        let next = end.min(now + interval);
-        if let Some(handle) = &watch {
-            wait_for_exit_wake(std::slice::from_ref(handle), next, interval);
-            let mut events = [0; 4096];
-            match rustix::io::read(handle, &mut events[..]) {
-                Ok(_) | Err(Errno::AGAIN | Errno::INTR) => (),
-                Err(_) => watch = None,
-            }
-        } else {
-            thread::sleep(next.saturating_duration_since(Instant::now()));
-        }
+        // Chrome may still be shutting down when it removes its singleton files.
+        thread::sleep(remaining.min(Duration::from_millis(25)));
     }
     ClosePhase::waited(started, true, "idle")
 }
@@ -2704,9 +2674,16 @@ pub(crate) fn browser_open_stage(mut error: Fault, stage: &str, exit_status: Opt
 
 fn with_launch_stderr(mut error: Fault, stage: &str, group: Option<&Group>) -> Fault {
     let exit_status = group.and_then(|group| group.exit_code().ok().flatten());
-    let tail = group
+    let mut tail = group
         .and_then(|group| group.launch_stderr.as_ref())
         .map(|stderr| stderr.tail(exit_status.is_some()));
+    if stage == "browser_launch"
+        && error.code == "launcher_exited"
+        && group.is_some()
+        && tail.as_ref().is_none_or(String::is_empty)
+    {
+        tail = Some("[launcher exited without captured stderr]".into());
+    }
     let mut detail = launch_stage_detail(&mut error, stage, exit_status);
     detail["child_stderr_tail"] = json!(tail);
     if tail.is_none() {
@@ -7507,6 +7484,39 @@ sleep(30)
         fs::remove_dir_all(work).unwrap();
     }
 
+    #[test]
+    fn mu29_silent_browser_launcher_exit_has_diagnostic() {
+        let _serial = serial();
+        let work = work();
+        let launcher = work.join("chrome");
+        fs::write(&launcher, b"#!/bin/sh\nulimit -c 0\nkill -TRAP $$\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut owned = Owned::new(&work, 159).unwrap();
+        owned
+            .launch_application(Command::new(&launcher).env_clear().current_dir(&work))
+            .unwrap();
+        let group = owned.children.last().unwrap();
+        let until = Instant::now() + FIXTURE_READY;
+        while !group.exited().unwrap() {
+            in_time(until, "fixture_launcher_alive").unwrap();
+            retry_poll(until);
+        }
+        let fault = with_launch_stderr(
+            Fault::refuse("launcher_exited"),
+            "browser_launch",
+            Some(group),
+        );
+        owned.rollback().unwrap();
+        fs::remove_dir_all(work).unwrap();
+        let detail: Value = serde_json::from_str(&fault.detail).unwrap();
+        assert_eq!(detail["reason"], "launcher_exited");
+        assert_eq!(detail["exit_status"], -Signal::TRAP.as_raw());
+        assert_eq!(
+            detail["child_stderr_tail"],
+            "[launcher exited without captured stderr]"
+        );
+    }
+
     // The installed issue_16 guard invokes this ID on the plain Product checkout.
     #[test]
     #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
@@ -7538,7 +7548,13 @@ sleep(30)
         let fake_browser =
             format!("printf '%s\\n\\n\\n' '{prefix} See https://crbug.com/638180.' >&2; exit 1");
         for (command, budget, reason, exit, stderr) in [
-            ("exit 37", FIXTURE_READY, "launcher_exited", Some(37), ""),
+            (
+                "exit 37",
+                FIXTURE_READY,
+                "launcher_exited",
+                Some(37),
+                "[launcher exited without captured stderr]",
+            ),
             (
                 &fake_browser,
                 FIXTURE_READY,

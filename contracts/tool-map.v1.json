@@ -181,10 +181,10 @@
         {
           "profiles": ["D"],
           "template": "dynamic-launch",
-          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm"],
+          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm", "contracts/launch-v1.schema.json#/$defs/Receiver"],
           "handler": "standpoint.coordinator:SessionActor.open",
-          "guards": ["transport principal", "approved launch or task", "owned binding and lease publication"],
-          "live_offers": ["Open an owned session and request a ready view with ready_include and optional ocr_languages.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
+          "guards": ["transport principal", "approved launch or task", "owned binding or operator-linked receiver and lease publication"],
+          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned session and request a ready view with ready_include and optional ocr_languages.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
           "proof": [
             {
               "level": "custody_verified",
@@ -196,10 +196,10 @@
           "recovery": "Poll an admitted open by its original ID while pending. For a terminal capacity HOLD, close a session and submit a fresh ID. Retain the allocation when teardown is unproved.",
           "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
           "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
-          "description": "Open an owned session.",
-          "input_sha256": "49e8faa92251d3365780e06d7b160e856737466f9f1560979c0574deb653aff1",
+          "description": "Open an owned session or adopt one operator-linked selection by receiver id.",
+          "input_sha256": "47216b0873733eb09934be7a7ba5ab46955463a9b4d0d2fc7a8bab9f7c53ca93",
           "branches": {
-            "launch": ["program", "browser", "vm"]
+            "launch": ["program", "browser", "vm", "receiver"]
           }
         },
         {
@@ -390,7 +390,7 @@
         {
           "profiles": ["D"],
           "template": "dynamic-owned",
-          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json"],
+          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ReceiverObservation"],
           "handler": "standpoint.coordinator:SessionActor.observe",
           "guards": ["transport principal", "owned session", "current frame and inventory"],
           "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],

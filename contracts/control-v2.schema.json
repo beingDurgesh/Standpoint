@@ -471,6 +471,49 @@
       "required": ["path", "sha256"],
       "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/Digest"}}
     },
+    "ReceiverState": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "kind", "xid", "index", "expires_ns"],
+      "properties": {
+        "id": {"$ref": "launch-v1.schema.json#/$defs/Receiver/properties/id"},
+        "kind": {"enum": ["program", "browser"]},
+        "xid": {"type": "integer", "minimum": 1},
+        "index": {"type": "integer", "minimum": 0},
+        "expires_ns": {"type": "integer", "minimum": 1}
+      }
+    },
+    "ReceiverObservation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "session_id", "observation_id", "receiver", "surface", "capabilities",
+                   "image", "ocr", "structure", "targets", "inventory_sha256", "limitations"],
+      "properties": {
+        "schema": {"const": "standpoint.receiver.observation/v1"},
+        "session_id": {"type": "string", "minLength": 1},
+        "observation_id": {"type": "string", "minLength": 1},
+        "context": {"$ref": "#/$defs/Session"},
+        "receiver": {"$ref": "#/$defs/ReceiverState"},
+        "surface": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "mode", "window_id"],
+          "properties": {
+            "kind": {"enum": ["program", "browser"]}, "mode": {"const": "linked"},
+            "window_id": {"type": "string", "minLength": 1}
+          }
+        },
+        "capabilities": {
+          "$ref": "observation-v1.schema.json#/$defs/Capabilities",
+          "properties": {
+            "image": {"const": false}, "ocr": {"const": false}, "atspi": {"const": false},
+            "input": {"const": true}, "actions": {"const": ["key"]}, "effects": {"const": ["selection_changed"]}
+          }
+        },
+        "image": {"const": {"status": "unavailable"}},
+        "ocr": {"const": {"status": "unavailable"}},
+        "structure": {"const": {"source": "none"}},
+        "targets": {"const": []},
+        "inventory_sha256": {"$ref": "#/$defs/Digest"},
+        "limitations": {"const": ["selection_only:Up,Down"]}
+      }
+    },
     "AccessibilityResult": {
       "type": "object",
       "dependentSchemas": {
@@ -738,6 +781,11 @@
             "discarded_capture": {"type": "number", "minimum": 0},
             "marks": {"type": "number", "minimum": 0},
             "successor_projection": {"type": "number", "minimum": 0},
+            "ocr": {"type": "number", "minimum": 0},
+            "open_readiness": {"type": "number", "minimum": 0},
+            "program_open": {"type": "number", "minimum": 0},
+            "program_observe": {"type": "number", "minimum": 0},
+            "request_bookkeeping": {"type": "number", "minimum": 0},
             "unattributed": {"type": "number", "minimum": 0}
           }
         },
@@ -745,7 +793,10 @@
           "type": "object",
           "properties": {"observation": {
             "description": "Context-free successor view. The reply-level context binds it.",
-            "$ref": "observation-v1.schema.json#/$defs/NestedObservation"
+            "oneOf": [
+              {"$ref": "observation-v1.schema.json#/$defs/NestedObservation"},
+              {"$ref": "#/$defs/ReceiverObservation", "not": {"required": ["context"]}}
+            ]
           }}
         },
         "effective_request_sha256": {"$ref": "#/$defs/Digest"},
@@ -776,11 +827,30 @@
           "then": {"properties": {"result": {"$ref": "observation-v1.schema.json"}}}
         },
         {
+          "if": {"properties": {
+            "ok": {"const": true}, "op": {"const": "standpoint.observe"},
+            "result": {"required": ["schema"], "properties": {"schema": {"const": "standpoint.receiver.observation/v1"}}}
+          }},
+          "then": {"properties": {"result": {"$ref": "#/$defs/ReceiverObservation", "required": ["context"]}}}
+        },
+        {
           "description": "A nested open view is bound by the raw session context in the same result.",
           "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
           "then": {"properties": {"result": {"dependentSchemas": {"observation": {
             "required": ["context"], "properties": {"context": {"$ref": "#/$defs/Session"}}
           }}}}}
+        },
+        {
+          "description": "A receiver open publishes only its closed public receiver state.",
+          "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
+          "then": {
+            "if": {"properties": {"result": {"required": ["kind"], "properties": {"kind": {"const": "receiver"}}}}},
+            "then": {"properties": {"result": {
+              "required": ["receiver"],
+              "properties": {"receiver": {"$ref": "#/$defs/ReceiverState"}}
+            }}},
+            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "receiver"}}}}}
+          }
         },
         {
           "description": "A nested settled successor view is bound by the raw next_context in the same result.",

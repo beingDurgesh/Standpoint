@@ -5,7 +5,7 @@ import ctypes
 import errno
 from base64 import b64encode
 from collections import Counter
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, replace
 import fcntl
@@ -27,12 +27,13 @@ import sysconfig
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import quote_from_bytes, unquote_to_bytes, urlsplit
 from uuid import uuid4
 
 from contracts.wire import WireError, positive, sha256
 from standpoint.computer_use import (
-    ComputerUseError, PlannerRefused, UnsettledAction, _proposal_digest, describe_native_frame,
+    ComputerUseError, PlannerRefused, UnsettledAction, _proposal_digest, cancel_native_frame, describe_native_frame,
     validate_proposal_reply,
 )
 from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
@@ -44,14 +45,14 @@ from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable
 from standpoint.observation import public_target
 from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_action_allowed
-from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit
+from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit, program_window
 from standpoint.runtime_identity import (
     RUNTIME_MANIFEST, NativeRuntimeError, admit_native_runtime as _admit_native_runtime, check_native_runtime,
     checkout_revision,
 )
 from standpoint.session import (
     ENV, TIMEOUT, AttachedFixture, LaunchPrerequisiteError, ROOT, _display_address, _display_paths,
-    _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display,
+    _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display, _x_socket_absent,
     digest, fixture_manifest, json_bytes,
     private_directory, program_screen, program_seed_name, require,
 )
@@ -208,12 +209,14 @@ def _parser(*, host_errors=False):
                      help=argparse.SUPPRESS)
     run.add_argument("--reset-stratum", choices=("cold", "warm"), default="cold", help="record the episode reset stratum in its evidence")
     mcp = commands.add_parser("mcp", help="serve Standpoint tools over stdio")
+    mcp.add_argument("--receiver-grant", type=Path,
+                     help="allow one handoff from an operator-selected private receiver JSON file")
     mcp.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     control = commands.add_parser("control", help="dispatch Standpoint control requests as JSON lines")
     control.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     for command in (mcp, control):
-        command.add_argument("--viewer", choices=("private", "none"), default="private",
-                             help="place the passive viewer on private Xvfb (default), or omit it")
+        command.add_argument("--viewer", choices=("private", "none"), default="none",
+                             help="omit the passive viewer (default), or opt into a private Xvfb seat")
         command.epilog = (
             "Task-free sessions retain the newest proved-closed runs. Set STANDPOINT_MAX_RETAINED_RUNS "
             "to a nonnegative decimal integer (0 prunes every proved-closed run). "
@@ -592,12 +595,8 @@ class _Cancellation:
                       "Cancellation and teardown continued.", file=sys.stderr)
 
 
-def _wait_process_exit(process, pidfd, timeout):
-    if pidfd is None:
-        process.wait(timeout=timeout)
-        return
-    ready = select.poll()
-    mask = select.POLLIN | select.POLLHUP
+def _poll_pidfd(pidfd, timeout):
+    ready, mask = select.poll(), select.POLLIN | select.POLLHUP
     ready.register(pidfd, mask)
     end = time.monotonic() + timeout
     while (remaining := end - time.monotonic()) > 0:
@@ -606,12 +605,21 @@ def _wait_process_exit(process, pidfd, timeout):
         except InterruptedError:
             continue
         if any(event & mask for _, event in events):
-            process.wait(timeout=max(0, end - time.monotonic()))
-            return
+            return max(0, end - time.monotonic())
         if events:
             raise OSError("viewer pidfd readiness unproved")
         break
-    raise subprocess.TimeoutExpired(process.args, timeout)
+    return None
+
+
+def _wait_process_exit(process, pidfd, timeout):
+    if pidfd is None:
+        process.wait(timeout=timeout)
+        return
+    remaining = _poll_pidfd(pidfd, timeout)
+    if remaining is None:
+        raise subprocess.TimeoutExpired(process.args, timeout)
+    process.wait(timeout=remaining)
 
 
 def _stop_process(process, *, owned_viewer=False):
@@ -642,16 +650,329 @@ def _stop_process(process, *, owned_viewer=False):
             os.close(pidfd)
 
 
+def _stop_pid(pid, birth):
+    """Stop a verified non-direct process by pidfd when its supervisor already exited."""
+    if pid is None or _process_start(pid) != birth:
+        return
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if _process_start(pid) != birth:
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                signal.pidfd_send_signal(pidfd, sig)
+            except ProcessLookupError:
+                return
+            if _poll_pidfd(pidfd, 3) is not None:
+                return
+        raise TimeoutError(f"process {pid} did not exit")
+    finally:
+        os.close(pidfd)
+
+
+def _read_json_line(fd, buf, end, *, name, check=None, timeout_msg=None):
+    while b"\n" not in buf:
+        if check is not None:
+            check()
+        remaining = end - time.monotonic()
+        require(remaining > 0, timeout_msg or f"{name} timed out")
+        if select.select([fd], [], [], min(.05, remaining) if check else remaining)[0]:
+            chunk = os.read(fd, 4096)
+            require(chunk and len(buf) + len(chunk) <= 8192, f"{name} stream ended or overflowed")
+            buf += chunk
+    line, buf = buf.split(b"\n", 1)
+    row = _native_reply(line, f"invalid {name}")
+    require(isinstance(row, dict), f"invalid {name}")
+    return row, buf
+
+
+_O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_XVFB_ERR = "private Xvfb did not provide an admitted display"
+
+
+def _stat_id(parent_fd, name):
+    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    return (st.st_dev, st.st_ino)
+
+
+# Sole spawner and reaper for an unmanaged private Xvfb seat and its optional passive viewer.
+# Holds controller pidfd, pinned run dir fd and duplicate reservation socket before creating
+# Xauthority or spawning children, releasing the reservation only after cleanup completes.
+_DISPLAY_SUPERVISOR = """
+from contextlib import suppress
+import json, os, select, signal, struct, subprocess, sys, time
+
+owner_fd, run_fd, res_fd, viewer_out_fd = map(int, sys.argv[1:5])
+scratch, xvfb_bin, display_name = sys.argv[5:8]
+PI, PH = select.POLLIN, select.POLLIN | select.POLLHUP
+O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+O_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+XVFB_ERR = "private Xvfb did not provide an admitted display"
+wake_r, wake_w = os.pipe()
+for fd in (wake_r, wake_w):
+    os.set_blocking(fd, False)
+signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+for sig in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, lambda *_: None)
+
+def send(**kw):
+    with suppress(BrokenPipeError, OSError):
+        os.write(1, (json.dumps(kw, separators=(",", ":")) + "\\n").encode())
+
+def close_fds(*fds):
+    for fd in fds:
+        if fd is not None and fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+
+def poll_once(extra=(), timeout=None, *, base=True):
+    p = select.poll()
+    for fd, mask in (((owner_fd, PI), (wake_r, PI)) if base else ()) + tuple(extra):
+        p.register(fd, mask)
+    try:
+        return dict(p.poll(timeout))
+    except InterruptedError:
+        return dict(p.poll(0))
+
+def owner_gone():
+    return bool(poll_once(timeout=0))
+
+def proc_start(pid):
+    with suppress(FileNotFoundError), open(f"/proc/{pid}/stat", errors="replace") as f:
+        _, sep, tail = f.read().rpartition(")")
+        p = tail.split()
+        return int(p[19]) if sep and len(p) > 19 and p[19].isdigit() else None
+
+targets = {"viewer": [None, None], "xvfb": [None, None]}
+ids = {"work": None, "auth": None}
+work_name = work_fd = None
+
+def spawn(name, argv, **kw):
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True, **kw)
+    pfd = None
+    with suppress(AttributeError, OSError):
+        pfd = os.pidfd_open(proc.pid)
+    targets[name] = [proc, pfd]
+    return proc, proc_start(proc.pid)
+
+def close_pfd(entry):
+    close_fds(entry[1])
+    entry[1] = None
+
+def stop_target(name):
+    entry = targets[name]
+    proc, pfd = entry
+    if proc is None or proc.poll() is not None:
+        close_pfd(entry)
+        return None
+    try:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                proc.send_signal(sig)
+            except ProcessLookupError:
+                if proc.poll() is not None:
+                    break
+                raise
+            end = time.monotonic() + 3.0
+            if pfd is None:
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=3.0)
+            else:
+                while (rem := end - time.monotonic()) > 0:
+                    ev = poll_once(((pfd, PH),), int(rem * 1000) + 1, base=False)
+                    if ev.get(pfd, 0) & PH:
+                        proc.wait(timeout=max(0.05, end - time.monotonic()))
+                        break
+                    if ev:
+                        raise OSError("child pidfd readiness unproved")
+            if proc.poll() is not None:
+                break
+        else:
+            raise subprocess.TimeoutExpired(proc.args, 3.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    close_pfd(entry)
+    return None
+
+def remove_auth():
+    err = None
+    for key, pfd, name, fn, msg in (
+        ("auth", work_fd, "Xauthority", os.unlink, "viewer authority changed"),
+        ("work", run_fd, work_name, os.rmdir, "viewer display directory changed"),
+    ):
+        if pfd is None or name is None or ids[key] is None:
+            continue
+        try:
+            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            if (st.st_dev, st.st_ino) != ids[key]:
+                err = err or msg
+                continue
+            fn(name, dir_fd=pfd)
+            ids[key] = None
+        except FileNotFoundError:
+            ids[key] = None
+        except OSError as exc:
+            err = err or str(exc)
+    return err
+
+def run():
+    global work_name, work_fd, viewer_out_fd
+    if owner_gone():
+        return
+    for _ in range(32):
+        name = f"standpoint-display-{os.urandom(6).hex()}"
+        with suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=run_fd)
+            work_name = name
+            break
+    else:
+        raise OSError("could not create viewer display directory")
+    work_fd = os.open(work_name, O_DIR, dir_fd=run_fd)
+    ids["work"] = (st := os.fstat(work_fd)).st_dev, st.st_ino
+    req = display_name[1:].encode("ascii")
+    with os.fdopen(os.open("Xauthority", O_NEW, 0o600, dir_fd=work_fd), "wb") as stream:
+        ids["auth"] = (st := os.fstat(stream.fileno())).st_dev, st.st_ino
+        stream.write(struct.pack("!H", 65535) + b"".join(
+            struct.pack("!H", len(f)) + f for f in (b"", req, b"MIT-MAGIC-COOKIE-1", os.urandom(16))))
+    work_path = f"{scratch}/{work_name}"
+    auth_path = f"{work_path}/Xauthority"
+    if owner_gone():
+        return
+    rfd, wfd = os.pipe()
+    try:
+        try:
+            xvfb, xvfb_start = spawn("xvfb", [xvfb_bin, display_name, "-displayfd", str(wfd),
+                                              "-screen", "0", "1700x1050x24", "-nolisten", "tcp",
+                                              "-noreset", "-auth", auth_path],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(wfd,))
+        finally:
+            os.close(wfd)
+        end, num = time.monotonic() + 5.0, b""
+        while not num.endswith(b"\\n"):
+            rem = end - time.monotonic()
+            if rem <= 0:
+                raise OSError("private Xvfb did not become ready")
+            ev = poll_once(((rfd, PH), (0, PH)), min(50, int(rem * 1000) + 1))
+            if ev.get(owner_fd) or ev.get(wake_r) or ev.get(0):
+                return
+            if ev.get(rfd):
+                chunk = os.read(rfd, 32)
+                num += chunk
+                if not chunk or len(num) > 32:
+                    raise OSError(XVFB_ERR)
+        if num.strip() != req or xvfb.poll() is not None:
+            raise OSError(XVFB_ERR)
+    finally:
+        os.close(rfd)
+    if owner_gone():
+        return
+    send(event="seat_ready", work=work_name, auth=auth_path, work_id=list(ids["work"]),
+         auth_id=list(ids["auth"]), xvfb_pid=xvfb.pid, xvfb_start=xvfb_start)
+
+    buf = b""
+    while not owner_gone():
+        while b"\\n" in buf:
+            line, buf = buf.split(b"\\n", 1)
+            if not line:
+                continue
+            cmd = json.loads(line.decode())
+            op = cmd.get("op")
+            if op == "spawn_viewer":
+                if owner_gone():
+                    return
+                if targets["viewer"][0] is not None or viewer_out_fd < 0:
+                    send(event="error", error="viewer channel unavailable")
+                    continue
+                lfd = os.open(cmd["log"], O_NEW, 0o600, dir_fd=run_fd)
+                try:
+                    v, v_start = spawn("viewer", cmd["argv"], env={**os.environ, "HOME": work_path},
+                                       stdout=viewer_out_fd, stderr=lfd)
+                finally:
+                    close_fds(lfd, viewer_out_fd)
+                    viewer_out_fd = -1
+                if owner_gone():
+                    return
+                send(event="viewer_started", pid=v.pid, start=v_start)
+            elif op in ("stop_viewer", "stop_xvfb", "remove_auth"):
+                err = remove_auth() if op == "remove_auth" else stop_target(op[5:])
+                send(event=op, ok=err is None, error=err)
+            elif op == "stop":
+                return
+        ev = poll_once(((0, PH), *((p, PI) for _, p in targets.values() if p is not None)))
+        if ev.get(owner_fd) or ev.get(wake_r):
+            return
+        for entry in targets.values():
+            if entry[1] is not None and ev.get(entry[1]):
+                with suppress(Exception):
+                    entry[0].wait(timeout=0)
+                close_pfd(entry)
+        if ev.get(0):
+            chunk = os.read(0, 4096)
+            if not chunk:
+                return
+            buf += chunk
+
+cleanup_err = None
+try:
+    run()
+except Exception as exc:
+    send(event="error", error=str(exc))
+finally:
+    for fn in (lambda: stop_target("viewer"), lambda: stop_target("xvfb"), remove_auth):
+        err = fn()
+        if cleanup_err is None:
+            cleanup_err = err
+    with suppress(ValueError, OSError):
+        signal.set_wakeup_fd(-1)
+    close_fds(*(p for _, p in targets.values()), work_fd, run_fd, owner_fd, viewer_out_fd, wake_r, wake_w, res_fd)
+raise SystemExit(0 if cleanup_err is None else 1)
+"""
+
+
 class _Display:
     """Start an authenticated Xvfb with a run-owned foreground sentinel."""
 
-    def __init__(self, binaries, scratch, cancel, stack, *, check=None, name=None, managed=True):
+    def __init__(self, binaries, scratch, cancel, stack, *, check=None, name=None, managed=True,
+                 run_fd=None, reservation=None, viewer_stdout=None):
         check = cancel.check if check is None else check
         check()
+        self.name = name = _private_display() if name is None else name
+        self.processes, self._targets, self._sup_buf, self._closed = [], {}, b"", False
+        self.work_name = self.work_id = self.auth_id = self.supervisor = None
+        if not managed:
+            self.auth = None
+            owner_fd, sup_run_fd, sup_res_fd = os.pidfd_open(os.getpid()), -1, -1
+            try:
+                sup_run_fd = os.dup(run_fd) if run_fd is not None else os.open(scratch, _O_DIR)
+                sup_res_fd = os.dup(reservation.fileno()) if reservation is not None else -1
+                sup_out_fd = -1 if viewer_stdout is None else viewer_stdout
+                pass_fds = tuple(fd for fd in (owner_fd, sup_run_fd, sup_res_fd, sup_out_fd) if fd >= 0)
+                self.supervisor = subprocess.Popen(
+                    [sys.executable, "-IBS", "-c", _DISPLAY_SUPERVISOR,
+                     *map(str, (owner_fd, sup_run_fd, sup_res_fd, sup_out_fd, scratch, binaries["Xvfb"], name))],
+                    env=VIEWER_ENV, pass_fds=pass_fds, start_new_session=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+            finally:
+                for fd in (owner_fd, sup_run_fd, sup_res_fd):
+                    if fd >= 0:
+                        os.close(fd)
+            self.processes.append((self.supervisor, _process_start(self.supervisor.pid, include_zombie=True)))
+            stack.callback(self.close)
+            row = self._read_reply(time.monotonic() + 6, check=check)
+            require(row.get("event") == "seat_ready", row.get("error") or _XVFB_ERR)
+            self.work_name, self.auth = row["work"], Path(row["auth"])
+            self.work_id, self.auth_id = tuple(row["work_id"]), tuple(row["auth_id"])
+            xvfb_pid, xvfb_start = row["xvfb_pid"], row["xvfb_start"]
+            require(positive(xvfb_pid) and positive(xvfb_start), _XVFB_ERR)
+            self._targets["xvfb"] = (xvfb_pid, xvfb_start)
+            self.processes.insert(0, (SimpleNamespace(pid=xvfb_pid), xvfb_start))
+            return
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="standpoint-display-", dir=scratch)))
         auth = work / "Xauthority"
-        name = _private_display() if name is None else name
-        self.processes = []
         # Native X11 reads the display number from the cookie. Verify the same
         # number on Xvfb's readiness pipe before using the authenticated seat.
         number_requested = name[1:].encode("ascii")
@@ -669,8 +990,6 @@ class _Display:
                 stderr=subprocess.DEVNULL, start_new_session=True, **options,
             )
             stack.callback(_stop_process, process)
-            if not managed:
-                self.processes.append((process, _process_start(process.pid, include_zombie=True)))
             return process
 
         read_fd, write_fd = os.pipe()
@@ -690,16 +1009,12 @@ class _Display:
                 if select.select([read_fd], [], [], min(.05, remaining))[0]:
                     chunk = os.read(read_fd, 32)
                     number += chunk
-                    require(chunk and len(number) <= 32, "private Xvfb did not provide an admitted display")
+                    require(chunk and len(number) <= 32, _XVFB_ERR)
             number = number.strip()
-            require(number == number_requested and server.poll() is None,
-                    "private Xvfb did not provide an admitted display")
+            require(number == number_requested and server.poll() is None, _XVFB_ERR)
         finally:
             os.close(read_fd)
-        self.name = name
         self.auth = auth
-        if not managed:
-            return
         env = {**VIEWER_ENV, "DISPLAY": self.name, "XAUTHORITY": str(auth), "HOME": str(work)}
         wm = start([binaries["openbox"], "--sm-disable", "--config-file", "/dev/null"], env)
         title = f"standpoint-sentinel-{uuid4().hex}"
@@ -744,9 +1059,206 @@ class _Display:
             time.sleep(.05)
         raise WireError("private foreground sentinel could not be verified")
 
+    def _read_reply(self, end, *, check=None):
+        row, self._sup_buf = _read_json_line(
+            self.supervisor.stdout.fileno(), self._sup_buf, end,
+            name="viewer supervisor reply", check=check, timeout_msg="viewer supervisor timed out",
+        )
+        return row
+
+    def _command(self, payload, end, *, check=None):
+        self.supervisor.stdin.write(json_bytes(payload) + b"\n")
+        self.supervisor.stdin.flush()
+        return self._read_reply(end, check=check)
+
+    def _request(self, op, timeout, message):
+        if self.supervisor is None or self.supervisor.poll() is not None:
+            return False
+        try:
+            row = self._command({"op": op}, time.monotonic() + timeout)
+            require(row.get("event") == op and row.get("ok") is True, row.get("error") or message)
+            return True
+        except (BrokenPipeError, OSError, WireError):
+            if self.supervisor.poll() is None:
+                raise
+            return False
+
+    def spawn_viewer(self, argv, log_name, end, *, check=None):
+        if check is not None:
+            check()
+        row = self._command({"op": "spawn_viewer", "argv": list(map(str, argv)), "log": log_name}, end, check=check)
+        require(row.get("event") == "viewer_started" and positive(row.get("pid")) and positive(row.get("start")),
+                row.get("error") or "viewer process startup unproved")
+        self._targets["viewer"] = pair = (row["pid"], row["start"])
+        return pair
+
+    def _stop_managed(self, target, message):
+        pid, start = self._targets.get(target, (None, None))
+        if pid is not None and not self._request(f"stop_{target}", 8, message):
+            _stop_pid(pid, start)
+
+    def stop_viewer(self):
+        self._stop_managed("viewer", "viewer stop unproved")
+
+    def stop_xvfb(self):
+        self._stop_managed("xvfb", "viewer Xvfb stop unproved")
+
+    def remove_auth(self, *, run_fd=None):
+        if (self.work_name is None or self._request("remove_auth", 5, "viewer authority removal unproved")
+                or run_fd is None or self.work_id is None):
+            return
+        with suppress(FileNotFoundError):
+            wfd = os.open(self.work_name, _O_DIR, dir_fd=run_fd)
+            try:
+                require(((st := os.fstat(wfd)).st_dev, st.st_ino) == self.work_id, "viewer display directory changed")
+                if self.auth_id is not None:
+                    with suppress(FileNotFoundError):
+                        require(_stat_id(wfd, "Xauthority") == self.auth_id, "viewer authority changed")
+                        os.unlink("Xauthority", dir_fd=wfd)
+            finally:
+                os.close(wfd)
+            require(_stat_id(run_fd, self.work_name) == self.work_id, "viewer display directory changed")
+            os.rmdir(self.work_name, dir_fd=run_fd)
+
+    def verify_auth_absent(self, *, run_fd=None, check_path=True):
+        if run_fd is not None and self.work_name is not None and self.work_id is not None:
+            with suppress(FileNotFoundError):
+                require(_stat_id(run_fd, self.work_name) != self.work_id, "viewer authority removal unproved")
+        if check_path and self.auth is not None:
+            require(not os.path.lexists(self.auth), "viewer authority removal unproved")
+
+    def close(self):
+        if self._closed or self.supervisor is None:
+            return
+        sup = self.supervisor
+        if sup.stdin and not sup.stdin.closed:
+            with suppress(BrokenPipeError, OSError, ValueError):
+                sup.stdin.write(b'{"op":"stop"}\n')
+                sup.stdin.flush()
+            with suppress(OSError):
+                sup.stdin.close()
+        try:
+            sup.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            _stop_process(sup)
+        if sup.stdout and not sup.stdout.closed:
+            with suppress(OSError):
+                sup.stdout.close()
+        require(sup.returncode == 0, f"viewer supervisor cleanup failed (rc={sup.returncode})")
+        self._closed = True
+
 
 class _ViewerStartupAborted(Exception):
     pass
+
+
+class _SessionViewer:
+    """Present an owned receiver on a private X11 seat with separate focus and input state."""
+
+    def __init__(self):
+        self.reservation, self.display = ExitStack(), ExitStack()
+        self.name = self.seat = self.viewer_pid = self.viewer_start = self.run_fd = None
+        self._done = set()
+
+    def start(self, allocation):
+        end = time.monotonic() + 4
+
+        def check():
+            require(time.monotonic() < end, "viewer startup deadline")
+            allocation._check_paths()
+
+        check()
+        binary, xvfb = _viewer_binary(), shutil.which("Xvfb", path=os.defpath)
+        require(xvfb is not None, "viewer requires Xvfb")
+        self.run_fd = allocation.run_fd
+        self.name, reservation = self.reservation.enter_context(_reserve_display())
+        viewer_r, viewer_w = os.pipe()
+        try:
+            try:
+                self.seat = _Display(
+                    {"Xvfb": xvfb}, allocation.run, None, self.display,
+                    check=check, name=self.name, managed=False,
+                    run_fd=allocation.run_fd, reservation=reservation, viewer_stdout=viewer_w,
+                )
+            finally:
+                os.close(viewer_w)
+            check()
+            binding, seat = allocation.binding, self.seat
+            argv = [binary, "--socket", allocation.socket, "--session", binding["session"],
+                    "--display", seat.name, "--xauthority", seat.auth]
+            self.viewer_pid, self.viewer_start = seat.spawn_viewer(argv, "viewer.log", end, check=check)
+            ready, paint = self._first_paint(viewer_r, binding, end)
+        finally:
+            os.close(viewer_r)
+        return {"status": "passive", "display": seat.name, "xauthority": str(seat.auth),
+                "pid": self.viewer_pid, "xid": ready, "paint": paint}
+
+    def _first_paint(self, fd, binding, end):
+        ready, pending = None, b""
+        while True:
+            row, pending = _read_json_line(fd, pending, end, name="viewer receipt",
+                                           timeout_msg="viewer paint unproved")
+            if row.get("event") == "ready":
+                ready = row.get("xid")
+                require(positive(ready) and row.get("pid") == self.viewer_pid, "foreign viewer receipt")
+            elif row.get("event") == "paint" and row.get("visible") is True:
+                require(ready is not None and row.get("session") == binding["session"]
+                        and row.get("host") == binding["host"]
+                        and _process_start(self.viewer_pid) == self.viewer_start
+                        and sha256(row.get("sha256"))
+                        and all(positive(row.get(k)) for k in ("width", "height", "control_epoch", "geometry_epoch")),
+                        "foreign viewer paint")
+                return ready, row
+
+    def _once(self, key, active, fn):
+        if active and key not in self._done:
+            fn()
+            self._done.add(key)
+
+    def _stop_viewer(self):
+        self._once("viewer", self.viewer_pid is not None, lambda: self.seat.stop_viewer())
+
+    def _stop_xvfb(self):
+        self._once("xvfb", self.seat is not None, lambda: self.seat.stop_xvfb())
+
+    def _remove_auth(self):
+        self._once("auth", self.seat is not None, lambda: self.seat.remove_auth(run_fd=self.run_fd))
+
+    def _stop_supervisor(self):
+        self._once("supervisor", self.seat is not None, lambda: self.seat.close())
+
+    def _verify_removed(self, dispose):
+        procs = [(SimpleNamespace(pid=self.viewer_pid), self.viewer_start)] if self.viewer_pid is not None else []
+        for child, birth in procs + (self.seat.processes if self.seat is not None else []):
+            require(_process_start(child.pid, include_zombie=True) != birth, "viewer process removal unproved")
+        if self.name is not None:
+            lock, socket_path = _display_paths(self.name[1:])
+            require(not os.path.lexists(lock) and _x_socket_absent(socket_path), "viewer display removal unproved")
+        if self.seat is not None:
+            self.seat.verify_auth_absent(run_fd=self.run_fd, check_path=not dispose)
+
+    def close(self, *, dispose=False):
+        first_error = None
+
+        def step(fn):
+            nonlocal first_error
+            try:
+                fn()
+            except OPERATION_ERRORS as error:
+                if first_error is None:
+                    first_error = error
+
+        for fn in (self._stop_viewer, self._stop_xvfb, self._remove_auth):
+            step(fn)
+        if first_error is None or dispose:
+            for fn in (self._stop_supervisor, self.display.close):
+                step(fn)
+        if first_error is None:
+            step(lambda: self._verify_removed(dispose))
+        if first_error is None or dispose:
+            step(self.reservation.close)
+        if first_error is not None:
+            raise first_error
 
 
 class _RunViewer:
@@ -1436,7 +1948,7 @@ def _claimed_host_socket(run_dir, temp_root):
 
 @contextmanager
 def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=None, vm_viewer=None, sock=None,
-                temp_root=None, doctor_fds=None):
+                temp_root=None, doctor_fds=None, receiver_pin=None):
     """Run this run's private standpoint-host; yield a client pinned to its socket and process."""
     if temp_root is None:
         temp_root = _temporary_root()
@@ -1445,7 +1957,7 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
     if sock is None:
         with _private_socket_path(run_dir / HOST_SOCKET_RELATIVE, temp_root=temp_root) as sock, _owned_host(
                 run_dir, runtime=runtime, display_reservation=display_reservation, evidence=evidence,
-                vm_viewer=vm_viewer, sock=sock, temp_root=temp_root, doctor_fds=doctor_fds) as host:
+                vm_viewer=vm_viewer, sock=sock, temp_root=temp_root, doctor_fds=doctor_fds, receiver_pin=receiver_pin) as host:
             yield host
         return
     if runtime is None:
@@ -1493,7 +2005,18 @@ def _owned_host(run_dir, *, runtime=None, display_reservation=None, evidence=Non
             with _doctor_directory_errors():
                 _require_same_directory(run_dir.parent, runs_fd)
                 _require_same_directory(run_dir, run_fd)
-        proc = subprocess.Popen(command, env=env, stdin=stdin, stdout=log, stderr=subprocess.STDOUT)
+        with ExitStack() as launch:
+            if receiver_pin is not None:
+                # A dedicated resident receives a single immutable operator pin.
+                # No path in an ordinary host work directory can enable input.
+                require(display_reservation is None and vm_viewer is None, "conflicting receiver")
+                fd = os.memfd_create("standpoint-receiver", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+                stdin = launch.enter_context(os.fdopen(fd, "w+b"))
+                stdin.write(json_bytes(receiver_pin))
+                stdin.seek(0)
+                fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                            fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL)
+            proc = subprocess.Popen(command, env=env, stdin=stdin, stdout=log, stderr=subprocess.STDOUT)
     try:
         if evidence is not None:
             evidence["pid"] = proc.pid
@@ -2518,9 +3041,10 @@ def _reclaim_transports(runs):
 class _DynamicAllocation:
     """One coordinator actor's private resident, display and application custody."""
 
-    def __init__(self, runs, launch, *, selected_release=None):
+    def __init__(self, runs, launch, *, selected_release=None, show_viewer=False):
         self.runs, self.launch = runs, launch
         self.selected_release = selected_release
+        self.show_viewer, self.viewer = show_viewer, None
         suffix = b64encode(uuid4().bytes, altchars=b"-_").decode("ascii").rstrip("=")
         self.run_id = f"s{suffix}"
         self.run = runs / self.run_id
@@ -2644,6 +3168,75 @@ class _DynamicAllocation:
         return _publish_output(self.run / filename, {**self.receipt, **fields}, self.run_fd,
                                self.receipt, "receipt_output_error")
 
+    def start_viewer(self):
+        if not self.show_viewer:
+            return
+        self.viewer = _SessionViewer()
+        receipt = {"backend": "x11", "native_wayland": "wayland_unsupported"}
+        try:
+            receipt.update(self.viewer.start(self))
+        except OPERATION_ERRORS as error:
+            receipt.update(status="unavailable", reason=getattr(error, "code", None) or "viewer_startup_unproved")
+            try:
+                self._close_viewer()
+            except OPERATION_ERRORS:
+                self.receipt["viewer_removed"] = False
+        self.resources["viewer"] = receipt
+        _publish_output(self.run / "viewer.json", receipt, self.run_fd, self.receipt, "viewer_output_error")
+
+    def _close_viewer(self, *, dispose=False):
+        if self.viewer is None:
+            return
+        try:
+            self.viewer.close(dispose=dispose)
+        except OPERATION_ERRORS:
+            self.receipt["viewer_removed"] = False
+            raise
+        self.viewer = None
+        self.receipt["viewer_removed"] = True
+
+    def verify_human_return(self, status):
+        """Prove the returning receiver and release the frame credit before the agent observes."""
+        self._check_paths()
+        deadline = time.monotonic() + 1.5
+
+        def retry_busy(fn, *args):
+            while True:
+                try:
+                    return fn(*args)
+                except ValueError as error:
+                    if ("session_busy" not in (getattr(error, "code", None), getattr(error.__cause__, "code", None))
+                            or time.monotonic() >= deadline):
+                        raise
+                    time.sleep(.02)
+
+        frame = retry_busy(self.session.capture)
+        failed, cancel_detail = False, None
+        try:
+            meta = _native_reply(frame.metadata, "invalid returning frame")
+            require(_window_identity(meta) and all(meta[k] == status[k]
+                    for k in ("host", "session", "control_epoch")), "invalid returning receiver")
+            binding = self.binding["binding"]
+            if "instance" in self.binding:
+                retry_busy(program_window, self.session, binding, meta, status)
+            else:
+                require(all(meta[k] == binding[k] for k in ("xid", "pid", "start_time")),
+                        "foreign returning receiver")
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            current, frame = frame, None
+            try:
+                cancel_native_frame(self.session, current)
+            except Exception as error:
+                if not failed:
+                    cancel_detail = str(error) or "returning frame cancellation failed"
+            finally:
+                current = None
+        if cancel_detail is not None:
+            raise WireError(cancel_detail)
+
     def rejoin_proposal(self, body):
         from standpoint._native import Client
 
@@ -2721,12 +3314,17 @@ class _DynamicAllocation:
             return True
         if not self.custody:
             self.dispose()
-            return True
+            return "cleanup_error" not in self.receipt
         if self.disposed:
             return False
         self.cleanup_attempts += 1
         try:
             self._check_paths()
+            viewer_error = None
+            try:
+                self._close_viewer()
+            except OPERATION_ERRORS as error:
+                viewer_error = error
             if self.binding is None:
                 attempted = self.receipt.get("open_attempt", {})
                 require(not self.receipt.get("open_started") or attempted.get("outcome") == "refused",
@@ -2740,6 +3338,8 @@ class _DynamicAllocation:
             host = self.resources.get("host", {})
             self.receipt["host_exit"] = ([{"pid": host["pid"], "returncode": host.get("returncode")}]
                                          if "pid" in host else [])
+            if viewer_error is not None:
+                raise viewer_error
             self._check_removed()
             self._check_paths()
             self.receipt.pop("cleanup_error", None)
@@ -2763,15 +3363,105 @@ class _DynamicAllocation:
             return
         self.disposed = True
         try:
-            try:
-                self._close_host()
-            except OPERATION_ERRORS as error:
-                self.receipt.setdefault("cleanup_error", str(error))
+            for fn in (lambda: self._close_viewer(dispose=True), self._close_host):
+                try:
+                    fn()
+                except OPERATION_ERRORS as error:
+                    self.receipt.setdefault("cleanup_error", str(error))
             if (self.custody or self.removed) and not self.close_recorded:
                 self._record("control-receipt.json", owned_objects_absent=self.removed,
                              status="closed" if self.removed else "cleanup_failed")
         finally:
             self.paths.close()
+
+
+class _ReceiverGrant:
+    """Pin the operator input before reading any tool requests."""
+
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.pin = None
+        if path is None:
+            return
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                        and not info.st_mode & 0o077 and info.st_size <= 4096, "invalid receiver grant")
+                body = stream.read(4097)
+            require(len(body) <= 4096, "invalid receiver grant")
+            data = json.loads(body)
+            now = time.monotonic_ns()
+            require(isinstance(data, dict)
+                    and isinstance(data["id"], str) and len(data["id"]) == 32
+                    and all(ch in "0123456789abcdef" for ch in data["id"])
+                    and isinstance(data["display"], str) and data["display"].startswith(":")
+                    and data["display"][1:].isdigit()
+                    and isinstance(data["xauthority"], str) and Path(data["xauthority"]).is_absolute()
+                    and type(data["pid"]) is int and data["pid"] > 0
+                    and type(data["xid"]) is int and data["xid"] > 0
+                    and type(data["start_time"]) is int and data["start_time"] >= 0
+                    and type(data["expires_ns"]) is int and now < data["expires_ns"] <= now + 300_000_000_000
+                    and ("tab" not in data or isinstance(data["tab"], dict)), "invalid receiver grant")
+            self.selection = {key: data[key] for key in ("display", "xauthority", "pid", "xid", "start_time")}
+            self.identity = data["id"]
+            self.pin = dict(path=str(path.absolute()), dev=info.st_dev, ino=info.st_ino,
+                            ctime_ns=info.st_ctime_ns, sha256=digest(body))
+        except (KeyError, TypeError, ValueError, OSError, WireError, RecursionError):
+            # Other launches remain available. Never expose the grant in a diagnostic.
+            return
+
+    def take(self, identity):
+        with self.lock:
+            require(self.pin is not None and self.identity == identity, "receiver unavailable")
+            pin, self.pin = self.pin, None
+            return pin, self.selection
+
+
+class _ReceiverAllocation(_DynamicAllocation):
+    """Own only the private resident. The application and display are borrowed."""
+
+    def open(self):
+        pin, selection = self.grant.take(self.launch["id"])
+        runtime = admit_native_runtime(ROOT, _host_binary(), selected_release=self.selected_release)
+        self._claim()
+        self.display = selection["display"]
+        self.display_endpoint = f"display:{self.display[1:]}"
+        self.resources["host"] = host = {}
+        client, _, self.incarnation = self.host.enter_context(
+            _owned_host(self.run, runtime=runtime, evidence=host, sock=self.socket,
+                        temp_root=self.temp_root, receiver_pin=pin))
+        self._check_paths()
+        self.session = client.attach(**selection)
+        return self.session
+
+    def execute_decision(self, observed, decision, identity, cancellation):
+        meta = observed.metadata
+        key = decision["action"]["keysym"].capitalize()
+        body = dict(proposal_id=identity, frame=meta["frame_id"], control_epoch=meta["control_epoch"],
+                    id=meta["id"], key=key)
+        observed.persist_native(body, digest(json_bytes(body)))
+        if cancellation.is_set():
+            raise ProgramActionRefused("CANCELLED")
+        try:
+            receipt = json.loads(self.session.key(meta["frame_id"], key))
+        except ValueError as exc:
+            if getattr(exc, "rc", None) == 2:
+                raise ProgramActionRefused("REFUSED") from exc
+            raise
+        expected = meta["index"] + (1 if key == "Down" else -1)
+        require(receipt == dict(id=meta["id"], frame_id=meta["frame_id"], before=meta["index"],
+                                after=expected, control_epoch=meta["control_epoch"]+1),
+                "foreign receiver acknowledgement")
+        return Settlement(receipt["control_epoch"], native_reply=receipt)
+
+    def close(self):
+        if self.session is not None:
+            detached = json.loads(self.session.detach())
+            require(detached["detached"]["xid"] == self.grant.selection["xid"], "detach unproved")
+            self.session = None
+            self.receipt["detached"] = True
+        return super().close()
 
 
 class _PreparedVmOpenError(LaunchUnavailable):
@@ -3252,10 +3942,17 @@ def _serve_control(args, runs, *, selected_release=None):
 
     cancel = _Cancellation()
 
+    grant = _ReceiverGrant(getattr(args, "receiver_grant", None))
+
     def allocate(launch):
+        if launch["kind"] == "receiver":
+            allocation = _ReceiverAllocation(runs, launch, selected_release=selected_release)
+            allocation.grant = grant
+            return allocation
         if launch["kind"] == "vm":
             return _PreparedVmAllocation(runs, launch, selected_release=selected_release)
-        return _DynamicAllocation(runs, launch, selected_release=selected_release)
+        return _DynamicAllocation(runs, launch, selected_release=selected_release,
+                                  show_viewer=getattr(args, "viewer", "none") == "private")
 
     with cancel.signals():
         for name, reason in _reclaim_transports(runs).items():

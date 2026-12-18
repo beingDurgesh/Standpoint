@@ -243,15 +243,41 @@ impl ProgramSample {
 }
 
 impl ProgramSample {
+    pub(crate) fn insert_candidate(&self, issued: &Editable) -> Result<Option<&Editable>> {
+        require(
+            self.receiver.app == issued.application
+                && self.receiver.window == issued.window
+                && self.receiver.focused.as_ref().is_none_or(|focus| {
+                    focus.contains(&issued.object)
+                        || focus.is_empty() && !self.snapshot.cut.is_empty()
+                }),
+            "ax_edit_receiver_changed",
+        )?;
+        Ok(self.snapshot.editable.as_ref().ok())
+    }
+
     /// Join the two halves of one capture. The receiver identity and the
     /// editable must hold across both reads. A control is published only when
     /// both reads proved it unchanged, and a cut in either read stays named.
     pub(crate) fn join(before: Self, mut after: Self, expects_editor: bool) -> Result<Self> {
-        require(before.receiver == after.receiver, "ax_receiver_changed")?;
-        require(
-            before.snapshot.editable == after.snapshot.editable,
-            "ax_editable_changed",
-        )?;
+        let receiver_changed = before.receiver != after.receiver;
+        if receiver_changed || before.snapshot.editable != after.snapshot.editable {
+            let same_window = before.receiver.registry == after.receiver.registry
+                && before.receiver.app == after.receiver.app
+                && before.receiver.window == after.receiver.window;
+            let reason = if same_window
+                && [&before.snapshot.editable, &after.snapshot.editable]
+                    .into_iter()
+                    .any(|editable| editable.as_ref().is_err_and(|reason| reason == AX_DEADLINE))
+            {
+                AX_DEADLINE
+            } else if receiver_changed {
+                "ax_receiver_changed"
+            } else {
+                "ax_editable_changed"
+            };
+            return Err(Fault::refuse(reason));
+        }
         if let Err(reason) = &after.snapshot.editable
             && expects_editor
             && matches!(reason.as_str(), EDITABLE_MISSING | EDITABLE_UNAVAILABLE)
@@ -347,8 +373,21 @@ pub(crate) struct Editable {
     pub(crate) focused: bool,
     text: String,
     caret: i32,
-    visible_endpoint: bool,
+    needs_insert_scope: bool,
     selection: Option<(i32, i32)>,
+}
+
+pub(crate) struct InsertScope<'a> {
+    pub(crate) receiver: (&'a str, &'a str, &'a str, &'a str),
+    pub(crate) value: (&'a str, usize),
+}
+
+impl InsertScope<'_> {
+    fn matches(&self, registry: &str, edit: &Editable) -> bool {
+        self.receiver == (registry, &edit.application, &edit.window, &edit.object)
+            && self.value == (&edit.text, edit.caret as usize)
+            && edit.insertable()
+    }
 }
 
 impl Editable {
@@ -371,27 +410,45 @@ impl Editable {
     }
 
     pub(crate) fn proves_insert(&self, after: &Self, text: &str) -> bool {
-        let Ok(caret) = usize::try_from(self.caret) else {
-            return false;
-        };
-        if text.is_empty()
-            || !self.insertable()
-            || !after.insertable()
-            || !after.visible_endpoint
-            || self.application != after.application
-            || self.window != after.window
-            || self.object != after.object
-            || self.viewport != after.viewport
-            || usize::try_from(after.caret).ok() != Some(caret + text.chars().count())
-        {
-            return false;
-        }
-        self.text
+        self.check_insert(after, text)
+            .is_ok_and(|complete| complete)
+    }
+
+    pub(crate) fn check_insert(&self, after: &Self, text: &str) -> Result<bool> {
+        require(
+            self.insertable()
+                && after.insertable()
+                && self.application == after.application
+                && self.window == after.window
+                && self.object == after.object,
+            "ax_edit_receiver_changed",
+        )?;
+        // The two reads each bound the focused object in their own viewport.
+        self.insert_progress(&after.text, after.caret as usize, text)
+    }
+
+    pub(crate) fn insert_progress(&self, after: &str, caret: usize, text: &str) -> Result<bool> {
+        let at =
+            usize::try_from(self.caret).map_err(|_| Fault::refuse("ax_edit_caret_mismatch"))?;
+        let requested = text.chars().count();
+        // The application can consume a checked XTEST burst across multiple polls.
+        let inserted = after
             .chars()
-            .take(caret)
-            .chain(text.chars())
-            .chain(self.text.chars().skip(caret))
-            .eq(after.text.chars())
+            .count()
+            .checked_sub(self.text.chars().count())
+            .filter(|&count| count <= requested)
+            .ok_or_else(|| Fault::refuse("ax_edit_value_mismatch"))?;
+        require(
+            self.text
+                .chars()
+                .take(at)
+                .chain(text.chars().take(inserted))
+                .chain(self.text.chars().skip(at))
+                .eq(after.chars()),
+            "ax_edit_value_mismatch",
+        )?;
+        require(caret == at + inserted, "ax_edit_caret_mismatch")?;
+        Ok(inserted != 0 && inserted == requested)
     }
 }
 
@@ -827,6 +884,7 @@ impl ProgramReader {
             .map(|sample| sample.snapshot)
     }
 
+    #[cfg(test)]
     pub(crate) fn probe(
         &mut self,
         w: &Witness,
@@ -834,6 +892,18 @@ impl ProgramReader {
         modal: bool,
         mode: ProgramRead<'_>,
         budget: Duration,
+    ) -> Result<ProgramSample> {
+        self.probe_with_insert(w, title, modal, mode, budget, None)
+    }
+
+    pub(crate) fn probe_with_insert(
+        &mut self,
+        w: &Witness,
+        title: &str,
+        modal: bool,
+        mode: ProgramRead<'_>,
+        budget: Duration,
+        insert: Option<InsertScope<'_>>,
     ) -> Result<ProgramSample> {
         let service = &self.service;
         let connection = &mut self.connection;
@@ -886,7 +956,7 @@ impl ProgramReader {
             identity(&bus, &id, &app, w.pid).await?;
             pending = None;
             loop {
-                let window = match program_window(&bus, &app, w, title, modal, end).await {
+                let mut window = match program_window(&bus, &app, w, title, modal, end).await {
                     Ok(sample) => sample,
                     Err(error) if observing && error.code == WINDOW_MISMATCH => {
                         pending = Some((error, None));
@@ -896,6 +966,18 @@ impl ProgramReader {
                     }
                     Err(error) => return Err(error),
                 };
+                if let Ok(edit) = &mut window.snapshot.editable
+                    && edit.needs_insert_scope
+                {
+                    if insert
+                        .as_ref()
+                        .is_some_and(|scope| scope.matches(&registry, edit))
+                    {
+                        edit.needs_insert_scope = false;
+                    } else {
+                        window.snapshot.editable = Err("ax_text_not_visible".into());
+                    }
+                }
                 if pending.as_ref().is_some_and(|(_, sample)| sample.is_some())
                     && window
                         .snapshot
@@ -2212,8 +2294,9 @@ async fn read_editable(
     } else {
         false
     };
-    if count > 0 && !visible_endpoint {
-        // Keep fully visible snapshots available for actions that do not prove an insertion.
+    let text_visible = if count == 0 || visible_endpoint {
+        true
+    } else {
         let extent: Rect = call(
             bus,
             app,
@@ -2224,8 +2307,8 @@ async fn read_editable(
         )
         .await
         .map_err(|_| Fault::refuse("ax_text_extents_unavailable"))?;
-        require(contains(bounds, extent), "ax_text_not_visible")?;
-    }
+        contains(bounds, extent)
+    };
     let text: String = call(bus, app, object, TEXT, "GetText", &(0, count)).await?;
     check_text_extent(&text, count)?;
     let selections: i32 = call(bus, app, object, TEXT, "GetNSelections", &()).await?;
@@ -2251,7 +2334,7 @@ async fn read_editable(
         focused: states.contains(State::Focused),
         text,
         caret,
-        visible_endpoint,
+        needs_insert_scope: !text_visible,
         selection,
     })
 }
@@ -2329,7 +2412,7 @@ mod editable_tests {
             focused: true,
             text: String::new(),
             caret: 0,
-            visible_endpoint: false,
+            needs_insert_scope: false,
             selection: None,
         };
         let text = "abcdefghijkl";
@@ -2337,15 +2420,111 @@ mod editable_tests {
             let mut after = before.clone();
             after.text.push_str(text);
             after.caret += 12;
-            after.visible_endpoint = true;
             if insert == 8 {
                 after.bounds.3 = 661;
+                after.viewport.3 = 661;
                 let full_text_extent = (-56, 51, 960, 22);
                 assert!(!contains(after.bounds, full_text_extent));
-                after.visible_endpoint = endpoint_in_view(after.bounds, (894, 51, 10, 22));
+                assert!(
+                    endpoint_in_view(after.bounds, (894, 51, 10, 22)),
+                    "the resized viewport still shows the endpoint"
+                );
+            } else if insert == 9 {
+                after.needs_insert_scope = true;
             }
-            assert!(before.proves_insert(&after, text), "insert {insert}");
+            assert!(
+                before.proves_insert(&after, text),
+                "insert {insert}: viewport_changed={}, clipped={}",
+                before.viewport != after.viewport,
+                after.needs_insert_scope
+            );
             before = after;
+        }
+    }
+
+    #[test]
+    fn program_insert_join_reports_deadline_and_checks_focus() {
+        let issued = Editable {
+            application: ":1.2".into(),
+            window: "/window".into(),
+            object: "/edit".into(),
+            bounds: (0, 0, 500, 300),
+            viewport: (0, 0, 500, 300),
+            focused: true,
+            text: String::new(),
+            caret: 0,
+            needs_insert_scope: false,
+            selection: None,
+        };
+        let read = |window: &str, focus: Option<&str>| {
+            let mut window = ProgramWindow::limited(window, AX_DEADLINE);
+            if let Some(path) = focus {
+                window.focused = Some(vec![path.into()]);
+                window.snapshot.editable = Ok(Editable {
+                    window: window.path.clone(),
+                    focused: path == issued.object,
+                    ..issued.clone()
+                });
+            }
+            ProgramSample {
+                receiver: ProgramReceiver {
+                    registry: ":1.1".into(),
+                    app: issued.application.clone(),
+                    window: window.path,
+                    focused: window.focused,
+                    spreadsheet: window.spreadsheet,
+                },
+                snapshot: window.snapshot,
+                _control_wake: None,
+            }
+        };
+        let focused = || read(&issued.window, Some(&issued.object));
+        let deadline = || read(&issued.window, None);
+        let other_window = || read("/other-window", None);
+        let moved = || read(&issued.window, Some("/other"));
+        for expects_editor in [false, true] {
+            let joined = ProgramSample::join(deadline(), deadline(), expects_editor).unwrap();
+            assert!(!joined.receiver.tree_complete());
+            assert_eq!(joined.snapshot.editable, Err(AX_DEADLINE.into()));
+            assert!(joined.insert_candidate(&issued).unwrap().is_none());
+        }
+        let joined = ProgramSample::join(focused(), focused(), true).unwrap();
+        assert_eq!(joined.insert_candidate(&issued).unwrap(), Some(&issued));
+
+        let mut other_registry = deadline();
+        other_registry.receiver.registry = ":1.3".into();
+        let mut other_app = deadline();
+        other_app.receiver.app = ":1.4".into();
+        let mut changed_editable = focused();
+        changed_editable
+            .snapshot
+            .editable
+            .as_mut()
+            .unwrap()
+            .text
+            .push('x');
+        for (before, after, reason) in [
+            (focused(), deadline(), AX_DEADLINE),
+            (deadline(), focused(), AX_DEADLINE),
+            (deadline(), deadline().refused_tree(), AX_DEADLINE),
+            (deadline().refused_tree(), deadline(), AX_DEADLINE),
+            (focused(), other_window(), "ax_receiver_changed"),
+            (deadline(), other_window(), "ax_receiver_changed"),
+            (deadline(), other_registry, "ax_receiver_changed"),
+            (deadline(), other_app, "ax_receiver_changed"),
+            (focused(), moved(), "ax_receiver_changed"),
+            (focused(), changed_editable, "ax_editable_changed"),
+        ] {
+            let error = ProgramSample::join(before, after, false).err().unwrap();
+            assert_eq!(error.code, reason);
+        }
+
+        for (before, after) in [(moved(), moved()), (other_window(), other_window())] {
+            let joined = ProgramSample::join(before, after, false).unwrap();
+            assert_eq!(
+                joined.insert_candidate(&issued).unwrap_err().code,
+                "ax_edit_receiver_changed"
+            );
         }
     }
 
@@ -2369,7 +2548,7 @@ mod editable_tests {
             focused: true,
             text: "é!".into(),
             caret: 1,
-            visible_endpoint: true,
+            needs_insert_scope: false,
             selection: None,
         };
         let mut after = before.clone();
@@ -2394,14 +2573,6 @@ mod editable_tests {
                 ..after.clone()
             },
             Editable {
-                visible_endpoint: false,
-                ..after.clone()
-            },
-            Editable {
-                viewport: (4, 10, 490, 300),
-                ..after.clone()
-            },
-            Editable {
                 caret: 12,
                 ..after.clone()
             },
@@ -2420,6 +2591,39 @@ mod editable_tests {
         ] {
             assert!(!before.proves_insert(&altered, "Quartz 742"));
         }
+        assert!(!before.check_insert(&before, "Quartz 742").unwrap());
+        let progress = Editable {
+            text: "éQua!".into(),
+            caret: 4,
+            ..after.clone()
+        };
+        assert!(!before.check_insert(&progress, "Quartz 742").unwrap());
+        assert_eq!(
+            before
+                .check_insert(
+                    &Editable {
+                        caret: 3,
+                        ..progress.clone()
+                    },
+                    "Quartz 742"
+                )
+                .unwrap_err()
+                .code,
+            "ax_edit_caret_mismatch"
+        );
+        assert_eq!(
+            before
+                .check_insert(
+                    &Editable {
+                        text: "éQuo!".into(),
+                        ..progress
+                    },
+                    "Quartz 742"
+                )
+                .unwrap_err()
+                .code,
+            "ax_edit_value_mismatch"
+        );
         assert!(
             !Editable {
                 selection: Some((0, 1)),

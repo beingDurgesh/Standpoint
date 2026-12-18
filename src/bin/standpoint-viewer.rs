@@ -48,6 +48,7 @@ type PendingPaint = (serde_json::Value, u16, u16, bool);
 
 struct Viewer {
     socket: PathBuf,
+    peer: ipc::PeerPin,
     session: String,
     origin: (i16, i16),
     x: X,
@@ -733,7 +734,7 @@ impl Viewer {
             Operation::ViewCapture {
                 session: self.session.clone(),
             },
-            None,
+            Some(self.peer),
             budget,
         )?;
         let f = sample
@@ -879,7 +880,7 @@ impl Viewer {
                 return Ok(());
             }
             let root = x11::root(&self.x);
-            let mut dest = root;
+            let mut dest = if prior <= 1 { prior } else { root };
             if prior > 1 && prior != s.xid {
                 match self.x.get_window_attributes(prior)?.reply() {
                     Ok(attr) if attr.map_state == MapState::VIEWABLE => dest = prior,
@@ -919,7 +920,8 @@ impl Viewer {
         if take {
             require(self.control.is_none(), "already_acquired")?;
             let prior = self.x.get_input_focus()?.reply()?.focus;
-            let lease = Control::take(&self.socket, self.frame.as_ref().unwrap())?;
+            let lease =
+                Control::take_pinned(&self.socket, self.frame.as_ref().unwrap(), self.peer)?;
             self.prior_focus = Some(prior);
             self.status = format!("Human | epoch {}", lease.epoch);
             self.control = Some(lease);
@@ -938,6 +940,7 @@ impl Viewer {
                 .control
                 .as_mut()
                 .ok_or_else(|| Fault::refuse("take_required"))?;
+            x11::focus(&self.x, s.xid)?;
             let ack = match lease.input(Input::Return) {
                 Err(e) if retryable_reconciliation(&e) => {
                     self.report(&e);
@@ -985,6 +988,7 @@ impl Viewer {
             Event::FocusIn(e)
                 if e.event == xid
                     && self.control.is_none()
+                    && e.detail != NotifyDetail::POINTER
                     && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
             {
                 self.steals += 1;
@@ -993,6 +997,8 @@ impl Viewer {
             Event::FocusOut(e)
                 if e.event == xid
                     && self.control.is_some()
+                    // Explicit focus from PointerRoot ends the pointer's implied focus first.
+                    && e.detail != NotifyDetail::POINTER
                     && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
             {
                 self.dirty = true;
@@ -1612,6 +1618,7 @@ fn run_viewer(
             .ok()
         }),
         trace: env::var_os("STANDPOINT_VIEWER_TRACE").is_some(),
+        peer: ipc::pin_peer(&socket)?,
         socket,
         session,
         origin,

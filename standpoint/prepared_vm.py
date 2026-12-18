@@ -415,11 +415,16 @@ def _require_kvm():
         raise PreparedVmError("kvm_unavailable") from error
 
 
+def _check_accelerator(launch):
+    argv = launch["argv"]
+    if launch.get("backend") == "firecracker" or ("-accel", "kvm") in zip(argv[1:], argv[2:]):
+        _require_kvm()
+
+
 def _serial_launch(launch, assets, home, resources):
     registered = launch["argv"]
     paths = {path: f"/proc/self/fd/{fd}" for path, fd in assets.items()}
     if launch.get("backend") == "firecracker":
-        _require_kvm()
         home = Path(resources.enter_context(TemporaryDirectory(prefix=".firecracker-", dir=home)))
         config = {
             "boot-source": {
@@ -444,8 +449,6 @@ def _serial_launch(launch, assets, home, resources):
             stream.write(json_bytes(config))
         return (registered[0], "--no-api", "--config-file", str(config_path)), home
     qemu, _, accel, _, kernel, _, initrd = registered
-    if accel == "kvm":
-        _require_kvm()
     machine, console = _QEMU_SERIAL_PROFILES[Path(qemu).name]
     return (qemu, "-no-user-config", "-machine", machine, "-accel", accel,
             "-cpu", "host" if accel == "kvm" else "max", "-m", "512",
@@ -931,7 +934,7 @@ def _group_absent(pid):
 
 
 class PreparedVmRegistry:
-    """List checked registrations, reserve a guest and release the returned handle."""
+    """List registrations, reserve a guest and release the returned handle."""
 
     # A failed open returns no handle and its allocation can be discarded.
     # Keep the live ExitStack and pidfd reachable independently of callers.
@@ -945,7 +948,12 @@ class PreparedVmRegistry:
     def _registry(self):
         return _private_directory(self._root, "VM_REGISTRY_UNSAFE", missing="VM_NOT_REGISTERED")
 
-    def list(self):
+    def list(self, *, strict=False):
+        """Read registration records only unless strict verification is requested.
+
+        A verified listing is a snapshot. Reserve always rechecks the selected pins.
+        """
+        strict = bool(strict)
         candidates, invalid = [], []
         try:
             with self._registry() as directory:
@@ -955,17 +963,13 @@ class PreparedVmRegistry:
                     preparation_id = name[:-5]
                     try:
                         row, path = _registration(directory, preparation_id)
-                        console = _private_directory(path.parent, "VM_CONSOLE_UNSAFE") if path else nullcontext()
-                        with console, _verify_pins(row):
-                            launch = row["launch"]
-                            argv = launch["argv"]
-                            if launch.get("backend") == "firecracker" or any(
-                                option == "-accel" and value == "kvm" for option, value in zip(argv[1:], argv[2:])
-                            ):
-                                _require_kvm()
+                        if strict:
+                            console = _private_directory(path.parent, "VM_CONSOLE_UNSAFE") if path else nullcontext()
+                            with console, _verify_pins(row):
+                                _check_accelerator(row["launch"])
                         candidates.append({
                             "preparation_id": preparation_id, "label": row["label"],
-                            "revision": row["revision"], "digest": row["digest"],
+                            "revision": row["revision"], "digest": row["digest"], "verified": strict,
                         })
                     except PreparedVmError as error:
                         invalid.append({"preparation_id": preparation_id, "code": error.code})
@@ -1130,6 +1134,7 @@ class PreparedVmRegistry:
             with _verify_pins(row) as (launcher_fd, runtime, asset_fds):
                 _require(_file_id(os.stat(home, follow_symlinks=False)) ==
                          _file_id(os.fstat(console_directory)), "VM_CONSOLE_UNSAFE")
+                _check_accelerator(launch)
                 stdio = subprocess.DEVNULL
                 if path is None:
                     argv, home = _serial_launch(launch, asset_fds, home, resources)

@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     atspi::run_ax as ax,
+    cdp::current_control,
     run_protocol::{
         Action as RunAction, Anchor, Expect, Locator, Predicate, Receipt, Rect, Relation, Step,
         StepStatus,
@@ -812,7 +813,7 @@ impl Scope {
                     "rotated_document",
                 )?;
                 require(
-                    at.dialog.is_none() && at.document.handoff_eligible() && at.popups.is_empty(),
+                    at.dialog.is_none() && at.document.handoff_eligible(),
                     "stale_browser_target",
                 )?;
                 Ok::<_, Fault>((at.document.clone(), at.world_revision))
@@ -960,6 +961,7 @@ fn browser_region_click(
             let browser = b.owned_browser.as_ref().ok_or_else(unproved)?;
             require(!browser.port.download_triggered(), "download_unproved")?;
             let at = browser.publication.as_ref().ok_or_else(unproved)?;
+            require(at.popups.is_empty(), "stale_browser_target")?;
             let plane = Plane::new(extent(after.width, after.height), &pixels)?;
             let crop = plane.copy(region)?;
             require(
@@ -1122,6 +1124,19 @@ impl Grounding<'_> {
                 && f.sequence == self.last.1,
             "stale_frame",
         )?;
+        Ok(current)
+    }
+
+    fn visual_live(&self) -> Result<&VisualPublication> {
+        let current = self.live()?;
+        if let Some(browser) = &self.binding.owned_browser {
+            let at = browser
+                .publication
+                .as_ref()
+                .filter(|at| at.frame == current.0.frame_id)
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            require(at.popups.is_empty(), "stale_browser_target")?;
+        }
         Ok(current)
     }
 
@@ -1294,7 +1309,7 @@ impl<'b> Grounding<'b> {
             }
             _ => return Err(Fault::refuse("unsupported_target")),
         };
-        let current = self.live()?;
+        let current = self.visual_live()?;
         let (cell, anchor) = visual_cells(
             self.reference()?,
             current,
@@ -1373,7 +1388,7 @@ impl<'b> Grounding<'b> {
         // A committed J can witness disappearance before the next await.
         // It cannot itself select a match: always scan a new capture below.
         if let Some(hit) = previous
-            && !template.exact_at(Plane::new(template.frame, &self.live()?.1)?, hit)?
+            && !template.exact_at(Plane::new(template.frame, &self.visual_live()?.1)?, hit)?
         {
             previous = None;
         }
@@ -1388,7 +1403,7 @@ impl<'b> Grounding<'b> {
                 .as_mut()
                 .and_then(|d| d.dirty.take());
             self.trace.damage_hints += u32::from(dirty.is_some());
-            let pixels = Plane::new(template.frame, &self.live()?.1)?;
+            let pixels = Plane::new(template.frame, &self.visual_live()?.1)?;
             let found = template.find(pixels, dirty, cutoff)?;
             // A new search can exclude the old position while including
             // a stationary copy. Check the original hit on the full frame.
@@ -1487,7 +1502,7 @@ impl<'b> Grounding<'b> {
             #[cfg(test)]
             tests::interpose(&tests::BEFORE_RUN_FINAL);
             self.capture(hover.window)?;
-            let (j, rgb, _) = self.live()?;
+            let (j, rgb, _) = self.visual_live()?;
             let crop = RasterProof::crop(j, rgb, tuple(guard.region))?;
             if let Some(local) = &guard.browser_region {
                 let plane = Plane::new(extent(j.width, j.height), rgb)?;
@@ -1838,6 +1853,13 @@ impl Row {
             serde_json::from_value(bounds).map_err(|_| Fault::refuse("outside_frame"))?;
         Ok(Rect { x, y, w, h })
     }
+
+    fn browser_field(&self) -> Option<&BrowserField> {
+        match &self.native {
+            Native::Field(field) => Some(field),
+            _ => None,
+        }
+    }
 }
 
 fn program_rows(snapshot: &ProgramSnapshot, id: &str) -> Vec<Row> {
@@ -1871,7 +1893,76 @@ fn by_key<'a>(rows: &'a [Row], key: &Key) -> Result<&'a Row> {
     )
 }
 
+fn edited_browser_row<'a>(
+    after: &'a [Row],
+    key: &Key,
+    field: &BrowserField,
+    proof: &Value,
+    typing: bool,
+) -> Result<&'a Row> {
+    const STALE: &str = "stale_browser_target";
+    let next = if let Some(backend) = proof["backend"].as_i64() {
+        unique(
+            after.iter().filter(|row| {
+                row.browser_field()
+                    .is_some_and(|field| field.backend() == backend)
+            }),
+            STALE,
+        )?
+    } else {
+        // The select focus transition proves the original receiver by key.
+        require(
+            proof["backend"].is_null() && !typing && field.row.get("select").is_some(),
+            STALE,
+        )?;
+        by_key(after, key)?
+    };
+    let current = next.browser_field().ok_or_else(|| Fault::refuse(STALE))?;
+    if current.backend() == field.backend() {
+        let mut expected = field.clone();
+        expected.row["focused"] = json!(true);
+        if typing {
+            expected.row["value_len"] = current.row["value_len"].clone();
+        }
+        // A single-line field first acquires its Enter policy on focus.
+        let first_focus = !typing && field.row["focused"] == false;
+        require(
+            current.row == expected.row && (first_focus || current == &expected),
+            STALE,
+        )?;
+    } else {
+        require(
+            field.same_control(current)
+                && current.editable()
+                && current.row["focused"] == true
+                && current.bounds() == field.bounds(),
+            STALE,
+        )?;
+    }
+    Ok(next)
+}
+
+#[test]
+fn mu28_select_focus_joins_without_a_backend() {
+    let field = BrowserField::test_select();
+    let key = Key::Field(field_id(&field).unwrap());
+    let proof = json!({"kind": "focused_control"});
+    let mut focused = field.clone();
+    focused.row["focused"] = json!(true);
+    let after = [Row::field(&focused, "successor".into()).unwrap()];
+    let next = edited_browser_row(&after, &key, &field, &proof, false).unwrap();
+    assert!(next.key == key && next.id == "successor");
+
+    focused.row["select"]["value"] = json!("afternoon");
+    let after = [Row::field(&focused, "successor".into()).unwrap()];
+    assert!(
+        matches!(edited_browser_row(&after, &key, &field, &proof, false),
+                     Err(error) if error.code == "stale_browser_target")
+    );
+}
+
 struct Transition {
+    previous: Key,
     key: Key,
     after: Vec<Row>,
     evidence: FocusTransition,
@@ -1961,6 +2052,18 @@ impl Targets {
         // A visual step breaks the immediate focus transition, but the next
         // semantic lookup must still compare against the last committed rows.
         self.last = transition.map(|t| {
+            if t.previous != t.key {
+                for key in self
+                    .issued
+                    .iter_mut()
+                    .map(|row| &mut row.key)
+                    .chain(self.steps.values_mut())
+                {
+                    if *key == t.previous {
+                        *key = t.key.clone();
+                    }
+                }
+            }
             self.steps.insert(step, t.key);
             self.committed_rows = Some(t.after);
             t.evidence
@@ -2124,6 +2227,7 @@ fn semantic_locator(step: &Step) -> Result<&Locator> {
 }
 
 struct Selection {
+    previous: Key,
     row: Row,
     rows: Vec<Row>,
     walk: Option<ax::Walk>,
@@ -2133,9 +2237,7 @@ pub(super) struct SemanticGuard<'s> {
     step: &'s Step,
     pin: Pin,
     selected: Selection,
-    receiver: Receiver,
-    cell: Rect,
-    pixels: Vec<u8>,
+    surface: Option<(Receiver, Rect, Vec<u8>)>,
 }
 
 impl SemanticGuard<'_> {
@@ -2149,15 +2251,25 @@ impl Grounding<'_> {
         let (key, relation) = self.targets.lookup(semantic_locator(step)?)?;
         let key = key.clone();
         let rows = self.current_rows(false)?;
-        let anchor = by_key(&rows, &key)?;
         let previous = by_key(self.targets.expected(), &key)?;
-        require(
-            previous.native == anchor.native,
-            match key {
-                Key::Field(_) => "stale_browser_target",
-                _ => "ax_target_changed",
-            },
-        )?;
+        let anchor = if relation.is_none()
+            && let Some(field) = previous.browser_field()
+            && field.editable()
+            && matches!(step.action, RunAction::Click {} | RunAction::Type { .. })
+        {
+            let (live, _) = current_control(field, rows.iter().filter_map(Row::browser_field))?;
+            by_key(&rows, &Key::Field(field_id(live)?))?
+        } else {
+            let row = by_key(&rows, &key)?;
+            require(
+                previous.native == row.native,
+                match key {
+                    Key::Field(_) => "stale_browser_target",
+                    _ => "ax_target_changed",
+                },
+            )?;
+            row
+        };
         let (row, walk) = match &key {
             Key::Control(t) => {
                 let walk = self.read_ax(Some(t), window)?;
@@ -2259,6 +2371,11 @@ impl Grounding<'_> {
             )?;
         }
         Ok(Selection {
+            previous: if relation.is_none() {
+                key
+            } else {
+                row.key.clone()
+            },
             row: row.clone(),
             rows,
             walk,
@@ -2268,6 +2385,9 @@ impl Grounding<'_> {
     fn check_cell(&mut self, guard: &SemanticGuard<'_>, window: &StepWindow<'_>) -> Result<()> {
         self.validate(window)?;
         guard.pin.check(self.frame()?, window)?;
+        let Some((receiver, cell, baseline)) = &guard.surface else {
+            return Ok(());
+        };
         let b = &self.binding;
         let owners = b
             .program
@@ -2280,7 +2400,7 @@ impl Grounding<'_> {
             (point.y + point.h / 2) as u16,
         );
         let browser = b.owned_browser.is_some();
-        if guard.cell == extent(b.w.width, b.w.height) {
+        if *cell == extent(b.w.width, b.w.height) {
             self.trace.full += 1;
         } else {
             self.trace.narrow += 1;
@@ -2294,17 +2414,15 @@ impl Grounding<'_> {
             } else {
                 x11::unobscured(&b.x, &b.w)?;
             }
-            guard
-                .receiver
-                .check(&b.x, &b.w, center, x11::focus(&b.x, b.w.xid)?, |pid| {
-                    owners
-                        .as_ref()
-                        .map_or(pid == b.w.pid, |set| set.contains_key(&pid))
-                })?;
-            let pixels = timed("observe_capture", || {
-                read_pixels(&b.x, &b.w, browser, guard.cell)
+            receiver.check(&b.x, &b.w, center, x11::focus(&b.x, b.w.xid)?, |pid| {
+                owners
+                    .as_ref()
+                    .map_or(pid == b.w.pid, |set| set.contains_key(&pid))
             })?;
-            require(pixels == guard.pixels, "stale_region")
+            let pixels = timed("observe_capture", || {
+                read_pixels(&b.x, &b.w, browser, *cell)
+            })?;
+            require(pixels == *baseline, "stale_region")
         })?;
         window.check()
     }
@@ -2323,60 +2441,60 @@ impl Grounding<'_> {
         let (f, bytes, _) = self.live()?;
         let frame = extent(f.width, f.height);
         require(contains(frame, area), "outside_frame")?;
-        let point = ((area.x + area.w / 2) as u16, (area.y + area.h / 2) as u16);
-        let cell = padded(area, frame, 1);
+        // CDP types into the focused field and takes its baseline after the
+        // shared tooltip guard qualifies the surface.
+        let cdp_type = matches!(step.action, RunAction::Type { .. })
+            && selected
+                .row
+                .browser_field()
+                .is_some_and(|field| field.editable() && field.row.get("select").is_none());
+        let surface = if cdp_type {
+            None
+        } else {
+            let point = ((area.x + area.w / 2) as u16, (area.y + area.h / 2) as u16);
+            let cell = padded(area, frame, 1);
+            Some((
+                Receiver::read(self.binding, point)?,
+                cell,
+                Plane::new(frame, bytes)?.copy(cell)?,
+            ))
+        };
         let guard = SemanticGuard {
             step,
             pin: Pin::new(f, step, window)?,
             selected,
-            receiver: Receiver::read(self.binding, point)?,
-            cell,
-            pixels: Plane::new(frame, bytes)?.copy(cell)?,
+            surface,
         };
         self.check_cell(&guard, window)?;
         Ok(guard)
     }
 
-    // R07 proved an edit before this independent publication. A cloned
-    // control can paint the same bytes, and the same control can undo the
-    // paint. Rejoin both the original-salted backend and its FeedbackRegion.
-    fn join_edit(&self, guard: &SemanticGuard<'_>, after: &[Row], proof: &Value) -> Result<()> {
+    // Rejoin the CDP-proved receiver and its paint in the new publication.
+    fn join_edit(
+        &self,
+        guard: &SemanticGuard<'_>,
+        after: &[Row],
+        proof: &Value,
+    ) -> Result<Option<Key>> {
         let row = &guard.selected.row;
-        let Native::Field(field) = &row.native else {
-            return Ok(());
+        let Some(field) = row.browser_field().filter(|field| field.editable()) else {
+            return Ok(None);
         };
-        if !field.editable() {
-            return Ok(());
-        }
         let (kind, pad) = match guard.step.action {
             RunAction::Click {} => ("focused_control", 8),
             RunAction::Type { .. } => ("field_value", 0),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
-        let Native::Field(current) = &by_key(after, &row.key)?.native else {
-            return Err(Fault::refuse("stale_browser_target"));
-        };
-        let mut expected = field.clone();
-        expected.row["focused"] = json!(true);
-        if matches!(guard.step.action, RunAction::Type { .. }) {
-            expected.row["value_len"] = current.row["value_len"].clone();
-        }
-        // The Enter policy of a single-line input is first acquired on
-        // focus. Its complete new projection is pinned for the next step.
-        // The stable key ties both rows to the same backend across focus.
-        let first_focus =
-            matches!(guard.step.action, RunAction::Click {}) && field.row["focused"] == false;
-        require(
-            current.row == expected.row && (first_focus || current == &expected),
-            "stale_browser_target",
-        )?;
+        let typing = matches!(guard.step.action, RunAction::Type { .. });
+        let next = edited_browser_row(after, &row.key, field, proof, typing)?;
         let (f, pixels, _) = self.live()?;
         let frame = extent(f.width, f.height);
         let crop = Plane::new(frame, pixels)?.copy(padded(row.bounds()?, frame, pad))?;
         require(
             proof["kind"] == kind && proof["visible_sha256"] == frame::digest(&crop),
             "visible_effect_unproved",
-        )
+        )?;
+        Ok(Some(next.key.clone()))
     }
 
     fn finish_semantic(
@@ -2406,11 +2524,12 @@ impl Grounding<'_> {
             pin.check(self.frame()?, window)?;
         }
         let after = self.current_rows(proposal.is_some())?;
-        if proposal.is_some() {
-            self.join_edit(&guard, &after, proof)?;
+        let joined = if proposal.is_some() {
+            self.join_edit(&guard, &after, proof)?
         } else {
             require(after == guard.selected.rows, "stale_target")?;
-        }
+            None
+        };
         let SemanticGuard { pin, selected, .. } = guard;
         // A committed input repaints its own control. A later dependent point
         // cannot claim that box, but a read-only step repaints nothing.
@@ -2418,7 +2537,7 @@ impl Grounding<'_> {
             .is_some()
             .then(|| selected.row.bounds())
             .transpose()?;
-        let key = selected.row.key;
+        let key = joined.unwrap_or(selected.row.key);
         let focus = field_focus(&selected.rows)?
             .zip(field_focus(&after)?)
             .filter(|(old, new)| old != new && proposal.is_some());
@@ -2437,6 +2556,7 @@ impl Grounding<'_> {
             visual_effect,
             stimulus: None,
             semantic: Some(Transition {
+                previous: selected.previous,
                 key,
                 after,
                 evidence: FocusTransition { walks, focus },

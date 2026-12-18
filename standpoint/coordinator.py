@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 from queue import SimpleQueue
@@ -31,7 +32,7 @@ from standpoint.computer_use import (
     cancel_frame, cancel_native_frame, describe_native_frame, native_status, validate_proposal_reply,
 )
 from standpoint.control import (
-    BOUND, CAPABILITIES, LAUNCH_LIST, OBSERVE, PROPOSE, SESSION, SESSION_CLOSE,
+    BOUND, CAPABILITIES, LAUNCH_LIST, OBSERVE, OBSERVATION_SCHEMAS, PROPOSE, RECEIVER_OBSERVATION, SESSION, SESSION_CLOSE,
     SESSION_LIST, SESSION_OPEN, SESSION_RESUME, WAIT_VERIFY, ControlLease, Dispatcher, LaneIdentity, Outcome,
     RequestStore, _OBSERVATION_EXPIRY, _hold, _opaque_proposal_refusal, _past_result, _reply as _control_reply,
     _request_scale, _transient_context_read, _unbound, canonical,
@@ -103,6 +104,8 @@ _FRAME_KEYS = (*_WINDOW_KEYS, "frame_id", "sequence", "sha256", "control_epoch")
 _WINDOW_SHORTCUTS = ("ctrl+n", "ctrl+shift+n")
 _CONTROL_WAKE_SPANS = {"ax_control_probe", "ax_control_event", "ax_control_fallback"}
 _SUCCESSOR_RECAPTURE_S = 2.0
+_PROGRAM_BUSY_RETRY_SECONDS = 1.5
+_PROGRAM_BUSY_PAUSE = 0.02
 # The private V1 shadow of legacy semantic clicks. The profile is off: an
 # observation never reaches a reply, the request journal or published evidence.
 _SHADOW_SCHEMA = "standpoint.legacy.shadow/v1"
@@ -426,7 +429,7 @@ _VIEW_BINDINGS = frozenset({"context", "next_context"})
 def _nested_view(reply):
     result = reply.get("result")
     view = result.get("observation") if isinstance(result, Mapping) else None
-    if not isinstance(view, Mapping) or view.get("schema") != OBSERVATION_SCHEMA or _VIEW_BINDINGS.isdisjoint(view):
+    if not isinstance(view, Mapping) or view.get("schema") not in OBSERVATION_SCHEMAS or _VIEW_BINDINGS.isdisjoint(view):
         return reply
     view = {key: value for key, value in view.items() if key not in _VIEW_BINDINGS}
     return reply | {"result": result | {"observation": view}}
@@ -580,7 +583,7 @@ def _local_delta(cold, after, width, hover):
 
 class Observation:
     def __init__(self, identity, session, frame, metadata, window, targets=(), document_id=None, *,
-                 scale=1.0, request_id=None):
+                 scale=1.0, request_id=None, expires_ns=None):
         self.identity, self.frame, self.metadata = identity, frame, metadata
         self.request_id = request_id
         self.session, self.window = session, window
@@ -593,7 +596,8 @@ class Observation:
         self.windows = None
         self.raster = False
         self.program_raster_actions = frozenset()
-        self.expires_ns = observation_expiry(scale)
+        default_expiry = observation_expiry(scale)
+        self.expires_ns = default_expiry if expires_ns is None else min(default_expiry, expires_ns)
         self.lock = Lock()
         self.timer = Timer(max(0, observation_remaining_ns(self.expires_ns)) / 1e9, self.release)
         self.timer.daemon = True
@@ -678,10 +682,14 @@ class _BoundedProgramProjection:
     """Route a Program frame's AX reads through the parent allowance."""
 
     frame: object
-    deadline: float
+    deadline: float | None = None
+    retry: object = None
 
     def program_editable(self):
-        return bounded_child(self.frame.program_editable, self.deadline)
+        call = partial(bounded_child, self.frame.program_editable, self.deadline)
+        if self.retry is None:
+            return call()
+        return self.retry(call, deadline=self.deadline)
 
     def __getattr__(self, name):
         return getattr(self.frame, name)
@@ -2273,6 +2281,17 @@ class SessionActor:
             if (delivery["status"] == "delivered" and self.kind != "vm"
                     and returned["take_epoch"] <= self.lease.control_epoch + 1):
                 return _no_lease("human_return_unproved", "await_return")
+        verify_receiver = getattr(self.allocation, "verify_human_return", None)
+        if self.kind in {"program", "browser"} and verify_receiver is not None:
+            try:
+                verify_receiver(status)
+            except (OSError, ValueError, KeyError, TypeError):
+                return _no_lease("human_return_unproved", "await_return")
+            current = self._native_custody()
+            if (self.closing.is_set() or self.stopping.is_set() or current.get("holder") != "ai"
+                    or current.get("input_fenced", False) is not False or current.get("human_return") != returned
+                    or current.get("control_epoch") != returned["control_epoch"]):
+                return _no_lease("human_return_unproved", "await_return")
         self._retire_observation()
         self.prior_close_lease = None
         self.lease = replace(self.lease, control_epoch=status["control_epoch"],
@@ -2394,6 +2413,58 @@ class SessionActor:
         return (frame == wire.Frame(binding, meta["frame_id"], meta["sequence"], meta["sha256"])
                 and publication == replace(binding, generation=meta["sequence"], control_epoch=meta["control_epoch"]))
 
+    def _retry_program_read(self, call, *, deadline=None):
+        """Retry a read-only Program frame check across transient viewer contention."""
+        closing = getattr(self, "closing", None)
+        stopping = getattr(self, "stopping", None)
+
+        def halted():
+            return (closing is not None and closing.is_set()) or (stopping is not None and stopping.is_set())
+
+        if halted():
+            raise ParentDeadline("session_closing")
+        start = time.monotonic()
+        has_deadline = deadline is not None and deadline != math.inf
+        if has_deadline and not start < deadline:
+            raise ParentDeadline("deadline")
+        cutoff = start + _PROGRAM_BUSY_RETRY_SECONDS
+        if has_deadline:
+            cutoff = min(deadline, cutoff)
+        while True:
+            if halted():
+                raise ParentDeadline("session_closing")
+            try:
+                result = call()
+            except (OSError, ValueError) as error:
+                if isinstance(error, BlockingIOError) or isinstance(error.__cause__, BlockingIOError):
+                    raise
+                if "session_busy" not in (getattr(error, "code", None), getattr(error.__cause__, "code", None)):
+                    raise
+                if halted():
+                    raise ParentDeadline("session_closing") from error
+                now = time.monotonic()
+                if has_deadline and not now < deadline:
+                    raise ParentDeadline("deadline") from error
+                if now >= cutoff:
+                    raise
+                pause = min(_PROGRAM_BUSY_PAUSE, cutoff - now)
+                if closing is not None:
+                    woke = closing.wait(pause)
+                else:
+                    time.sleep(pause)
+                    woke = False
+                if woke or halted():
+                    raise ParentDeadline("session_closing") from error
+                now = time.monotonic()
+                if has_deadline and not now < deadline:
+                    raise ParentDeadline("deadline") from error
+                if now >= cutoff:
+                    raise
+            else:
+                if halted():
+                    raise ParentDeadline("session_closing")
+                return result
+
     def _probe_program(self, proposal, *, document=None, readback=None, deadline=None,
                        control=False, retain=None, sample=None):
         begin_ns = _shadow_clock()
@@ -2402,14 +2473,22 @@ class SessionActor:
         meta = None
         try:
             meta, rgb, _ = describe_native_frame(frame)
-            current = program_window(self.session, self.allocation.binding["binding"], meta,
-                                     project=_program_window)
+            current = self._retry_program_read(
+                lambda: program_window(self.session, self.allocation.binding["binding"], meta,
+                                       project=_program_window),
+                deadline=deadline,
+            )
             require(proposal.window is not None and _same_drawable(proposal.window, current),
                     "Program settlement drawable changed")
             require(document is None or document.matches(current), "Program document changed")
+            projection_frame = (
+                _BoundedProgramProjection(frame, deadline, retry=self._retry_program_read)
+                if callable(getattr(frame, "program_editable", None))
+                else frame
+            )
             if readback is not None:
                 if control:
-                    witness, _, ax = _program_witness(frame, meta)
+                    witness, _, ax = _program_witness(projection_frame, meta)
                     if ax.get("ax_readiness") == "pending":
                         return meta, None
                     require(witness is not None, "Program AX receiver changed")
@@ -2418,7 +2497,8 @@ class SessionActor:
                     child = time.monotonic() + 1.5 * scale
                     deadline = child if deadline is None else min(deadline, child)
                 controls = readback.read(current) if deadline is None else readback.read(current, deadline=deadline)
-                require(readback.window(meta) == current, "Program control readback is stale")
+                rechecked = self._retry_program_read(lambda: readback.window(meta), deadline=deadline)
+                require(rechecked == current, "Program control readback is stale")
                 if sample is not None:
                     # Copy the private observer's crop while this frame and readback are joined.
                     sample(meta, rgb, begin_ns)
@@ -2426,7 +2506,7 @@ class SessionActor:
                     retain(meta["frame_id"])
                     frame = None
                 return meta, controls
-            raw, witness, reason, _ = _read_program_witness(frame, meta)
+            raw, witness, reason, _ = _read_program_witness(projection_frame, meta)
             edit, _ = _edit_witness(witness, reason, meta)
             if document is None and raw is not None and "insert_readback" in raw:
                 edit = dict(edit or {}, insert_readback=raw["insert_readback"])
@@ -2879,9 +2959,15 @@ class SessionActor:
                     if self.browser is None:
                         binding = self.allocation.binding["binding"]
                         if self.kind == "program":
-                            current = program_window(self.session, binding, meta, project=_program_window)
+                            current = self._retry_program_read(
+                                lambda: program_window(self.session, binding, meta, project=_program_window),
+                                deadline=retry_until,
+                            )
                         else:
-                            current = _program_window(self.session, binding, meta)
+                            current = self._retry_program_read(
+                                lambda: _program_window(self.session, binding, meta),
+                                deadline=retry_until,
+                            )
                         if proposal.window is None or not _same_drawable(proposal.window, current):
                             return None
                     return _EffectProof("program-region-change", action["kind"], str(original["xid"]),
@@ -3099,7 +3185,7 @@ class SessionActor:
                     proof, goal = self._independent_effect(proposal, settled, native_effect, epoch + 1)
                 if proof is not None and not self._current_authority(epoch + 1):
                     proof, goal = None, "not_evaluated"
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ParentDeadline):
             proof, goal = None, "not_evaluated"
         result = self._verification(proposal, delivery, proof=proof, goal=goal,
                                     region_changed=region_changed and not (raster or filename_edit))
@@ -3128,7 +3214,9 @@ class SessionActor:
             return Outcome(False, "CANCELLED")
         try:
             self.allocation = self.allocate(args["launch"])
-            if self.kind == "program":
+            if self.kind == "receiver":
+                self.session = self.allocation.open()
+            elif self.kind == "program":
                 self.session, self.program_image = open_program(self.allocation, args["launch"]["argv"])
             elif self.kind == "browser":
                 self.session, self.browser = open_browser(self.allocation, args["launch"])
@@ -3140,7 +3228,11 @@ class SessionActor:
             self.lease = ControlLease(self.identity, status["host"], self.allocation.display_endpoint,
                                       status["control_epoch"], self.principal.agent_instance, self.principal.caller,
                                       1, status["host"])
-            ax, limitation = self._program_open_readiness(request)
+            with _dispatch_span("open_readiness", enabled=self.kind == "program"):
+                ax, limitation = self._program_open_readiness(request)
+            start_viewer = getattr(self.allocation, "start_viewer", None)
+            if self.kind in {"program", "browser"} and start_viewer is not None:
+                start_viewer()
             require(not self.stopping.is_set(), "transport closed during open")
         except Exception as error:
             code = error.code if isinstance(error, LaunchUnavailable) else "LAUNCH_FAILED"
@@ -3153,7 +3245,9 @@ class SessionActor:
                 attempt = getattr(self.allocation, "receipt", {}).get("open_attempt")
                 if attempt:
                     attempt["outcome"] = "refused"
-            if isinstance(prerequisite, LaunchPrerequisiteError):
+            if self.kind == "receiver":
+                code, detail = "REFUSED", None
+            elif isinstance(prerequisite, LaunchPrerequisiteError):
                 code = prerequisite.code or code
                 detail = dict(prerequisite.error_detail)
                 if not detail.get("next_action"):
@@ -3202,6 +3296,8 @@ class SessionActor:
         self.state = "AGENT"
         context = _context(self.lease)
         profile = self.browser.profile if self.browser else {}
+        if self.kind == "receiver":
+            profile = {"receiver": self.public_receiver(status)}
         if self.kind == "program":
             native_windows = status.get("program_windows")
             profile = ax if native_windows is None else ax | {"windows": native_windows["windows"]}
@@ -3552,6 +3648,7 @@ class SessionActor:
         # The view deadline selects the capture route. A Program's children inherit
         # the parent allowance on either route.
         program_deadline = self._program_allowance(request, deadline) if self.kind == "program" else None
+        publish_deadline = deadline if program_deadline is None else program_deadline
         trace = _dispatch_trace.get() if self.kind == "program" and retained is None else None
         capture_spans = []
         if retained is not None:
@@ -3605,12 +3702,18 @@ class SessionActor:
             windows = None
             if binding is not None and self.kind == "program":
                 status = self._status()
-                window = program_window(self.session, binding["binding"], metadata, status,
-                                        project=_program_window)
+                window = self._retry_program_read(
+                    lambda: program_window(self.session, binding["binding"], metadata, status,
+                                           project=_program_window),
+                    deadline=publish_deadline,
+                )
                 if "program_windows" in status:
                     windows = status["program_windows"]["windows"]
             elif binding is not None and browser_raster and self.browser is None:
-                window = _program_window(self.session, binding["binding"], metadata)
+                window = self._retry_program_read(
+                    lambda: _program_window(self.session, binding["binding"], metadata),
+                    deadline=publish_deadline,
+                )
             # A Program's raster grant follows its frame witness on every target-bearing include.
             program_input = compact or include is None or "targets" in include
             raster = ((compact or self.kind == "program" and program_input) and window is not None
@@ -3664,9 +3767,9 @@ class SessionActor:
                     raster = raster and (browser_tabs is None or browser_tabs["tab_selected"])
             controls = None
             projection_frame = frame
-            if program_deadline is not None and callable(getattr(frame, "program_editable", None)):
-                # Projection reads AX through the same parent allowance as capture.
-                projection_frame = _BoundedProgramProjection(frame, program_deadline)
+            if self.kind == "program" and callable(getattr(frame, "program_editable", None)):
+                # Projection reads AX through the parent allowance and retries transient viewer contention.
+                projection_frame = _BoundedProgramProjection(frame, program_deadline, retry=self._retry_program_read)
             if readback is not None and window is not None and can_execute:
                 read_ax = getattr(projection_frame, "program_editable", None)
                 try:
@@ -3795,12 +3898,17 @@ class SessionActor:
                 return self.lease_refusal(request, check_guest=True)
             if window is not None:
                 if windows is not None:
-                    current = program_window(self.session, binding["binding"], metadata, project=_program_window)
+                    current = self._retry_program_read(
+                        lambda: program_window(self.session, binding["binding"], metadata, project=_program_window),
+                        deadline=publish_deadline,
+                    )
                 else:
-                    current = _program_window(self.session, binding["binding"], metadata)
+                    current = self._retry_program_read(
+                        lambda: _program_window(self.session, binding["binding"], metadata),
+                        deadline=publish_deadline,
+                    )
                 if current != window:
                     return Outcome(False, "STALE_FRAME")
-            publish_deadline = deadline if program_deadline is None else program_deadline
             if publish_deadline is not None and time.monotonic() >= publish_deadline:
                 return _hold("observe", "capture_deadline_exceeded", "observe")
             if retained is not None and (observation_remaining_ns(retained.expires_ns) <= 0
@@ -3823,7 +3931,9 @@ class SessionActor:
                 result["next_context"] = _context(self.lease)
             return Outcome(True, "OK", result, evidence, expires_ns=self.observation.expires_ns)
         except ParentDeadline:
-            # An AX read stopped at the parent allowance. The frame is disposed below.
+            if self.closing.is_set() or self.stopping.is_set():
+                return self.lease_refusal(request)
+            # A Program read stopped at the parent allowance. The frame is disposed below.
             return _hold("observe", "capture_deadline_exceeded", "observe")
         finally:
             try:
@@ -4492,6 +4602,71 @@ class SessionActor:
                     dispose()
 
 
+class _ReceiverActor(SessionActor):
+    """Only selection indices cross the owner boundary. Never offer raster or Run."""
+
+    @staticmethod
+    def public_receiver(status):
+        return {k: status["receiver"][k] for k in ("id", "kind", "xid", "index", "expires_ns")}
+
+    def _status(self):
+        status = super()._status()
+        receiver = status.get("receiver")
+        require(isinstance(receiver, dict) and receiver.get("id") == self.allocation.launch["id"]
+                and receiver.get("expires_ns", 0) > time.monotonic_ns(), "receiver unavailable")
+        return status
+
+    def _observe(self, request, retained=None):
+        self._retire_observation()
+        status = self._native_custody()
+        if self.authority_revoked or status.get("control_epoch") != self.lease.control_epoch:
+            return self.lease_refusal(request)
+        receiver = self.public_receiver(status)
+        identity = status["receiver"]["frame_id"]
+        context = _context(self.lease)
+        meta = dict(status["receiver"], control_epoch=context["control_epoch"])
+        self.observation = Observation(identity, self.session, receiver, meta, None,
+                                       request_id=request.get("request_id"), expires_ns=meta["expires_ns"])
+        return Outcome(True, "OK", {
+            "schema": RECEIVER_OBSERVATION, "session_id": self.identity, "context": context,
+            "observation_id": identity, "receiver": receiver,
+            "surface": {"kind": receiver["kind"], "mode": "linked", "window_id": str(receiver["xid"])},
+            "capabilities": {"image": False, "ocr": False, "cdp": receiver["kind"] == "browser",
+                             "atspi": False, "input": True, "actions": ["key"], "effects": ["selection_changed"]},
+            "image": {"status": "unavailable"}, "ocr": {"status": "unavailable"},
+            "structure": {"source": "none"}, "targets": [], "inventory_sha256": digest(b"[]"),
+            "limitations": ["selection_only:Up,Down"],
+        }, expires_ns=self.observation.expires_ns)
+
+    def _current_observation(self, observation, *, retry_busy=False):
+        if not super()._current_observation(observation, retry_busy=retry_busy):
+            return False
+        status = self._native_custody()
+        return (not self.authority_revoked and status.get("control_epoch") == observation.metadata["control_epoch"]
+                and status.get("receiver", {}).get("frame_id") == observation.metadata["frame_id"])
+
+    def _observation_allows(self, observed, action, region, *, expectation_kind=None):
+        return (region is None and action["kind"] == "key"
+                and (action.get("keysym") or "").lower() in {"up", "down"})
+
+    def _settlement(self, proposal, settled, exit_wake=None):
+        receipt = settled.native_reply
+        if not receipt:
+            return self._verification(proposal, delivery_evidence(None))
+        result = self._verification(proposal, delivery_evidence({"status": "settled", "dispatch_count": 1},
+                                                               joined=True))
+        result.update(status="settled", effect={"status": "verified", "kind": "selection_changed", **receipt})
+        result["evidence_levels"].append("state_changed")
+        return result
+
+    def _uncertain_input(self, result, evidence):
+        return Outcome(True, "INPUT_UNCERTAIN", result, evidence)
+
+    def _rejoin(self, proposal):
+        # Lost delivery stays fenced. Never replay a key on a new link.
+        return None
+
+
 class SerialVmActor(SessionActor):
     """Prepared VM text projection using the shared lease and claim lifecycle."""
 
@@ -5124,7 +5299,12 @@ class TransportCoordinator(Dispatcher):
                 or (actor is not None and actor.browser is not None and OwnedBrowser.blocks_visual_key(action)))
 
     def _finish_context(self, request, reply, identity, *, publish):
-        return _nested_view(self._publish_view(request, reply, identity, publish=publish))
+        result = reply["result"]
+        observed = result.get("observation", result)
+        surface = observed.get("surface") if isinstance(observed, dict) else None
+        program = result.get("kind") == "program" or isinstance(surface, dict) and surface.get("kind") == "program"
+        with _dispatch_span("request_bookkeeping", enabled=program and request["op"] in {SESSION_OPEN, OBSERVE, PROPOSE}):
+            return _nested_view(self._publish_view(request, reply, identity, publish=publish))
 
     def _publish_view(self, request, reply, identity, *, publish):
         if not publish or not (reply["ok"] or reply["code"] == "UNPROVED"):
@@ -5132,7 +5312,7 @@ class TransportCoordinator(Dispatcher):
         result = reply["result"]
         nested = result.get("observation")
         observed = nested if nested is not None else result
-        if observed.get("schema") != OBSERVATION_SCHEMA:
+        if observed.get("schema") not in OBSERVATION_SCHEMAS:
             return super()._finish_context(request, reply, identity, publish=publish)
         if nested is None and not isinstance(request, _FacadeRequest):
             with self.lock:
@@ -5534,15 +5714,20 @@ class TransportCoordinator(Dispatcher):
 
     def _run_tracked(self, actor, request, sha, *, pending):
         op = request["op"]
+        kind = request["args"]["launch"]["kind"] if op == SESSION_OPEN else getattr(actor, "kind", None)
+        program = op in {SESSION_OPEN, OBSERVE, PROPOSE} and kind == "program"
         try:
             if op in {SESSION_OPEN, OBSERVE, PROPOSE} and getattr(request, "scale", None) is None:
-                request.scale = _request_scale()
+                with _dispatch_span("request_bookkeeping", enabled=program):
+                    request.scale = _request_scale()
             if op == SESSION_OPEN:
-                outcome = actor.open(request)
+                with _dispatch_span("program_open", enabled=program):
+                    outcome = actor.open(request)
             elif op == SESSION_CLOSE:
                 outcome = self._close_actor(actor, request)
             else:
-                outcome = actor.dispatch(request)
+                with _dispatch_span("program_observe", enabled=program and op == OBSERVE):
+                    outcome = actor.dispatch(request)
         except Exception as error:
             outcome = (_observe_failure(error) if op == OBSERVE and actor.browser is not None
                        else Outcome(False, "UNCERTAIN_OUTCOME"))
@@ -5595,7 +5780,8 @@ class TransportCoordinator(Dispatcher):
                     if proposal_published:
                         # The timeout won publication. Only the actor retires the late frame.
                         return self._recorded_reply(request, sha)
-                    return self._record(request, sha, outcome)
+                    with _dispatch_span("request_bookkeeping", enabled=program):
+                        return self._record(request, sha, outcome)
                 except Exception:
                     current = actor.observation
                     if retired is None and (op == OBSERVE or (owns_view and current is not None
@@ -6005,15 +6191,17 @@ class TransportCoordinator(Dispatcher):
         opaque = getattr(request, "opaque_claim", None)
         request = deepcopy(request) if isinstance(request, _TimedRequest) else _TimedRequest(deepcopy(request))
         request.started = started
+        request_id, op = request["request_id"], request["op"]
+        program = op == SESSION_OPEN and request["args"]["launch"]["kind"] == "program"
         if "timeout_ms" not in request["args"]:
-            request.scale = _request_scale()
+            with _dispatch_span("request_bookkeeping", enabled=program):
+                request.scale = _request_scale()
         deadline = self._response_deadline(request)
         request.deadline = deadline
         try:
             sha = digest(canonical(request))
         except ValueError:
             raise InvalidRequest(-32602) from None
-        request_id, op = request["request_id"], request["op"]
         if op == WAIT_VERIFY and "original_request_id" in request["args"]:
             return self._wait_original(request, identity, sha, deadline)
         call = getattr(request, "mcp_call", None)
@@ -6024,11 +6212,15 @@ class TransportCoordinator(Dispatcher):
                 return _reply(request, sha, _no_lease("connection_closing"))
             if opaque is not None and opaque.scope != self._context_scope:
                 raise self._invalid_context()
-            saved = self.requests.lookup(request_id, sha, opaque=opaque) if opaque is not None else None
-            if saved == "REQUEST_ID_CONFLICT":
-                return _reply(request, sha, Outcome(False, saved))
             session_id = request["context"].get("session_id")
             actor = self.sessions.get(session_id)
+            program = program or (op in {OBSERVE, PROPOSE} and getattr(actor, "kind", None) == "program")
+            saved = None
+            if opaque is not None:
+                with _dispatch_span("request_bookkeeping", enabled=program):
+                    saved = self.requests.lookup(request_id, sha, opaque=opaque)
+            if saved == "REQUEST_ID_CONFLICT":
+                return _reply(request, sha, Outcome(False, saved))
             if actor is None:
                 closed = self.closed_sessions.get(session_id)
                 if closed is not None:
@@ -6041,7 +6233,8 @@ class TransportCoordinator(Dispatcher):
                       _no_lease("session_closed" if isinstance(actor, _ClosedSession) else "lease_unavailable"))
             denied = _reply(request, sha, denial)
             if opaque is None:
-                saved = self.requests.lookup(request_id, sha)
+                with _dispatch_span("request_bookkeeping", enabled=program):
+                    saved = self.requests.lookup(request_id, sha)
                 if saved == "REQUEST_ID_CONFLICT":
                     return _reply(request, sha, Outcome(False, saved))
             polling = (op == WAIT_VERIFY and isinstance(saved, dict) and saved["result"].get("status") == "pending")
@@ -6154,7 +6347,8 @@ class TransportCoordinator(Dispatcher):
                         return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
                 opening = (op == SESSION_OPEN and not request["dry_run"]
                            and len(set(self.flights.values()) | set(self.sessions.values())) < self.max_open_sessions)
-                claim = self.requests.claim(request_id, sha, opaque=opaque, opening=opening)
+                with _dispatch_span("request_bookkeeping", enabled=program):
+                    claim = self.requests.claim(request_id, sha, opaque=opaque, opening=opening)
                 if claim is not None:
                     return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
                 if opaque is not None and op == PROPOSE:
@@ -6182,6 +6376,8 @@ class TransportCoordinator(Dispatcher):
                             return self._record(request, sha, _capacity_hold("session_open", "active_session_limit"))
                         actor_type = (self.vm_actor if request["args"]["launch"]["kind"] == "vm" and self.vm_actor
                                       else SessionActor)
+                        if request["args"]["launch"]["kind"] == "receiver":
+                            actor_type = _ReceiverActor
                         actor = actor_type(self.identity, self.allocate, self.stopping, self.images, self.requests)
                         if isinstance(actor, SerialVmActor):
                             actor.serial_factory = self.serial_factory
@@ -6226,7 +6422,7 @@ class TransportCoordinator(Dispatcher):
                     self.listing.remove(request_id)
         try:
             reply = future.result(timeout=max(0, deadline - time.monotonic()))
-            with self.lock:
+            with _dispatch_span("request_bookkeeping", enabled=program), self.lock:
                 return self._publish_context(actor, request, sha, reply)
         except TimeoutError:
             with self.lock:

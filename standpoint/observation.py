@@ -564,7 +564,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             ocr_options["budget"] = budget(ocr_expires_ns)
     ocr, reason = {"status": "omitted"}, None
     if read_ocr or read_label_blocks:
-        with _dispatch_span("marks", enabled=kind == "program" and not read_ocr):
+        with _dispatch_span("ocr" if read_ocr else "marks", enabled=kind == "program"):
             ocr, reason = _ocr(frame, meta, ocr_text, ocr_options)
     if "status" in image and (not compact or image["status"] != "omitted"):
         limitations.append("image_" + image["status"])
@@ -588,7 +588,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 if blocks := ocr.get("blocks"):
                     selected = {row["id"]: row for row in inventory if row["source"] == "visual"}
                     ocr_reasons.update(_join_ocr_blocks(selected, geometry, blocks))
-                ocr_reasons.update(_label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options))
+                with _dispatch_span("ocr", enabled=kind == "program" and read_ocr):
+                    ocr_reasons.update(_label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options))
                 if not read_ocr and ocr["status"] == "failed" and any(
                     row["source"] == "visual" and not row["name"] for row in inventory
                 ):

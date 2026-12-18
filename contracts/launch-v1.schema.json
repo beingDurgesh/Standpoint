@@ -123,8 +123,18 @@
         "revision": {"type": "string", "minLength": 1, "maxLength": 256}
       }
     },
+    "Receiver": {
+      "type": "object",
+      "description": "Use the operator's single-use receiver grant. Only Up and Down on the linked selection are available.",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {"const": "receiver"},
+        "id": {"type": "string", "pattern": "^[a-f0-9]{32}(?![\\s\\S])"}
+      }
+    },
     "Launch": {
-      "oneOf": [{"$ref": "#/$defs/Program"}, {"$ref": "#/$defs/Browser"}, {"$ref": "#/$defs/PreparedVm"}]
+      "oneOf": [{"$ref": "#/$defs/Program"}, {"$ref": "#/$defs/Browser"}, {"$ref": "#/$defs/PreparedVm"}, {"$ref": "#/$defs/Receiver"}]
     }
   }
 }

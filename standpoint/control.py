@@ -45,6 +45,8 @@ _OBSERVATION_EXPIRY = "_observation_expires_ns"
 
 
 SESSION = "standpoint.session/v1"
+RECEIVER_OBSERVATION = "standpoint.receiver.observation/v1"
+OBSERVATION_SCHEMAS = (OBSERVATION_SCHEMA, RECEIVER_OBSERVATION)
 CAPABILITIES, LAUNCH_LIST = "standpoint.capabilities", "standpoint.launch.list"
 SESSION_OPEN, SESSION_LIST, SESSION_CLOSE = "standpoint.session.open", "standpoint.session.list", "standpoint.session.close"
 SESSION_RESUME = "standpoint.session.resume"
@@ -539,7 +541,7 @@ class Dispatcher:
                             and (opaque is None or prior.token == opaque.context.token)
                             and all(request["context"].get(key) == value for key, value in prior.binding.items()))):
                     self._forget_context(session_id)
-            if op != OBSERVE or result.get("schema") != OBSERVATION_SCHEMA:
+            if op != OBSERVE or result.get("schema") not in OBSERVATION_SCHEMAS:
                 return reply
             binding = dict(result["context"], observation_id=result["observation_id"])
             prior = self._contexts.get(self._session_tokens.get(session_id))

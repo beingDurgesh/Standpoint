@@ -391,11 +391,12 @@ def run_isolated(args, work, env, report, row, rust, *, prepare=None):
     if prepare is not None:
         runner = prepare(args, inputs, mounts)
     (work / "inputs.json").write_text(json.dumps(inputs))
-    # A fresh mount root is owned by the namespace user. The resident rejects
+    # Use the same user namespace mode as preflight. The resident rejects
     # a socket ancestor whose owner is unmapped into the user namespace.
     # Give the resident a process group with an ID visible inside the PID namespace.
     sandbox = [
-        "bwrap", "--unshare-net", "--unshare-ipc", "--unshare-pid", "--new-session", "--die-with-parent",
+        "bwrap", "--unshare-user", "--unshare-net", "--unshare-ipc", "--unshare-pid",
+        "--new-session", "--die-with-parent",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--ro-bind", "/sys", "/sys",
         "--ro-bind-try", "/opt/google/chrome", "/opt/google/chrome",
         "--ro-bind-try", "/var/cache/fontconfig", "/var/cache/fontconfig",
@@ -758,10 +759,13 @@ def browser_open_diagnostic(reply):
     detail = reply.get("error_detail")
     if not isinstance(detail, dict):
         return {}
-    result = {key: detail[key] for key in ("stage", "reason")
+    result = {key: detail[key] for key in ("stage", "reason", "launch_reason")
               if isinstance(detail.get(key), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail[key])}
     if type(detail.get("exit_status")) is int:
         result["exit_status"] = detail["exit_status"]
+    tail = detail.get("child_stderr_tail")
+    if isinstance(tail, str) and tail.count("\n") < 3 and len(tail.encode("utf-8", "surrogatepass")) <= 512:
+        result["child_stderr_tail"] = tail
     return result
 
 
@@ -1093,8 +1097,18 @@ def browser_click_failure(error, diagnostic, host_trace):
     return f"{error} {detail}"
 
 
-def browser_case(rpc, inputs, report):
-    with case(report, "browser", "fresh browser click and type reach the independent loopback page") as row:
+def browser_case(rpc, inputs, report, *, private_entry=None):
+    name, expectation = "browser", "fresh browser click and type reach the independent loopback page"
+    if private_entry is not None:
+        name, expectation = "browser-private-tmpdir", "fresh Chrome uses and cleans its private TMPDIR"
+    with case(report, name, expectation) as row, ExitStack() as stack:
+        tmpdir = None
+        if private_entry is not None:
+            path = stack.enter_context(tempfile.TemporaryDirectory(prefix="sp-t-", dir=SEAT))
+            tmpdir = Path(path)
+            env = os.environ | {"TMPDIR": path}
+            rpc = stack.enter_context(mcp(*private_entry, "mcp", "--runs", RUNS, env=env))
+            rpc.initialize(inputs)
         with page() as (url, snapshot):
             row["stage"] = "open"
             previous = set(RUNS.glob("s*"))
@@ -1109,6 +1123,13 @@ def browser_case(rpc, inputs, report):
             if inputs["inject_failure"]:
                 row["stage"] = "injected-after-open"
                 raise SmokeError("injected failure after browser open")
+            if tmpdir is not None:
+                row["stage"] = "socket"
+                run, = set(RUNS.glob("s*")) - previous
+                marker, = run.glob("host/e-*/chrome/SingletonSocket")
+                socket_path = marker.readlink()
+                require(socket_path.is_relative_to(tmpdir) and socket_path.is_socket(),
+                        "Chrome singleton socket escaped its private TMPDIR")
             row["stage"] = "click"
             seen = session.observe(lambda event: any("click" in t["actions"] and t["name"] == "Smoke field"
                                                       for t in event["targets"]))
@@ -1144,41 +1165,22 @@ def browser_case(rpc, inputs, report):
                     and native["effect"] == {"kind": "field_value", "sha256": row["actual_readback_digest"]},
                     "Chrome field proof did not join the independent page value")
 
-            with case(report, "stale", "a spent browser observation is refused with zero extra dispatches") as stale:
-                stale["stage"] = "replay"
-                before = len(snapshot())
-                refusal = session.propose(seen, "click", expected="STALE_FRAME", element_id=target["id"])
-                stale["refusal"] = refusal["code"]
-                # A live observation with the same post-dispatch context also checks the native epoch.
-                session.observe(lambda event: bool(event["targets"]))
-                after = until(lambda: snapshot()[before:] or None, "page stopped reporting after stale proposal")
-                require(all(sample == expected for sample in after), "stale proposal changed browser page state")
-                stale["dispatch_count"] = 0
-                stale["actual_readback_digest"] = sha256(after[-1]["value"].encode()).hexdigest()
+            if tmpdir is None:
+                with case(report, "stale", "a spent browser observation is refused with zero extra dispatches") as stale:
+                    stale["stage"] = "replay"
+                    before = len(snapshot())
+                    refusal = session.propose(seen, "click", expected="STALE_FRAME", element_id=target["id"])
+                    stale["refusal"] = refusal["code"]
+                    # A live observation with the same post-dispatch context also checks the native epoch.
+                    session.observe(lambda event: bool(event["targets"]))
+                    after = until(lambda: snapshot()[before:] or None, "page stopped reporting after stale proposal")
+                    require(all(sample == expected for sample in after), "stale proposal changed browser page state")
+                    stale["dispatch_count"] = 0
+                    stale["actual_readback_digest"] = sha256(after[-1]["value"].encode()).hexdigest()
             row["stage"] = "close"
             session.close()
-
-
-def browser_private_tmpdir_case(entry, inputs, report):
-    with case(report, "browser-private-tmpdir", "fresh Chrome uses and cleans its private TMPDIR") as row:
-        with tempfile.TemporaryDirectory(prefix="sp-t-", dir=SEAT) as path, page() as (url, _):
-            root = Path(path)
-            env = os.environ | {"TMPDIR": path}
-            previous = set(RUNS.glob("s*"))
-            with mcp(*entry, "mcp", "--runs", RUNS, env=env) as rpc:
-                rpc.initialize(inputs)
-                row["stage"] = "open"
-                session = Session(rpc, dict(kind="browser", executable="google-chrome", url=url,
-                                            profile={"mode": "fresh"}), inputs, report_row=row)
-                row["stage"] = "socket"
-                run, = set(RUNS.glob("s*")) - previous
-                marker, = run.glob("host/e-*/chrome/SingletonSocket")
-                socket_path = marker.readlink()
-                require(socket_path.is_relative_to(root) and socket_path.is_socket(),
-                        "Chrome singleton socket escaped its private TMPDIR")
-                row["stage"] = "close"
-                session.close()
-                require(not any(root.iterdir()), "private TMPDIR retained session objects")
+            if tmpdir is not None:
+                require(not any(tmpdir.iterdir()), "private TMPDIR retained session objects")
 
 
 def editor_case(rpc, inputs, report):
@@ -1325,7 +1327,7 @@ def gui_cases(entry, inputs, report, installed_tool_map):
         if not inputs["inject_failure"]:
             editor_case(rpc, inputs, report)
     if not inputs["inject_failure"]:
-        browser_private_tmpdir_case(entry, inputs, report)
+        browser_case(None, inputs, report, private_entry=entry)
         provisioned_parity(entry, inputs, report, data)
 
 

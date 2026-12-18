@@ -36,6 +36,9 @@ _NATIVE_WORK = {"atspi", "cdp", "dispatch_input", "launch", "observe_capture", "
 _NATIVE_WAIT = {"poll_wait", "queue_wait", "settle_wait"}
 _NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
 _DISPATCH_COMPONENTS = ("program_readback", "discarded_capture", "marks", "successor_projection")
+_PROGRAM_COMPONENTS = ("ocr", "open_readiness", "program_open", "program_observe", "request_bookkeeping")
+_DISPATCH_PRIORITY = ("program_readback", "discarded_capture", "ocr", "marks", "successor_projection",
+                      "open_readiness", "program_open", "program_observe", "request_bookkeeping")
 _MAX_PENDING = 16
 _MAX_OVERFLOW_REPLIES = _MAX_PENDING
 _CANCEL_REPLY_GRACE_NS = 100_000_000
@@ -903,12 +906,13 @@ def _encode_tool_reply(message_id, reply, image, *, started, admitted, dispatche
     image_content = b"," + json_bytes(image) if image is not None else b""
     finished = monotonic_ns()
     queue_wait = call.dequeued_ns - call.queued_ns if call is not None and call.dequeued_ns is not None else 0
-    timing_args = (started, admitted, dispatched, projected, finished, spans)
-    timing = _tool_timing(*timing_args, queue_wait=queue_wait)
+    elapsed, excluded = _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait)
+    timing = _timing_report(elapsed, finished - started)
     timings = {"timing": timing}
     if dispatch_spans and any(stage["name"] == "dispatch" for stage in timing["stages"]):
-        timings["dispatch_breakdown"] = _tool_dispatch_breakdown(
-            *timing_args, queue_wait=queue_wait, dispatch_spans=dispatch_spans)
+        components = _dispatch_components(dispatch_spans, excluded, admitted, dispatched)
+        if components.keys() - {"request_bookkeeping"}:
+            timings["dispatch_breakdown"] = _tool_dispatch_breakdown(elapsed, components)
     timing_text = json_bytes(json_bytes(timings).decode())
     # Both strings enclose JSON objects. Append the escaped timing member inside the reply object.
     return b"".join((prefix, is_error, b',"content":[{"type":"text","text":', text[:-2], b",",
@@ -1015,17 +1019,16 @@ def _dispatch_components(spans, native_exclusions, admitted, dispatched):
     events = [(point, "native", change) for begin, end in native_exclusions
               for point, change in ((begin, 1), (end, -1))]
     for name, begin, end in spans:
-        if (name in _DISPATCH_COMPONENTS and type(begin) is int and type(end) is int
+        if (name in _DISPATCH_PRIORITY and type(begin) is int and type(end) is int
                 and admitted <= begin < end <= dispatched):
             events.extend(((begin, name, 1), (end, name, -1)))
 
     active, elapsed = Counter(), Counter()
     previous = admitted
     for point, name, change in sorted(events):
-        if not active["native"]:
-            # Readback, capture and marks take precedence over their enclosing
-            # successor projection. Multiple live spans of one name count once.
-            if component := next((component for component in _DISPATCH_COMPONENTS if active[component]), None):
+        if point > previous and not active["native"]:
+            # Narrow producers take precedence over their enclosing phase.
+            if component := next((name for name in _DISPATCH_PRIORITY if active[name]), None):
                 elapsed[component] += point - previous
         active[name] += change
         previous = point
@@ -1042,7 +1045,7 @@ def _timing_buckets(started, admitted, dispatched, projected, finished, spans, q
     add("queue_wait", queue_wait)
     add("admit", admitted - started - queue_wait)
     native = [window for record in spans if (window := _native_window(record, admitted, dispatched))]
-    native_exclusions = []
+    excluded = []
     cursor = admitted
     for begin, end, breakdown in sorted(native, key=lambda window: window[:2]):
         if begin < cursor:
@@ -1050,13 +1053,13 @@ def _timing_buckets(started, admitted, dispatched, projected, finished, spans, q
         add("dispatch", begin - cursor)
         for name, duration in breakdown.items():
             add(name, duration)
-        if "dispatch" not in breakdown or len(breakdown) > 1:
-            native_exclusions.append((begin, end))
+        if breakdown.keys() != {"dispatch"}:
+            excluded.append((begin, end))
         cursor = end
     add("dispatch", dispatched - cursor)
     add("project", projected - dispatched)
     add("serialize", finished - projected)
-    return elapsed, native_exclusions
+    return elapsed, excluded
 
 
 def _timing_ms(offset, duration):
@@ -1075,19 +1078,22 @@ def _timing_stages(elapsed):
 
 def _tool_timing(started, admitted, dispatched, projected, finished, spans, *, queue_wait=0):
     elapsed, _ = _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait)
+    return _timing_report(elapsed, finished - started)
+
+
+def _timing_report(elapsed, duration):
     stages = [{"name": name, "ms": ms, "kind": "wait" if name in _NATIVE_WAIT else "work"}
               for name, _, _, ms in _timing_stages(elapsed)]
-    return {"total_ms": _timing_ms(0, finished - started), "stages": stages}
+    return {"total_ms": _timing_ms(0, duration), "stages": stages}
 
 
-def _tool_dispatch_breakdown(started, admitted, dispatched, projected, finished, spans, *, queue_wait, dispatch_spans):
-    elapsed, native_exclusions = _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait)
+def _tool_dispatch_breakdown(elapsed, components):
     offset, duration = next((offset, duration) for name, offset, duration, _ in _timing_stages(elapsed)
                             if name == "dispatch")
-    components = _dispatch_components(dispatch_spans, native_exclusions, admitted, dispatched)
     components["unattributed"] = duration - sum(components.values())
     breakdown = {}
-    for component in (*_DISPATCH_COMPONENTS, "unattributed"):
+    present = [name for name in _PROGRAM_COMPONENTS if components[name]]
+    for component in (*_DISPATCH_COMPONENTS, *present, "unattributed"):
         part = components[component]
         breakdown[component] = _timing_ms(offset, part)
         offset += part

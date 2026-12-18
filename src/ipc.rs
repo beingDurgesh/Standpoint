@@ -448,10 +448,16 @@ pub struct Control {
 }
 impl Control {
     pub fn take(path: &Path, frame: &Frame) -> Result<Self> {
+        Self::take_on(path, frame, None)
+    }
+
+    pub fn take_pinned(path: &Path, frame: &Frame, pin: PeerPin) -> Result<Self> {
+        Self::take_on(path, frame, Some(pin))
+    }
+
+    fn take_on(path: &Path, frame: &Frame, pin: Option<PeerPin>) -> Result<Self> {
         let budget = request_budget(Kind::Ordinary);
-        check_socket(path)?;
-        let mut stream = connect_until(path, budget.connect_deadline())?;
-        peer(&stream, getuid().as_raw())?;
+        let mut stream = authenticate_budgeted(path, pin, &budget)?;
         let op = Operation::HumanControl {
             session: frame.session.clone(),
             host: frame.host.clone(),
