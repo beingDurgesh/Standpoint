@@ -19,21 +19,31 @@ After reply loss, `PENDING` or `RUN_REPLY_UNCERTAIN`, keep the owning session an
 Chrome singleton sockets and relocated private endpoints use the MCP process's `TMPDIR` (`/tmp` when unset or empty). When a trusted `TMPDIR` is too long for Chrome's singleton socket, Chrome uses a private directory under the MCP process's `XDG_RUNTIME_DIR` when set and trusted, or under trusted `/tmp`. The launch receipt records `chrome_tmpdir`, which is removed with the session. Missing or unusable temporary roots return `tmpdir_unusable` with the configured path. The temporary root and its ancestors can be group- or world-writable only if they are root-owned and sticky.
 
 1. **List.** Call `standpoint_launch_list` with `kind: "browser"` or `kind: "program"` to discover launch candidates. Browser discovery by name can enumerate account-profile metadata. Use an explicit authorized disposable profile root as the browser query when checking profiles, or open a known Chrome executable directly in fresh mode. Continue a cursor with the same query on the same connection. Call `standpoint_session_list` for current sessions and states.
-2. **Open.** Call `standpoint_session_open` with a `launch` object, `pace` and `risk_ceiling`. Use a fresh Chrome profile and `about:blank` for the first browser session, or a discovered editor as a Program `argv` for a disposable buffer. Wait for state `AGENT` and retain the whole returned `context`. Keep context and observations separate for each session. The task-free route echoes `pace` and `risk_ceiling`. [Launch schema](../contracts/launch-v1.schema.json) · [Known limits](../MAP.md#findings)
-3. **Observe.** If open returned a current `result.observation` for `ready_include`, use it directly. Otherwise expand the latest session `context` into the flat arguments to `standpoint_observe`. Request `include: ["targets", "structure"]` for action selection or add `"image"` for a visual check. Keep `result.observation_id` and choose from the displayed capabilities and targets. Observe again when focus or the document changes. With `browser_first_paint_pending`, observe again after the page paints before choosing a document target. A painted blank page can have an empty target list.
-4. **Propose.** Call `standpoint_propose` with that session context, the current `observation_id` and a `decision` whose `observation` is the same ID. For an owned Chrome field click, use `action.kind: "click"` and the live target ID as `action.element_id`. Set `expectation` to `{"kind":"state_change","region":null}`. Supply the remaining required decision fields and nulls as defined in the schema. Before typing, check that the current view shows the intended editable field with focus. For Program input, use an advertised action on a current, focused target. [Decision schema](../contracts/decision-v1.schema.json) · [Program and Browser evidence](../MAP.md#promises)
-5. **Verify.** Read the original reply first. After `SETTLED`, check the field or buffer independently and use the returned successor view for the next action. A short `timeout_ms` limits the reply wait. If delivery remains pending or uncertain, call `standpoint_wait_verify` with the original context, observation and returned `proposal_id`, or pass `original_request_id` with the ID of the pending operation. This recovers proof without redispatching input. For `HOLD`, follow the stated retry delay and remedy. A session-open `HOLD` with reason `active_session_limit` or `display_range_exhausted` is terminal for that request ID. Follow `close_session_and_submit_new_request` to free capacity and open with a fresh ID.
+2. **Open.** Call `standpoint_session_open` with `launch`, `pace`, `risk_ceiling` and `ready_include: []` for a compact ready view. Use a fresh Chrome profile and `about:blank`, or a discovered editor as a Program `argv` for a disposable buffer. Wait for `AGENT`. Keep each session's view and binding together. The task-free route echoes `pace` and `risk_ceiling`. [Launch schema](../contracts/launch-v1.schema.json) · [Known limits](../MAP.md#findings)
+3. **Observe.** Start from the ready `result.observation` and its reply's top-level `context`. If open yielded no ready view, flatten `result.context` into `standpoint_observe` arguments. Select an offered action. Add `"structure"` or `"image"` to `include` when needed. With `browser_first_paint_pending`, observe again after paint before choosing a document target. A painted blank page can have an empty target list.
+4. **Propose.** Call `standpoint_propose` with a fresh `request_id`, the live opaque `context` and the offered `action`. This example types an ASCII marker into the focused editor. For an owned Chrome field click, use `kind: "click"` with the live ID in `target`. Confirm focus before typing. [Flat proposal reference](#flat-proposal-reference)
+
+   ```json
+   {"request_id":"insert-1","dry_run":false,"context":"<view-context>","action":{"kind":"type","text":"<generated-marker>"}}
+   ```
+
+   Omit `successor_include` for the default compact successor. Pass `"successor_include": ["targets"]` to lift the compact target cap or `"successor_include": []` to skip the view. Native discovery still has its own bounds. Compact views cap targets at 24, or 12 for Calculator and Program views offering `type`.
+
+5. **Verify.** Read the proposal reply first. After `SETTLED`, check the effect independently. If the reply is lost, delivery is pending or uncertain, or a short `timeout_ms` ends the wait, call `standpoint_wait_verify` on the same connection. Give the wait its own request ID and look up the original proposal without redispatching.
+
+   ```json
+   {"request_id":"verify-1","dry_run":false,"original_request_id":"insert-1"}
+   ```
+
+   Reuse a current successor `result.observation` with the top-level `context` of the reply that carries it. Open and proposal replies embed `NestedObservation`. Its raw session binding is in `result.context` on open or `result.next_context` after settlement. The standalone observation schema requires a `context` field in `standpoint_observe`'s `result`. [Observation schema](../contracts/observation-v1.schema.json#/$defs/NestedObservation)
+
 6. **Close.** Send the latest verified context to `standpoint_session_close`. Use the advertised flat fields, the nested `context` object, or a caller-bound opaque `context` token. Send one form per request on the owning connection. Require `result.state: "CLOSED"`. On EOF, check process exit and any resident receipt for `status: "closed"` and `owned_objects_absent: true`. Retain custody on `CLEANUP_UNPROVED`. [Custody and evidence](../MAP.md#promises)
 
-Recover the original claim after a missing reply or `ACCEPTED`. [MCP transport interruption](#mcp-transport-interruption)
+For `HOLD`, follow the stated retry delay and remedy. A session-open `HOLD` with reason `active_session_limit` or `display_range_exhausted` is terminal for that request ID. Follow `close_session_and_submit_new_request` to free capacity and open with a fresh ID. [MCP transport interruption](#mcp-transport-interruption)
 
-When the reply supplies `result.observation`, reuse it if the intended target and session authority are still current. For a flat proposal, expand `result.context` from open or `result.next_context` from settlement and use `result.observation.observation_id` for both `observation_id` and `decision.observation`. For an opaque proposal with `action`, pass the reply's top-level `context` token for that view. Use a fresh `request_id` for each new action.
+To recover a visual mark crowded out of a compact view, call `standpoint_observe` with the latest verified session binding. If open used `ready_include`, pass `include: ["targets"]` to lift the compact cap and include visual marks. If open omitted `ready_include`, pass `include: ["targets", "labels"]` to include visual marks. Use the recovered mark ID with the fresh reply's top-level `context`. You can also page a current compact view by passing its `next_cursor` as `cursor`. Use the paged mark ID with the original observation's top-level `context`.
 
-- Omit `successor_include` to request the default compact view when using an opaque proposal or when the session was opened with `ready_include`. The compact view caps the target list at 24 entries, or 12 for the calculator and Program views with an advertised `type` target.
-- Pass `"successor_include": ["targets"]` to request a successor without the compact target cap. Native target discovery still has its own bounds.
-- Pass `"successor_include": []` to skip view projection and keep the settlement reply.
-
-Call `standpoint_observe` again if the successor is omitted, its target is missing or stale, or focus or the document has changed since capture. Use the latest lease. After a historical reply without a current context or a `NO_LEASE` refusal, recover session authority first. When a known observation returns `HOLD` with `error_detail.reason: "session_busy"` and `error_detail.next_action: "retry_original"`, wait for `retry_after_ms` and retry the same proposal. On `STALE_FRAME`, observe before submitting a new action. On `INPUT_UNCERTAIN`, recover the original delivery before sending further input, then observe again from the current authority.
+If the successor is absent, focus or the document changed, or a proposal returns `STALE_FRAME`, `invalid_context` or `mixed_forms`, call `standpoint_observe` with the latest verified session binding. Select the target again and use the fresh view's context in one proposal form. After a historical reply without current context or a `NO_LEASE` refusal, recover authority first. For `HOLD` with reason `session_busy` and next action `retry_original`, wait for `retry_after_ms` and retry the same proposal. On `INPUT_UNCERTAIN`, recover the original delivery before further input, then observe from current authority.
 
 `UNPROVED` calls for independent readback before choosing the next action. A successor view can be available even when the effect is unproved. A genuine Browser canvas effect can yield `UNPROVED` when the action lacks an input-bound witness. An external rerun of the original reproduction remains pending. [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
 
@@ -52,6 +62,27 @@ For Program structure, inspect `ax_coverage` when present. Its scope is `window`
 Compact observations with CDP or AT-SPI targets return visual mark geometry without labels by default. When retained marks are unlabeled for this reason, the reply includes `visual_marks.labels = "on_request"` and the `mark_labels_on_request` limitation. Request `include: ["labels"]` for mark labels or include `"ocr"` in a compact view for labels and a separate full-frame OCR read. Views without semantic targets label their visual marks by default. Each compact page batches the crops that need Tesseract, which reads each crop on its own OCR page. Labels describe the current frame. Action verification uses its own effect evidence.
 
 When a compact Browser or Program view returns `next_cursor`, call `standpoint_observe` with that value as `cursor`, the view's session binding fields and a fresh `request_id`. Choose `include` and `ocr_languages` on the initial observe. Each continuation returns the next `targets`, the issuing `observation_id` and `frame_id`, and the remaining row count in `targets_omitted`. The last page has a remaining count of zero [MEASURED]. The initial view carries AX coverage and counts visual mark omissions, including marks omitted from the first page. Page `limitations` and target `label_reason` report OCR limits independently. A replacement frame, custody change or expiry ends paging. On `STALE_FRAME`, start with a fresh observe. [Control schema](../contracts/control-v2.schema.json)
+
+### Flat proposal reference
+
+The server expands the opaque form into a `decision`, defaulting `confidence` to `1` and `need_reasoning` to `null`. To send the full form, flatten the view's raw session binding into the tool arguments and include `request_id`, `dry_run`, `observation_id` and `decision`. Use the current view's ID for both `observation_id` and `decision.observation`. A flat proposal also defaults to a compact successor when open used `ready_include`. For a Chrome field click, use `kind: "click"`, the current target as `element_id` and `text: null` in the decision action. [Decision schema](../contracts/decision-v1.schema.json) · [Program and Browser evidence](../MAP.md#promises)
+
+```json
+{
+  "schema": "cu.action/v1",
+  "observation": "<observation-id>",
+  "action": {
+    "kind": "type", "text": "<generated-marker>",
+    "x": null, "y": null, "keysym": null, "ms": null,
+    "element_id": null, "mark_id": null
+  },
+  "expectation": {"kind": "state_change", "region": null},
+  "confidence": 1.0,
+  "need_reasoning": null
+}
+```
+
+To verify by `proposal_id`, use the original flat session binding and `observation_id` in `standpoint_wait_verify` with a fresh wait `request_id` and `dry_run: false`.
 
 ### Insert exact text
 
@@ -90,7 +121,7 @@ The optional `timing` object in the first text item of a `tools/call` reply foll
 
 `admit` covers request decoding and transport validation. `dispatch` covers registry and coordinator activity outside the joined native spans. When the current response joins to native records, stages can identify `launch`, `observe_capture`, `atspi`, `cdp`, `dispatch_input` and `settle_probe`. The stage name fixes its kind. Only `queue_wait`, `poll_wait` and `settle_wait` have kind `wait`. Other blocking activity falls within its enclosing work stage. `project` covers reply projection and `serialize` covers text and any image content. The public v1 stage inventory is fixed. Native proposal `pointer_park` is internal. Run parking stays within `cdp` in the native run timing record.
 
-For `ACCEPTED`, `HOLD` and replayed replies, `total_ms` measures that individual call. Client-side polling and elapsed time from a prior call are outside its interval. Sort stages whose `kind` is `wait` by `ms` to compare observed waits across calls. Preserve the operation, terminal status and requested observation features with each sample. Browser proposals requesting a successor can also report `dispatch_breakdown.successor_projection`. Eligible Program open, observe and propose replies can include exclusive dispatch breakdowns for launch, readiness, observation, OCR and bookkeeping. Lab TIM2/TIM3 measurements join the install receipt, release build identity and MCP build revision before comparing samples. [Reply schema](../contracts/control-v2.schema.json) · [Timing ownership](../MAP.md#promises)
+For `ACCEPTED`, `HOLD` and replayed replies, `total_ms` measures that individual call. Client-side polling and elapsed time from a prior call are outside its interval. Sort stages whose `kind` is `wait` by `ms` to compare observed waits across calls. Preserve the operation, terminal status and requested observation features with each sample. Browser proposals can report exclusive `dispatch_breakdown.hover` and `successor_projection`. Eligible Program replies account for requested full-frame OCR in `ocr`, with mark scanning and crop labeling in `marks`. Lab TIM2/TIM3 measurements join the install receipt, release build identity and MCP build revision before comparing samples. [Reply schema](../contracts/control-v2.schema.json) · [Timing ownership](../MAP.md#promises)
 
 ## MCP transport interruption
 
@@ -108,7 +139,7 @@ After admission, read the tool reply's delivery evidence. `CANCELLED_BEFORE_INPU
 
 Live EOF lets queued discovery and status calls drain and signals disconnect to other tool calls. Broken stdout also signals disconnect. An admitted write can already have landed. After EOF, verify exit and cleanup before releasing custody. [Shutdown ownership](../MAP.md#promises)
 
-On the owning connection, recover a pending `request_id` with `standpoint_wait_verify`. Pass that ID as `original_request_id` and give the wait a separate `request_id`. Read `result.next_action` and any `result.retry_after_ms` or `error_detail.retry_after_ms`. Exact replay uses the original `request_id`, opaque token, field spellings and arguments. A changed body can yield `REQUEST_ID_CONFLICT`. Replay can wait for a ready or successor view through the original deadline. Use a returned view only while its frame, holder, epoch and grant are current. Keep input fenced while delivery is unknown. [Recovery evidence](../MAP.md#promises)
+On the owning connection, recover a pending `request_id` with `standpoint_wait_verify`. Pass that ID as `original_request_id` and give the wait a separate `request_id`. Read `result.next_action` and any `result.retry_after_ms` or `error_detail.retry_after_ms`. Exact replay uses the original `request_id`, opaque token, field spellings and arguments. A changed body can yield `REQUEST_ID_CONFLICT`. An in-flight duplicate requesting a ready or successor view can wait through the original deadline. A completed replay can return the retained view while its frame, holder, epoch and unspent grant remain current. When the reply reports `next_action=observe`, take a fresh observation. Keep input fenced while delivery is unknown. [Recovery evidence](../MAP.md#promises)
 
 ## Refusals and stalled calls
 
@@ -184,7 +215,7 @@ Verify the signed release tag or hosted asset attestation, checksums and runtime
 
 For paired qualification, compare `git show HEAD:lab.lock` in Product with `git rev-parse HEAD` in Lab. Exact-release mode requires equality. Run the Lab runner with `--mode exact-release --scope full` against those immutable revisions. Record both commits, lock digests, case IDs, terminal statuses and exact artifact digests. A later Lab log commit needs the serial integration pin update and a fresh qualification run.
 
-REL33 `lab.lock` pins `46eec70641a899324debdf2dbba630691472cf8e` [MEASURED]. The later Lab log `d100177` records `standpoint-0.0.33-cp312-abi3-linux_aarch64.whl`, RECORD and an extracted-wheel MCP build handshake at Product `14c11b9` [CITED]. Installed exact-pair, hosted REL33 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0033--2026-12-18) · [Install and release evidence](../MAP.md#promises)
+REL35 `lab.lock` pins `00a0d3d05e11ada91634f218a837eaf5c47e465d` [MEASURED]. The later Lab log `8bfef0d` records `standpoint-0.0.35-cp312-abi3-linux_aarch64.whl`, RECORD and an extracted-wheel MCP build handshake at Product `dffb3fb` [CITED]. Installed exact-pair, hosted REL35 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0035--2026-12-18) · [Install and release evidence](../MAP.md#promises)
 
 For each issue, record the parent failure or an independently planted contrast, the candidate result and observable effect or refusal, and cleanup. An accepted fixture can substantiate its case and environment. Installed or hosted status requires a receipt for that route and revision. [Open issues](../README.md#support)
 

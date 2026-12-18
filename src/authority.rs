@@ -4385,7 +4385,22 @@ impl Binding {
         let (main, target) = (self.main(), self.w.xid);
         let program_click = self.program.as_ref().and_then(|_| raster?.program_click(g));
         let unbound_raster_click = raster.is_some_and(|proof| proof.unbound_click(g));
-        let stage_click = focus.is_none() && (program_click.is_some() || unbound_raster_click);
+        let browser_path = self
+            .owned_browser
+            .as_ref()
+            .and_then(|_| raster?.unbound_pointer_path(g));
+        let raster_pixels = |region| {
+            if browser_path.is_some() {
+                ScopedBrowserPress::capture(&self.x, &self.w, region)
+            } else {
+                x11::captured_region(&self.x, &self.w, region)
+            }
+        };
+        let browser_drag = focus.is_none()
+            && browser_path.is_some()
+            && matches!(g, Gesture::Pointer(PointerAction::Drag(..)));
+        let stage_click =
+            focus.is_none() && (program_click.is_some() || unbound_raster_click || browser_drag);
         let measure_hover = self.owned_browser.is_some() && run_hover.is_none();
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
@@ -4446,6 +4461,7 @@ impl Binding {
                 Gesture::Click(px, py) if self.program.is_some() || browser.is_some() => {
                     Some((px, py))
                 }
+                Gesture::Pointer(PointerAction::Drag(from, _)) if browser_drag => Some(from),
                 _ => None,
             });
             let owned_hit = click_point
@@ -4525,7 +4541,7 @@ impl Binding {
                     };
                     guard.recheck(&self.x, &self.w, browser.is_some(), focused, owned, phase)?;
                 }
-                let pixels = x11::captured_region(&self.x, &self.w, proof.region)?;
+                let pixels = raster_pixels(proof.region)?;
                 #[cfg(test)]
                 if h0 && staged.is_none() {
                     rest_pixels = Some(pixels.clone());
@@ -4593,16 +4609,18 @@ impl Binding {
                         return Err(Fault::refuse(overlap::UNQUALIFIED));
                     }
                     let mut positioned_click = program_click;
-                    if let (Some(press), Some(point)) = (browser_press.as_deref_mut(), click_point)
-                        && browser.is_some()
-                        && unbound_raster_click
+                    if let (Some(press), Some(path)) = (browser_press.as_deref_mut(), browser_path)
                     {
-                        *press = run_grounding::BrowserRegion::press(
-                            &self.x, &self.w, proof, point, &pixels,
-                        )?;
-                        if press.is_some() {
-                            positioned_click = Some(point);
+                        if !browser_drag {
+                            press.point = run_grounding::BrowserRegion::press(
+                                &self.x, &self.w, proof, path[0], &pixels,
+                            )?;
+                            if press.point.is_some() {
+                                positioned_click = Some(path[0]);
+                            }
                         }
+                        press.scoped =
+                            ScopedBrowserPress::arm(&self.x, &self.w, proof, path, &pixels)?;
                     }
                     proof.pre_input_rgb.replace(Some(pixels));
                     proof.positioned_program_click.set(positioned_click);
@@ -5001,6 +5019,7 @@ impl Binding {
                     return Ok(());
                 }
                 if let Some(pointer) = pointer_input {
+                    // The staged approach is hover qualification. Count the committed gesture.
                     pointer_events = Some(pointer.event_count());
                     pointer.deliver(&self.x)?;
                 } else if let Some(button) = positioned_button {
@@ -5045,9 +5064,7 @@ impl Binding {
                 let waited = timed_proposal_hover(measure_hover, || {
                     stage.wait(
                         run_hover,
-                        Some((proof, &mut || {
-                            x11::captured_region(&self.x, &self.w, proof.region)
-                        })),
+                        Some((proof, &mut || raster_pixels(proof.region))),
                     )
                 });
                 #[cfg(test)]
@@ -9183,7 +9200,253 @@ struct RasterDispatch<'a, 'x> {
     wake: &'a mut RasterWake<'x>,
     hover: Option<RunHover<'a>>,
     guard: Option<&'a run_grounding::VisualGuard<'a>>,
-    browser_press: &'a mut Option<run_grounding::BrowserRegion>,
+    browser_press: &'a mut BrowserPress,
+}
+
+#[derive(Default)]
+struct BrowserPress {
+    point: Option<run_grounding::BrowserRegion>,
+    scoped: Option<ScopedBrowserPress>,
+}
+
+/// A guarded Browser press can witness prompt paint adjacent to a click or
+/// along a drag. Retain the perimeter through the ordinary settlement frames.
+struct ScopedBrowserPress {
+    outer: RasterBox,
+    scope: [u16; 4],
+    path: [(u16, u16); 2],
+    baseline: Vec<u8>,
+    pressed_ns: u64,
+}
+
+struct ScopedBrowserPaint {
+    outer: RasterBox,
+    rgb: Vec<u8>,
+    perimeter_sha256: String,
+    pressed_ns: u64,
+    paint_ns: u64,
+}
+
+impl ScopedBrowserPress {
+    // Sample the same X11 root composite as the owned Browser publication.
+    fn capture(x: &X, w: &Witness, (left, top, width, height): RasterBox) -> Result<Vec<u8>> {
+        let setup = x.setup();
+        let screen = &setup.roots[0];
+        let origin = |base, offset| {
+            i16::try_from(i32::from(base) + i32::from(offset))
+                .map_err(|_| Fault::refuse("outside_frame"))
+        };
+        let reply = x
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                screen.root,
+                origin(w.x, left)?,
+                origin(w.y, top)?,
+                width,
+                height,
+                u32::MAX,
+            )?
+            .reply()?;
+        require(
+            (reply.depth, reply.visual) == (screen.root_depth, screen.root_visual),
+            "visual_mismatch",
+        )?;
+        let format = setup
+            .pixmap_formats
+            .iter()
+            .find(|f| f.depth == reply.depth)
+            .ok_or_else(|| Fault::refuse("unsupported_layout"))?;
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == reply.depth)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual_id == reply.visual)
+            .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
+        frame::normalize(
+            width,
+            height,
+            *format,
+            *visual,
+            setup.image_byte_order,
+            &reply.data,
+        )
+    }
+
+    fn arm(
+        x: &X,
+        w: &Witness,
+        proof: &RasterProof,
+        path: [(u16, u16); 2],
+        pixels: &[u8],
+    ) -> Result<Option<Self>> {
+        let (left, top, width, height) = proof.region;
+        let (right, bottom) = (left + width, top + height);
+        if pixels != proof.before_rgb
+            || !proof.hover_clean(Some(pixels))
+            || !path
+                .iter()
+                .all(|&(x, y)| (left..right).contains(&x) && (top..bottom).contains(&y))
+        {
+            return Ok(None);
+        }
+        let (l, t) = (left.saturating_sub(1), top.saturating_sub(1));
+        let outer = (
+            l,
+            t,
+            right.saturating_add(1).min(w.width) - l,
+            bottom.saturating_add(1).min(w.height) - t,
+        );
+        if outer == proof.region {
+            return Ok(None);
+        }
+        let baseline = timed("observe_capture", || Self::capture(x, w, outer))?;
+        if !crop(&baseline, outer.2, (left - l, top - t, width, height))
+            .flatten()
+            .eq(pixels)
+        {
+            return Ok(None);
+        }
+        let [(x, y), (end_x, end_y)] = path;
+        let padding = RASTER_CLICK_RADIUS as u16 - 1;
+        let scope = [
+            left.max(x.min(end_x).saturating_sub(padding)),
+            top.max(y.min(end_y).saturating_sub(padding)),
+            right.min(x.max(end_x).saturating_add(padding + 1)),
+            bottom.min(y.max(end_y).saturating_add(padding + 1)),
+        ];
+        Ok(Some(Self {
+            outer,
+            scope,
+            path,
+            baseline,
+            pressed_ns: crate::action::mono_ns(),
+        }))
+    }
+
+    fn point(&self, index: usize) -> (u16, u16) {
+        let (x, y, width, _) = self.outer;
+        let width = usize::from(width);
+        (x + (index % width) as u16, y + (index / width) as u16)
+    }
+
+    /// Outer changes veto the witness. At least one changed pixel must also
+    /// lie adjacent to the pressed pixel or the swept drag segment.
+    fn qualifies(&self, rgb: &[u8]) -> Option<bool> {
+        let [left, top, right, bottom] = self.scope;
+        let [(x0, y0), (x1, y1)] = self.path.map(|(x, y)| (i64::from(x), i64::from(y)));
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let span = dx.abs() + dy.abs();
+        let near_x = x0.min(x1) - 4..=x0.max(x1) + 4;
+        let near_y = y0.min(y1) - 4..=y0.max(y1) + 4;
+        let mut adjacent = false;
+        let mut changed = 0;
+        for (i, (a, b)) in self
+            .baseline
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(rgb.as_chunks::<3>().0)
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let (x, y) = self.point(i);
+            let (px, py) = (i64::from(x), i64::from(y));
+            // Together with the endpoints' bounds, the cross product gives
+            // the segment padded by a square, including diagonal drags.
+            let cross = (dx * (py - y0) - dy * (px - x0)).abs();
+            if !(left..right).contains(&x)
+                || !(top..bottom).contains(&y)
+                || cross > span * (RASTER_CLICK_RADIUS as i64 - 1)
+            {
+                return None;
+            }
+            adjacent |= cross <= span * 4 && near_x.contains(&px) && near_y.contains(&py);
+            changed += 1;
+        }
+        Some(changed >= 4 && adjacent)
+    }
+
+    fn paint(
+        self,
+        b: &mut Binding,
+        region: RasterBox,
+        window: std::ops::Range<Instant>,
+        witness: (&Witness, u64, u64),
+        hover: Option<RunHover<'_>>,
+    ) -> Result<Option<ScopedBrowserPaint>> {
+        let drag = self.path[0] != self.path[1];
+        let prompt = Duration::from_millis(if drag { 150 } else { 75 });
+        let cutoff = (window.start + prompt).min(window.end);
+        let (source, geometry, control) = witness;
+        let check_window = || {
+            if let Some(run) = hover {
+                run.window.check()?;
+            }
+            authority_live()
+        };
+        let mut candidate = None;
+        while Instant::now() < cutoff {
+            check_window()?;
+            let rgb = (|| {
+                b.refresh()?;
+                if b.w != *source || (b.geometry, b.control) != (geometry, control) {
+                    return Ok(None);
+                }
+                x11::grabbed(&b.x, || {
+                    if !x11::browser_surface(&b.x, &b.w)?.is_empty() {
+                        return Ok(None);
+                    }
+                    timed("observe_capture", || Self::capture(&b.x, &b.w, self.outer)).map(Some)
+                })
+            })();
+            let rgb = match rgb {
+                Ok(Some(rgb)) => rgb,
+                Err(error) if matches!(error.code.as_str(), "deadline" | CHILD_DEADLINE) => {
+                    return Err(error);
+                }
+                _ => return Ok(None),
+            };
+            check_window()?;
+            let Some(qualifies) = self.qualifies(&rgb) else {
+                return Ok(None);
+            };
+            if Instant::now() >= cutoff {
+                break;
+            }
+            candidate = qualifies.then(|| (rgb, crate::action::mono_ns()));
+            // A drag can paint on both movement and release. Keep sampling
+            // inside the prompt window before pinning the frame for dwell.
+            if (!drag && candidate.is_some()) || !settle_retry(cutoff)? {
+                break;
+            }
+        }
+        let Some((rgb, paint_ns)) = candidate else {
+            return Ok(None);
+        };
+        let (x, y, w, h) = region;
+        let perimeter: Vec<_> = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let (px, py) = self.point(*i);
+                !(x..x + w).contains(&px) || !(y..y + h).contains(&py)
+            })
+            .flat_map(|(_, pixel)| pixel.iter().copied())
+            .collect();
+        check_window()?;
+        Ok((Instant::now() < window.end).then(|| ScopedBrowserPaint {
+            outer: self.outer,
+            rgb,
+            perimeter_sha256: frame::digest(&perimeter),
+            pressed_ns: self.pressed_ns,
+            paint_ns,
+        }))
+    }
 }
 
 /// A capture can drain a paint queued after GetImage, before the next
@@ -11352,6 +11615,7 @@ struct RasterAnchor {
 struct RasterDwell {
     stable_for: Duration,
     first: Option<RasterAnchor>,
+    scoped_paint: Option<ScopedBrowserPaint>,
 }
 
 impl RasterDwell {
@@ -11359,6 +11623,7 @@ impl RasterDwell {
         Self {
             stable_for,
             first: None,
+            scoped_paint: None,
         }
     }
 
@@ -11450,7 +11715,8 @@ impl RasterDwell {
         probe: RasterProbe<'_>,
         validate: impl FnOnce() -> Option<(Instant, Option<ReceiverSuccessor>)>,
     ) -> Result<Option<(RasterCandidate, Option<ReceiverSuccessor>)>> {
-        if !proof.changed(probe.rgb, gesture, None) {
+        let scoped_delivery = self.scoped_paint.is_some() && proof.dispatched.get();
+        if !scoped_delivery && !proof.changed(probe.rgb, gesture, None) {
             self.reset();
             return Ok(None);
         }
@@ -11635,9 +11901,18 @@ impl RasterProof {
     }
 
     fn unbound_click(&self, gesture: &Gesture) -> bool {
-        matches!(gesture, Gesture::Click(..))
-            && self.receiver.borrow().is_none()
-            && self.browser_readback.borrow().is_none()
+        matches!(gesture, Gesture::Click(..)) && self.unbound_pointer_path(gesture).is_some()
+    }
+
+    fn unbound_pointer_path(&self, gesture: &Gesture) -> Option<[(u16, u16); 2]> {
+        if self.receiver.borrow().is_some() || self.browser_readback.borrow().is_some() {
+            return None;
+        }
+        match *gesture {
+            Gesture::Click(x, y) => Some([(x, y); 2]),
+            Gesture::Pointer(PointerAction::Drag(from, to)) => Some([from, to]),
+            _ => None,
+        }
     }
 
     fn program_click(&self, gesture: &Gesture) -> Option<(u16, u16)> {
@@ -11654,13 +11929,17 @@ impl RasterProof {
             .then_some(point)
     }
 
-    fn changed(&self, after: &[u8], gesture: &Gesture, caret: Option<CaretRegion>) -> bool {
+    fn hover_clean(&self, pre_input: Option<&[u8]>) -> bool {
         match &*self.hover_tail.borrow() {
-            RasterHoverTail::NotRequired => {}
-            RasterHoverTail::Sample(rgb) if self.pre_input_rgb.borrow().as_ref() == Some(rgb) => {}
-            _ => return false,
+            RasterHoverTail::NotRequired => true,
+            RasterHoverTail::Sample(rgb) => pre_input == Some(rgb),
+            RasterHoverTail::Unavailable => false,
         }
-        RasterComparator::default().changed(self, after, gesture, caret)
+    }
+
+    fn changed(&self, after: &[u8], gesture: &Gesture, caret: Option<CaretRegion>) -> bool {
+        self.hover_clean(self.pre_input_rgb.borrow().as_deref())
+            && RasterComparator::default().changed(self, after, gesture, caret)
     }
 }
 
@@ -12436,7 +12715,7 @@ impl Visual {
             }
             _ => None,
         };
-        let mut browser_press = None;
+        let mut browser_press = BrowserPress::default();
         let ack = timed("dispatch_input", || {
             b.dispatch(
                 &p.frame,
@@ -12528,12 +12807,11 @@ impl Visual {
         let positioned_click = raster
             .as_ref()
             .is_some_and(|proof| proof.positioned_program_click.get().is_some());
-        let unbound_browser_click = a.kind == "click_at"
-            && before_document.is_some()
+        let unbound_browser_pointer = before_document.is_some()
             && raster
                 .as_ref()
-                .is_some_and(|proof| proof.unbound_click(&gesture));
-        let until = if let Some(run) = hover.filter(|_| unbound_browser_click) {
+                .is_some_and(|proof| proof.unbound_pointer_path(&gesture).is_some());
+        let until = if let Some(run) = hover.filter(|_| unbound_browser_pointer) {
             // Leave room for the final Run window check and the effect receipt.
             let budget = AuthorityDeadline::admit(Kind::Ordinary).budget;
             until.min(AuthorityDeadline::before_completion(
@@ -12566,22 +12844,26 @@ impl Visual {
             if let Some(run) = hover {
                 run.window.check()?;
             }
-            let click_paint = if let (Some(press), Some(proof), Some(control)) = (
-                browser_press,
-                &raster,
-                record["ack"]["control_epoch"].as_u64(),
-            ) {
-                press.paint(
-                    b,
-                    proof,
-                    &gesture,
-                    acknowledged..until,
-                    (&source, before.geometry_epoch, control),
-                    hover,
-                )?
+            let (click_paint, scoped_paint) = if let (Some(proof), Some(control)) =
+                (&raster, record["ack"]["control_epoch"].as_u64())
+            {
+                let witness = (&source, before.geometry_epoch, control);
+                let scoped = browser_press
+                    .scoped
+                    .map(|press| press.paint(b, proof.region, acknowledged..until, witness, hover))
+                    .transpose()?
+                    .flatten();
+                let click = if let (None, Some(press)) = (&scoped, browser_press.point) {
+                    press.paint(b, proof, &gesture, acknowledged..until, witness, hover)?
+                } else {
+                    None
+                };
+                (click, scoped)
             } else {
-                None
+                (None, None)
             };
+            let prompt_browser_paint = click_paint.is_some() || scoped_paint.is_some();
+            dwell.scoped_paint = scoped_paint;
             if let Some(proof) = &raster {
                 b.dead.raster = Some(RasterFence {
                     drawable: b.w.xid,
@@ -12620,8 +12902,8 @@ impl Visual {
                 // the following capture can still establish a fresh one.
                 dwell.interrupted(&mut b.dead);
                 let capture_started = Instant::now();
-                if unbound_browser_click
-                    && click_paint.is_none()
+                if unbound_browser_pointer
+                    && !prompt_browser_paint
                     && dwell.first.is_none()
                     && record["effect"]["after"].is_object()
                     && until.saturating_duration_since(capture_started) <= RASTER_STABILITY
@@ -12693,7 +12975,7 @@ impl Visual {
                         } else {
                             true
                         };
-                        if unbound_browser_click
+                        if unbound_browser_pointer
                             && coherent
                             && custody
                             && !b.dead.main_lost
@@ -12823,6 +13105,14 @@ impl Visual {
                     {
                         break;
                     }
+                    if let Some(paint) = &dwell.scoped_paint
+                        && (after_document != before_document
+                            || !RasterProof::rows(&f, &bytes, paint.outer)?
+                                .flatten()
+                                .eq(&paint.rgb))
+                    {
+                        break;
+                    }
                     let probe = RasterProbe {
                         started: capture_started,
                         sequence: f.sequence,
@@ -12929,7 +13219,7 @@ impl Visual {
                             if Instant::now() >= until {
                                 break;
                             }
-                            if unbound_browser_click && click_paint.is_none() {
+                            if unbound_browser_pointer && !prompt_browser_paint {
                                 // Leave the probe armed across interrupted dwell retries.
                                 // Only the ordinary, fenced F/G pair may cast a shadow vote.
                                 #[cfg(test)]
@@ -12986,6 +13276,15 @@ impl Visual {
                                         &after,
                                         &proof.before_sha256,
                                     );
+                                }
+                                if let Some(paint) = &dwell.scoped_paint {
+                                    record["effect"]["document_id"] = json!(after);
+                                    record["effect"]["pressed_region_sha256"] =
+                                        json!(proof.before_sha256);
+                                    record["effect"]["perimeter_sha256"] =
+                                        json!(paint.perimeter_sha256);
+                                    record["effect"]["pressed_mono_ns"] = json!(paint.pressed_ns);
+                                    record["effect"]["paint_mono_ns"] = json!(paint.paint_ns);
                                 }
                                 if readback
                                     .as_ref()

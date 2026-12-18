@@ -241,26 +241,11 @@ MARKER=$("$PYTHON" -IB -c 'import secrets; print(secrets.token_hex(12))')
 
 Through your connected client, use a unique `request_id` and `dry_run: false` for each new operation. If the result is `ACCEPTED` or `HOLD` with `status: "pending"`, repeat the identical tool call with the original ID within a deadline. Use the returned tool envelope's `ok`, `code` and `result`.
 
-1. Call `standpoint_launch_list` with `kind: "program"` and `query: "gedit"`. Open the discovered program using `standpoint_session_open` with `launch: {"kind":"program","argv":["gedit","<absolute-path-to-scratch-document>"]}`, `pace: {"min_interval_ms":0}` and `risk_ceiling: "preparar"`. Require `OK`, `result.state: "AGENT"` and an owned display in the chosen range.
-2. Flatten the returned `result.context` into `standpoint_observe` arguments and request `include: ["targets"]`. Wait for a focused target offering `type`. Submit the decision below with `standpoint_propose` using the same context and the observation's ID as the outer `observation_id`. Require `SETTLED` and effect kind `visible-buffer-insert`.
-3. With the proposal's original context, `observation_id` and returned `proposal_id`, call `standpoint_wait_verify`. Require the same `SETTLED` result and evidence, with `delivery.dispatch_count: 1`. Switch to the verified `next_context`.
-4. Observe again until the current target advertises `key`. Submit a fresh decision with `action.kind: "key"`, `keysym: "ctrl+s"` and `text: null`. Use the new observation's ID in both places. Verify with `standpoint_wait_verify` as before and require effect kind `persisted-program-bytes`. Read the file independently using the command below.
+1. Call `standpoint_launch_list` with `kind: "program"` and `query: "gedit"`. Open the discovered program using `standpoint_session_open` with `launch: {"kind":"program","argv":["gedit","<absolute-path-to-scratch-document>"]}`, `pace: {"min_interval_ms":0}`, `risk_ceiling: "preparar"` and `ready_include: []`. Require `OK`, `result.state: "AGENT"` and an owned display in the chosen range.
+2. Use the ready `result.observation` when it offers `type` on the focused editor. If you need a fresh view, call `standpoint_observe` with the fields of `result.context` and `include: ["targets"]`. Call `standpoint_propose` with the view reply's top-level `context` and `action: {"kind":"type","text":"<generated-marker>"}`. Require `SETTLED` and effect kind `visible-buffer-insert`. [Minimal proposal](RUNBOOK.md#browser-and-program-sessions)
+3. Call `standpoint_wait_verify` with a fresh `request_id`. Set `original_request_id` to the insert proposal's `request_id`. Require the same `SETTLED` evidence and `delivery.dispatch_count: 1`.
+4. If the insert's successor remains current and offers `key`, reuse its reply-level `context`. Otherwise call `standpoint_observe` with the verified `result.next_context` and use the fresh reply's top-level `context`. Call `standpoint_propose` with that context, a fresh `request_id`, `action: {"kind":"key","keysym":"ctrl+s"}` and `successor_include: []`. Require `SETTLED` and effect kind `persisted-program-bytes`, then read the file independently.
 5. Call `standpoint_session_close` with the latest verified context. Require `OK` and `result.state: "CLOSED"` before ending the MCP connection. If a check fails after opening, still close the owned session using the latest context.
-
-```json
-{
-  "schema": "cu.action/v1",
-  "observation": "<observation-id>",
-  "action": {
-    "kind": "type", "text": "<generated-marker>",
-    "x": null, "y": null, "keysym": null, "ms": null,
-    "element_id": null, "mark_id": null
-  },
-  "expectation": {"kind": "state_change", "region": null},
-  "confidence": 1.0,
-  "need_reasoning": null
-}
-```
 
 ```bash
 "$PYTHON" -IB - "$DOCUMENT" "$MARKER" <<'PY'

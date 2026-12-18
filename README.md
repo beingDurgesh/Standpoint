@@ -2,13 +2,13 @@
 
 > If you are an AI agent asked to install Standpoint, read [AGENTS.md](AGENTS.md), then follow [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
 
-Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
+Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Propose and verify over MCP](docs/RUNBOOK.md#browser-and-program-sessions) · [Why use Standpoint?](docs/WHY.md)
 
-Python owns session custody, observation projection and MCP recovery. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks the effect. Program observations can report bounded accessibility coverage in `ax_coverage`. Profile D offers private clipboard proposals on eligible owned Browser and Program receivers. It negotiates `standpoint_run` with `result.run`, which reports available routes, proof requirements and budgets. Clients can rejoin the verified prefix after a lost reply. Owned sessions support private viewer handback, operator-linked selections have an Up/Down proposal path, and saved graphical endpoints can pin their viewer runtime. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
+Python owns session custody, MCP recovery and observations, including live-frame paging for compact Browser and Program views. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks the effect. Program observations can report bounded accessibility coverage in `ax_coverage`. Profile D offers private clipboard proposals on eligible owned receivers and negotiates `standpoint_run` with `result.run` for current routes, proof requirements and budgets. Clients can rejoin the verified prefix after a lost reply. Owned sessions support private viewer handback, operator-linked selections have an Up/Down proposal path, and saved graphical endpoints can pin their viewer runtime. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
 
 ## Support
 
-Version 0.0.35 pages compact Browser and Program observations, recovers still-usable observations when clients retry open or propose requests, and improves Program OCR timing attribution and crop reuse. Full installed qualification is pending. [Release notes](CHANGELOG.md#0035--2026-12-18)
+Version 0.0.36 verifies prompt, in-scope Browser canvas clicks and drags in Lab fixtures and documents how MCP clients recover crowded-out visual marks. Full installed qualification is pending. [Release notes](CHANGELOG.md#0036--2026-12-18)
 
 | Surface | Evidence |
 |---|---|
