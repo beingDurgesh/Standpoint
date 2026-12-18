@@ -466,7 +466,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
-          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D."],
+          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
@@ -479,12 +479,12 @@
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
           "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts letters, digits, arithmetic operators, Enter, navigation keys, F1–F12 and KP_* keypad keys. Optional Ctrl, Alt and Shift modifiers are written in that order. The private keymap determines the available physical keys and keypad state.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
-          "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window"],
+          "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "foreign_clipboard_owner", "clipboard_source_unproved"],
           "description": "Act on a fresh observation using its context.",
-          "input_sha256": "791cff82dc78770fc06c1a906083013eda14352bbcbe7a9f99e900de1db9d519",
+          "input_sha256": "42c80b8593f1c443a08150261762e8c3dc39f1e33b09a359b9089574a8b25cdc",
           "branches": {
-            "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click"],
-            "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click"]
+            "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"],
+            "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"]
           }
         },
         {
@@ -638,45 +638,41 @@
         },
         {
           "kind": "copy",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "atspi",
-          "parameters": [],
+          "parameters": ["no payload", "key shortcut Ctrl+C"],
           "executor": "standpoint/program.py::_execute_edit → src/authority.rs::Visual::execute_visual",
-          "effect": "Check private clipboard ownership and bytes after Ctrl+C.",
+          "effect": "Capture the exact selected bytes in the owned session clipboard.",
           "proof": [
             {
               "level": "state_changed",
-              "predicate": "Match an authorized selection to the private clipboard owner, generation and bytes.",
+              "predicate": "Join the selected bytes and clipboard generation to the current session and source receiver.",
               "evidence": "absent"
             }
           ],
-          "refusal": "UNSUPPORTED_CAPABILITY",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs explicit clipboard action routing."
+          "refusal": "REFUSED",
+          "native": ["action:copy", "visual:Copy", "visual_route:copy"]
         },
         {
           "kind": "paste",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "atspi",
-          "parameters": [],
+          "parameters": ["no payload", "key shortcut Ctrl+V"],
           "executor": "standpoint/program.py::_execute_edit → src/authority.rs::Visual::execute_visual",
-          "effect": "Check exact focused replacement from the private clipboard after Ctrl+V.",
+          "effect": "Prove the exact replacement and resulting caret in the focused receiver.",
           "proof": [
             {
               "level": "edit_verified",
-              "predicate": "Prove the selected text was replaced with the authorized clipboard bytes.",
+              "predicate": "Join one acknowledged delivery to the same receiver, exact value and caret after replacement.",
               "evidence": "absent"
             }
           ],
-          "refusal": "UNSUPPORTED_CAPABILITY",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs explicit clipboard action routing."
+          "refusal": "REFUSED",
+          "native": ["action:paste", "visual:Paste", "visual_route:paste"]
         },
         {
           "kind": "click",
@@ -742,45 +738,41 @@
         },
         {
           "kind": "copy",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "cdp",
-          "parameters": [],
+          "parameters": ["no payload", "key shortcut Ctrl+C"],
           "executor": "standpoint/coordinator.py::OwnedBrowser.execute → src/cdp.rs::ProfilePort::owned_input",
-          "effect": "Check private clipboard ownership and bytes after Ctrl+C.",
+          "effect": "Capture the exact selected bytes in the owned session clipboard.",
           "proof": [
             {
               "level": "state_changed",
-              "predicate": "Match an authorized selection to the private clipboard owner, generation and bytes.",
+              "predicate": "Join the selected bytes and clipboard generation to the current session and source receiver.",
               "evidence": "absent"
             }
           ],
-          "refusal": "UNSUPPORTED_CAPABILITY",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs explicit clipboard action routing."
+          "refusal": "REFUSED",
+          "native": []
         },
         {
           "kind": "paste",
-          "status": "planned",
+          "status": "active",
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "cdp",
-          "parameters": [],
+          "parameters": ["no payload", "key shortcut Ctrl+V"],
           "executor": "standpoint/coordinator.py::OwnedBrowser.execute → src/cdp.rs::ProfilePort::owned_input",
-          "effect": "Check exact focused replacement from the private clipboard after Ctrl+V.",
+          "effect": "Prove the exact replacement and resulting caret in the focused receiver.",
           "proof": [
             {
               "level": "edit_verified",
-              "predicate": "Prove the selected text was replaced with the authorized clipboard bytes.",
+              "predicate": "Join one acknowledged delivery to the same receiver, exact value and caret after replacement.",
               "evidence": "absent"
             }
           ],
-          "refusal": "UNSUPPORTED_CAPABILITY",
-          "native": [],
-          "unit": "N4",
-          "reason": "The public proposal contract needs explicit clipboard action routing."
+          "refusal": "REFUSED",
+          "native": []
         },
         {
           "kind": "select_window",
@@ -826,9 +818,9 @@
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "visual",
-          "parameters": ["text", "region"],
+          "parameters": ["NFC text up to 1024 UTF-8 bytes after normalization", "region", "literal tab requires exact-text-multiline and an available owned clipboard transfer"],
           "executor": "src/authority.rs::Visual::execute_visual",
-          "effect": "Proved focus, no implicit click and changed declared crop.",
+          "effect": "Proved focus and changed crop. Exact editable text joins AT-SPI value and caret. Unregistered receivers use the active X keymap.",
           "proof": [
             {
               "level": "region_changed",
@@ -959,9 +951,9 @@
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
-          "parameters": ["text", "region"],
+          "parameters": ["NFC text up to 1024 UTF-8 bytes after normalization", "region", "literal tab and line feed require a focused textarea for exact insertion"],
           "executor": "standpoint/coordinator.py::SessionActor.propose → src/authority.rs::Visual::execute_visual",
-          "effect": "Proved focus, no implicit click and changed declared crop.",
+          "effect": "Proved focus and changed crop. Exact editable text joins the owned document, field value and selection.",
           "proof": [
             {
               "level": "region_changed",
@@ -1199,13 +1191,6 @@
           ],
           "refusal": "REFUSED",
           "native": []
-        }
-      ],
-      "planned": [
-        {
-          "status": "planned",
-          "unit": "N4",
-          "change": "Publish explicit clipboard actions after public proposal routing and private clipboard settlement are available."
         }
       ]
     },
@@ -2251,30 +2236,6 @@
     {
       "capability": "action:done",
       "reason": "Recorded editor and internal planner control. Direct clients judge goal completion and close."
-    },
-    {
-      "capability": "action:copy",
-      "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "action:paste",
-      "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "visual:Copy",
-      "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "visual:Paste",
-      "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "visual_route:copy",
-      "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
-    },
-    {
-      "capability": "visual_route:paste",
-      "reason": "Native clipboard support. Explicit clipboard actions await public proposal routing."
     }
   ]
 }

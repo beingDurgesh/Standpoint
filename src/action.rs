@@ -114,6 +114,14 @@ pub(crate) fn valid_text(text: &str, allow_return: bool) -> bool {
             .all(|c| !c.is_control() || allow_return && c == '\n')
 }
 
+pub(crate) fn valid_visual_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 1024
+        && text
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+}
+
 /// Chord names and their X keysyms.
 const KEYSYMS: &[(&str, u32)] = &[
     ("ctrl", 0xffe3),
@@ -514,7 +522,12 @@ impl Proposal {
                         } else {
                             s.trim()
                         };
-                        !kept.is_empty() && valid_text(s, true)
+                        !kept.is_empty()
+                            && if m == Mode::Visual && a.kind == "type_visible" {
+                                valid_visual_text(s)
+                            } else {
+                                valid_text(s, true)
+                            }
                     }),
                 "invalid_text",
             )?,

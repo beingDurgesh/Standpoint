@@ -23,4 +23,35 @@ Use private Xvfb displays, private homes and browser profiles, and owned scratch
 
 ## Verify the change
 
-Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check Product projections with `python3 -IB tools/tool_map.py --check`. From Lab, run `STANDPOINT_PRODUCT="$PRODUCT" python3 -IB -m unittest discover -s tests -p test_projection.py -k coordinates -k accepts_committed_projections` to check both maps and their stale-coordinate contrasts. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.
+Run `cargo fmt --check`, `cargo clippy --locked --workspace -- -D warnings` and `cargo test --locked --workspace`. Require `smoke_packed_rgb_extent` to execute and pass in `cargo test --locked smoke`. Check Product projections with `python3 -IB tools/tool_map.py --check`. From Lab, run `PYTHONPATH="$PRODUCT" STANDPOINT_PRODUCT="$PRODUCT" python3 -B -m unittest discover -s tests -p test_projection.py -k coordinates -k accepts_committed_projections` to check both maps and their stale-coordinate contrasts. Use the [installed smoke](README.md#smoke-test) for public entry points and the [release qualification procedure](docs/RUNBOOK.md#release-qualification) for issue evidence and the exact Lab pin. Keep private fixtures in Lab. Obtain approval before pushing or tagging.
+
+## Run Rust tests on a shared integration host
+
+The CL1 abstract-socket test and the AUDTMP2 live bus rollback child reserve displays from the same pool. If another job fills it, both can report `no free private display` before reaching their assertions. Give the engine library tests their own network namespace for abstract sockets and a private `/tmp` for X sockets and lockfiles. Keep loopback available, start the tests in a process group visible inside the PID namespace and retain the invoking non-root UID for directory ownership checks.
+
+Use a checkout, Cargo cache and target directory outside `/tmp`.
+
+```bash
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+unshare --map-root-user --net --pid --fork --kill-child --mount-proc -- bash -ec '
+  mount -t tmpfs -o mode=0755 tmpfs /tmp
+  ip link set lo up
+  exec unshare --map-user="$1" --map-group="$2" -- bash -ec '"'"'
+    mkdir -m 1777 /tmp/.X11-unix
+    mkdir -m 700 /tmp/home /tmp/runtime /tmp/t
+    unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
+    unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+    export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/runtime TMPDIR=/tmp/t
+    export CARGO_NET_OFFLINE=true
+    exec setsid --fork --wait "$@"
+  '"'"' bash "${@:3}"
+' bash "$(id -u)" "$(id -g)" cargo test --locked -p standpoint-engine --lib
+```
+
+Run the remaining workspace targets on the host. The installer tests need the host ownership of the distro Python.
+
+```bash
+cargo test --locked --workspace --exclude standpoint-engine
+cargo test --locked -p standpoint-engine --bins
+cargo test --locked -p standpoint-engine --doc
+```

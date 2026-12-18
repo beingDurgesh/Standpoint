@@ -71,8 +71,8 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 1024,
-      "pattern": "^(?:[^\\u0000-\\u001f\\u007f-\\u009f]|\\n)+(?![\\s\\S])",
-      "description": "Normalized to NFC with a limit of 1024 UTF-8 bytes after normalization."
+      "pattern": "^(?:[^\\u0000-\\u001f\\u007f-\\u009f]|[\\t\\n])+(?![\\s\\S])",
+      "description": "NFC text up to 1024 UTF-8 bytes after normalization. Literal tab requires a currently offered exact-text-multiline receiver."
     },
     "Point": {
       "type": "object",
@@ -116,6 +116,36 @@
         "y": {"$ref": "#/$defs/Coordinate"},
         "region": {"$ref": "#/$defs/Region"}
       }
+    },
+    "ClipboardKind": {"enum": ["copy", "paste"]},
+    "OwnedKeysym": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[0-9]|[pP][lL][uU][sS]|[mM][iI][nN][uU][sS]|[aA][sS][tT][eE][rR][iI][sS][kK]|[sS][lL][aA][sS][hH]|[eE][qQ][uU][aA][lL]|[pP][eE][rR][iI][oO][dD]|[cC][tT][rR][lL]\\+[aAcCdDsSvVyYzZ]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
+    },
+    "OwnedMinimalAction": {
+      "oneOf": [
+        {"$ref": "#/$defs/MinimalAction/oneOf/0"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "keysym"],
+          "properties": {"kind": {"const": "key"}, "keysym": {"$ref": "#/$defs/OwnedKeysym"}}
+        },
+        {"$ref": "#/$defs/MinimalAction/oneOf/2"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {"kind": {"const": "copy"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {"kind": {"const": "paste"}}
+        }
+      ]
     },
     "Coordinate": {"type": "integer", "minimum": 0, "maximum": 65535},
     "Key": {
@@ -165,6 +195,69 @@
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         "need_reasoning": {"type": "null"}
       }
+    },
+    "Copy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "copy"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {"type": "null"},
+        "text": {"type": "null"},
+        "ms": {"type": "null"},
+        "element_id": {"type": "null"},
+        "mark_id": {"type": "null"}
+      }
+    },
+    "Paste": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "paste"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {"type": "null"},
+        "text": {"type": "null"},
+        "ms": {"type": "null"},
+        "element_id": {"type": "null"},
+        "mark_id": {"type": "null"}
+      }
+    },
+    "OwnedKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "key"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {"$ref": "#/$defs/OwnedKeysym"},
+        "text": {"type": "null"},
+        "ms": {"type": "null"},
+        "element_id": {"type": "null"},
+        "mark_id": {"type": "null"}
+      }
+    },
+    "OwnedDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "observation", "action", "expectation", "confidence", "need_reasoning"],
+      "properties": {
+        "schema": {"$ref": "#/$defs/Decision/properties/schema"},
+        "observation": {"$ref": "#/$defs/Decision/properties/observation"},
+        "action": {"oneOf": [
+          {"$ref": "#/$defs/Click"}, {"$ref": "#/$defs/OwnedKey"},
+          {"$ref": "#/$defs/Type"}, {"$ref": "#/$defs/Copy"}, {"$ref": "#/$defs/Paste"}
+        ]},
+        "expectation": {"$ref": "#/$defs/Expectation"},
+        "confidence": {"$ref": "#/$defs/Decision/properties/confidence"},
+        "need_reasoning": {"type": "null"}
+      },
+      "if": {"properties": {"action": {"properties": {"kind": {"$ref": "#/$defs/ClipboardKind"}}}}},
+      "then": {"properties": {"expectation": {"const": {"kind": "state_change", "region": null}}}}
     }
   }
 }

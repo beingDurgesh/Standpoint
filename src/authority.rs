@@ -2631,13 +2631,23 @@ impl Binding {
         self.revoke();
     }
     fn revoke(&mut self) {
+        self.clipboard = None;
+        if let Some(browser) = &mut self.owned_browser {
+            browser.port.clear_clipboard();
+            if self.uncertain {
+                browser.port.clear_owned_world();
+            }
+        }
+        self.revoke_publication();
+    }
+
+    fn revoke_publication(&mut self) {
         self.raster_history = RasterHistory::default();
         // A final poll may expire after the Lab has completed F/G/J.
         // Invalidate only the active collection here. A gap during
         // observation also discards the completed comparison.
         self.dead.raster_trial = None;
         self.grant = None;
-        self.clipboard = None;
         self.program_readback = None;
         if let Some(editor) = &mut self.program_edit {
             editor.publication = None;
@@ -2659,10 +2669,6 @@ impl Binding {
             editor.targets = None;
         }
         if let Some(browser) = &mut self.owned_browser {
-            browser.port.clear_clipboard();
-            if self.uncertain {
-                browser.port.clear_owned_world();
-            }
             browser.publication = None;
             if let Some(visual) = &mut self.visual {
                 visual.publication = None;
@@ -3069,11 +3075,24 @@ impl Binding {
                 row
             })
             .collect::<Vec<_>>();
+        let mut focused = fields.iter().filter(|field| field.row["focused"] == true);
+        let text_receiver = focused
+            .next()
+            .filter(|field| {
+                b.type_text
+                    && focused.next().is_none()
+                    && !at
+                        .popups
+                        .iter()
+                        .any(|&rect| x11::covers(rect, field.center()))
+            })
+            .and_then(BrowserField::text_receiver);
         at.fields = Some(fields);
         let document_id = at.document_id.clone();
         let clear_surface = at.popups.is_empty()
             && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
                 .is_ok_and(|popups| popups.is_empty());
+        let clipboard_receiver = b.key && clear_surface && text_receiver.is_some();
         let handoff = at.document.handoff_eligible()
             && at.world_revision == b.port.owned_world_revision()
             && clear_surface;
@@ -3099,6 +3118,12 @@ impl Binding {
         projection["sequence"] = json!(self.sequence);
         projection["document_id"] = json!(document_id);
         projection["targets"] = json!(targets);
+        if let Some(receiver) = text_receiver {
+            projection["text_receiver"] = json!(receiver);
+        }
+        if clipboard_receiver {
+            projection["clipboard_receiver"] = json!(true);
+        }
         projection["handoff"] = json!(handoff);
         if first_paint_pending {
             projection["first_paint_pending"] = json!(true);
@@ -3167,6 +3192,7 @@ impl Binding {
         self.grant.take();
         let mut attempted = false;
         let click = matches!(input, BrowserInput::Click { .. });
+        let clipboard = input.clipboard_action();
         let mut phase = "pre_doc";
         let mut reresolved = false;
         // Passive facts of a legacy click for the private V1 observer. The
@@ -3213,6 +3239,15 @@ impl Binding {
                 require(at.document.tab_selected, "unsupported_capability")?;
                 let (can_click, can_type, can_key) = (b.click, b.type_text, b.key);
                 let admit = |field: &BrowserField| {
+                    if clipboard.is_some() {
+                        return require(
+                            can_key
+                                && at.popups.is_empty()
+                                && field.text_receiver().is_some()
+                                && field.row["focused"] == true,
+                            "clipboard_receiver_unproved",
+                        );
+                    }
                     require(
                         input.kind() != "click"
                             || !at
@@ -3227,7 +3262,7 @@ impl Binding {
                             || can_key
                                 && field.editable()
                                 && field.row["focused"] == true
-                                && matches!(input.kind(), "key" | "copy" | "paste"),
+                                && input.kind() == "key",
                         "unsupported_capability",
                     )
                 };
@@ -3242,6 +3277,7 @@ impl Binding {
                     self.sequence,
                     at.field(input.target())?,
                 )?;
+                require(clipboard.is_none() || !replaced, "stale_browser_target")?;
                 admit(&field)?;
                 let field = &field;
                 reresolved = replaced;
@@ -3324,6 +3360,9 @@ impl Binding {
                 require(after_id != at.document_id, "rotated_document")?;
                 effect["before_document_id"] = json!(at.document_id);
                 effect["after_document_id"] = json!(after_id);
+            }
+            if clipboard.is_some() {
+                effect["document_id"] = json!(at.document_id);
             }
             self.refresh()?;
             require((self.geometry, self.control) == epoch, "stale_frame")?;
@@ -3573,8 +3612,14 @@ impl Binding {
         read_program_ax: bool,
     ) -> Result<Output> {
         let result = self.sample_frame(session, host, passive, read_program_ax);
-        if (self.program.is_some() || self.owned_browser.is_some()) && result.is_err() {
-            self.revoke();
+        if (self.program.is_some() || self.owned_browser.is_some())
+            && let Err(error) = &result
+        {
+            if error.code == CHILD_DEADLINE {
+                self.revoke_publication();
+            } else {
+                self.revoke();
+            }
         }
         result
     }
@@ -3945,7 +3990,7 @@ impl Binding {
     ) -> Result<Output> {
         // Even a refused hover can have moved the pointer without a new epoch.
         self.raster_history = RasterHistory::default();
-        let (raster, mut wake, run_hover, guard) = match input {
+        let (raster, mut wake, run_hover, guard, mut browser_press) = match input {
             Some(input) => {
                 require(
                     std::ptr::eq(input.wake.x, self.x.as_ref()),
@@ -3956,9 +4001,10 @@ impl Binding {
                     Some(input.wake),
                     input.hover,
                     input.guard,
+                    Some(input.browser_press),
                 )
             }
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
         authority_live()?;
         self.holder.ai()?;
@@ -3981,18 +4027,22 @@ impl Binding {
         let strokes = match g {
             Gesture::Text(text) => x11::strokes(&self.x, Some(text))?,
             Gesture::VisualText(text)
-                if self.owned_browser.is_some()
-                    && !text.is_ascii()
-                    && crate::action::valid_text(text, false) =>
+                if self.owned_browser.is_some() && (!text.is_ascii() || text.contains('\t')) =>
             {
                 browser_insert = Some(text.as_str());
                 vec![]
+            }
+            Gesture::VisualText(text) if text.contains('\t') => {
+                require(raster.is_some(), "literal_tab_unsupported")?;
+                transfer = Some(text.as_str());
+                vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
             }
             Gesture::VisualText(text) => match x11::text(&self.x, text) {
                 Err(e)
                     if e.code == "unsupported_key"
                         && !text.is_ascii()
-                        && crate::action::valid_text(text, false) =>
+                        && (crate::action::valid_text(text, false)
+                            || raster.is_some() && crate::action::valid_visual_text(text)) =>
                 {
                     transfer = Some(text.as_str());
                     vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
@@ -4201,6 +4251,14 @@ impl Binding {
                             .as_ref()
                             .ok_or_else(|| Fault::refuse("ax_target_changed"))?
                             .receiver(&self.w, &title, &view, editable_path, g)?;
+                        if let Gesture::VisualText(text) = g
+                            && text.contains('\n')
+                        {
+                            require(
+                                receiver.text_receiver() != Some("single_line"),
+                                "multiline_text_unsupported",
+                            )?;
+                        }
                         if let Gesture::Chord(keys) = g
                             && let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice()
                         {
@@ -4291,6 +4349,16 @@ impl Binding {
         };
         let selection = transfer
             .map(|_| {
+                if matches!(g, Gesture::VisualText(text) if text.contains(['\n', '\t'])) {
+                    require(
+                        raster.is_some_and(|proof| {
+                            proof.receiver.borrow().as_ref().is_some_and(|receiver| {
+                                receiver.text_receiver() == Some("multiline")
+                            })
+                        }),
+                        "multiline_text_receiver_unproved",
+                    )?;
+                }
                 require(
                     matches!(program_target, Some(ProgramTarget::Editable(_))),
                     "clipboard_receiver_unproved",
@@ -4512,8 +4580,20 @@ impl Binding {
                         self.grant.take();
                         return Err(Fault::refuse(overlap::UNQUALIFIED));
                     }
+                    let mut positioned_click = program_click;
+                    if let (Some(press), Some(point)) = (browser_press.as_deref_mut(), click_point)
+                        && browser.is_some()
+                        && unbound_raster_click
+                    {
+                        *press = run_grounding::BrowserRegion::press(
+                            &self.x, &self.w, proof, point, &pixels,
+                        )?;
+                        if press.is_some() {
+                            positioned_click = Some(point);
+                        }
+                    }
                     proof.pre_input_rgb.replace(Some(pixels));
-                    proof.positioned_program_click.set(program_click);
+                    proof.positioned_program_click.set(positioned_click);
                 } else if !bound_text_region && frame::digest(&pixels) != proof.before_sha256 {
                     if self.program.is_some()
                         && matches!(g, Gesture::Chord(_) | Gesture::VisualText(_))
@@ -5191,6 +5271,12 @@ impl Binding {
         if transfer.is_some() {
             ack["selection_cleared"] = json!(true);
         }
+        if let Gesture::Paste(text) = g
+            && let Some(source) = &self.clipboard
+        {
+            ack["clipboard_sha256"] = json!(frame::digest(text.as_bytes()));
+            ack["clipboard_generation"] = json!(source.generation);
+        }
         if let Some(proof) = raster {
             proof.dispatched.set(true);
             ack["events"] = json!(match g {
@@ -5735,6 +5821,29 @@ impl Binding {
                 "ax_readiness":"unavailable","reason":"ax_bridge_unavailable",
                 "raster_input":{"pointer":raster,"key":raster,"text":raster}})
             });
+        if view["raster_input"]["text"] == true
+            && let Some(edit) = &self.program_edit
+            && let Some((publication, access)) =
+                edit.publication.as_ref().zip(edit.raster_access.as_ref())
+            && let Ok(snapshot) = publication.snapshot()
+            && let Ok(editable) = &snapshot.editable
+            && editable.focused
+        {
+            let gesture = Gesture::VisualText(String::new());
+            let target = RasterTargetView::from(ProgramTarget::Editable(editable), snapshot)?;
+            let title = x11::title(&self.x, self.w.xid)?;
+            if let Ok(receiver) =
+                access.receiver(&self.w, &title, &target, Some(editable.object()), &gesture)
+                && let Some(kind) = receiver.text_receiver()
+            {
+                require(
+                    self.program_window(frame)?.0 == window
+                        && x11::title(&self.x, self.w.xid)? == title,
+                    "stale_frame",
+                )?;
+                view["text_receiver"] = json!(kind);
+            }
+        }
         if let Some(edit) = &self.program_edit
             && let Some(insert) = &edit.last_insert
             && insert.drawable == self.w
@@ -6868,7 +6977,8 @@ impl Service {
                     b.grant.as_ref().is_some_and(|(id, _)| id == &frame),
                     "already_terminal",
                 )?;
-                b.revoke();
+                // Ending one observation does not revoke the session's copied selection.
+                b.revoke_publication();
                 Ok(json_output(json!({"cancelled":frame})))
             }
             Release { .. } => Err(Fault::refuse("invalid_credit_channel")),
@@ -8301,6 +8411,20 @@ mod raster_ax {
     }
 
     impl Receiver {
+        pub(super) fn text_receiver(&self) -> Option<&'static str> {
+            if !self.view.focused || !self.states.contains(State::Editable) {
+                return None;
+            }
+            match (
+                self.states.contains(State::SingleLine),
+                self.states.contains(State::MultiLine),
+            ) {
+                (true, false) => Some("single_line"),
+                (false, true) => Some("multiline"),
+                _ => None,
+            }
+        }
+
         pub(super) fn insert_scope<'a>(
             &'a self,
             edit: &'a super::RasterEditable,
@@ -9043,6 +9167,7 @@ struct RasterDispatch<'a, 'x> {
     wake: &'a mut RasterWake<'x>,
     hover: Option<RunHover<'a>>,
     guard: Option<&'a run_grounding::VisualGuard<'a>>,
+    browser_press: &'a mut Option<run_grounding::BrowserRegion>,
 }
 
 /// A capture can drain a paint queued after GetImage, before the next
@@ -11373,6 +11498,7 @@ struct RasterProof {
     before_sha256: String,
     dispatched: std::cell::Cell<bool>,
     gesture_endpoints: std::cell::Cell<Option<[(i32, i32); 2]>>,
+    // Both Program and unbound Browser clicks can use this checked point.
     positioned_program_click: std::cell::Cell<Option<(u16, u16)>>,
     pre_input_rgb: std::cell::RefCell<Option<Vec<u8>>>,
     hover_tail: std::cell::RefCell<RasterHoverTail>,
@@ -11536,7 +11662,7 @@ impl RasterComparator<'_> {
         let (x, y, w, h) = proof.region;
         let width = usize::from(w);
         let endpoints = proof.gesture_endpoints.get();
-        let program_click = proof.positioned_program_click.get();
+        let positioned_click = proof.positioned_program_click.get();
         let pre_input = proof.pre_input_rgb.borrow();
         let live_before = pre_input.as_deref().unwrap_or(&proof.before_rgb);
         if frame::extent(w, h).ok() != Some(after.len())
@@ -11567,7 +11693,7 @@ impl RasterComparator<'_> {
             let (px, py) = (usize::from(x) + col, usize::from(y) + row);
             // Require action-local evidence within the caller's region. The
             // full region still has to stabilize and match the recapture.
-            if program_click.is_some_and(|(x, y)| {
+            if positioned_click.is_some_and(|(x, y)| {
                 px.abs_diff(usize::from(x)) >= RASTER_CLICK_RADIUS
                     || py.abs_diff(usize::from(y)) >= RASTER_CLICK_RADIUS
             }) {
@@ -11598,7 +11724,7 @@ impl RasterComparator<'_> {
                 && (usize::from(y) + top..usize::from(y) + bottom).contains(&usize::from(py))
         };
         let click_dot = pre_input.is_some()
-            && (program_click.is_some_and(|(px, py)| painted_at(px, py))
+            && (positioned_click.is_some_and(|(px, py)| painted_at(px, py))
                 || width == height
                     && matches!(*gesture, Gesture::Click(px, py) if painted_at(px, py)));
         if count < 9 || width < 3 || height < 3 {
@@ -12195,6 +12321,7 @@ impl Visual {
         let clipboard = matches!(gesture, Gesture::Copy | Gesture::Paste(_));
         if clipboard {
             x11::clipboard_vacant(&b.x)?;
+            require(b.program.is_some(), "clipboard_display_unproved")?;
             if let Gesture::Paste(text) = &mut gesture {
                 let clip = b
                     .clipboard
@@ -12269,7 +12396,7 @@ impl Visual {
         };
         let semantic_edit = if raster.is_none() {
             match gesture {
-                Gesture::Paste(_) => Some(semantic_receiver()?),
+                Gesture::Copy | Gesture::Paste(_) => Some(semantic_receiver()?),
                 Gesture::VisualText(_) if editable.is_some() => semantic_receiver().ok(),
                 _ => None,
             }
@@ -12293,6 +12420,7 @@ impl Visual {
             }
             _ => None,
         };
+        let mut browser_press = None;
         let ack = timed("dispatch_input", || {
             b.dispatch(
                 &p.frame,
@@ -12304,6 +12432,7 @@ impl Visual {
                     wake: &mut wake,
                     hover,
                     guard,
+                    browser_press: &mut browser_press,
                 }),
             )
         });
@@ -12321,6 +12450,7 @@ impl Visual {
                 )
             },
         );
+        let acknowledged = Instant::now();
         record["dispatch_ns"] = json!(dispatch_ns);
         record["dispatch_end_mono_ns"] = json!(dispatch_end_mono_ns);
         if ack.is_ok() || b.uncertain {
@@ -12379,11 +12509,26 @@ impl Visual {
         let mut insert_unproved = None;
         let program_caret = b.program.is_some() && matches!(gesture, Gesture::Chord(_));
         let ax_fallback = raster.as_ref().and_then(|proof| proof.ax_fallback.get());
-        let visual_program_click = raster
+        let positioned_click = raster
             .as_ref()
             .is_some_and(|proof| proof.positioned_program_click.get().is_some());
+        let unbound_browser_click = a.kind == "click_at"
+            && before_document.is_some()
+            && raster
+                .as_ref()
+                .is_some_and(|proof| proof.unbound_click(&gesture));
+        let until = if let Some(run) = hover.filter(|_| unbound_browser_click) {
+            // Leave room for the final Run window check and the effect receipt.
+            let budget = AuthorityDeadline::admit(Kind::Ordinary).budget;
+            until.min(AuthorityDeadline::before_completion(
+                budget,
+                run.window.deadline(),
+            ))
+        } else {
+            until
+        };
         let mut dwell = RasterDwell::new(
-            if !visual_program_click
+            if !positioned_click
                 && raster
                     .as_ref()
                     .is_some_and(|proof| proof.receiver.borrow().is_some())
@@ -12393,7 +12538,7 @@ impl Visual {
                 RASTER_STABILITY
             },
         );
-        let settle_program_ax = ax_fallback.is_none() && !visual_program_click;
+        let settle_program_ax = ax_fallback.is_none() && !positioned_click;
         let download_triggered = |b: &Binding| {
             b.owned_browser
                 .as_ref()
@@ -12405,6 +12550,22 @@ impl Visual {
             if let Some(run) = hover {
                 run.window.check()?;
             }
+            let click_paint = if let (Some(press), Some(proof), Some(control)) = (
+                browser_press,
+                &raster,
+                record["ack"]["control_epoch"].as_u64(),
+            ) {
+                press.paint(
+                    b,
+                    proof,
+                    &gesture,
+                    acknowledged..until,
+                    (&source, before.geometry_epoch, control),
+                    hover,
+                )?
+            } else {
+                None
+            };
             if let Some(proof) = &raster {
                 b.dead.raster = Some(RasterFence {
                     drawable: b.w.xid,
@@ -12443,6 +12604,15 @@ impl Visual {
                 // the following capture can still establish a fresh one.
                 dwell.interrupted(&mut b.dead);
                 let capture_started = Instant::now();
+                if unbound_browser_click
+                    && click_paint.is_none()
+                    && dwell.first.is_none()
+                    && record["effect"]["after"].is_object()
+                    && until.saturating_duration_since(capture_started) <= RASTER_STABILITY
+                {
+                    // Keep the joined frame when another capture has no room to dwell.
+                    break;
+                }
                 #[cfg(not(test))]
                 let capture = b.capture_frame(&p.session, &p.host, settle_program_ax);
                 #[cfg(test)]
@@ -12507,6 +12677,16 @@ impl Visual {
                         } else {
                             true
                         };
+                        if unbound_browser_click
+                            && coherent
+                            && custody
+                            && !b.dead.main_lost
+                            && record["effect"]["after"].is_object()
+                            && matches!(e.code.as_str(), "cdp_send_failed" | "cdp_read_failed")
+                        {
+                            // A CDP capture can reach the child cutoff with delivery already joined.
+                            authority_live()?;
+                        }
                         if coherent
                             && custody
                             && !b.dead.main_lost
@@ -12621,6 +12801,12 @@ impl Visual {
                         authority_live()?;
                         return Ok(None);
                     }
+                    if let Some(paint) = &click_paint
+                        && (after_document != before_document
+                            || !paint.confirms(&f, &bytes, &rgb)?)
+                    {
+                        break;
+                    }
                     let probe = RasterProbe {
                         started: capture_started,
                         sequence: f.sequence,
@@ -12629,12 +12815,17 @@ impl Visual {
                         rgb: &rgb,
                         sha256: &sha256,
                     };
-                    // A same-document click with CDP readback can focus a text
-                    // field. Its caret may blink while the rest of the effect dwells.
-                    let browser_caret = matches!(gesture, Gesture::Click(..))
-                        && after_document.is_some()
+                    // A caret can blink during a document-bound CDP edit or focus change.
+                    let browser_caret = after_document.is_some()
                         && after_document == before_document
-                        && proof.browser_readback.borrow().is_some();
+                        && proof
+                            .browser_readback
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|readback| {
+                                matches!(gesture, Gesture::Click(..))
+                                    || readback.text_field().is_some()
+                            });
                     let mut validated = None;
                     let mature = dwell.observe_joined(
                         proof,
@@ -12722,15 +12913,7 @@ impl Visual {
                             if Instant::now() >= until {
                                 break;
                             }
-                            // Stable paint can follow a click without being caused by it.
-                            // This holds for Run steps too: a step that opened, or
-                            // shares, a page with timers, fades or late first paint
-                            // keeps its ACK and single dispatch, but never settles
-                            // on paint that no click-bound readback attributes.
-                            if a.kind == "click_at"
-                                && b.owned_browser.is_some()
-                                && readback.is_none()
-                            {
+                            if unbound_browser_click && click_paint.is_none() {
                                 // Leave the probe armed across interrupted dwell retries.
                                 // Only the ordinary, fenced F/G pair may cast a shadow vote.
                                 #[cfg(test)]
@@ -12781,6 +12964,13 @@ impl Visual {
                                 record["effect"]["kind"] = json!("browser-region-change");
                                 record["effect"]["before_document_id"] = json!(before);
                                 record["effect"]["after_document_id"] = json!(after);
+                                if let Some(paint) = &click_paint {
+                                    paint.record(
+                                        &mut record["effect"],
+                                        &after,
+                                        &proof.before_sha256,
+                                    );
+                                }
                                 if readback
                                     .as_ref()
                                     .is_some_and(BrowserRasterReadback::reports_semantic)
@@ -12806,7 +12996,7 @@ impl Visual {
                                     guard.caret.set(Some(caret));
                                 }
                             }
-                            if !visual_program_click && proof.receiver.borrow().is_some() {
+                            if !positioned_click && proof.receiver.borrow().is_some() {
                                 record["effect"]["semantic_readback"] = json!("atspi");
                                 // Only the successor the matured anchor and G both read.
                                 if let (Some(issued), Some(successor)) =
@@ -12880,13 +13070,17 @@ impl Visual {
                             &gesture,
                         )
                         && receiver.same_object(&current)
+                        && let after_value =
+                            serde_json::from_value::<RasterEditable>(after.view(""))?
                         && serde_json::from_value::<RasterEditable>(issued.view(""))?
-                            .proves_replacement(&serde_json::from_value(after.view(""))?, text)
+                            .proves_replacement(&after_value, text)
                     {
                         authority_live()?;
                         edit.history = ProgramEditHistory::from_edit(current, issued, after);
                         record["effect"]["kind"] = json!("private-clipboard-paste");
                         record["effect"]["sha256"] = json!(frame::digest(text.as_bytes()));
+                        record["effect"]["value_sha256"] =
+                            json!(frame::digest(after_value.text.as_bytes()));
                         return Ok(None);
                     }
                     require(settle_retry(until)?, "ax_edit_unproved")?;
@@ -13021,6 +13215,18 @@ impl Visual {
             None => effect,
         };
         let effect = match effect {
+            Err(error)
+                if matches!(gesture, Gesture::Paste(_))
+                    && raster.is_none()
+                    && !b.uncertain
+                    && b.w == source
+                    && (b.geometry, b.control)
+                        == (before.geometry_epoch, before.control_epoch + 1) =>
+            {
+                record["status"] = json!("unproved");
+                record["reason"] = json!(error.code);
+                Ok(None)
+            }
             Err(error) if error.code == CHILD_DEADLINE => {
                 if let Some((epochs, abstention)) = insert_unproved {
                     b.recheck_program_insert(&source, epochs, revision)?;

@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tungstenite::{Message, WebSocket, client::client_with_config, protocol::WebSocketConfig};
@@ -1183,33 +1184,67 @@ struct OwnedWorld {
 
 enum CanvasPaint {
     Unseen,
-    WatchingUntil(Instant),
+    Watching(Arc<CanvasWatch>),
     Settled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasFrame {
+    Pending,
+    Painted,
+    Unpainted,
+}
+
+struct CanvasWatch {
+    until: Instant,
+    frame: Mutex<CanvasFrame>,
+}
+
+struct CanvasRegion {
+    bounds: [usize; 4],
+    background: [u8; 3],
 }
 
 #[derive(Default)]
 pub(crate) struct PaintReadiness {
     pub(crate) document_pending: bool,
-    blank_canvases: Vec<[usize; 4]>,
+    canvas: Option<(Arc<CanvasWatch>, Vec<CanvasRegion>)>,
 }
 
 impl PaintReadiness {
     pub(crate) fn canvas_pending(&self, rgb: &[u8], width: u16) -> bool {
+        let Some((watch, regions)) = &self.canvas else {
+            return false;
+        };
         let stride = usize::from(width) * 3;
-        self.blank_canvases.iter().any(|&[x, y, w, h]| {
-            let first = y * stride + x * 3;
-            let Some(color) = rgb.get(first..first + 3) else {
-                return false;
-            };
-            // A transparent backing buffer can belong to a painted compositor layer.
-            // Confirm that the published pixels in the projected canvas are also blank.
+        if regions.iter().any(|region| {
+            let [x, y, w, h] = region.bounds;
+            x + w > usize::from(width) || (y + h) * stride > rgb.len()
+        }) {
+            return false;
+        }
+        // Verify the visible frame, including when script has drawn into the
+        // backing store and the compositor has yet to publish those pixels.
+        let blank = regions.iter().any(|region| {
+            let [x, y, w, h] = region.bounds;
             (y..y + h).all(|row| {
                 let start = row * stride + x * 3;
-                rgb.get(start..start + w * 3).is_some_and(|pixels| {
-                    pixels.as_chunks::<3>().0.iter().all(|pixel| pixel == color)
-                })
+                rgb[start..start + w * 3]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == region.background)
             })
-        })
+        });
+        let frame = if !blank {
+            CanvasFrame::Painted
+        } else if Instant::now() >= watch.until {
+            CanvasFrame::Unpainted
+        } else {
+            CanvasFrame::Pending
+        };
+        *watch.frame.lock().unwrap() = frame;
+        frame == CanvasFrame::Pending
     }
 }
 
@@ -2795,6 +2830,16 @@ impl BrowserInput {
             Self::TabUrl { .. } => "type_visible",
         }
     }
+
+    pub(crate) fn clipboard_action(&self) -> Option<&'static str> {
+        match self {
+            Self::Copy { .. } => Some("copy"),
+            Self::Paste { .. } => Some("paste"),
+            Self::Key { keysym, .. } if keysym.eq_ignore_ascii_case("ctrl+c") => Some("copy"),
+            Self::Key { keysym, .. } if keysym.eq_ignore_ascii_case("ctrl+v") => Some("paste"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -2867,6 +2912,14 @@ impl BrowserField {
             self.node.kind,
             BrowserControl::Field | BrowserControl::SingleLine | BrowserControl::Select
         )
+    }
+
+    pub(crate) fn text_receiver(&self) -> Option<&'static str> {
+        match self.node.kind {
+            BrowserControl::SingleLine => Some("single_line"),
+            BrowserControl::Field => Some("multiline"),
+            _ => None,
+        }
     }
 
     fn refuse_download(&self) -> Result<()> {
@@ -5494,11 +5547,13 @@ impl ProfilePort {
             Some((world, paint)) if *world == paint_world => paint,
             _ => &CanvasPaint::Unseen,
         };
-        let canvas_unseen = matches!(canvas_paint, CanvasPaint::Unseen);
-        let check_canvas = match canvas_paint {
-            CanvasPaint::Unseen => true,
-            CanvasPaint::WatchingUntil(end) => Instant::now() < *end,
-            CanvasPaint::Settled => false,
+        let (check_canvas, watch) = match canvas_paint {
+            CanvasPaint::Unseen => (true, None),
+            CanvasPaint::Watching(watch) => (
+                *watch.frame.lock().unwrap() != CanvasFrame::Painted,
+                Some(Arc::clone(watch)),
+            ),
+            CanvasPaint::Settled => (false, None),
         };
         if !check_document && !check_canvas {
             return readiness;
@@ -5552,10 +5607,23 @@ impl ProfilePort {
                     }}
                     return null;
                 }};
-                // Snapshot only the backing store. A detached destination preserves the page's
-                // choice of context and avoids intercepting page script or changing its DOM.
+                // Qualify a solid CSS backdrop and read the canvas content box.
+                // The joined X11 frame supplies the evidence of visible paint.
+                const solidBackdrop = canvas => {{
+                    let node = canvas;
+                    for (let depth = 0; node && depth < 32; depth++, node = node.parentElement) {{
+                        const style = getComputedStyle(node);
+                        if (style.backgroundImage !== "none") return null;
+                        const color = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(style.backgroundColor);
+                        if (color) return color.slice(1).map(Number);
+                        if (style.backgroundColor !== "rgba(0, 0, 0, 0)") return null;
+                        if (node === document.documentElement && !style.colorScheme.includes("dark"))
+                            return [255, 255, 255];
+                    }}
+                    return null;
+                }};
                 const canvasPaint = () => {{
-                    if (document.contentType !== "text/html" || typeof OffscreenCanvas !== "function" ||
+                    if (document.contentType !== "text/html" ||
                         typeof HTMLCanvasElement.prototype.checkVisibility !== "function")
                         return {{rects: [], settled: true}};
                     const canvases = document.getElementsByTagName("canvas");
@@ -5575,15 +5643,12 @@ impl ProfilePort {
                         const width = canvas.clientWidth - paddingLeft - parseFloat(style.paddingRight);
                         const height = canvas.clientHeight - paddingTop - parseFloat(style.paddingBottom);
                         if (!(width > 0 && height > 0)) continue;
-                        try {{
-                            const ctx = new OffscreenCanvas(64, 64).getContext("2d", {{willReadFrequently: true}});
-                            ctx.drawImage(canvas, 0, 0, 64, 64);
-                            const rgba = ctx.getImageData(0, 0, 64, 64).data;
-                            if (!rgba.some((value, index) => index % 4 === 3 && value !== 0)) {{
-                                rects.push([rect.left + canvas.clientLeft + paddingLeft,
-                                            rect.top + canvas.clientTop + paddingTop, width, height]);
-                            }}
-                        }} catch {{ /* An unreadable canvas supplies no paint witness. */ }}
+                        const background = solidBackdrop(canvas);
+                        if (background) {{
+                            rects.push({{bounds: [rect.left + canvas.clientLeft + paddingLeft,
+                                                 rect.top + canvas.clientTop + paddingTop, width, height],
+                                        background}});
+                        }}
                     }}
                     return {{rects, inner: [innerWidth, innerHeight], settled: document.readyState === "complete"}};
                 }};
@@ -5618,14 +5683,6 @@ impl ProfilePort {
             }
             _ => {}
         }
-        if check_canvas && !readiness.document_pending && canvas_unseen {
-            // A transparent canvas may be permanent. Give the document a finite
-            // window from its first canvas probe, shared by every observe on this world.
-            self.port.canvas_paint_world = Some((
-                paint_world,
-                CanvasPaint::WatchingUntil(Instant::now() + CANVAS_PAINT_WINDOW),
-            ));
-        }
         let canvas = &sample["canvas"];
         let Some(rects) = canvas["rects"].as_array() else {
             return readiness;
@@ -5638,11 +5695,28 @@ impl ProfilePort {
             && self.port.world_revision == revision
             && let Ok(viewport) = viewport_with_inner(window, &metrics, &canvas["inner"])
         {
-            readiness.blank_canvases = rects
+            let regions: Vec<_> = rects
                 .iter()
-                .filter_map(|rect| inward_box(finite_box(rect).ok()?, viewport))
-                .map(|rect| rect.map(|value| value as usize))
+                .filter_map(|region| {
+                    let bounds = inward_box(finite_box(&region["bounds"]).ok()?, viewport)?;
+                    Some(CanvasRegion {
+                        bounds: bounds.map(|value| value as usize),
+                        background: serde_json::from_value(region["background"].clone()).ok()?,
+                    })
+                })
                 .collect();
+            if !regions.is_empty() {
+                let watch = watch.unwrap_or_else(|| {
+                    let watch = Arc::new(CanvasWatch {
+                        until: Instant::now() + CANVAS_PAINT_WINDOW,
+                        frame: Mutex::new(CanvasFrame::Pending),
+                    });
+                    self.port.canvas_paint_world =
+                        Some((paint_world, CanvasPaint::Watching(Arc::clone(&watch))));
+                    watch
+                });
+                readiness.canvas = Some((watch, regions));
+            }
         }
         readiness
     }
@@ -6080,12 +6154,22 @@ impl ProfilePort {
             },
             navigate: typing && doc.tab_selected && doc.root.url == "about:blank",
         };
-        let projection = json!({
+        let mut projection = json!({
             "tabs":self.tab_view,
             "tab_shortcuts":offer.shortcuts,
             "tab_url":offer.navigate,
             "tab_selected":doc.tab_selected,
         });
+        if doc.handoff_eligible()
+            && let Some((world, CanvasPaint::Watching(watch))) = &self.port.canvas_paint_world
+            && *world == (self.port.world_revision, doc.world)
+            && *watch.frame.lock().unwrap() == CanvasFrame::Unpainted
+            && let Some(tab) = projection["tabs"]
+                .as_array_mut()
+                .and_then(|tabs| tabs.iter_mut().find(|row| row["active"] == true))
+        {
+            tab["visual_status"] = json!("visual_unpainted");
+        }
         (projection, offer)
     }
 
@@ -7857,6 +7941,20 @@ impl ProfilePort {
                 let field = first;
                 match gesture {
                     Gesture::VisualText(text) => {
+                        if text.contains('\t') {
+                            require(
+                                field.node.kind == BrowserControl::Field,
+                                "literal_tab_unsupported",
+                            )?;
+                            require(
+                                issued.is_some_and(|fields| fields.contains(field)),
+                                "unproved_browser_field",
+                            )?;
+                        }
+                        require(
+                            !text.contains('\n') || field.node.kind == BrowserControl::Field,
+                            "multiline_text_unsupported",
+                        )?;
                         let before = self.field_value(doc, field)?;
                         require(before.focused, "stale_browser_target")?;
                         let (wanted, caret) = before.replace(text)?;
@@ -8092,7 +8190,8 @@ impl ProfilePort {
             return Err(Fault::refuse("unproved_browser_field"));
         };
         require(
-            crate::action::valid_text(text, false),
+            crate::action::valid_visual_text(text)
+                && (!text.contains(['\n', '\t']) || field.node.kind == BrowserControl::Field),
             "invalid_browser_text",
         )?;
         let (p, x, w) = surface;
@@ -8304,14 +8403,14 @@ impl ProfilePort {
         generation: u64,
         attempted: &mut bool,
     ) -> Result<(Value, Option<OwnedDocument>)> {
-        self.deliver_input(
-            surface,
-            doc,
-            field,
-            input,
-            generation,
-            &mut Delivery::new(attempted, None, None),
-        )
+        let mut delivery = Delivery::new(attempted, None, None);
+        let result = self.deliver_input(surface, doc, field, input, generation, &mut delivery);
+        match result {
+            Err(error) if delivery.acknowledged && input.clipboard_action() == Some("paste") => {
+                Ok((unproved(error), None))
+            }
+            result => result,
+        }
     }
 
     /// The same legacy input, collecting the passive facts of its click.
@@ -8459,8 +8558,9 @@ impl ProfilePort {
             BrowserInput::Key { keysym, .. } => keysym.to_ascii_lowercase(),
             _ => String::new(),
         };
-        let copy = matches!(input, BrowserInput::Copy { .. }) || keysym == "ctrl+c";
-        let paste = matches!(input, BrowserInput::Paste { .. }) || keysym == "ctrl+v";
+        let clipboard = input.clipboard_action();
+        let copy = clipboard == Some("copy");
+        let paste = clipboard == Some("paste");
         if copy || paste {
             surface.clipboard_vacant()?;
         }
@@ -8589,13 +8689,16 @@ impl ProfilePort {
         {
             surface.guard_click(field, input, feedback)?;
             (Vec::new(), false)
-        } else {
-            (surface.guard(field, input, copy || paste, pixels)?, false)
-        };
-        if let Some(text) = copied {
+        } else if clipboard.is_some() {
+            self.owned_deadline();
             let current = self.field_value(doc, field)?;
             require(Some(&current) == before.as_ref(), "stale_browser_target")?;
             surface.check_document(self, doc)?;
+            (surface.guard(field, input, true, pixels)?, false)
+        } else {
+            (surface.guard(field, input, false, pixels)?, false)
+        };
+        if let Some(text) = copied {
             *delivery.attempted = true;
             let sha256 = crate::frame::digest(text.as_bytes());
             self.clipboard = Some((doc.clone(), generation, text));
@@ -8750,7 +8853,8 @@ impl ProfilePort {
                         // replaced the current one under the original deadline
                         // and read that node itself on the next pass.
                         Err(error)
-                            if (wanted.is_some() || key_readback.is_some())
+                            if !paste
+                                && (wanted.is_some() || key_readback.is_some())
                                 && self.detach_candidate(&error) =>
                         {
                             match self.replacing_field(surface, doc, field, current)? {
@@ -8809,6 +8913,10 @@ impl ProfilePort {
                 };
                 if parked {
                     effect["pointer_park"] = json!(true);
+                }
+                if paste {
+                    let text = insertion.as_deref().expect("checked clipboard source");
+                    effect["clipboard_sha256"] = json!(crate::frame::digest(text.as_bytes()));
                 }
                 if replacement.is_some() {
                     effect["reresolved"] = json!(true);

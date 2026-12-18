@@ -865,6 +865,7 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     from standpoint import computer_use as cu
     from standpoint.coordinator import Settlement
     from standpoint.observation import RASTER_ACTIONS, program_editable
+    from standpoint.protocol import clipboard_action
     from standpoint.session import json_bytes, require
 
     meta = observed.metadata
@@ -879,10 +880,13 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
         command, name, chooser = save_as.admit(observed, action, document)
     interaction = program_interaction(action)
     raster = action["kind"] in RASTER_ACTIONS
+    clipboard = clipboard_action(action)
     save_key = action["kind"] == "key" and (action["keysym"] or "").lower() == "ctrl+s"
     save = save_key and command is None
     controls = target = edit = None
-    if interaction and command is None:
+    if clipboard is not None:
+        edit, _ = program_editable(observed.frame, meta)
+    elif interaction and command is None:
         controls, target = _interaction_witness(observed, action, readback)
     elif not raster and (command in (None, "open")):
         edit, _ = program_editable(observed.frame, meta)
@@ -898,7 +902,8 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY")
         save_identity, before, expected_save = _save_delta(
             document, edit["text"], sample_identity=save_as is not None and document.file_identity is not None)
-    native_action = action if interaction or raster or command else dict(action, element_id=edit["element_id"])
+    native_action = (action if interaction or raster or command or clipboard is not None
+                     else dict(action, element_id=edit["element_id"]))
     body = {"run": run, "proposal_id": identity, "host": meta["host"], "session": meta["session"],
             "frame": frame_id, "target": frame_id,
             "decision": dict(decision, observation=frame_id, action=native_action)}
@@ -980,7 +985,9 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     except cu.UnsettledAction as error:
         error.trace = trace
         raise
-    epoch = meta["control_epoch"] + int(terminal["status"] == "settled" or interaction and terminal["dispatch_count"] == 1)
+    delivered = terminal["dispatch_count"] == 1 and (interaction or clipboard is not None and
+                                                      terminal["status"] == "unproved")
+    epoch = meta["control_epoch"] + int(terminal["status"] == "settled" or delivered)
     if command in {"open", "save", "cancel"} and terminal.get("program_document_effect"):
         epoch = terminal["effect"]["after"]["control_epoch"]
     return Settlement(epoch, native_reply=original_reply or trace["reply"], native_body=body,

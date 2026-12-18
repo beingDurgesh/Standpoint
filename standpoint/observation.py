@@ -7,7 +7,7 @@ import stat
 import time
 
 from standpoint.program import _CALCULATOR_BUTTONS, _dispatch_span
-from standpoint.protocol import program_ax_state
+from standpoint.protocol import CLIPBOARD_ACTIONS, program_ax_state
 from standpoint.session import digest, json_bytes, require
 
 
@@ -19,6 +19,10 @@ IMAGE_LIMIT = 33 * 1024 * 1024
 DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
+TEXT_RECEIVER_EFFECTS = {"single_line": "exact-text-single-line", "multiline": "exact-text-multiline"}
+CLIPBOARD_EFFECTS = {kind: f"private-clipboard-{kind}" for kind in sorted(CLIPBOARD_ACTIONS)}
+TEXT_RECEIVER_LIMITS = {"literal_tab_unsupported", "multiline_text_unsupported",
+                        "text_keymap_only", "text_receiver_unproved"}
 BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
 # A joined native witness found an initial document barrier or a blank canvas.
 # OCR and visual labels wait for a successor frame while semantic targets remain available.
@@ -68,8 +72,10 @@ def compact_browser_tabs(tabs):
             if budget < 0:
                 break
             title.append(char)
-        result.append(dict(index=tab["index"], title="".join(title),
-                           origin=origin, active=tab["active"]))
+        row = dict(index=tab["index"], title="".join(title), origin=origin, active=tab["active"])
+        if row["active"] and tab.get("visual_status") == "visual_unpainted":
+            row["visual_status"] = "visual_unpainted"
+        result.append(row)
     return result
 
 
@@ -496,8 +502,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
-                       first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False):
+                       first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False,
+                       text_receiver=None, clipboard=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
+    clipboard = clipboard and (compact or "targets" in include)
     # Only the positive native witness on an owned, unmodal CDP document counts.
     # Painted-empty and unknown documents keep the ordinary visual path.
     visual_pending = (kind == "browser" and source == "cdp" and not modal
@@ -507,6 +515,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     coverage = None
     cut_limitations = []
     click_omission_count = None
+    focused_edit = False
+    clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
     raster_actions = set(RASTER_ACTIONS) if raster and compact and kind != "program" else set()
     # Include shapes the reply. With visual_lane, the Program raster grant is offered on every
     # target-bearing form. A partial view without targets stays reviewer-side.
@@ -520,8 +530,12 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         elif witness is not None:
             cut_count, cut_limitations = _program_tree_cut(witness, meta)
             coverage = _program_coverage(witness, ax, cut_count)
+            if clipboard and not modal and edit is not None and edit["focused"]:
+                clipboard_ready = witness.get("text_receiver") in TEXT_RECEIVER_EFFECTS
             if program_raster:
                 raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
+                focused_edit = edit is not None and edit["focused"]
+                text_receiver = witness.get("text_receiver")
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
         clicks, click_budget_omitted, click_omission_count = _program_click_targets(
             semantic_witness, meta, input_available, click_filter)
@@ -675,7 +689,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     actions.update(raster_actions)
     if retained_raster_actions is not None:
         retained_raster_actions.update(raster_actions)
-    input_available = input_available or bool(raster_actions) or "select_window" in actions
+    input_available = input_available or bool(raster_actions) or "select_window" in actions or clipboard_ready
     if not input_available:
         limitations.append("input_unavailable")
     effects = []
@@ -694,8 +708,21 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             effects.append("structured-document-change")
     if raster_actions:
         effects.append("program-region-change")
+    if "type_visible" in raster_actions and kind in ("program", "browser"):
+        if isinstance(text_receiver, str) and text_receiver in TEXT_RECEIVER_EFFECTS:
+            effects.append(TEXT_RECEIVER_EFFECTS[text_receiver])
+        elif kind == "program" and not focused_edit:
+            limitations.append("text_keymap_only")
+        else:
+            limitations.append("text_receiver_unproved")
+        if text_receiver != "multiline":
+            limitations.append("literal_tab_unsupported")
+        if text_receiver == "single_line":
+            limitations.append("multiline_text_unsupported")
     if "select_window" in actions:
         effects.append("program-window-focus")
+    if clipboard_ready:
+        effects.extend(CLIPBOARD_EFFECTS.values())
     result = {
         "schema": SCHEMA, "session_id": context["session_id"], "observation_id": identity, "context": context,
         # The frame digest is SHA-256 of packed RGB24. The PNG and inventory have separate digests.

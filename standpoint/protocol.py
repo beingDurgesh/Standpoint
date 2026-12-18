@@ -49,7 +49,9 @@ class _Contracts:
         if "$ref" in value:
             file, fragment = value["$ref"].split("#/$defs/")
             target = file or document
-            definition = self.documents[target]["$defs"][fragment]
+            definition = self.documents[target]["$defs"]
+            for part in fragment.split("/"):
+                definition = definition[int(part)] if isinstance(definition, list) else definition[part]
             siblings = {key: item for key, item in value.items() if key != "$ref"}
             return self.resolve(definition, target) | self.resolve(siblings, document)
         return {key: self.resolve(item, document) for key, item in value.items()}
@@ -68,6 +70,9 @@ _CAPABILITIES = "standpoint.capabilities"
 _PROPOSE = "standpoint.propose"
 _CLOSE = "standpoint.session.close"
 _MINIMAL = _CONTRACTS.resolve(_DEFS["MinimalProposal"])
+_OWNED_MINIMAL = _CONTRACTS.resolve(_DEFS["OwnedMinimalProposal"])
+CLIPBOARD_ACTIONS = frozenset(_CONTRACTS.documents["decision-v1.schema.json"]["$defs"]["ClipboardKind"]["enum"])
+_CLIPBOARD_KEYS = {"ctrl+c": "copy", "ctrl+v": "paste"}
 _GUEST_CLICK = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/MinimalGuestClick"})
 _ALIASES = {alias: op for op, row in _CONTRACTS.tool_map["operations"].items() for alias in row["aliases"]}
 _RISK_ALIASES = {
@@ -587,6 +592,17 @@ def _validate_arguments(context, args, *, mcp):
             if region["x"] + region["w"] > 65535 or region["y"] + region["h"] > 65535:
                 raise InvalidRequest(-32602, base + "/decision/expectation/region", "out_of_bounds",
                                      "region within the coordinate limit")
+        if (decision["action"]["kind"] in CLIPBOARD_ACTIONS
+                and decision["expectation"] != {"kind": "state_change", "region": None}):
+            raise InvalidRequest(-32602, base + "/decision/expectation", "invalid",
+                                 "state_change with no region")
+
+
+def clipboard_action(action):
+    kind = action["kind"]
+    if kind == "key":
+        return _CLIPBOARD_KEYS.get((action.get("keysym") or "").lower())
+    return kind if kind in CLIPBOARD_ACTIONS else None
 
 
 def _minimal_decision(observation, action):
@@ -598,7 +614,7 @@ def _minimal_decision(observation, action):
         expectation = {"kind": "changed_region", "region": action["region"]}
     elif kind == "click":
         slots["element_id"] = action["target"]
-    else:
+    elif kind not in CLIPBOARD_ACTIONS:
         field = {"type": "text", "key": "keysym"}[kind]
         slots[field] = action[field]
     return dict(schema="cu.action/v1", observation=observation, action=dict(kind=kind, **slots),
@@ -618,7 +634,9 @@ class OperationRegistry:
             if not callable(handlers.get(op)):
                 continue
             name, description = _declared(op, profile)
-            minimal = _MINIMAL if op == _PROPOSE and (not provisioned or facade) else None
+            minimal = None
+            if op == _PROPOSE and (not provisioned or facade):
+                minimal = _MINIMAL if provisioned else _OWNED_MINIMAL
             extra = {"detail": {"type": "boolean"}} if op == _CAPABILITIES else None
             self._operations[op] = _Operation(description, spec.request_id, spec.context, spec.args, minimal, extra,
                                               nested_context=op == _CLOSE and not provisioned)

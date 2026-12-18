@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.0.33 — 2026-12-18
+
+The delta starts at REL32 Product integration `a6b803284c55c5aa2971f45285fade06820f1dad` and Lab receipt `14fb12df63d7748e5f0c6f76cb23232fad2fc516` [CITED]. For issue #84, `lab.lock` advances from `bf992f0703f7f007f652389e3e0845051439b1aa` to Lab integration HEAD `46eec70641a899324debdf2dbba630691472cf8e`. The Product pin equals Lab HEAD at this cut [MEASURED], satisfying the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
+### Bounded MCP runs
+
+- **MU27** [Live Lab Browser fixtures] Editable CDP click and type now follow the offers in `result.run.cdp_steps`. Before, editable click plus type refused with `stale_browser_target`, and standalone type refused with `unsupported_capability`. Those cases now settle with exact readback in 3/3 fixture cases [CITED]. Unoffered and select controls still refuse with `unsupported_capability`, an offer covered after observation with `stale_browser_target`, and editable click with document proof with `unsupported_expectation`. Each refusal dispatched zero inputs [CITED]. Matched before/after timing is absent (Product `003de8e`, Lab receipt `24a5c00`).
+- **MU36** [Live Lab Browser and Tk fixtures] `standpoint_propose` and `standpoint_run` share a Browser canvas click witness that requires prompt paint at the click point and an unchanged perimeter. Browser canvas proposals and chained Runs previously returned `UNPROVED` / `region_change_unproved` despite delivered input. Now 3/3 proposals settle and 3-click Runs complete with `verified_prefix=3` for both independent and non-independent steps [CITED]. Tk still settles. Outside, no-op, hover-only and full-window changes remain `UNPROVED`. Matched timing and installed qualification are absent (Product `e39458d`, Lab receipt `617fde1`).
+
+### MCP observation and input
+
+- **HV037** [Lab Browser and Program fixtures] Visual text input previously rejected tabs with `tab_in_text` and omitted receiver-specific offers. `standpoint_observe` now advertises `exact-text-single-line` or `exact-text-multiline` when the focused receiver can establish readback. Chrome inputs and textareas use DOM readback, GTK uses private clipboard insertion with readback, and unregistered Tk remains `text_keymap_only`. A failed Chrome snapshot clears the receiver. Observation admission retains precedence over text limitations, and refusal details follow the closed schema. Matched before/after timing and installed qualification are absent (Product `a27ffb5`, Lab receipt `6d57168`).
+- **MU32** [Live Lab Chrome fixtures] On canvas-only pages, `standpoint_observe` now keeps `browser_visual_pending` until the captured pixels show paint and reports `tabs[].visual_status=visual_unpainted` when the 5 s watch expires [CITED]. The delayed-canvas fixture measured 0/3 successful readiness cases on the v0.0.29 closure replay and 3/3 after the fix, with OCR reading the expected canvas text [CITED]. Static text and already painted content retain their readiness behavior. Matched timing and installed x86_64 replay are absent (Product `31eee22`, Lab receipt `eaa8b00`).
+
+### Lab measurements and evidence maps
+
+- **MU26** [Lab only] The grouped Browser comparison previously reported `SKIPPED` when the native chain offer was unavailable. It now reports `NOT_APPLICABLE` with exit 0 for an absent or false offer, and `FAILED` with exit 1 for a non-boolean `result.run.chain` [CITED]. The receipt records the public MCP chain field still reserved with `-32602` and zero dispatches [CITED]. Grouped throughput is absent (Lab integration `c19f11d`, Lab receipt `260e4bf`).
+- **MAP32** [Documentation and Lab projections] Refreshes the evidence maps, indexes post-REL32 receipts and adds stale-coordinate contrasts. Compared with MAP31, the Product map grew by 254 bytes and 207 o200k_base tokens to 30,140 bytes and 7,813 tokens. The Lab map grew by 146 bytes and 116 tokens to 15,136 bytes and 4,227 tokens. The tool-map check recorded 16 MCP tools and zero unexplained drift [CITED]. Matched timing is absent (Product `33f4465`, Lab receipt `46eec70`).
+
+### Inherited packaging and compaction
+
+- **WHL1** [Wheel source inventory] Restored the offline wheel and bootstrap build by synchronizing the source inventory after planner retirement. The historical inventory accounted for 85 tracked paths, with 38 wheel-source and 47 source-only. The historical compaction census at `6f7b390` measured a decrease from 860,048 to about 766,000 o200k_base tokens [CITED]. A fresh compaction census and matched build timing are absent (Product `ecba49f`, Lab receipt `6363d63`).
+
+**Known issue (#56).** The external report of inert clicks settling during 600 ms and 1,000 ms hover fades remains open [CITED]. MU36's hover-only contrasts return `UNPROVED` in Lab. A current installed rerun of the original report is absent. P9R fixed PERF9's early hover release for multi-frame fades. On the historical X86C cut (`fc5b3d6`), hover paint starting roughly 325–450 ms after motion could still let an inert visual click report `SETTLED` [CITED]. AUDP9R shipped in v0.0.16 and is inherited here. Its delayed-paint fixtures returned `UNPROVED` for 380 ms hover paint and a 400 ms CSS fade [CITED] (Product `ad4330b`, Lab receipt `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
+**Linux x86_64 assets.** Published v0.0.32 includes the x86_64 wheel, installer and checksums, and its hosted release workflow completed successfully [CITED]. Hosted qualification for this cut is absent. [v0.0.32 assets](https://github.com/oguirado/Standpoint/releases/tag/v0.0.32) · [Hosted run](https://github.com/oguirado/Standpoint/actions/runs/50275801173)
+
 ## 0.0.32 — 2026-12-18
 
 The delta starts at REL31 Product integration `d7b6a6f15eae3bdf72343f6af5ea875a08c779a4` (accepted writer `ea4f4a8c1209340176ea15c33b97c58e56ef5f43`, Lab receipt `92bee6dd65e57c0cb18213212c5c491d2e44f103`) [CITED]. For issue #84, `lab.lock` advances from `3852519c493bc5884835fd2e067ec071548e1764` to Lab integration HEAD `bf992f0703f7f007f652389e3e0845051439b1aa` [MEASURED]. The pin satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)

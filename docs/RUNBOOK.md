@@ -47,7 +47,31 @@ For OCR, request `include: ["ocr"]` on observe. For the ready observation, use `
 
 An owned Browser view may carry `browser_visual_pending` even with CDP targets. A blank pending view omits OCR and label extraction. Observe again when you need painted content. For a Program raster gesture, use compact observe or include `"targets"` in the explicit view and check its advertised action and current context. [Readiness and observation evidence](../MAP.md#promises)
 
+For Program structure, inspect `ax_coverage` when present. Its scope is `window` or `spreadsheet`. A `partial` walk carries reasons and `omitted_subtrees`. `ax_viewport_unproved` means the walk could not enclose a viewport and its controls may be unread. `ax_click_inventory_changed` reports a separate change to the click inventory. A label-bound click needs complete control readback, and the native receiver rechecks its extents before input. [Observation schema](../contracts/observation-v1.schema.json) · [Program evidence](../MAP.md#promises)
+
 Compact observations with CDP or AT-SPI targets return visual mark geometry without labels by default. When retained marks are unlabeled for this reason, the reply includes `visual_marks.labels = "on_request"` and the `mark_labels_on_request` limitation. Request `include: ["labels"]` for mark labels or include `"ocr"` in a compact view for labels and a separate full-frame OCR read. Views without semantic targets label their visual marks by default. Retained marks that need Tesseract use one bounded batch with an isolated page per crop. Labels describe the current frame. Action verification uses its own effect evidence.
+
+### Insert exact text
+
+Read `capabilities.actions`, `capabilities.effects` and `limitations` on a fresh observation. Use `type_visible` with that observation's context and a region covering the focused editor. The text is normalized to NFC and accepts up to 1,024 UTF-8 bytes [CITED] after normalization. The semantic `type` proposal accepts ASCII and has its own receiver rules.
+
+| Focused receiver | Observation effect | Insertion |
+|---|---|---|
+| Owned Chrome text input | `exact-text-single-line` | Plain text. The owned field and document must still match. |
+| Owned Chrome textarea | `exact-text-multiline` | Plain text, line feeds and literal tabs. CDP inserts text outside the X keymap and verifies the value and selection. |
+| Owned Program with a focused single-line AT-SPI editor | `exact-text-single-line` | Plain text. The active X keymap supplies available strokes. Other Unicode uses an available private clipboard and exact value and caret readback. |
+| Owned Program with a focused multiline AT-SPI editor | `exact-text-multiline` | Plain text, line feeds and literal tabs. Tabs use the private clipboard, whose ownership and recipient are checked at delivery. |
+| Program without a qualified editable receiver, including unregistered Tk controls | `text_keymap_only` limitation | The active X keymap must represent every stroke. Exact insertion is unproved and literal tabs are refused. |
+
+When `literal_tab_unsupported` appears, focus an eligible multiline editor and observe again before submitting TSV. `key_visible` with `Tab` sends the Tab key for navigation or app shortcuts. A single-line offer reports `multiline_text_unsupported` for line feeds. When no exact receiver is witnessed, Browser raster actions can still send supported keymap strokes within the owned surface.
+
+### Copy and paste in an owned session
+
+On Profile D, look for `private-clipboard-copy` and `private-clipboard-paste` in the focused receiver's observation `capabilities.effects`. Submit `{"kind":"copy"}` with the source observation context. Copy requires a nonempty selection in an eligible text control and a vacant X11 clipboard on the private display. The selected bytes stay in the session and retain their original UTF-8 encoding, up to 1,024 bytes [CITED] of text without control characters.
+
+Focus and observe the destination in the same Chrome document or Program drawable. Submit `{"kind":"paste"}` with the new context. The receiver must still match at dispatch. Paste verifies the complete replacement value and caret, and returns its SHA-256 digest. Program releases its temporary X11 clipboard owner after transfer. A proved copy remains available if an acknowledged paste lacks readback. Password and other sensitive fields are excluded from the available receivers.
+
+The `key` actions `Ctrl+C` and `Ctrl+V` use the same clipboard operations in eligible Browser and Program sessions. Prepared serial VMs use `Ctrl+C` for line interrupt. Rejoin an interrupted proposal with `standpoint_wait_verify` to recover its receipt and dispatch count.
 
 ## Hand over an existing selection
 
@@ -140,7 +164,7 @@ Verify the signed release tag or hosted asset attestation, checksums and runtime
 
 For paired qualification, compare `git show HEAD:lab.lock` in Product with `git rev-parse HEAD` in Lab. Exact-release mode requires equality. Run the Lab runner with `--mode exact-release --scope full` against those immutable revisions. Record both commits, lock digests, case IDs, terminal statuses and exact artifact digests. A later Lab log commit needs the serial integration pin update and a fresh qualification run.
 
-The REL31 Lab log `92bee6d` records an aarch64 wheel, RECORD and MCP build handshake [CITED]. It follows the Lab revision in `lab.lock`, which supplies the exact-release qualification input. Installed exact-pair, hosted REL31 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0031--2026-12-18) · [Install and release evidence](../MAP.md#promises)
+REL32 `lab.lock` pins `bf992f0703f7f007f652389e3e0845051439b1aa` [MEASURED]. The later Lab log `14fb12d` records the aarch64 wheel, RECORD and MCP build handshake at Product `3e1f799` [CITED]. Installed exact-pair, hosted REL32 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0032--2026-12-18) · [Install and release evidence](../MAP.md#promises)
 
 For each issue, record the parent failure or an independently planted contrast, the candidate result and observable effect or refusal, and cleanup. An accepted fixture can substantiate its case and environment. Installed or hosted status requires a receipt for that route and revision. [Open issues](../README.md#support)
 

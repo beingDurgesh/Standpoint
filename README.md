@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-Python owns session custody, observation projection and MCP recovery. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks the effect. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run`. Clients use the advertised routes, proof requirements and budgets, and can rejoin the verified prefix after a lost reply. Owned sessions support an opt-in private viewer for human handback. An operator-linked existing selection has a separate Up/Down proposal path. The Lab indexes source fixtures, historical installed runs and release qualification. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
+Python owns session custody, observation projection and MCP recovery. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks the effect. Program observations can report bounded accessibility coverage in `ax_coverage`. Saved graphical endpoints can pin their viewer runtime to the endpoint revision. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run`, which reports available routes, proof requirements and budgets. Clients can rejoin the verified prefix after a lost reply. Owned sessions support private viewer handback, and operator-linked selections have an Up/Down proposal path. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
 
 ## Support
 
-Version 0.0.32 adds qualified local HTML and text documents in owned Chrome, reports Program accessibility coverage and improves Program reads during private viewer capture. Full installed qualification is pending. [Release notes](CHANGELOG.md#0032--2026-12-18)
+Version 0.0.33 adds receiver-specific exact-text offers and improves owned Chrome canvas readiness, canvas click settlement and editable `standpoint_run` actions in Lab fixtures. Full installed qualification is pending. [Release notes](CHANGELOG.md#0033--2026-12-18)
 
 | Surface | Evidence |
 |---|---|

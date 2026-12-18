@@ -1081,6 +1081,8 @@ class EditorRecording:
 
 def validate_proposal_reply(result, proposal, *, expected_digest=None):
     """Join a native terminal to the exact submitted proposal before using its status."""
+    from standpoint.protocol import clipboard_action
+
     terminal = result["terminal"]
     status, dispatches = terminal["status"], terminal["dispatch_count"]
     kind = proposal["decision"]["action"]["kind"]
@@ -1093,6 +1095,9 @@ def validate_proposal_reply(result, proposal, *, expected_digest=None):
            and ((status == "settled" and dispatches == int(kind not in ("wait", "done"))
                  and (kind == "wait" or isinstance(terminal.get("effect"), dict)))
                 or (status == "refused" and dispatches == 0 and isinstance(terminal.get("reason"), str))
+                or (status == "unproved" and dispatches == 1
+                    and clipboard_action(proposal["decision"]["action"]) == "paste"
+                    and isinstance(terminal.get("reason"), str))
                 or (status == "unknown" and dispatches in (None, 1) and isinstance(terminal.get("reason"), str))),
            "invalid proposal terminal")
     return terminal

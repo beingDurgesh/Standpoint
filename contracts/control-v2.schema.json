@@ -103,6 +103,15 @@
         "action": {"$ref": "decision-v1.schema.json#/$defs/MinimalAction"}
       }
     },
+    "OwnedMinimalProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "action"],
+      "properties": {
+        "context": {"$ref": "#/$defs/OpaqueContext"},
+        "action": {"$ref": "decision-v1.schema.json#/$defs/OwnedMinimalAction"}
+      }
+    },
     "Envelope": {
       "type": "object",
       "additionalProperties": false,
@@ -162,6 +171,12 @@
       "additionalProperties": false,
       "required": ["decision"],
       "properties": {"decision": {"$ref": "decision-v1.schema.json#/$defs/Decision"}}
+    },
+    "OwnedPropose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": {"decision": {"$ref": "decision-v1.schema.json#/$defs/OwnedDecision"}}
     },
     "WaitVerify": {
       "type": "object",
@@ -361,7 +376,7 @@
           "properties": {
             "op": {"const": "standpoint.propose"},
             "context": {"$ref": "#/$defs/Target"},
-            "args": {"$ref": "#/$defs/Propose"}
+            "args": {"$ref": "#/$defs/OwnedPropose"}
           }
         },
         {

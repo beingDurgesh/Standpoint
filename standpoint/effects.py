@@ -46,6 +46,8 @@ _EFFECTS = {
     "program-control-value": ("state_changed", {"click"}),
     "program-control-state": ("state_changed", {"click"}),
     "program-modal-closed": ("state_changed", {"key"}),
+    "private-clipboard-copy": ("state_changed", {"copy"}),
+    "private-clipboard-paste": ("edit_verified", {"paste"}),
     "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible",
                                                  "scroll", "drag", "double_click", "right_click"}),
 }
@@ -130,6 +132,8 @@ class _EffectProof:
                 self.region and valid_sha256(self.region_before_sha256)
                 and valid_sha256(self.region_after_sha256)
                 and self.region_before_sha256 != self.region_after_sha256):
+            return None
+        if self.kind in {"private-clipboard-copy", "private-clipboard-paste"} and not valid_sha256(self.value_sha256):
             return None
         if (effect and self.action in effect[1] and self.target
                 and self.before_frame and self.after_frame and self.before_frame != self.after_frame):
