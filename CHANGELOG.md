@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.0.35 — 2026-12-18
+
+The release delta starts at REL34 Product integration `3d4cf584379fc9ee0b53948ad54230e7ac972adb` and Lab receipt `11dbd20c920afc7c9a70712ca744fbd82c89acdd` [MEASURED]. For issue #84, `lab.lock` advances from `fd9ecc1f32486d4b276a9065ac8488776baa056e` to Lab integration HEAD `00a0d3d05e11ada91634f218a837eaf5c47e465d` [MEASURED]. The pin satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
+### MCP request recovery and observations
+
+- **HV044** [Open and proposal retries] Duplicate `standpoint_session_open` and `standpoint_propose` requests used to return `ACCEPTED` immediately while the original request was in flight. They now join within the original deadline. A completed retry can return the retained observation and unspent context while the original authority checks hold. A stale or consumed view yields `next_action=observe`, and a busy session still yields `HOLD` [CITED]. Matched before/after timing is absent. Product `93db876`, Lab receipt `7689e55`.
+- **HV047** [Compact observations] `standpoint_observe` previously truncated retained targets beyond the compact limit. Clients can now follow `next_cursor` with `standpoint_observe(cursor=...)` to recover retained Browser and Program target IDs and mark labels in capture order. A stale or foreign cursor returns `STALE_FRAME` without page rows. The Lab fixture recorded 11,197 bytes and 3,651 o200k_base tokens for compact paging versus 13,345 bytes and 4,077 tokens for full observation [CITED]. Installed `test_issue_8`, hosted x86_64 qualification and the cause of the canvas OCR block miss are absent. Product `dc466dc`, Lab receipt `7c66245`.
+- **HV053** [Documentation] The Runbook records typed RPC ID reuse, transport refusals, admitted cancellation and recovery of the original request. Matched before/after timing is absent. Product `b7cadde`, Lab receipt `00a0d3d`. [MCP transport interruption](docs/RUNBOOK.md#mcp-transport-interruption)
+
+### Timing audit and internal OCR work
+
+- **HV045** [Program observation timing] `dispatch_breakdown.ocr` counts requested full-frame OCR. Mark scanning and crop labeling are attributed to `marks`. When the retained-mark labeling attempt limit is reached, `limitations` reports `ocr_label_limit:cap=<N>,skipped=<M>` [CITED]. The timing-v1 schema is preserved. Matched before/after timing is absent. Product `4df7326`, Lab receipt `b15b8c4`.
+- **HV048** [Internal OCR cache] The old batch cache reran all crops when the inventory changed. The new cache reuses crops with matching RGB, geometry, scope and effective segmentation while rebuilding mark IDs for the current frame. The Lab fixture encoded 2 pages on a cold read, 1 after one crop moved or changed, and 0 on an exact repeat, with cold-read label parity [CITED]. Matched before/after wall time is absent. Product `42580fc`, Lab receipt `a3b3bd3`.
+
+**Inherited wheel packaging and compaction.** WHL1 synchronized the wheel inventory after planner retirement and restored offline source-wheel and bootstrap builds (Product `ecba49f`, Lab receipt `6363d63`). Its receipt accounted for 85 tracked paths, with 38 wheel-source and 47 source-only [CITED]. This cut has 93 tracked paths, with 38 wheel-source and 55 source-only [MEASURED]. At `6f7b390` the Product census went from 860,048 to about 766,000 o200k_base tokens [CITED]. A fresh census is absent.
+
+**Known issue (#56).** The external report of inert clicks settling during 600 ms and 1,000 ms hover fades remains open [CITED]. An installed rerun of the original report is absent. P9R fixed PERF9's early hover release for multi-frame fades. On the historical X86C cut (`fc5b3d6`), paint starting roughly 325–450 ms after motion could still let an inert visual click report `SETTLED` [CITED]. AUDP9R shipped in v0.0.16 and is inherited by this cut. Its Lab contrasts returned `UNPROVED` for 380 ms delayed hover paint and a 400 ms delayed CSS fade [CITED] (Product `ad4330b`, Lab receipt `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
 ## 0.0.34 — 2026-12-18
 
 The delta starts at REL33 Product integration `3010cfe00a4cbe90559f35c51a96efbbd0e2c46e` and Lab receipt `d100177c1cbdfefea8856cd3eeb5d781fd8e8467` [MEASURED]. For issue #84, `lab.lock` advances from `46eec70641a899324debdf2dbba630691472cf8e` to Lab integration HEAD `fd9ecc1f32486d4b276a9065ac8488776baa056e` [MEASURED]. The pin equals Lab HEAD at the cut and satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
@@ -746,7 +765,7 @@ This fix release prepares the prebuilt Linux `x86_64` assets for publication.
 
 This fix release prepares the prebuilt Linux `x86_64` assets for publication.
 
-- **PAR1** [Fixture/test] Raw control and MCP project top-level `next_action` and `retryable` for the handled refusal codes listed in the tool map, including aliases and replayed replies. Nested recovery hints are preserved. For validation errors (`-32602`), use `data.path`, `data.expected`, and `data.next_action` to correct the request (`4e38a8e`, lab `99515f3`).
+- **PAR1** [Fixture/test] Raw control and MCP project top-level `next_action` and `retryable` only when the reply `code` has a tool-map remedy. This applies to replays and preserves nested recovery hints. For validation errors (`-32602`), use `data.path`, `data.expected`, and `data.next_action` to correct the request (`4e38a8e`, lab `99515f3`).
 - **CLK1** [Fixture/test] Owned Chrome clicks replace the fixed 450 ms focus wait with a one-second baseline scaled to the host and bounded by the request deadline. Press and release acknowledgements prove delivery. Missing or late effect proof after those acknowledgements returns `UNPROVED`, and unknown delivery still returns `INPUT_UNCERTAIN`. This addresses the false `INPUT_UNCERTAIN` seen in the hosted `x86_64` release stage (`d487887`, lab `880c245`).
 - **Hosted smoke** [Installed CI, reported] The first passing hosted Linux `x86_64` smoke run was reported for `0.0.6`. The run receipt is unavailable in the release record. Hosted staging and asset publication for `0.0.7` are pending.
 

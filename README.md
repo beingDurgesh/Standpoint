@@ -8,7 +8,7 @@ Python owns session custody, observation projection and MCP recovery. Rust binds
 
 ## Support
 
-Version 0.0.34 improves owned Chrome close and Browser hover timing attribution, enables standard accessibility discovery on private Program session buses, and reduces status calls for bound proposals. Full installed qualification is pending. [Release notes](CHANGELOG.md#0034--2026-12-18)
+Version 0.0.35 pages compact Browser and Program observations, recovers still-usable observations when clients retry open or propose requests, and improves Program OCR timing attribution and crop reuse. Full installed qualification is pending. [Release notes](CHANGELOG.md#0035--2026-12-18)
 
 | Surface | Evidence |
 |---|---|

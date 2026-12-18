@@ -384,17 +384,17 @@
     "standpoint.observe": {
       "mcp_name": "standpoint_observe",
       "aliases": [],
-      "purpose": "Refresh an owned observation and publish its current offers.",
+      "purpose": "Refresh an owned observation or page its retained compact targets.",
       "lane_profiles": ["D", "P", "R"],
       "variants": [
         {
           "profiles": ["D"],
           "template": "dynamic-owned",
-          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ReceiverObservation"],
+          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ObservationTargetsPage", "contracts/control-v2.schema.json#/$defs/ReceiverObservation"],
           "handler": "standpoint.coordinator:SessionActor.observe",
           "guards": ["transport principal", "owned session", "current frame and inventory"],
-          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
-          "grant_spent": "retire the superseded frame",
+          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
+          "grant_spent": "A fresh capture retires the superseded frame. Paging retains the issuing frame.",
           "proof": [
             {
               "level": "read_only",
@@ -405,10 +405,10 @@
           "remedies": ["-32602", "NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
           "recovery": "Recapture after frame replacement or a lost image.",
           "limits": ["ocr_languages accepts one to four distinct language IDs."],
-          "cost": "One MCP call with capture and optional OCR or PNG.",
-          "refusal_tests": ["foreign_observation", "replaced_window"],
+          "cost": "One MCP call per capture or page, with optional OCR. A fresh capture can include PNG.",
+          "refusal_tests": ["foreign_observation", "replaced_window", "stale_observation_cursor"],
           "description": "Observe the session.",
-          "input_sha256": "2cafff14838dd783d72f9aa78e091c4179969476ff712319fc43905d4cadda9a"
+          "input_sha256": "93343ee709ed7104a8bbf4d26961c5aa785b44b806b2b0c57f34b33c9a4192a7"
         },
         {
           "profiles": ["P", "P-viewer"],

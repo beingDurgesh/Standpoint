@@ -18,7 +18,7 @@ use std::{
     io::{ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -36,7 +36,7 @@ const LABEL_CROP_LIMIT: usize = 1024;
 const LABEL_PAGE_LIMIT: usize = 1024;
 const LABEL_PIXEL_LIMIT: usize = 256 * 1024;
 const LABEL_CHAR_LIMIT: usize = 128;
-const LABEL_BATCH_CACHE_LIMIT: usize = 16;
+const LABEL_CACHE_LIMIT: usize = 16 * LABEL_LIMIT;
 
 /// Bound local OCR work by the caller's monotonic expiry and a snapshot of LOAD.
 #[derive(Clone, Copy)]
@@ -427,6 +427,10 @@ const OCR_DATA_UNAVAILABLE: &str = "ocr_data_unavailable";
 const OCR_BINARY_UNAVAILABLE: &str = "ocr_binary_unavailable";
 const OCR_INVALID_LANG: &str = "ocr_invalid_lang";
 const OCR_LANG_LIMIT: usize = 4;
+const OCR_BLOCK_PSM: &str = "11";
+const OCR_BLOCK_CONFIG: &str = "tsv";
+const BLOCK_CACHE_LIMIT: usize = 16;
+const BLOCK_CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct Ocr {
     binary: Executable,
@@ -436,19 +440,14 @@ struct Ocr {
 }
 
 #[derive(PartialEq, Eq)]
-struct LabelPageKey {
+struct LabelCropKey {
     mark_area: BoxPx,
     crop_area: BoxPx,
     rgb_sha256: [u8; 32],
-    page_sha256: [u8; 32],
-    page_size: (usize, usize),
-    ink_height: usize,
-    ink_bands: usize,
-    whitelist: Option<&'static str>,
 }
 
 #[derive(PartialEq, Eq)]
-struct LabelBatchKey {
+struct OcrScope {
     host: String,
     session: String,
     control_epoch: u64,
@@ -457,27 +456,120 @@ struct LabelBatchKey {
     directory: PathBuf,
     languages: Vec<String>,
     traineddata: Vec<FileIdentity>,
+}
+
+impl OcrScope {
+    fn new(frame: &Frame, ocr: &Ocr) -> Self {
+        Self {
+            host: frame.host.clone(),
+            session: frame.session.clone(),
+            control_epoch: frame.control_epoch,
+            geometry_epoch: frame.geometry_epoch,
+            image: ocr.binary.image.clone(),
+            directory: ocr.directory.clone(),
+            languages: ocr.languages.clone(),
+            traineddata: ocr.traineddata.clone(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct BlockCacheKey {
+    scope: OcrScope,
+    pid: u32,
+    start_time: u64,
+    xid: u32,
+    extent: (usize, usize),
+    rgb_sha256: [u8; 32],
+    scale: u64,
+    segmentation: &'static str,
+    tsv_config: FileIdentity,
+}
+
+type OcrBlocks = (String, Vec<(String, BoxPx)>);
+
+struct CachedBlocks {
+    key: BlockCacheKey,
+    expires: Instant,
+    blocks: OcrBlocks,
+}
+
+fn block_cache() -> MutexGuard<'static, VecDeque<CachedBlocks>> {
+    static CACHE: Mutex<VecDeque<CachedBlocks>> = Mutex::new(VecDeque::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let now = Instant::now();
+    cache.retain(|entry| entry.expires > now);
+    cache
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LabelMode {
     segmentation: &'static str,
     whitelist: Option<&'static str>,
-    pages: Vec<LabelPageKey>,
 }
 
-struct CachedLabelBatch {
-    key: LabelBatchKey,
-    labels: Vec<Option<MarkLabel>>,
+impl LabelMode {
+    fn combine(self, other: Self) -> Self {
+        // The CLI uses one mode for the batch. Reserve block mode for multiline crops.
+        let segmentation = match (self.segmentation, other.segmentation) {
+            (left, right) if left == right => left,
+            ("6", _) | (_, "6") => "6",
+            _ => "7",
+        };
+        Self {
+            segmentation,
+            whitelist: self.whitelist.filter(|_| self.whitelist == other.whitelist),
+        }
+    }
 }
 
-impl CachedLabelBatch {
+#[derive(Clone)]
+struct CropLabel {
+    preferred: LabelMode,
+    recognized_with: LabelMode,
+    label: Option<MarkLabel>,
+}
+
+struct CachedLabelCrop {
+    scope: Arc<OcrScope>,
+    key: LabelCropKey,
+    value: CropLabel,
+}
+
+impl CachedLabelCrop {
     fn store(self, cache: &mut VecDeque<Self>) {
-        cache.retain(|entry| entry.key != self.key);
-        if cache.len() == LABEL_BATCH_CACHE_LIMIT {
+        cache.retain(|entry| entry.key != self.key || entry.scope != self.scope);
+        if cache.len() == LABEL_CACHE_LIMIT {
             cache.pop_front();
         }
         cache.push_back(self);
     }
 }
 
-static LABEL_BATCH_CACHE: Mutex<VecDeque<CachedLabelBatch>> = Mutex::new(VecDeque::new());
+fn label_cache() -> MutexGuard<'static, VecDeque<CachedLabelCrop>> {
+    static CACHE: Mutex<VecDeque<CachedLabelCrop>> = Mutex::new(VecDeque::new());
+    CACHE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct PendingLabel<'mark, 'rgb> {
+    mark: &'mark mut VisualMark,
+    key: LabelCropKey,
+    crop: Crop<'rgb>,
+}
+
+enum LabelSource<'a> {
+    Cached(CropLabel, Crop<'a>),
+    Page(LabelPage),
+}
+
+impl LabelSource<'_> {
+    fn preferred(&self) -> LabelMode {
+        match self {
+            Self::Cached(cached, _) => cached.preferred,
+            Self::Page(page) => page.mode(),
+        }
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,6 +583,7 @@ enum LabelBatchStage {
 thread_local! {
     static LABEL_BATCH_TRACE: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
     static LABEL_BATCH_EXPIRE_AT: std::cell::Cell<Option<LabelBatchStage>> = const { std::cell::Cell::new(None) };
+    static LABEL_ENCODED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_label_deadline(deadline: Instant, #[cfg(test)] stage: LabelBatchStage) -> Result<()> {
@@ -653,6 +746,13 @@ impl Ocr {
             TESSDATA_DIRS.iter().map(Path::new),
             explicit,
         )
+    }
+
+    fn resolve_bounded(languages: Option<&[&str]>, budget: OcrBudget) -> Result<(Self, Instant)> {
+        Self::validate_languages(languages)?;
+        let deadline = budget.deadline(5.0 * budget.scale);
+        remaining(deadline)?;
+        Ok((Self::resolve(languages)?, deadline))
     }
 
     fn resolve_in<'a>(
@@ -839,7 +939,7 @@ impl<'a> Raster<'a> {
     ) -> VisualMarks {
         let mut result = marks.cleared(Some(Ocr::status(ocr.as_ref())));
         let ocr = ocr.as_ref().map_err(Clone::clone);
-        let (mut attempted, mut pages, mut page_keys, mut pending) = (0, vec![], vec![], vec![]);
+        let (mut attempted, mut pending) = (0, vec![]);
         for (index, mark) in result.marks.iter_mut().enumerate() {
             if indices.is_some_and(|indices| indices.binary_search(&index).is_err()) {
                 continue;
@@ -852,52 +952,30 @@ impl<'a> Raster<'a> {
             let prepared = remaining(deadline)
                 .and_then(|_| self.mark_label_crop(mark.area))
                 .and_then(|(crop_area, crop)| {
-                    let page = crop.label_page()?;
-                    ocr.clone()?;
-                    remaining(deadline)?;
-                    Ok((crop_area, crop, page))
-                });
-            match prepared {
-                Ok((
-                    _,
-                    _,
-                    LabelPage {
-                        glyph: Some(glyph), ..
-                    },
-                )) => mark.set_label(Ok(MarkLabel::from_ocr(glyph))),
-                Ok((crop_area, crop, page)) => {
+                    if let Err(fault) = &ocr {
+                        // Keep crop-local failures when the OCR dependency is unavailable.
+                        crop.label_page()?;
+                        return Err(fault.clone());
+                    }
+                    crop.check_label_extent()?;
                     let mut rgb = Sha256::new();
                     crop.rows().for_each(|row| rgb.update(row));
-                    page_keys.push(LabelPageKey {
+                    let key = LabelCropKey {
                         mark_area: mark.area,
                         crop_area,
                         rgb_sha256: rgb.finalize().into(),
-                        page_sha256: Sha256::digest(&page.pixels).into(),
-                        page_size: (page.width, page.height),
-                        ink_height: page.ink_height,
-                        ink_bands: page.ink_bands,
-                        whitelist: page.whitelist,
-                    });
-                    pages.push(page);
-                    pending.push(mark);
-                }
+                    };
+                    Ok((key, crop))
+                });
+            match prepared {
+                Ok((key, crop)) => pending.push(PendingLabel { mark, key, crop }),
                 Err(fault) => mark.set_label(Err(fault)),
             }
         }
-        if !pending.is_empty() {
-            let workers = budget.workers;
-            match ocr.and_then(|ocr| ocr.labels(self.frame, deadline, workers, &pages, page_keys)) {
-                Ok(labels) => {
-                    for (mark, label) in pending.into_iter().zip(labels) {
-                        mark.set_label(Ok(label));
-                    }
-                }
-                Err(fault) => {
-                    for mark in pending {
-                        mark.set_label(Err(fault.clone()));
-                    }
-                }
-            }
+        if let Ok(ocr) = ocr
+            && !pending.is_empty()
+        {
+            ocr.label_crops(self.frame, deadline, budget.workers, pending);
         }
         result
     }
@@ -966,6 +1044,7 @@ impl<'a> Raster<'a> {
         require(fits((x, y, w, h), width, height), "invalid_crop")?;
         // Width and height now fit u16; row and byte offsets fit the parent's verified extent.
         Ok(Crop {
+            full_frame: ((x, y, w, h) == (0, 0, width, height)).then_some(f),
             rows: &self.rgb[y * f.stride..(y + h) * f.stride],
             stride: f.stride,
             offset: x * 3,
@@ -977,6 +1056,7 @@ impl<'a> Raster<'a> {
 
 /// Borrowed parent rows. Horizontal crops keep the parent's stride and skip its margins.
 pub struct Crop<'a> {
+    full_frame: Option<&'a Frame>,
     rows: &'a [u8],
     stride: usize,
     offset: usize,
@@ -1021,7 +1101,10 @@ impl Crop<'_> {
     }
 
     pub fn ocr_bounded(&self, languages: Option<&[&str]>, budget: OcrBudget) -> Result<String> {
-        Ok(self.read_ocr(languages, budget, OcrMode::Text)?.0)
+        let (ocr, deadline) = Ocr::resolve_bounded(languages, budget)?;
+        ocr.read(deadline, budget.workers, OcrMode::Text, |out| {
+            self.encode(out, Some(deadline))
+        })
     }
 
     /// Read sparse text and crop-local line boxes.
@@ -1030,32 +1113,91 @@ impl Crop<'_> {
         languages: Option<&[&str]>,
         budget: OcrBudget,
     ) -> Result<(String, Vec<(String, BoxPx)>)> {
-        let (tsv, deadline) = self.read_ocr(languages, budget, OcrMode::Blocks)?;
+        let (ocr, deadline) = Ocr::resolve_bounded(languages, budget)?;
+        let key = self.block_cache_key(&ocr, budget, deadline)?;
+        if let Some(key) = &key {
+            let cached = block_cache()
+                .iter()
+                .find(|entry| &entry.key == key)
+                .map(|entry| (entry.expires, entry.blocks.clone()));
+            if let Some((expires, blocks)) = cached
+                && ocr.check_block_dependencies(&key.tsv_config).is_ok()
+                && expires > Instant::now()
+            {
+                remaining(deadline)?;
+                return Ok(blocks);
+            }
+        }
+
+        let tsv = ocr.read(deadline, budget.workers, OcrMode::Blocks, |out| {
+            self.encode(out, Some(deadline))
+        })?;
         let blocks = parse_ocr_blocks(&tsv, self.width, self.height)?;
+        let entry = key
+            .filter(|key| ocr.check_block_dependencies(&key.tsv_config).is_ok())
+            .map(|key| CachedBlocks {
+                key,
+                expires: Instant::now() + BLOCK_CACHE_TTL,
+                blocks: blocks.clone(),
+            });
         remaining(deadline)?;
+        if let Some(entry) = entry {
+            let mut cache = block_cache();
+            remaining(deadline)?;
+            cache.retain(|prior| prior.key != entry.key);
+            if cache.len() == BLOCK_CACHE_LIMIT {
+                cache.pop_front();
+            }
+            cache.push_back(entry);
+        }
         Ok(blocks)
     }
 
-    fn read_ocr(
+    fn block_cache_key(
         &self,
-        ids: Option<&[&str]>,
+        ocr: &Ocr,
         budget: OcrBudget,
-        mode: OcrMode<'_>,
-    ) -> Result<(String, Instant)> {
-        Ocr::validate_languages(ids)?;
-        let deadline = budget.deadline(5.0 * budget.scale);
-        remaining(deadline)?;
-        let encode = |out: &mut File| self.encode(out, Some(deadline));
-        Ok((
-            Ocr::resolve(ids)?.read(deadline, budget.workers, mode, encode)?,
-            deadline,
-        ))
+        deadline: Instant,
+    ) -> Result<Option<BlockCacheKey>> {
+        let Some(frame) = self.full_frame else {
+            return Ok(None);
+        };
+        // The named config affects the TSV read. Reuse requires its verified identity.
+        let path = ocr.directory.join("configs").join(OCR_BLOCK_CONFIG);
+        let Ok((tsv_config, _)) = FileIdentity::open(&path, &ocr.directory, OCR_DATA_UNAVAILABLE)
+        else {
+            return Ok(None);
+        };
+        if tsv_config.path != path {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        for chunk in self.rows.chunks(64 * 1024) {
+            remaining(deadline)?;
+            digest.update(chunk);
+        }
+        Ok(Some(BlockCacheKey {
+            scope: OcrScope::new(frame, ocr),
+            pid: frame.pid,
+            start_time: frame.start_time,
+            xid: frame.xid,
+            extent: (self.width, self.height),
+            rgb_sha256: digest.finalize().into(),
+            scale: budget.scale.to_bits(),
+            segmentation: OCR_BLOCK_PSM,
+            tsv_config,
+        }))
+    }
+
+    fn check_label_extent(&self) -> Result<()> {
+        let (width, height) = (self.width, self.height);
+        let small = width.max(height) <= LABEL_CROP_LIMIT && width * height <= LABEL_PIXEL_LIMIT;
+        require(small, "ocr_crop_limit")
     }
 
     fn label_page(&self) -> Result<LabelPage> {
+        self.check_label_extent()?;
         let (width, height) = (self.width, self.height);
-        let small = width.max(height) <= LABEL_CROP_LIMIT && width * height <= LABEL_PIXEL_LIMIT;
-        require(small, "ocr_crop_limit")?;
         let pixels: Vec<_> = self
             .rows()
             .flat_map(|row| {
@@ -1137,6 +1279,24 @@ struct LabelPage {
 }
 
 impl LabelPage {
+    fn mode(&self) -> LabelMode {
+        LabelMode {
+            segmentation: self.segmentation,
+            whitelist: self.whitelist,
+        }
+    }
+
+    fn label(&self, text: &str) -> Option<MarkLabel> {
+        // Small one-band glyphs can be misread as two disconnected bars.
+        let bars = self.ink_height <= 12 && text == "=" && self.ink_bands != 2;
+        let allowed = |set: &str| text.chars().all(|c| set.contains(c));
+        if bars || !self.whitelist.is_none_or(allowed) {
+            None
+        } else {
+            MarkLabel::from_ocr(text)
+        }
+    }
+
     fn from_ink(width: usize, height: usize, ink: &[bool], gray: &[u8]) -> Result<Self> {
         let (mut left, mut top) = (width, height);
         let (mut right, mut bottom) = (0, 0);
@@ -1265,6 +1425,8 @@ fn encode_label_pages(pages: &[LabelPage], mut out: impl Write, deadline: Instan
         out.write_all(&[0][..padding as usize])?;
         offset = next;
     }
+    #[cfg(test)]
+    LABEL_ENCODED_PAGES.set(pages.len());
     Ok(())
 }
 
@@ -1520,101 +1682,158 @@ impl Ocr {
             .try_for_each(|file| unchanged(file, OCR_DATA_UNAVAILABLE))
     }
 
-    fn check_label_dependencies(&self) -> Result<()> {
+    fn check_dependencies(&self) -> Result<()> {
         unchanged(&self.binary.image, OCR_BINARY_UNAVAILABLE)?;
         self.check_traineddata()
     }
 
-    fn labels(
+    fn check_block_dependencies(&self, tsv_config: &FileIdentity) -> Result<()> {
+        self.check_dependencies()?;
+        unchanged(tsv_config, OCR_DATA_UNAVAILABLE)
+    }
+
+    fn label_crops(
         &self,
         frame: &Frame,
         deadline: Instant,
         workers: usize,
-        pages: &[LabelPage],
-        page_keys: Vec<LabelPageKey>,
+        pending: Vec<PendingLabel<'_, '_>>,
+    ) {
+        let scope = Arc::new(OcrScope::new(frame, self));
+        let cached: Vec<_> = {
+            let cache = label_cache();
+            let eligible: Vec<_> = cache.iter().filter(|entry| entry.scope == scope).collect();
+            pending
+                .iter()
+                .map(|input| {
+                    eligible
+                        .iter()
+                        .find(|entry| entry.key == input.key)
+                        .map(|entry| entry.value.clone())
+                })
+                .collect()
+        };
+        let (mut marks, mut sources) = (Vec::new(), Vec::new());
+        for (PendingLabel { mark, key, crop }, cached) in pending.into_iter().zip(cached) {
+            let source = remaining(deadline).and_then(|_| match cached {
+                Some(cached) => Ok(LabelSource::Cached(cached, crop)),
+                None => {
+                    let page = crop.label_page()?;
+                    remaining(deadline)?;
+                    Ok(LabelSource::Page(page))
+                }
+            });
+            match source {
+                Ok(LabelSource::Page(LabelPage {
+                    glyph: Some(glyph), ..
+                })) => {
+                    mark.set_label(Ok(MarkLabel::from_ocr(glyph)));
+                }
+                Ok(source) => {
+                    marks.push(mark);
+                    sources.push((key, source));
+                }
+                Err(fault) => mark.set_label(Err(fault)),
+            }
+        }
+        if marks.is_empty() {
+            return;
+        }
+        match self.labels(scope, deadline, workers, sources) {
+            Ok(labels) => {
+                for (mark, label) in marks.into_iter().zip(labels) {
+                    mark.set_label(Ok(label));
+                }
+            }
+            Err(fault) => {
+                for mark in marks {
+                    mark.set_label(Err(fault.clone()));
+                }
+            }
+        }
+    }
+
+    fn labels(
+        &self,
+        scope: Arc<OcrScope>,
+        deadline: Instant,
+        workers: usize,
+        sources: Vec<(LabelCropKey, LabelSource<'_>)>,
     ) -> Result<Vec<Option<MarkLabel>>> {
         check_label_deadline(
             deadline,
             #[cfg(test)]
             LabelBatchStage::Lookup,
         )?;
-        let first = &pages[0];
-        // The CLI uses one segmentation mode for the batch. Reserve block mode for multiline crops.
-        let segmentation = if pages.iter().all(|p| p.segmentation == first.segmentation) {
-            first.segmentation
-        } else if pages.iter().all(|page| page.segmentation != "6") {
-            "7"
-        } else {
-            "6"
-        };
-        let whitelist = first
-            .whitelist
-            .filter(|_| pages.iter().all(|page| page.whitelist == first.whitelist));
-        let key = LabelBatchKey {
-            host: frame.host.clone(),
-            session: frame.session.clone(),
-            control_epoch: frame.control_epoch,
-            geometry_epoch: frame.geometry_epoch,
-            image: self.binary.image.clone(),
-            directory: self.directory.clone(),
-            languages: self.languages.clone(),
-            traineddata: self.traineddata.clone(),
-            segmentation,
-            whitelist,
-            pages: page_keys,
-        };
-        let cache = || {
-            LABEL_BATCH_CACHE
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        };
-        let cached = cache()
+        // Derive the effective mode from the full batch, including crops read from cache.
+        let mode = sources
             .iter()
-            .find(|batch| batch.key == key)
-            .map(|batch| batch.labels.clone());
-        if let Some(labels) = cached {
-            self.check_label_dependencies()?;
+            .map(|(_, source)| source.preferred())
+            .reduce(LabelMode::combine)
+            .unwrap();
+        let mut labels = vec![None; sources.len()];
+        let (mut pages, mut missing) = (Vec::new(), Vec::new());
+        for (slot, (key, source)) in sources.into_iter().enumerate() {
+            remaining(deadline)?;
+            let page = match source {
+                LabelSource::Cached(cached, _) if cached.recognized_with == mode => {
+                    labels[slot] = cached.label;
+                    continue;
+                }
+                LabelSource::Cached(_, crop) => crop.label_page()?,
+                LabelSource::Page(page) => page,
+            };
+            pages.push(page);
+            missing.push((slot, key));
+        }
+        if pages.len() != labels.len() {
+            self.check_dependencies()?;
             check_label_deadline(
                 deadline,
                 #[cfg(test)]
                 LabelBatchStage::Hit,
             )?;
+        }
+        if pages.is_empty() {
             return Ok(labels);
         }
-        let mode = OcrMode::Labels {
-            segmentation,
-            whitelist,
+        let request = OcrMode::Labels {
+            segmentation: mode.segmentation,
+            whitelist: mode.whitelist,
         };
-        let tsv = self.read(deadline, workers, mode, |out| {
-            encode_label_pages(pages, out, deadline)
+        let tsv = self.read(deadline, workers, request, |out| {
+            encode_label_pages(&pages, out, deadline)
         })?;
         let extents: Vec<_> = pages.iter().map(|page| (page.width, page.height)).collect();
-        let labels: Vec<_> = read_label_pages(&tsv, &extents)?
+        let text = read_label_pages(&tsv, &extents)?;
+        let completed = missing
             .into_iter()
             .zip(pages)
-            .map(|(text, page)| {
-                // Small one-band glyphs can be misread as two disconnected bars.
-                let bars = page.ink_height <= 12 && text == "=" && page.ink_bands != 2;
-                let allowed = |set: &str| text.chars().all(|c| set.contains(c));
-                if bars || !page.whitelist.is_none_or(allowed) {
-                    None
-                } else {
-                    MarkLabel::from_ocr(&text)
+            .zip(text)
+            .map(|(((slot, key), page), text)| {
+                let label = page.label(&text);
+                labels[slot] = label.clone();
+                CachedLabelCrop {
+                    scope: Arc::clone(&scope),
+                    key,
+                    value: CropLabel {
+                        preferred: page.mode(),
+                        recognized_with: mode,
+                        label,
+                    },
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         // Keep only completed label payloads. The cache lock never covers OCR work.
-        let batch = CachedLabelBatch {
-            key,
-            labels: labels.clone(),
-        };
-        let mut cache = cache();
+        let mut cache = label_cache();
         check_label_deadline(
             deadline,
             #[cfg(test)]
             LabelBatchStage::Store,
         )?;
-        batch.store(&mut cache);
+        for entry in completed {
+            entry.store(&mut cache);
+        }
         Ok(labels)
     }
 
@@ -1634,7 +1853,7 @@ impl Ocr {
         remaining(deadline)?;
         let (segmentation, config, whitelist, labels) = match mode {
             OcrMode::Text => ("6", None, None, false),
-            OcrMode::Blocks => ("11", Some("tsv"), None, false),
+            OcrMode::Blocks => (OCR_BLOCK_PSM, Some(OCR_BLOCK_CONFIG), None, false),
             OcrMode::Labels {
                 segmentation,
                 whitelist,
@@ -1659,8 +1878,15 @@ impl Ocr {
             command.args(["-c", &format!("tessedit_char_whitelist={characters}")]);
         }
         if labels {
-            // Set the renderer explicitly so cached labels do not depend on a named config file.
-            command.args(["-c", "tessedit_create_tsv=1"]);
+            // Select the renderer directly and keep recognition independent of earlier pages.
+            command.args([
+                "-c",
+                "tessedit_create_tsv=1",
+                "-c",
+                "classify_enable_learning=0",
+                "-c",
+                "tessedit_enable_doc_dict=0",
+            ]);
         }
         command
             .args(config)
@@ -1669,7 +1895,7 @@ impl Ocr {
             .stderr(Stdio::null());
         let check = || {
             if labels {
-                self.check_label_dependencies()
+                self.check_dependencies()
             } else {
                 self.check_traineddata()
             }

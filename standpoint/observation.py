@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import time
+from uuid import uuid4
 
 from standpoint.program import _CALCULATOR_BUTTONS, _dispatch_span
 from standpoint.protocol import CLIPBOARD_ACTIONS, program_ax_state
@@ -12,6 +13,7 @@ from standpoint.session import digest, json_bytes, require
 
 
 SCHEMA = "standpoint.observation/v1"
+TARGET_PAGE_SCHEMA = "standpoint.observation.targets-page/v1"
 PNG = "image/png"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # The native RGB extent is bounded independently. Allow encoder overhead at that limit.
@@ -445,17 +447,23 @@ def _join_ocr_blocks(selected, geometry, blocks):
     return reasons
 
 
-def _label_retained_marks(frame, meta, rows, geometry, limits, options):
+def _label_retained_marks(frame, meta, rows, geometry, limits, options, *, require_inventory=False):
     selected = {row["id"]: row for row in rows if row["source"] == "visual" and not row["name"]}
     reasons = set()
     if not selected:
         return reasons
     indices = [index for index, (identity, _) in enumerate(geometry) if identity in selected]
     try:
-        label = getattr(frame, "_label_marks", None)
-        inventory = (label(indices, **options) if callable(label)
+        label_selected = getattr(frame, "_label_marks", None)
+        selected_batch = callable(label_selected)
+        inventory = (label_selected(indices, **options) if selected_batch
                      else frame.marks(include_ocr=True, **options))
-        require(_visual_inventory(inventory, meta) == (geometry, limits), "visual inventory changed")
+        try:
+            same_inventory = _visual_inventory(inventory, meta) == (geometry, limits)
+        except (ValueError, KeyError, TypeError):
+            same_inventory = False
+        if not same_inventory:
+            return None if require_inventory else reasons
         updates = []
         for index in indices:
             mark = inventory["marks"][index]
@@ -477,6 +485,12 @@ def _label_retained_marks(frame, meta, rows, geometry, limits, options):
                 reason = unavailable
             if reason:
                 row.setdefault("label_reason", reason)
+        if skipped := sum(reason == "ocr_label_limit" for _, _, reason in updates):
+            # Legacy frames label the entire raw inventory in one batch.
+            cap = len(indices) - skipped if selected_batch else sum(
+                mark.get("label_reason") != "ocr_label_limit" for mark in inventory["marks"]
+            )
+            reasons.add(f"ocr_label_limit:cap={cap},skipped={skipped}")
         reasons.update(crop_reasons & _OCR_LIMITATIONS)
     except (AttributeError, OSError, ValueError, KeyError, TypeError) as error:
         reason = _ocr_failure(error)
@@ -487,6 +501,62 @@ def _label_retained_marks(frame, meta, rows, geometry, limits, options):
         if reason in _OCR_LIMITATIONS:
             reasons.add(reason)
     return reasons
+
+
+def _label_targets(frame, meta, rows, geometry, limits, ocr, reason, options, *, require_inventory=False):
+    if reason in _OCR_UNAVAILABLE:
+        for row in rows:
+            if row["source"] == "visual" and not row["name"]:
+                row.setdefault("label_reason", reason)
+        return {"ocr_unavailable", reason}
+    reasons = set()
+    if blocks := ocr.get("blocks"):
+        selected = {row["id"]: row for row in rows if row["source"] == "visual"}
+        reasons.update(_join_ocr_blocks(selected, geometry, blocks))
+    if require_inventory:
+        crops = _label_retained_marks(frame, meta, rows, geometry, limits, options, require_inventory=True)
+    else:
+        crops = _label_retained_marks(frame, meta, rows, geometry, limits, options)
+    return None if crops is None else reasons | crops
+
+
+def _ocr_options(frame, languages, expires_ns):
+    options = {} if languages is None else {"languages": languages}
+    if expires_ns is not None and (budget := getattr(frame, "ocr_budget", None)):
+        options["budget"] = budget(expires_ns)
+    return options
+
+
+def _compact_names(rows):
+    return [dict(row, name=row["name"][:64]) for row in rows]
+
+
+class CompactTargetPages:
+    """Keep the compact tail in its capture order and label it as pages are read."""
+
+    def __init__(self, rows, limit, label):
+        self.rows = rows
+        self.limit = limit
+        self.label = label
+        self.cursors = tuple(uuid4().hex for _ in range(0, len(rows), limit))
+        self.rendered = {}
+
+    def index(self, cursor):
+        try:
+            return self.cursors.index(cursor)
+        except ValueError:
+            return None
+
+    def read(self, index, frame, expires_ns):
+        start = index * self.limit
+        rows = [row.copy() for row in self.rows[start:start + self.limit]]
+        limitations = self.label(frame, rows, expires_ns)
+        if limitations is None:
+            return None
+        result = {"targets": _compact_names(rows), "targets_omitted": len(self.rows) - start - len(rows)}
+        if limitations:
+            result["limitations"] = sorted(limitations)
+        return rows, result
 
 
 def _target_order(row, calculator):
@@ -503,7 +573,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
                        first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False,
-                       text_receiver=None, clipboard=False):
+                       text_receiver=None, clipboard=False, target_pages=None):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     clipboard = clipboard and (compact or "targets" in include)
     # Only the positive native witness on an owned, unmodal CDP document counts.
@@ -597,6 +667,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         ]
     inventory = [*compact_targets, *visual] if compact else list(targets) if "targets" in include else []
     omitted = 0
+    tail = []
     if compact:
         inventory.sort(key=lambda row: _target_order(row, calculator))
         if "targets" not in include:
@@ -605,6 +676,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 # Leave room for the editor value and its focus and readiness fields.
                 limit = min(limit, _COMPACT_EDITABLE_PROGRAM_LIMIT)
             omitted = max(0, len(inventory) - limit)
+            if target_pages is not None and omitted:
+                tail = inventory[limit:]
             inventory = inventory[:limit]
             if mark_limits is not None:
                 mark_limits["limit"] = min(mark_limits["limit"], limit)
@@ -614,13 +687,11 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     read_ocr = "ocr" in include and (not visual_pending or ocr_text is not None)
     read_label_blocks = (label_marks and "labels" in include and ocr_text is None
                          and callable(getattr(frame, "ocr_blocks", None)))
-    ocr_options = {} if ocr_languages is None else {"languages": ocr_languages}
-    if ocr_expires_ns is not None and (label_marks or (read_ocr and ocr_text is None)):
-        if budget := getattr(frame, "ocr_budget", None):
-            ocr_options["budget"] = budget(ocr_expires_ns)
+    ocr_options = _ocr_options(frame, ocr_languages,
+                               ocr_expires_ns if label_marks or (read_ocr and ocr_text is None) else None)
     ocr, reason = {"status": "omitted"}, None
     if read_ocr or read_label_blocks:
-        with _dispatch_span("ocr" if read_ocr else "marks", enabled=kind == "program"):
+        with _dispatch_span("ocr" if read_ocr else "marks", enabled=kind == "program" and ocr_text is None):
             ocr, reason = _ocr(frame, meta, ocr_text, ocr_options)
     if "status" in image and (not compact or image["status"] != "omitted"):
         limitations.append("image_" + image["status"])
@@ -635,21 +706,36 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     ocr_reasons = set()
     if label_marks:
         with _dispatch_span("marks", enabled=kind == "program"):
-            if reason in _OCR_UNAVAILABLE:
-                for row in inventory:
-                    if row["source"] == "visual" and not row["name"]:
-                        row.setdefault("label_reason", reason)
-                ocr_reasons.update(("ocr_unavailable", reason))
-            else:
-                if blocks := ocr.get("blocks"):
-                    selected = {row["id"]: row for row in inventory if row["source"] == "visual"}
-                    ocr_reasons.update(_join_ocr_blocks(selected, geometry, blocks))
-                with _dispatch_span("ocr", enabled=kind == "program" and read_ocr):
-                    ocr_reasons.update(_label_retained_marks(frame, meta, inventory, geometry, raw_limits, ocr_options))
+            ocr_reasons.update(_label_targets(frame, meta, inventory, geometry, raw_limits, ocr, reason, ocr_options))
+            if not read_ocr and ocr["status"] == "failed" and any(
+                row["source"] == "visual" and not row["name"] for row in inventory
+            ):
+                ocr_reasons.add("ocr_failed")
+    if tail:
+        def label_page(captured, rows, expires_ns):
+            nonlocal ocr, reason
+            if visual_pending or not any(row["source"] == "visual" for row in rows):
+                return set()
+            if labels_on_request:
+                return {"mark_labels_on_request"}
+            options = _ocr_options(captured, ocr_languages, expires_ns)
+            with _dispatch_span("marks", enabled=kind == "program"):
+                if (ocr["status"] == "omitted" and "labels" in include
+                        and callable(getattr(captured, "ocr_blocks", None))):
+                    ocr, reason = _ocr(captured, meta, ocr_text, options)
+                limitations = _label_targets(captured, meta, rows, geometry, raw_limits, ocr, reason, options,
+                                             require_inventory=True)
+                if limitations is None:
+                    return None
+                if reason in _OCR_LIMITATIONS:
+                    limitations.add(reason)
                 if not read_ocr and ocr["status"] == "failed" and any(
-                    row["source"] == "visual" and not row["name"] for row in inventory
+                    row["source"] == "visual" and not row["name"] for row in rows
                 ):
-                    ocr_reasons.add("ocr_failed")
+                    limitations.add("ocr_failed")
+                return limitations
+
+        target_pages.append(CompactTargetPages(tail, limit, label_page))
     if mark_limits is not None:
         if labels_on_request and retained_marks:
             mark_limits["labels"] = "on_request"
@@ -666,7 +752,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if retained_targets is not None:
         retained_targets.extend(inventory)
     if compact and "targets" not in include:
-        inventory = [dict(row, name=row["name"][:64]) for row in inventory]
+        inventory = _compact_names(inventory)
     inventory_sha = digest(json_bytes(inventory))
     structure = {"source": "none"}
     if "structure" in include and source != "none":

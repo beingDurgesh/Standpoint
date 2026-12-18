@@ -207,6 +207,12 @@ def _past_result(result):
     return {key: value for key, value in result.items() if key not in {"next_context", "observation"}}
 
 
+def _without_view(reply):
+    result = dict(reply["result"], next_action="observe")
+    result.pop("observation", None)
+    return reply | {"result": result}
+
+
 def _unbound(request):
     return (request["op"] in UNBOUND_OPS
             and TARGET_FIELDS.isdisjoint(request["context"].keys() | request["args"].keys()))
@@ -344,6 +350,13 @@ class RequestStore:
                 and (reply.get("op"), reply.get("request_id"), reply.get("effective_request_sha256"))
                 != (PROPOSE, request_id, sha)):
             return "UNCERTAIN_OUTCOME"
+        # Check the durable spend in the same transaction as the original reply.
+        # The receipt stays intact even after another request consumes its view.
+        view = reply.get("result", {}).get("observation")
+        if (isinstance(view, dict) and reply.get("op") in {SESSION_OPEN, PROPOSE}
+                and db.execute("SELECT 1 FROM observation_claims WHERE namespace=? AND session=? AND observation=?",
+                               (self.namespace, view["session_id"], view["observation_id"])).fetchone() is not None):
+            return _without_view(reply)
         return reply
 
     def lookup(self, request_id, sha, *, opaque=None):

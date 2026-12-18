@@ -236,7 +236,6 @@ struct Frame {
     descriptor: frame::Frame,
     bytes: Vec<u8>,
     marks: OnceLock<VisualMarks>,
-    labelled_marks: OnceLock<standpoint_engine::Result<VisualMarks>>,
     credit: Option<Credit>,
     capture_socket: Option<PathBuf>,
     capture_pin: Option<ipc::PeerPin>,
@@ -250,7 +249,6 @@ impl Frame {
                 .ok_or_else(|| error(Fault::refuse("invalid_frame")))?,
             bytes: r.bytes,
             marks: OnceLock::new(),
-            labelled_marks: OnceLock::new(),
             capture_socket: None,
             capture_pin: None,
             credit: Some(
@@ -354,21 +352,11 @@ impl Frame {
         budget: Option<&NativeOcrBudget>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let raster = self.raster()?;
-        if include_ocr && (languages.is_some() || budget.is_some()) {
+        if include_ocr {
             return self.bounded_mark_labels(py, &raster, None, languages, budget);
         }
-        let inventory = py.detach(|| -> standpoint_engine::Result<&VisualMarks> {
-            let marks = self.visual_marks(&raster);
-            if include_ocr {
-                self.labelled_marks
-                    .get_or_init(|| raster.label_marks(marks))
-                    .as_ref()
-                    .map_err(Clone::clone)
-            } else {
-                Ok(marks)
-            }
-        });
-        Ok(pythonize::pythonize(py, inventory.map_err(error)?)?)
+        let inventory = py.detach(|| self.visual_marks(&raster));
+        Ok(pythonize::pythonize(py, inventory)?)
     }
 
     /// Label selected indices of the cached inventory in one bounded OCR batch.
