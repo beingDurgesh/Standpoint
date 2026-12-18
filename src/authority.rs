@@ -1801,11 +1801,15 @@ impl ProgramEdit {
                 reply["click_budget_omitted"] = json!(true);
                 reply["click_budget_omitted_count"] = json!(snapshot.click_budget_omitted_count);
             }
+            if snapshot.walk_failure.is_none() && !snapshot.click_inventory_stable {
+                reply["click_inventory_changed"] = json!(true);
+            }
             if !snapshot.cut.is_empty() {
                 reply["ax_tree_cut"] = snapshot.cut.view();
             }
         }
         if let ProgramAx::Joined(sample) = &view.ax {
+            reply["ax_coverage"] = sample.coverage_view();
             if sample.receiver.spreadsheet() {
                 reply["ax_scope"] = json!("spreadsheet");
             } else if !sample.receiver.tree_complete() {
@@ -3067,17 +3071,27 @@ impl Binding {
             .collect::<Vec<_>>();
         at.fields = Some(fields);
         let document_id = at.document_id.clone();
-        let handoff = at.document.handoff_eligible()
-            && at.world_revision == b.port.owned_world_revision()
-            && at.popups.is_empty()
+        let clear_surface = at.popups.is_empty()
             && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
                 .is_ok_and(|popups| popups.is_empty());
+        let handoff = at.document.handoff_eligible()
+            && at.world_revision == b.port.owned_world_revision()
+            && clear_surface;
         // Layout boxes can precede document or canvas paint. Visual readiness
         // follows the captured frame independently of the semantic inventory.
         let current = at.world_revision == b.port.owned_world_revision();
         let paint_pending = current && at.paint_pending;
         let first_paint_pending = current && targets.is_empty() && at.first_paint_pending;
-        let mut projection = b.port.tab_projection(&at.document, b.key, b.type_text);
+        let (mut projection, offer) = b.port.tab_projection(
+            &at.document,
+            b.key && clear_surface,
+            b.type_text && clear_surface,
+        );
+        require(
+            at.tab_offer.as_ref().is_none_or(|old| old == &offer),
+            "rotated_document",
+        )?;
+        at.tab_offer = Some(offer);
         self.browser_publication(id)?;
         authority_live()?;
         // Join the existing credit without offering another credit on this reply.
@@ -3183,17 +3197,13 @@ impl Binding {
                 (effect, None)
             } else if tab {
                 require(input.target() == at.document_id, "stale_target")?;
-                require(
-                    match input {
-                        BrowserInput::TabKey { .. } => b.key,
-                        BrowserInput::TabUrl { .. } => b.type_text,
-                        _ => unreachable!(),
-                    },
-                    "unsupported_capability",
-                )?;
+                let offer = at
+                    .tab_offer
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("unsupported_capability"))?;
                 let (effect, successor) =
                     b.port
-                        .owned_tab_input(surface, &at.document, &input, &mut attempted)?;
+                        .owned_tab_input(surface, &at.document, offer, &input, &mut attempted)?;
                 (effect, Some(successor))
             } else {
                 b.port
@@ -3880,6 +3890,7 @@ impl Binding {
                 paint_pending,
                 popups: browser_popups,
                 fields: None,
+                tab_offer: None,
             });
         }
         if let Some(ax) = program_ax {
@@ -4982,6 +4993,33 @@ impl Binding {
                         &self.w,
                         &at.document,
                     )?;
+                    // Lab only. Observe the unbound proposal after hover, before
+                    // the final grabbed baseline. Never offer this as readback.
+                    #[cfg(test)]
+                    if run_hover.is_none()
+                        && focus.is_none()
+                        && self.dead.overlap.is_none()
+                        && let (Some(proof), Gesture::Click(x, y)) = (raster, g)
+                        && proof.browser_readback.borrow().is_none()
+                        && tests::CANVAS_VOTE.with_borrow(Option::is_some)
+                    {
+                        proof.canvas_probe.replace(crate::cdp::CanvasProbe::arm(
+                            &mut browser.port,
+                            &at.document,
+                            &self.w,
+                            (*x, *y),
+                            proof.region,
+                            &proof.before_rgb,
+                        ));
+                        // Even a withheld probe may have crossed a rotation.
+                        owned_cdp_deadline(&mut browser.port)?;
+                        browser.port.check_owned_document(
+                            &browser.profile,
+                            &self.x,
+                            &self.w,
+                            &at.document,
+                        )?;
+                    }
                     if guard.is_some() {
                         // Re-prove scale and the full applicable field policy
                         // after trusted motion, outside the final X grab.
@@ -5083,6 +5121,12 @@ impl Binding {
                 let outcome = if attempted { "uncertain" } else { "unsent" };
                 lane.record(json!({"credited":false,outcome:error.code,"certificate":certificate}));
             }
+        }
+        #[cfg(test)]
+        if result.is_err()
+            && let Some(proof) = raster
+        {
+            proof.stop_canvas(self);
         }
         if attempted && result.is_err() {
             self.uncertain = true;
@@ -6007,7 +6051,12 @@ impl Service {
     fn open_owned_browser(&mut self, q: OwnedBrowserOpen) -> Result<Output> {
         require(crate::action::valid_id(&q.run), "invalid_run")?;
         require(q.browser_family == "chrome", "unsupported_browser_family")?;
-        crate::cdp::browser_url(&q.initial_url)?;
+        let local = q.initial_url.starts_with("file:");
+        if local {
+            require(q.profile_mode == "fresh", "unsupported_browser_url")?;
+        } else {
+            crate::cdp::browser_url(&q.initial_url)?;
+        }
         require(
             crate::profile::browser_identity("google-chrome")? == q.executable_identity,
             "executable_replaced",
@@ -6060,13 +6109,17 @@ impl Service {
         .map_err(|e| environment::browser_open_stage(e, "profile_source", None))?;
         self.admit_owned()?;
         require(self.live.len() < 8, "session_limit")?;
+        let local_document = local
+            .then(|| crate::cdp::LocalDocument::open(&q.initial_url))
+            .transpose()?;
+        let initial_url = if local { "about:blank" } else { &q.initial_url };
         let id = token()?;
         let mut owned = Owned::new(&self.work, n)?;
         let mut port = None;
         let outcome = match timed("launch", || {
             owned.open_owned_browser(
                 source,
-                &q.initial_url,
+                initial_url,
                 &screen,
                 &q.executable_identity,
                 &mut port,
@@ -6090,7 +6143,13 @@ impl Service {
                     x.set_input_focus(InputFocus::PARENT, w.xid, x11rb::CURRENT_TIME)?
                         .check()?;
                     let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
-                    timed("cdp", || port.owned_ready(&profile, &x, &w, &q.initial_url))?;
+                    timed("cdp", || {
+                        port.owned_ready(&profile, &x, &w, initial_url)?;
+                        if let Some(document) = local_document {
+                            port.open_local_document((&profile, &x, &w), document)?;
+                        }
+                        Ok::<_, Fault>(())
+                    })?;
                     authority_live()?;
                     info["cdp"] = json!({"status":"verified"});
                     info["profile_id"] = json!(profile.id);
@@ -7913,6 +7972,7 @@ struct BrowserPublication {
     paint_pending: bool,
     popups: Vec<x11::SurfaceRect>,
     fields: Option<Vec<BrowserField>>,
+    tab_offer: Option<crate::cdp::TabOffer>,
 }
 
 impl BrowserPublication {
@@ -11320,6 +11380,8 @@ struct RasterProof {
     successor_basis: std::cell::RefCell<Option<SuccessorBasis>>,
     ax_fallback: std::cell::Cell<Option<&'static str>>,
     browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
+    #[cfg(test)]
+    canvas_probe: std::cell::RefCell<Option<crate::cdp::CanvasProbe>>,
 }
 
 /// The pre-click inventories (observed and rechecked before dispatch) a named
@@ -11370,6 +11432,15 @@ struct ReceiverSuccessor {
 }
 
 impl RasterProof {
+    #[cfg(test)]
+    fn stop_canvas(&self, b: &mut Binding) {
+        if let Some(probe) = self.canvas_probe.take()
+            && let Some(browser) = b.owned_browser.as_mut()
+        {
+            probe.stop(&mut browser.port);
+        }
+    }
+
     fn rows<'a>(
         frame: &Frame,
         pixels: &'a [u8],
@@ -11412,6 +11483,8 @@ impl RasterProof {
             successor_basis: std::cell::RefCell::new(None),
             ax_fallback: std::cell::Cell::new(None),
             browser_readback: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            canvas_probe: std::cell::RefCell::new(None),
         })
     }
 
@@ -12658,6 +12731,49 @@ impl Visual {
                                 && b.owned_browser.is_some()
                                 && readback.is_none()
                             {
+                                // Leave the probe armed across interrupted dwell retries.
+                                // Only the ordinary, fenced F/G pair may cast a shadow vote.
+                                #[cfg(test)]
+                                if let Some(probe) = proof.canvas_probe.take() {
+                                    let browser = b.owned_browser.as_mut().expect("owned browser");
+                                    let vote = (|| {
+                                        let at = browser.publication.as_ref()?;
+                                        if proof.pre_input_rgb.borrow().as_ref()
+                                            != Some(&proof.before_rgb)
+                                            || before_document != after_document
+                                            || sample.rgb != rgb
+                                        {
+                                            return None;
+                                        }
+                                        owned_cdp_deadline(&mut browser.port).ok()?;
+                                        let vote = probe.finish(
+                                            &mut browser.port,
+                                            &at.document,
+                                            &b.w,
+                                            &rgb,
+                                        )?;
+                                        browser
+                                            .port
+                                            .check_owned_document(
+                                                &browser.profile,
+                                                &b.x,
+                                                &b.w,
+                                                &at.document,
+                                            )
+                                            .ok()?;
+                                        authority_live().ok()?;
+                                        (Instant::now() < until
+                                            && !browser.port.download_triggered())
+                                        .then_some(vote)
+                                    })();
+                                    if let Some(vote) = vote {
+                                        if let Some(report) = tests::CANVAS_VOTE.take() {
+                                            report(vote);
+                                        }
+                                    } else {
+                                        probe.stop(&mut browser.port);
+                                    }
+                                }
                                 break;
                             }
                             if let (Some(before), Some(after)) = (&before_document, after_document)
@@ -12896,6 +13012,10 @@ impl Visual {
         };
         let effect = timed("settle_probe", || with_child_deadline(until, settle));
         b.dead.raster = None;
+        #[cfg(test)]
+        if let Some(proof) = &raster {
+            proof.stop_canvas(b);
+        }
         let effect = match hover {
             Some(run) => run.window.check().and(effect),
             None => effect,
@@ -12982,11 +13102,13 @@ mod tests {
     use x11rb::wrapper::ConnectionExt as _;
 
     type Interposition = RefCell<Option<Box<dyn FnOnce()>>>;
+    type CanvasVote = RefCell<Option<Box<dyn FnOnce(bool)>>>;
     type HoverDocumentCheck = RefCell<Option<Box<dyn FnMut(bool) -> Result<()>>>>;
     type ProbeObserver = RefCell<Option<Box<dyn FnMut(&str, Instant, Option<Instant>)>>>;
     type FinalCapture = RefCell<Option<Box<dyn FnOnce(&Binding) -> Option<(Frame, Vec<u8>)>>>>;
     type RasterJoin = RefCell<Option<Box<dyn FnOnce(&RasterTrial, &Frame, Instant)>>>;
     thread_local! {
+        pub(super) static CANVAS_VOTE: CanvasVote = const { RefCell::new(None) };
         pub(super) static CANVAS_AUDIT: RefCell<Option<x11::canvas::Audit>> = const { RefCell::new(None) };
         pub(super) static AFTER_CALIBRATION: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_CANVAS_MOTION: Interposition = const { RefCell::new(None) };
@@ -13108,6 +13230,7 @@ mod tests {
             successor_basis: RefCell::new(None),
             ax_fallback: Cell::new(None),
             browser_readback: RefCell::new(None),
+            canvas_probe: RefCell::new(None),
         };
         let gesture = Gesture::Chord(vec![0xffc9]);
         let mut blink = proof.before_rgb.clone();
@@ -13714,7 +13837,9 @@ mod tests {
                 targets: Vec::new(),
                 click_budget_omitted_count: 0,
                 geometry_withheld: false,
+                click_inventory_stable: true,
                 cut: Default::default(),
+                walk_failure: None,
             };
             assert_eq!(
                 ProgramEdit::joined_raster_input(&snapshot, &drawable, drawable.xid),
@@ -13983,6 +14108,10 @@ Gtk.main()
             let focused = view(sample, &gedit);
             assert_eq!(focused["ax_readiness"], "ready");
             assert_eq!(
+                focused["ax_coverage"],
+                json!({"scope":"window","status":"complete","reasons":[]})
+            );
+            assert_eq!(
                 focused["raster_input"],
                 json!({"pointer":true,"key":true,"text":true})
             );
@@ -14045,6 +14174,11 @@ Gtk.main()
                 assert_eq!(cut["ax_readiness"], "ready", "{cut}");
                 assert!(cut.get("ax_scope").is_none(), "{cut}");
                 assert_eq!(
+                    cut["ax_coverage"],
+                    json!({"scope":"window","status":"partial","reasons":["ax_child_limit"],
+                        "omitted_subtrees":1})
+                );
+                assert_eq!(
                     cut["ax_tree_cut"]["subtrees"][0][0], "ax_child_limit",
                     "{cut}"
                 );
@@ -14059,6 +14193,10 @@ Gtk.main()
                 assert_eq!(incomplete["reason"], "ax_tree_incomplete");
                 assert_eq!(incomplete["ax_readiness"], "unavailable");
                 assert_eq!(incomplete["ax_scope"], "window");
+                assert_eq!(
+                    incomplete["ax_coverage"],
+                    json!({"scope":"window","status":"unavailable","reasons":["ax_tree_incomplete"]})
+                );
                 assert!(incomplete.get("ax_tree_cut").is_none());
                 assert_eq!(
                     incomplete["raster_input"],

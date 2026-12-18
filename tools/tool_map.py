@@ -241,10 +241,14 @@ def schema_reference(ref, parents=()):
     visit(node)
 
 
-def validate_form(data, form):
+def validate_form(data, form, *, allow_legacy_evidence=False):
     from jsonschema import Draft202012Validator
 
     schema = read_json(SCHEMA)
+    if form == "Expanded" and allow_legacy_evidence:
+        # Archived expanded maps predate the public "absent" value.
+        evidence = schema["$defs"]["Proof"]["properties"]["evidence"]
+        evidence["oneOf"].append({"const": "ausente".upper()})
     Draft202012Validator.check_schema(schema)
     del schema["oneOf"]
     schema["$ref"] = f"#/$defs/{form}"
@@ -252,8 +256,9 @@ def validate_form(data, form):
         raise ValueError(f"{error.json_path}: {error.message}")
 
 
-def validate_map(data):
-    validate_form(data, "Expanded")
+def validate_map(data, *, allow_legacy_evidence=True):
+    """Validate an expanded map, including stored maps with legacy evidence."""
+    validate_form(data, "Expanded", allow_legacy_evidence=allow_legacy_evidence)
     names = {op: op for op in data["operations"]}
     refs = set()
     active = set()
@@ -563,7 +568,7 @@ def check_native(data, action, authority):
 
 
 def check(data, surface=None):
-    validate_map(data)
+    validate_map(data, allow_legacy_evidence=False)
     if surface is None:
         surface = runtime_surface()
     return check_surface(data, surface) + check_native(data, (ROOT / "src/action.rs").read_text(),

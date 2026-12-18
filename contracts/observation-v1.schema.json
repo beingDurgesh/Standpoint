@@ -41,6 +41,39 @@
           "$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility",
           "properties": {"surface": {"properties": {"kind": {"const": "program"}}}}
         },
+        "ax_coverage": {
+          "required": ["ax_readiness"],
+          "properties": {"surface": {"properties": {"kind": {"const": "program"}}}},
+          "oneOf": [
+            {
+              "properties": {
+                "ax_readiness": {"const": "ready"},
+                "ax_coverage": {"properties": {"status": {"enum": ["complete", "partial"]}}}
+              }
+            },
+            {
+              "properties": {
+                "ax_readiness": {"const": "unavailable"},
+                "reason": {"not": {"enum": ["ax_witness_unavailable", "ax_bridge_unavailable"]}},
+                "ax_coverage": {"properties": {"scope": {"const": "spreadsheet"}, "status": {"enum": ["complete", "partial"]}}}
+              }
+            },
+            {
+              "properties": {
+                "ax_readiness": {"const": "unavailable"},
+                "reason": {"const": "ax_deadline"},
+                "ax_coverage": {"properties": {"status": {"const": "unavailable"}, "reasons": {"const": ["ax_deadline"]}}}
+              }
+            },
+            {
+              "properties": {
+                "ax_readiness": {"const": "unavailable"},
+                "reason": {"const": "ax_tree_incomplete"},
+                "ax_coverage": {"properties": {"status": {"const": "unavailable"}, "reasons": {"const": ["ax_tree_incomplete"]}}}
+              }
+            }
+          ]
+        },
         "ax_click_targets_omitted": {
           "required": ["ax_readiness"],
           "properties": {
@@ -70,6 +103,7 @@
         "next_action": {"const": "observe"},
         "next_context": {"$ref": "control-v2.schema.json#/$defs/Session"},
         "image_reason": {"enum": ["requested", "no_actionable_target"]},
+        "ax_coverage": {"$ref": "#/$defs/AxCoverage"},
         "ax_click_targets_omitted": {
           "description": "Known minimum number of eligible Program click targets excluded by the native AT-SPI JSON byte limit in the joined capture.",
           "type": "integer",
@@ -90,6 +124,50 @@
       "description": "Version 1 view nested at result.observation of session open and propose replies. The reply-level context is the opaque action reference bound to this view, and result.context or result.next_context carries the session binding. The view itself never carries a raw binding.",
       "$ref": "#/$defs/ObservationShape",
       "propertyNames": {"not": {"enum": ["context", "next_context"]}}
+    },
+    "AxCoverage": {
+      "description": "Coverage of the visible AT-SPI walk joined to this Program frame. Spreadsheet scope covers the in-cell editor walk. Click target byte omissions are reported separately. Input requires fresh receiver and modal custody checks.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "status", "reasons"],
+      "properties": {
+        "scope": {"enum": ["window", "spreadsheet"]},
+        "status": {"enum": ["complete", "partial", "unavailable"]},
+        "reasons": {"type": "array", "uniqueItems": true},
+        "omitted_subtrees": {
+          "description": "Known lower bound on branches left at least partly unread across the joined walks.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {"status": {"const": "complete"}, "reasons": {"maxItems": 0}},
+          "not": {"required": ["omitted_subtrees"]}
+        },
+        {
+          "required": ["omitted_subtrees"],
+          "properties": {
+            "status": {"const": "partial"},
+            "reasons": {
+              "minItems": 1,
+              "items": {"enum": ["ax_node_budget", "ax_child_limit", "ax_depth_limit", "ax_walk_deadline", "ax_viewport_unproved"]}
+            }
+          }
+        },
+        {
+          "properties": {
+            "scope": {"const": "window"},
+            "status": {"const": "unavailable"},
+            "reasons": {
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {"enum": ["ax_deadline", "ax_tree_incomplete"]}
+            }
+          },
+          "not": {"required": ["omitted_subtrees"]}
+        }
+      ]
     },
     "VisualMarks": {
       "type": "object",

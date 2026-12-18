@@ -44,7 +44,8 @@ from standpoint.coordinator import (
 from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable
 from standpoint.observation import public_target
-from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, serial_action_allowed
+from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, _runtime_pin, serial_action_allowed
+from standpoint.prepared_vm import _json as _vm_json
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit, program_window
 from standpoint.runtime_identity import (
     RUNTIME_MANIFEST, NativeRuntimeError, admit_native_runtime as _admit_native_runtime, check_native_runtime,
@@ -136,6 +137,12 @@ def _parser(*, host_errors=False):
     saved.add_argument("label")
     saved.add_argument("target")
     saved.add_argument("--key", required=True, help="48 lowercase hex digits, reused only when retrying this add")
+    saved.add_argument(
+        "--viewer-runtime", type=Path, metavar="MANIFEST",
+        help="JSON with library_dirs, data_dirs and manifest_sha256, checked before open. "
+             "Hash the compact ASCII JSON of sorted [relative_path, sha256] pairs, "
+             "using library_dirs/<index>/ or data_dirs/<index>/ as each path prefix.",
+    )
     ops.add_parser("endpoint-list", help="list saved active endpoints")
     for verb in ("status", "open", "detach", "retire", "mcp"):
         owner_op = ops.add_parser(f"endpoint-{verb}", help=f"{verb} a saved endpoint on this resident")
@@ -4001,6 +4008,19 @@ def _endpoint_request(args):
     command = {"op": verb}
     if verb == "add":
         command.update(key=args.key, label=args.label, target=args.target)
+        if args.viewer_runtime is not None:
+            try:
+                with os.fdopen(os.open(args.viewer_runtime, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise ValueError("expected a regular viewer runtime manifest")
+                    raw = stream.read(16385)
+                if len(raw) > 16384:
+                    raise ValueError("viewer runtime manifest exceeds the endpoint header limit")
+                manifest = _vm_json(raw, "invalid_viewer_runtime")
+                _runtime_pin(manifest)
+            except (OSError, ValueError, PreparedVmError) as exc:
+                return _host_request_error(REFUSED, "invalid_viewer_runtime", str(exc))
+            command["target"] = {"uri": args.target, "viewer_runtime": manifest}
     elif verb != "list":
         command["selector"] = {"handle": args.handle, "revision": args.revision}
     try:
@@ -4125,10 +4145,7 @@ def main(argv=None):
         cancel = _Cancellation()
         with cancel.signals(), _exclusive(home) as (pending, custody_fd), ExitStack() as paths:
             return _run_attached(args, fixture, runs, pending, custody_fd, paths, intake, cancel, arguments)
-    except (WireError, ValueError, KeyError) as exc:
-        print(f"standpoint: {exc}", file=sys.stderr)
-        return REFUSED
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (WireError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
         print(f"standpoint: {exc}", file=sys.stderr)
         return REFUSED
 

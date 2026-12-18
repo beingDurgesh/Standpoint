@@ -1377,10 +1377,10 @@ def open_browser(allocation, launch):
         return allocation.open(), None
     if profile["mode"] == "fresh":
         name = Path(executable).name
-        web = url == "about:blank" or url.partition(":")[0].lower() in {"http", "https"}
+        owned_url = url == "about:blank" or url.partition(":")[0].lower() in {"http", "https", "file"}
         packaged = name in {"google-chrome", "google-chrome-stable"} or (
             Path(executable).is_absolute() and name not in {"chromium", "chromium-browser"})
-        if not (web and packaged):
+        if not (owned_url and packaged):
             return allocation.open(), None
 
     allocation.open_stage = "allocation"
@@ -1871,10 +1871,10 @@ class OwnedBrowser:
         if kind == "key_visible":
             keysym = action["keysym"].lower()
             operation = _TAB_KEYS.get(keysym)
-            if operation is not None and (tabs is not None or operation in {"back", "forward"}):
+            if operation is not None:
                 return operation, dict(kind="tab_key", target=observation.document_id, keysym=keysym)
         if (kind == "type_visible" and tabs is not None and tabs["tab_url"]
-                and action["text"].lower().startswith(("http://", "https://"))):
+                and re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", action["text"])):
             return "navigate", dict(kind="tab_url", target=observation.document_id, url=action["text"])
         return None
 
@@ -1979,9 +1979,14 @@ class OwnedBrowser:
                 before, after = effect.get("before_document_id"), effect.get("after_document_id")
                 count, successor_count = effect.get("before_count"), effect.get("after_count")
                 delta = {"open": 1, "close": -1, "switch": 0, "navigate": 0, "back": 0, "forward": 0}[operation]
+                url_digest = effect.get("url_sha256")
+                local_url = native_action["url"] if operation == "navigate" else None
+                local_proved = (local_url is None or not local_url.startswith("file:") or
+                                url_digest == sha256(local_url.encode()).hexdigest())
                 if (wire.sha256(before) and wire.sha256(after) and before == observation.document_id and before != after
                         and wire.positive(count) and wire.positive(successor_count) and successor_count == count + delta
-                        and (operation not in {"navigate", "back", "forward"} or wire.sha256(effect.get("url_sha256")))):
+                        and (operation not in {"navigate", "back", "forward"} or wire.sha256(url_digest))
+                        and local_proved):
                     browser_documents = (before, after)
                     browser_effect = ("structured-document-change", after)
                     tab_effect = {key: effect[key] for key in ("operation", "before_count", "after_count", "url_sha256")
@@ -2492,11 +2497,12 @@ class SessionActor:
                     if ax.get("ax_readiness") == "pending":
                         return meta, None
                     require(witness is not None, "Program AX receiver changed")
-                scale = getattr(proposal, "scale", None)
-                if scale is not None:
+                read_deadline = deadline
+                if (scale := getattr(proposal, "scale", None)) is not None:
                     child = time.monotonic() + 1.5 * scale
-                    deadline = child if deadline is None else min(deadline, child)
-                controls = readback.read(current) if deadline is None else readback.read(current, deadline=deadline)
+                    read_deadline = child if deadline is None else min(deadline, child)
+                controls = (readback.read(current) if read_deadline is None
+                            else readback.read(current, deadline=read_deadline))
                 rechecked = self._retry_program_read(lambda: readback.window(meta), deadline=deadline)
                 require(rechecked == current, "Program control readback is stale")
                 if sample is not None:
@@ -2957,17 +2963,10 @@ class SessionActor:
                         return None
                 if matches:
                     if self.browser is None:
-                        binding = self.allocation.binding["binding"]
-                        if self.kind == "program":
-                            current = self._retry_program_read(
-                                lambda: program_window(self.session, binding, meta, project=_program_window),
-                                deadline=retry_until,
-                            )
-                        else:
-                            current = self._retry_program_read(
-                                lambda: _program_window(self.session, binding, meta),
-                                deadline=retry_until,
-                            )
+                        read = (partial(program_window, project=_program_window)
+                                if self.kind == "program" else _program_window)
+                        current = self._retry_program_read(
+                            partial(read, self.session, self.allocation.binding["binding"], meta))
                         if proposal.window is None or not _same_drawable(proposal.window, current):
                             return None
                     return _EffectProof("program-region-change", action["kind"], str(original["xid"]),
@@ -3950,12 +3949,13 @@ class SessionActor:
         if observation.window is None:
             return True
         try:
-            binding = self.allocation.binding["binding"]
-            if getattr(observation, "windows", None) is None:
-                current = _program_window(self.session, binding, observation.metadata)
-            else:
-                current = program_window(self.session, binding, observation.metadata, project=_program_window)
-            return current == observation.window
+            args = self.session, self.allocation.binding["binding"], observation.metadata
+            read = (partial(program_window, project=_program_window)
+                    if getattr(observation, "windows", None) is not None else _program_window)
+            deadline = time.monotonic() + observation_remaining_ns(observation.expires_ns) / 1e9
+            return self._retry_program_read(partial(read, *args), deadline=deadline) == observation.window
+        except ParentDeadline:
+            return False
         except (OSError, ValueError) as error:
             if retry_busy and _transient_context_read(error):
                 raise
@@ -4178,8 +4178,18 @@ class SessionActor:
                 elif cdp:
                     settled = self.browser.execute(observed, supplied.decision, self.images, cancellation)
                 else:
-                    settled = execute(observed, deepcopy(native_decision or supplied.decision),
-                                      proposal.identity, cancellation)
+                    raw_frame = observed.frame
+                    try:
+                        if self.kind == "program" and callable(getattr(raw_frame, "program_editable", None)):
+                            observed.frame = _BoundedProgramProjection(raw_frame, retry=self._retry_program_read)
+                        settled = execute(observed, deepcopy(native_decision or supplied.decision),
+                                          proposal.identity, cancellation)
+                    except ParentDeadline as error:
+                        if error.args != ("session_closing",):
+                            raise
+                        raise ProgramActionRefused("CANCELLED") from error
+                    finally:
+                        observed.frame = raw_frame
                     if filename is not None:
                         settled = replace(settled, program_controls=observed.program_controls)
                 # Copy the private observer's cold crop while the original frame is held.

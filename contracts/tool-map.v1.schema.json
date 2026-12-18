@@ -84,8 +84,7 @@
         "predicate": {"$ref": "#/$defs/Text"},
         "evidence": {
           "oneOf": [
-            {"const": "absent", "description": "Canonical value for new v1 evidence entries without a receipt."},
-            {"const": "AUSENTE", "deprecated": true, "description": "Legacy evidence value accepted when reading v1 maps. Write absent."},
+            {"const": "absent", "description": "The evidence receipt is unavailable."},
             {
               "type": "object",
               "additionalProperties": false,

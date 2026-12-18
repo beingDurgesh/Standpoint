@@ -71,6 +71,7 @@ pub(crate) struct Readback {
     focus: Option<String>,
     values: Vec<(String, String)>,
     controls: Vec<(String, String, Bounds, u64)>,
+    controls_complete: bool,
     question: bool,
     #[serde(flatten)]
     chooser: Chooser,
@@ -1032,8 +1033,7 @@ impl Session<'_> {
                 let mut ancestors = chain.iter();
                 return Ok(hits.iter().all(|hit| ancestors.any(|path| path == hit))
                     && chain.contains(&control.object)
-                    && (tree[&path].1.pointer_clip.is_none()
-                        || self.extents(app, &path, CoordType::Window).await? == control.bounds));
+                    && self.extents(app, &path, CoordType::Window).await? == control.bounds);
             }
             path = self.parent(app, &path).await?;
         }
@@ -1515,6 +1515,10 @@ impl Reader {
                 .zip(landed)
                 .filter_map(|(control, landed)| landed.then_some(control.object.as_str()))
                 .collect();
+            let controls_complete = kind == ReadbackKind::Controls
+                && !cut
+                && !geometry_withheld
+                && landed.len() == walk.controls.len();
             session
                 .check_walk(service, pinned, scope, &walk, true)
                 .await?;
@@ -1530,6 +1534,7 @@ impl Reader {
                 focus,
                 values: walk.values,
                 controls,
+                controls_complete,
                 question,
                 chooser,
             })

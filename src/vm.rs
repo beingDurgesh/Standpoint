@@ -585,6 +585,10 @@ pub mod endpoint {
         Add {
             key: String,
             label: String,
+            #[serde(
+                serialize_with = "serialize_add_target",
+                deserialize_with = "deserialize_add_target"
+            )]
             target: String,
         },
         AddPrepared {
@@ -620,6 +624,47 @@ pub mod endpoint {
     pub struct Request {
         pub host: String,
         pub command: Operation,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AddTarget {
+        Uri(String),
+        Pinned(PinnedTarget),
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct PinnedTarget {
+        uri: String,
+        viewer_runtime: ViewerRuntimePin,
+    }
+
+    // Keep the existing String in native Add callers. On the wire a pin is an
+    // object, and the private prefix cannot occur in an admitted endpoint URI.
+    fn deserialize_add_target<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> std::result::Result<String, D::Error> {
+        match AddTarget::deserialize(input)? {
+            AddTarget::Uri(uri) if !uri.starts_with('\0') => Ok(uri),
+            AddTarget::Uri(_) => Err(serde::de::Error::custom("invalid endpoint URI")),
+            AddTarget::Pinned(pinned) => serde_json::to_string(&pinned)
+                .map(|json| format!("\0{json}"))
+                .map_err(serde::de::Error::custom),
+        }
+    }
+
+    fn serialize_add_target<S: serde::Serializer>(
+        target: &str,
+        output: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if let Some(json) = target.strip_prefix('\0') {
+            serde_json::from_str::<PinnedTarget>(json)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(output)
+        } else {
+            output.serialize_str(target)
+        }
     }
 
     fn target(uri: &str) -> Result<(Protocol, String)> {
@@ -674,6 +719,8 @@ pub mod endpoint {
         pub retired: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub guest: Option<PreparedGuest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_runtime: Option<ViewerRuntimePin>,
     }
 
     #[derive(Clone, PartialEq, Deserialize, Serialize)]
@@ -1000,10 +1047,16 @@ pub mod endpoint {
                             && r.record.revision == if r.record.retired { 2 } else { 1 }
                             && label_ok(&r.record.label)
                             && if let Some(guest) = &r.record.guest {
-                                r.record.target.is_empty() && guest.valid()
+                                r.record.target.is_empty()
+                                    && guest.valid()
+                                    && r.record.viewer_runtime.is_none()
                             } else {
                                 target(&r.record.target)
                                     .is_ok_and(|(_, uri)| uri == r.record.target)
+                                    && r.record
+                                        .viewer_runtime
+                                        .as_ref()
+                                        .is_none_or(ViewerRuntimePin::valid)
                             }
                     })
                     && hex(&Sha256::digest(serde_json::to_vec(&records)?)) == sha,
@@ -1094,6 +1147,19 @@ pub mod endpoint {
         ) -> Result<Record> {
             require(native::digest_form(&key, 48), "invalid_create_key")?;
             require(label_ok(&label), "invalid_endpoint_label")?;
+            let (uri, viewer_runtime) = if let Some(json) = uri.strip_prefix('\0') {
+                let pinned: PinnedTarget =
+                    serde_json::from_str(json).map_err(|_| Fault::refuse(RUNTIME_INVALID))?;
+                require(
+                    guest.is_none()
+                        && pinned.viewer_runtime.valid()
+                        && pinned.viewer_runtime.fits_reply(),
+                    RUNTIME_INVALID,
+                )?;
+                (pinned.uri, Some(pinned.viewer_runtime))
+            } else {
+                (uri, None)
+            };
             let target = if let Some(guest) = &guest {
                 require(guest.valid() && uri.is_empty(), "vm_identity_unproved")?;
                 uri
@@ -1105,7 +1171,8 @@ pub mod endpoint {
                 require(
                     saved.record.label == label
                         && saved.record.target == target
-                        && saved.record.guest == guest,
+                        && saved.record.guest == guest
+                        && saved.record.viewer_runtime == viewer_runtime,
                     "endpoint_create_conflict",
                 )?;
                 return Ok(saved.record.clone());
@@ -1127,6 +1194,7 @@ pub mod endpoint {
                 target,
                 retired: false,
                 guest,
+                viewer_runtime,
             };
             let row = Row {
                 key,
@@ -1136,12 +1204,17 @@ pub mod endpoint {
             Ok(record)
         }
 
-        pub(crate) fn list(&self) -> Result<Vec<&Record>> {
+        pub(crate) fn list(&self) -> Result<Vec<Record>> {
             Ok(self
                 .rows()?
                 .iter()
-                .map(|r| &r.record)
-                .filter(|r| !r.retired)
+                .filter(|r| !r.record.retired)
+                .map(|r| {
+                    // Keep the list bounded. Add, status and open return the full record.
+                    let mut record = r.record.clone();
+                    record.viewer_runtime = None;
+                    record
+                })
                 .collect())
         }
 
@@ -1182,6 +1255,137 @@ pub mod endpoint {
         }
     }
 
+    #[derive(Clone, PartialEq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct ViewerRuntimePin {
+        library_dirs: Vec<String>,
+        data_dirs: Vec<String>,
+        manifest_sha256: String,
+    }
+
+    const RUNTIME_INVALID: &str = "invalid_viewer_runtime";
+    const RUNTIME_MISMATCH: &str = "viewer_runtime_pin_mismatch";
+
+    impl ViewerRuntimePin {
+        fn fits_reply(&self) -> bool {
+            // Leave room for the rest of the record and the viewer binding.
+            serde_json::to_vec(self).is_ok_and(|config| config.len() <= ipc::result_room() / 2)
+        }
+
+        fn valid(&self) -> bool {
+            native::digest_form(&self.manifest_sha256, 64)
+                && self.library_dirs.iter().chain(&self.data_dirs).all(|path| {
+                    !path
+                        .bytes()
+                        .any(|b| b < 32 || matches!(b, b':' | b';' | b'$'))
+                        && path.strip_prefix('/').is_some_and(|tail| {
+                            tail.is_empty()
+                                || tail.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                        })
+                })
+        }
+
+        fn verify(&self, live: impl Fn() -> Result<()>) -> Result<()> {
+            let mut rows = Vec::new();
+            for (kind, dirs) in [
+                ("library_dirs", &self.library_dirs),
+                ("data_dirs", &self.data_dirs),
+            ] {
+                for (index, path) in dirs.iter().enumerate() {
+                    runtime_entries(
+                        Path::new(path),
+                        format!("{kind}/{index}"),
+                        true,
+                        &mut rows,
+                        &live,
+                    )?;
+                }
+            }
+            rows.sort_unstable();
+            // Match the prepared-VM manifest's compact JSON with ASCII escapes.
+            let mut manifest = String::new();
+            for ch in serde_json::to_string(&rows)?.chars() {
+                if ch < '\u{7f}' {
+                    manifest.push(ch);
+                } else {
+                    for unit in ch.encode_utf16(&mut [0; 2]) {
+                        manifest.push_str(&format!(r"\u{unit:04x}"));
+                    }
+                }
+            }
+            live()?;
+            native::check_pin(manifest.as_bytes(), &self.manifest_sha256, RUNTIME_MISMATCH)
+        }
+    }
+
+    fn runtime_stamp(meta: &Metadata) -> (u64, u64, u64, i64, i64) {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    }
+
+    fn runtime_entries(
+        path: &Path,
+        relative: String,
+        root: bool,
+        rows: &mut Vec<(String, String)>,
+        live: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        live()?;
+        let before = fs::symlink_metadata(path).map_err(|_| Fault::refuse(RUNTIME_INVALID))?;
+        require(
+            mine(&before)
+                && before.mode() & 0o022 == 0
+                && (before.is_dir() || (!root && before.is_file())),
+            RUNTIME_INVALID,
+        )?;
+        let mut file = native::open(path).map_err(|_| Fault::refuse(RUNTIME_INVALID))?;
+        let stamp = runtime_stamp(&before);
+        require(runtime_stamp(&file.metadata()?) == stamp, RUNTIME_MISMATCH)?;
+        if before.is_dir() {
+            for entry in fd::Dir::read_from(&file)? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .to_str()
+                    .map_err(|_| Fault::refuse(RUNTIME_INVALID))?;
+                if !matches!(name, "." | "..") {
+                    runtime_entries(
+                        &path.join(name),
+                        format!("{relative}/{name}"),
+                        false,
+                        rows,
+                        live,
+                    )?;
+                }
+            }
+        } else {
+            rows.push((relative, runtime_digest(&mut file, live)?));
+        }
+        require(
+            runtime_stamp(&file.metadata()?) == stamp
+                && fs::symlink_metadata(path).is_ok_and(|current| runtime_stamp(&current) == stamp),
+            RUNTIME_MISMATCH,
+        )
+    }
+
+    fn runtime_digest(file: &mut File, live: &impl Fn() -> Result<()>) -> Result<String> {
+        let mut hash = Sha256::new();
+        let mut buf = [0; 32 * 1024];
+        loop {
+            live()?;
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                return Ok(hex(&hash.finalize()));
+            }
+            hash.update(&buf[..n]);
+        }
+    }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ViewerRuntime {
@@ -1205,19 +1409,19 @@ pub mod endpoint {
             Ok(Some(config))
         }
 
-        fn apply(&self, command: &mut Command) -> Result<()> {
-            let invalid = || Fault::refuse("invalid_viewer_runtime");
-            if !self.library_dirs.is_empty() {
-                let libraries = std::env::join_paths(&self.library_dirs).map_err(|_| invalid())?;
+        fn apply(
+            command: &mut Command,
+            library_dirs: &[String],
+            data_dirs: &[String],
+        ) -> Result<()> {
+            let invalid = || Fault::refuse(RUNTIME_INVALID);
+            if !library_dirs.is_empty() {
+                let libraries = std::env::join_paths(library_dirs).map_err(|_| invalid())?;
                 command.env("LD_LIBRARY_PATH", libraries);
             }
-            let data = std::env::join_paths(
-                self.data_dirs
-                    .iter()
-                    .map(String::as_str)
-                    .chain(["/usr/share"]),
-            )
-            .map_err(|_| invalid())?;
+            let data =
+                std::env::join_paths(data_dirs.iter().map(String::as_str).chain(["/usr/share"]))
+                    .map_err(|_| invalid())?;
             command.env("XDG_DATA_DIRS", data);
             Ok(())
         }
@@ -1263,10 +1467,21 @@ pub mod endpoint {
             staged: &mut Option<ViewerChild>,
         ) -> Result<(ViewerChild, provider::Registration)> {
             let guest = record.guest.as_ref();
-            let viewer_runtime = guest
+            let prepared_runtime = guest
                 .map(|g| ViewerRuntime::read(work, g))
                 .transpose()?
                 .flatten();
+            let viewer_runtime = if let Some(pin) = &record.viewer_runtime {
+                pin.verify(|| {
+                    require(!stop.load(Ordering::Acquire), "host_stopping")?;
+                    require(Instant::now() < end, "deadline")
+                })?;
+                Some((&pin.library_dirs, &pin.data_dirs))
+            } else {
+                prepared_runtime
+                    .as_ref()
+                    .map(|config| (&config.library_dirs, &config.data_dirs))
+            };
             let relay = guest
                 .map(|guest| {
                     let upstream = guest.connect()?;
@@ -1338,13 +1553,13 @@ pub mod endpoint {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                if guest.is_some() {
+                if guest.is_some() || viewer_runtime.is_some() {
                     command
                         .env_remove("LD_LIBRARY_PATH")
                         .env_remove("XDG_DATA_DIRS");
                 }
-                if let Some(config) = &viewer_runtime {
-                    config.apply(&mut command)?;
+                if let Some((libraries, data)) = viewer_runtime {
+                    ViewerRuntime::apply(&mut command, libraries, data)?;
                 }
                 let child = command.spawn()?;
                 let child = viewer.child.insert(child);
@@ -1613,6 +1828,154 @@ pub mod endpoint {
                 eprintln!("{e}");
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mu25_legacy_and_prepared_viewer_runtime_keep_their_bindings() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let work = std::env::temp_dir().join(token().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let mut store = Store::new(&work).unwrap();
+        let legacy = store
+            .add(
+                "ab".repeat(24),
+                "Legacy".into(),
+                "vnc://127.0.0.1:5904".to_owned(),
+                None,
+            )
+            .unwrap();
+        let store = Store::new(&work).unwrap();
+        let saved = serde_json::to_value(&store.list().unwrap()[0]).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "handle": legacy.handle, "revision": 1, "label": "Legacy",
+                "target": "vnc://127.0.0.1:5904", "retired": false
+            })
+        );
+
+        let mut guest = PreparedGuest {
+            preparation_id: "guest".into(),
+            digest: "ab".repeat(32),
+            console: work.join("guest.sock"),
+            protocol: Protocol::Vnc,
+            pid: 2,
+            birth: 1,
+            inode: 1,
+        };
+        let config = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(work.join("viewer-runtime.json"))
+            .unwrap();
+        serde_json::to_writer(config, &serde_json::json!({
+            "registration_digest": guest.digest, "library_dirs": ["/private/lib"], "data_dirs": []
+        })).unwrap();
+        assert_eq!(
+            ViewerRuntime::read(&work, &guest)
+                .unwrap()
+                .unwrap()
+                .library_dirs,
+            ["/private/lib"]
+        );
+        guest.digest = "cd".repeat(32);
+        assert_eq!(
+            ViewerRuntime::read(&work, &guest).err().unwrap().code,
+            "invalid_viewer_runtime"
+        );
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mu25_saved_viewer_runtime_is_bound_and_checked_before_launch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let work = std::env::temp_dir().join(token().unwrap());
+        let libraries = work.join("lib");
+        let library = libraries.join("lib-😀.so");
+        let bytes = b"private library";
+        let manifest = format!(
+            r#"[["library_dirs/0/lib-\ud83d\ude00.so","{}"]]"#,
+            hex(&Sha256::digest(bytes))
+        );
+        let mut request = serde_json::json!({
+            "op": "add", "key": "ab".repeat(24), "label": "Pinned",
+            "target": {"uri": "vnc://127.0.0.1:5904", "viewer_runtime": {
+                "library_dirs": [libraries], "data_dirs": [],
+                "manifest_sha256": hex(&Sha256::digest(manifest))
+            }}
+        });
+        let command = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&command).unwrap(), request);
+        let Operation::Add { key, label, target } = command else {
+            unreachable!()
+        };
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&libraries)
+            .unwrap();
+        fs::write(&library, bytes).unwrap();
+        fs::set_permissions(&library, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut store = Store::new(&work).unwrap();
+        let record = store.add(key, label, target, None).unwrap();
+        let selector = Selector {
+            handle: record.handle,
+            revision: record.revision,
+        };
+        let mut store = Store::new(&work).unwrap();
+        let selected = store.select(&selector).unwrap();
+        assert!(store.list().unwrap()[0].viewer_runtime.is_none());
+        assert_eq!(
+            serde_json::to_value(selected).unwrap()["viewer_runtime"],
+            request["target"]["viewer_runtime"]
+        );
+        selected
+            .viewer_runtime
+            .as_ref()
+            .unwrap()
+            .verify(|| Ok(()))
+            .unwrap();
+        request["target"]["viewer_runtime"]["manifest_sha256"] = serde_json::json!("cd".repeat(32));
+        let Operation::Add { key, label, target } = serde_json::from_value(request).unwrap() else {
+            unreachable!()
+        };
+        let conflict = store.add(key, label, target, None).err().unwrap();
+        assert_eq!(conflict.code, "endpoint_create_conflict");
+
+        fs::write(&library, b"changed after add").unwrap();
+        let file = File::open(&library).unwrap();
+        let launch = Launch {
+            qualified: file.metadata().unwrap(),
+            file,
+            digest: String::new(),
+            display: String::new(),
+            auth: work.join("unused-xauth"),
+            session_bus: work.join("unused-bus"),
+        };
+        let mut staged = None;
+        let error = launch
+            .prepare(
+                &work,
+                store.select(&selector).unwrap(),
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(false),
+                &mut staged,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "viewer_runtime_pin_mismatch");
+        assert!(staged.is_none());
+        store.retire(&selector).unwrap();
+        assert_eq!(
+            store.select(&selector).err().unwrap().code,
+            "stale_endpoint_revision"
+        );
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[cfg(test)]

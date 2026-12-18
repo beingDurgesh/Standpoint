@@ -10,7 +10,7 @@ use rustix::process::getuid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     future::{Future, poll_fn},
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -87,6 +87,7 @@ pub(crate) const CUT_NODE_BUDGET: &str = "ax_node_budget";
 pub(crate) const CUT_CHILD_LIMIT: &str = "ax_child_limit";
 pub(crate) const CUT_DEPTH_LIMIT: &str = "ax_depth_limit";
 pub(crate) const CUT_DEADLINE: &str = "ax_walk_deadline";
+const CUT_VIEWPORT: &str = "ax_viewport_unproved";
 pub(crate) const EDITABLE_OUTSIDE_WALK: &str = "ax_editable_outside_walk";
 
 #[path = "run_ax.rs"]
@@ -131,7 +132,9 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) targets: Vec<ClickTarget>,
     pub(crate) click_budget_omitted_count: usize,
     pub(crate) geometry_withheld: bool,
+    pub(crate) click_inventory_stable: bool,
     pub(crate) cut: TreeCut,
+    pub(crate) walk_failure: Option<&'static str>,
 }
 
 impl ProgramSnapshot {
@@ -141,7 +144,11 @@ impl ProgramSnapshot {
 
     /// Whether the click inventory covers the whole joined window.
     pub(crate) fn inventory_complete(&self) -> bool {
-        self.click_budget_omitted_count == 0 && !self.geometry_withheld && self.cut.is_empty()
+        self.walk_failure.is_none()
+            && self.click_inventory_stable
+            && self.click_budget_omitted_count == 0
+            && !self.geometry_withheld
+            && self.cut.is_empty()
     }
 }
 
@@ -150,6 +157,7 @@ impl ProgramSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TreeCut {
     count: usize,
+    reasons: BTreeSet<&'static str>,
     subtrees: Vec<CutSubtree>,
     focus_first: bool,
 }
@@ -178,6 +186,7 @@ impl TreeCut {
             return;
         }
         self.count = self.count.max(other.count);
+        self.reasons.extend(other.reasons);
         for subtree in other.subtrees {
             if self.subtrees.len() < PROGRAM_CUT_VIEWS && !self.subtrees.contains(&subtree) {
                 self.subtrees.push(subtree);
@@ -216,6 +225,7 @@ pub(crate) struct ProgramReceiver {
 }
 
 impl ProgramReceiver {
+    /// The window walk produced a focus sample, possibly with cut branches.
     pub(crate) fn tree_complete(&self) -> bool {
         self.focused.is_some()
     }
@@ -243,6 +253,27 @@ impl ProgramSample {
 }
 
 impl ProgramSample {
+    pub(crate) fn coverage_view(&self) -> Value {
+        let scope = if self.receiver.spreadsheet() {
+            "spreadsheet"
+        } else {
+            "window"
+        };
+        let cut = &self.snapshot.cut;
+        if let Some(reason) = self.snapshot.walk_failure {
+            json!({"scope": scope, "status": "unavailable", "reasons": [reason]})
+        } else if cut.is_empty() {
+            json!({"scope": scope, "status": "complete", "reasons": []})
+        } else {
+            json!({
+                "scope": scope,
+                "status": "partial",
+                "reasons": cut.reasons,
+                "omitted_subtrees": cut.count,
+            })
+        }
+    }
+
     pub(crate) fn insert_candidate(&self, issued: &Editable) -> Result<Option<&Editable>> {
         require(
             self.receiver.app == issued.application
@@ -293,8 +324,9 @@ impl ProgramSample {
         if (before_omitted > 0) != (after_omitted > 0)
             || complete && before.snapshot.targets != after.snapshot.targets
         {
-            // Two complete reads that differ saw the inventory change.
+            // A changed inventory cannot prove a control absent.
             after.snapshot.targets.clear();
+            after.snapshot.click_inventory_stable = false;
         } else {
             // A control proved by only one read lay in the other read's cut.
             let held = &before.snapshot.targets;
@@ -305,6 +337,7 @@ impl ProgramSample {
         }
         // The samples can omit the same controls. Their maximum is a lower bound.
         after.snapshot.click_budget_omitted_count = before_omitted.max(after_omitted);
+        after.snapshot.click_inventory_stable &= before.snapshot.click_inventory_stable;
         after.snapshot.geometry_withheld = geometry_withheld;
         after.snapshot.cut.merge(before.snapshot.cut);
         Ok(after)
@@ -1299,15 +1332,13 @@ async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
                     CHANGED,
                 )?;
             }
-            if !target.frames.is_empty() {
-                require(
-                    component_extents(bus, app, &path, CoordType::Window)
-                        .await
-                        .ok()
-                        == Some(target.bounds),
-                    CHANGED,
-                )?;
-            }
+            require(
+                component_extents(bus, app, &path, CoordType::Window)
+                    .await
+                    .ok()
+                    == Some(target.bounds),
+                CHANGED,
+            )?;
             return Ok(());
         }
         let parent = ObjectRefOwned::try_from(property(bus, app, &path, ACC, "Parent").await?)
@@ -1329,7 +1360,7 @@ struct ProgramWindow {
 }
 
 impl ProgramWindow {
-    fn limited(path: &str, reason: &str) -> Self {
+    fn limited(path: &str, reason: &'static str) -> Self {
         Self {
             path: path.into(),
             focused: None,
@@ -1339,7 +1370,9 @@ impl ProgramWindow {
                 targets: Vec::new(),
                 click_budget_omitted_count: 0,
                 geometry_withheld: false,
+                click_inventory_stable: false,
                 cut: TreeCut::default(),
+                walk_failure: Some(reason),
             },
         }
     }
@@ -1959,11 +1992,27 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
                 .iter()
                 .any(|r| *r as u32 == role)
             {
-                let clip = component_extents(bus, app, node_path, CoordType::Window).await?;
-                if contains(viewport, clip) {
+                if children == Some(0) {
+                    continue;
+                }
+                if let Ok(clip) = component_extents(bus, app, node_path, CoordType::Window).await
+                    && contains(viewport, clip)
+                {
                     viewport = clip;
                 } else {
-                    // This subtree lacks a positively bounded viewport.
+                    cut.push((
+                        Frontier {
+                            node,
+                            parent,
+                            index,
+                            viewport,
+                            frames,
+                            depth,
+                            probe,
+                            spine,
+                        },
+                        CUT_VIEWPORT,
+                    ));
                     continue;
                 }
             }
@@ -2199,6 +2248,7 @@ async fn program_tree(
     }
     let cut = TreeCut {
         count: cut.len(),
+        reasons: cut.iter().map(|(_, reason)| *reason).collect(),
         subtrees,
         focus_first,
     };
@@ -2241,7 +2291,9 @@ async fn program_tree(
             targets,
             click_budget_omitted_count,
             geometry_withheld,
+            click_inventory_stable: true,
             cut,
+            walk_failure: None,
         },
     })
 }

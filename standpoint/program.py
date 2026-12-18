@@ -457,12 +457,15 @@ class ProgramControls:
     entry_box: tuple[int, ...] | None = None
     folder: Path | None = None
     documents_box: tuple[int, ...] | None = None
+    controls_complete: bool = True
 
     def chooser(self):
         return (self.application, self.window, self.focus, self.entry, self.entry_box,
                 self.folder, self.documents_box)
 
     def control(self, target):
+        if not self.controls_complete:
+            return None
         bounds = tuple(target["box"][k] for k in ("x", "y", "w", "h"))
         matched = [(node, state) for node, name, box, state in self.controls
                    if (name, box) == (target["name"], bounds)]
@@ -577,6 +580,7 @@ class ProgramReadback:
             tuple(row["entry_box"]) if row["entry_box"] is not None else None,
             Path(row["folder"]) if row["folder"] is not None else None,
             tuple(row["documents_box"]) if row["documents_box"] is not None else None,
+            controls_complete=row.get("controls_complete") is True,
         )
 
     def exit_status(self, window):

@@ -192,7 +192,8 @@ def _edit_witness(edit, reason, meta):
                      and all(type(n) is int for n in selection) and 0 <= selection[0] < selection[1] <= len(text)),
                 "invalid editable text")
         # Keep the existing editable snapshot independent of the click inventory.
-        click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count", "ax_tree_cut"}
+        click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count",
+                        "click_inventory_changed", "ax_tree_cut", "ax_coverage"}
         return {key: value for key, value in edit.items() if key not in click_fields}, None
     except (OSError, ValueError, KeyError, TypeError):
         return None, "ax_witness_unavailable"
@@ -250,14 +251,47 @@ def _program_click_targets(witness, meta, input_available, click_filter):
         return [], False, None
 
 
-_AX_CUT_REASONS = ("ax_node_budget", "ax_child_limit", "ax_depth_limit", "ax_walk_deadline")
+_AX_CUT_REASONS = ("ax_node_budget", "ax_child_limit", "ax_depth_limit", "ax_walk_deadline", "ax_viewport_unproved")
+
+
+def _program_coverage(witness, ax, cut_count):
+    coverage = witness.get("ax_coverage")
+    if not isinstance(coverage, dict):
+        return None
+    scope = "spreadsheet" if witness.get("ax_scope") == "spreadsheet" else "window"
+    if coverage.get("scope") != scope:
+        return None
+    fields = {"scope", "status", "reasons"}
+    status, reasons = coverage.get("status"), coverage.get("reasons")
+    cut = witness.get("ax_tree_cut")
+    readiness = ax.get("ax_readiness")
+    if status == "unavailable":
+        if (coverage.keys() == fields and scope == "window" and readiness == "unavailable"
+                and ax.get("reason") in ("ax_deadline", "ax_tree_incomplete")
+                and reasons == [ax["reason"]] and cut is None):
+            return coverage
+        return None
+    if readiness != "ready":
+        reason = ax.get("reason")
+        if (scope != "spreadsheet" or readiness != "unavailable" or witness.get("status") != "unavailable"
+                or witness.get("reason") != reason or reason in ("ax_witness_unavailable", "ax_bridge_unavailable")):
+            return None
+    if status == "complete" and coverage.keys() == fields and reasons == [] and cut is None:
+        return coverage
+    count = coverage.get("omitted_subtrees")
+    if (status == "partial" and coverage.keys() == fields | {"omitted_subtrees"}
+            and type(count) is int and count == cut_count
+            and isinstance(reasons, list) and 0 < len(reasons) <= len(_AX_CUT_REASONS)
+            and all(reason in _AX_CUT_REASONS for reason in reasons) and len(set(reasons)) == len(reasons)):
+        return coverage
+    return None
 
 
 def _program_tree_cut(witness, meta):
-    """Name the subtrees a bounded AT-SPI window walk left out, as limitations."""
-    cut = None if witness is None else witness.get("ax_tree_cut")
+    """Return a validated subtree count and limitations for a bounded AT-SPI walk."""
+    cut = witness.get("ax_tree_cut")
     if cut is None:
-        return []
+        return None, []
     try:
         count, rows, request = cut["count"], cut["subtrees"], cut["request"]
         require(type(count) is int and count > 0 and isinstance(rows, list) and len(rows) <= min(count, 8)
@@ -272,9 +306,9 @@ def _program_tree_cut(witness, meta):
             if bounds is not None and _frame_box(bounds, meta):
                 label += "@" + ",".join(map(str, bounds))
             names.append(label)
-        return names
+        return count, names
     except (KeyError, TypeError, ValueError):
-        return ["ax_tree_cut"]
+        return None, ["ax_tree_cut"]
 
 
 def _image(frame, evidence):
@@ -470,6 +504,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                       and (visual_pending is True or first_paint_pending is True))
     limitations = list(limitations)
     ax = {}
+    coverage = None
+    cut_limitations = []
     click_omission_count = None
     raster_actions = set(RASTER_ACTIONS) if raster and compact and kind != "program" else set()
     # Include shapes the reply. With visual_lane, the Program raster grant is offered on every
@@ -481,14 +517,20 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         if reason == "ax_witness_unavailable":
             ax = {"ax_readiness": "unavailable", "reason": reason}
             semantic_witness = None
-        elif witness is not None and program_raster:
-            raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
+        elif witness is not None:
+            cut_count, cut_limitations = _program_tree_cut(witness, meta)
+            coverage = _program_coverage(witness, ax, cut_count)
+            if program_raster:
+                raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
         clicks, click_budget_omitted, click_omission_count = _program_click_targets(
             semantic_witness, meta, input_available, click_filter)
         if click_budget_omitted:
             limitations.append("ax_click_budget_omitted")
-        limitations.extend(_program_tree_cut(semantic_witness, meta))
+        if semantic_witness is not None and semantic_witness.get("click_inventory_changed") is True:
+            limitations.append("ax_click_inventory_changed")
+        if semantic_witness is not None:
+            limitations.extend(cut_limitations)
         if edit is None:
             limitations.append(reason)
         else:
@@ -676,6 +718,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         result["windows"] = windows
     if click_omission_count is not None:
         result["ax_click_targets_omitted"] = click_omission_count
+    if coverage is not None:
+        result["ax_coverage"] = coverage
     if compact:
         if image_reason:
             result["image_reason"] = image_reason

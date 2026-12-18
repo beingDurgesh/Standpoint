@@ -18,9 +18,9 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     os::{
         fd::{AsFd, AsRawFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -2461,6 +2461,119 @@ pub(crate) fn browser_url(url: &str) -> Result<()> {
     )
 }
 
+/// One caller-selected file, snapshotted for the life of a fresh browser.
+/// The opaque data origin gives the renderer no file origin for subresources.
+pub(crate) struct LocalDocument {
+    source: String,
+    content: String,
+}
+
+impl LocalDocument {
+    pub(crate) fn open(url: &str) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::{ffi::OsStr, fmt::Write as _, os::unix::fs::MetadataExt};
+
+        const LIMIT: u64 = 64 * 1024;
+        let refuse = || Fault::refuse("unsupported_browser_url");
+        let path = url
+            .strip_prefix("file:///")
+            .filter(|_| url.len() <= 8192)
+            .ok_or_else(refuse)?;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let mut components = path.split('/');
+        let filename = components
+            .next_back()
+            .and_then(Self::decode_component)
+            .ok_or_else(refuse)?;
+        let filename = OsStr::from_bytes(&filename);
+        let mime = match Path::new(filename)
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("html" | "htm") => "text/html",
+            Some("txt") => "text/plain",
+            _ => return Err(refuse()),
+        };
+        let mut dir = fs::File::open("/").map_err(|_| refuse())?;
+        for part in components {
+            let bytes = Self::decode_component(part).ok_or_else(refuse)?;
+            let name = OsStr::from_bytes(&bytes);
+            dir = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty())
+                .map_err(|_| refuse())?
+                .into();
+        }
+        let file =
+            fs::File::from(openat(&dir, filename, flags, Mode::empty()).map_err(|_| refuse())?);
+        let before = file.metadata().map_err(|_| refuse())?;
+        require(
+            before.is_file() && before.len() <= LIMIT,
+            "unsupported_browser_url",
+        )?;
+        let mut data = Vec::new();
+        (&file)
+            .take(LIMIT + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| refuse())?;
+        let after = file.metadata().map_err(|_| refuse())?;
+        require(
+            before.len() == data.len() as u64
+                && before.len() == after.len()
+                && (
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                ) == (
+                    after.mtime(),
+                    after.mtime_nsec(),
+                    after.ctime(),
+                    after.ctime_nsec(),
+                ),
+            "unsupported_browser_url",
+        )?;
+        let mut content = format!("data:{mime};charset=utf-8,");
+        for byte in data {
+            write!(content, "%{byte:02X}").expect("write to string");
+        }
+        Ok(Self {
+            source: url.to_owned(),
+            content,
+        })
+    }
+
+    fn decode_component(part: &str) -> Option<Vec<u8>> {
+        let mut input = part.bytes();
+        let mut decoded = Vec::new();
+        while let Some(byte) = input.next() {
+            let byte = match byte {
+                b'%' => {
+                    let high = char::from(input.next()?).to_digit(16)?;
+                    let low = char::from(input.next()?).to_digit(16)?;
+                    ((high << 4) | low) as u8
+                }
+                b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => b,
+                _ => return None,
+            };
+            if byte.is_ascii_control() || matches!(byte, b'/' | b'\\') {
+                return None;
+            }
+            decoded.push(byte);
+        }
+        (!matches!(decoded.as_slice(), b"" | b"." | b"..")).then_some(decoded)
+    }
+
+    fn fragment<'a>(&self, url: &'a str) -> Option<&'a str> {
+        let suffix = url.strip_prefix(&self.content)?;
+        (suffix.is_empty() || suffix.starts_with('#')).then_some(suffix)
+    }
+}
+
+fn qualified_document_url(url: &str, local: Option<&LocalDocument>) -> bool {
+    browser_url(url).is_ok() || local.is_some_and(|doc| doc.fragment(url).is_some())
+}
+
 fn browser_origin(url: &str) -> String {
     if browser_url(url).is_ok()
         && let Ok(uri) = url
@@ -2512,6 +2625,13 @@ struct HistoryNeighbor {
     url: String,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct TabOffer {
+    destinations: Vec<(String, String)>,
+    shortcuts: Vec<&'static str>,
+    navigate: bool,
+}
+
 impl OwnedDocument {
     pub(crate) fn handoff_eligible(&self) -> bool {
         self.world > 0 && self.tab_selected && self.frames["frameTree"].get("childFrames").is_none()
@@ -2543,8 +2663,16 @@ fn tab_view_row(row: &Value, index: usize, active: bool) -> Value {
     json!({"index":index, "title":title, "origin":origin, "active":active})
 }
 
-fn checked_frame_url(page: &Value, root: &Document, frames: &Value) -> Result<String> {
-    browser_url(&root.url)?;
+fn checked_frame_url(
+    page: &Value,
+    root: &Document,
+    frames: &Value,
+    local: Option<&LocalDocument>,
+) -> Result<String> {
+    require(
+        qualified_document_url(&root.url, local),
+        "unsupported_browser_url",
+    )?;
     let fragment = frames["frameTree"]["frame"]["urlFragment"]
         .as_str()
         .unwrap_or("");
@@ -2568,6 +2696,7 @@ const LIVE_VISIBILITY: &str = r#"({
 fn navigation_history(
     history: &Value,
     current_url: &str,
+    local: Option<&LocalDocument>,
 ) -> Result<(
     Option<i64>,
     Option<HistoryNeighbor>,
@@ -2599,12 +2728,13 @@ fn navigation_history(
             return Ok(None);
         };
         let (id, url) = entry(row)?;
-        Ok(
-            (id != current_id && browser_url(url).is_ok()).then(|| HistoryNeighbor {
+        Ok((id != current_id
+            && qualified_document_url(url, local)
+            && entries.iter().filter(|row| row["id"] == id).count() == 1)
+            .then(|| HistoryNeighbor {
                 id,
                 url: url.to_owned(),
-            }),
-        )
+            }))
     };
     Ok((
         Some(current_id),
@@ -3810,6 +3940,210 @@ enum BrowserRasterEffect {
     },
 }
 
+// Passive Lab witness for a narrow case: a uniform opaque canvas crop
+// cleared to its own solid CSS background during a trusted click. Never a
+// BrowserRasterReadback. The page supplies neither a receipt nor a script.
+#[cfg(test)]
+pub(crate) struct CanvasProbe {
+    document: OwnedDocument,
+    token: u64,
+    viewport: Viewport,
+}
+
+#[cfg(test)]
+impl CanvasProbe {
+    // Use a private scratch bitmap: requesting a context from the receiver
+    // itself could change its rendering mode. A tainted read abstains.
+    const ARM: &str = r#"(([x,y,l,t,w,h,before],token) => {
+        const key = Symbol.for("standpoint.canvas.probe");
+        if (globalThis[key]) return false;
+        const c = document.elementFromPoint(x,y);
+        if (!(c instanceof HTMLCanvasElement) || c.parentElement !== document.body ||
+            c.closest("a,button,[contenteditable]") || devicePixelRatio !== 1) return false;
+        const box = c.getBoundingClientRect(), left = l-box.x, top = t-box.y;
+        if (![x,y,left,top].every(Number.isInteger) || left<0 || top<0 ||
+            left+w>c.width || top+h>c.height || x<l || x>=l+w || y<t || y>=t+h) return false;
+        const bg = getComputedStyle(c).backgroundColor;
+        const match = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(bg);
+        if (!match) return false;
+        const background = match.slice(1).map(Number);
+        const bitmap = new OffscreenCanvas(w,h).getContext("2d", {willReadFrequently:true});
+        bitmap.globalCompositeOperation = "copy";
+        const plain = (node, s = getComputedStyle(node)) =>
+            s.transform==="none" && s.translate==="none" && s.scale==="none" &&
+            s.rotate==="none" && s.zoom==="1" && s.opacity==="1" && s.filter==="none" &&
+            s.clipPath==="none" && s.maskImage==="none" && s.mixBlendMode==="normal" &&
+            s.boxShadow==="none" &&
+            getComputedStyle(node,"::before").content==="none" &&
+            getComputedStyle(node,"::after").content==="none";
+        // A hit test misses pointer-transparent paint and siblings that
+        // overlap the crop away from the button. Recheck on every sample.
+        const exposed = () => {
+            if (l<0 || t<0 || l+w>innerWidth || t+h>innerHeight ||
+                !plain(document.body) || !plain(document.documentElement) ||
+                document.querySelector(":modal,:popover-open")) return false;
+            for (const node of document.querySelectorAll("*")) {
+                if (node===c || node===document.body || node===document.documentElement) continue;
+                const r = node.getBoundingClientRect();
+                if (r.width>0 && r.height>0 && r.left<l+w && r.top<t+h &&
+                    r.right>l && r.bottom>t) return false;
+            }
+            return true;
+        };
+        const read = () => {
+            const b = c.getBoundingClientRect(), style = getComputedStyle(c);
+            if (!c.isConnected || c !== document.elementFromPoint(x,y) ||
+                !document.hasFocus() || document.visibilityState !== "visible" ||
+                document.getAnimations().length || devicePixelRatio !== 1 ||
+                b.x!==box.x || b.y!==box.y || b.width!==box.width || b.height!==box.height ||
+                b.width!==c.width || b.height!==c.height || style.backgroundColor!==bg ||
+                style.backgroundImage!=="none" || style.padding!=="0px" ||
+                style.borderWidth!=="0px" || style.outlineWidth!=="0px" ||
+                !plain(c,style) || !exposed()) return null;
+            bitmap.drawImage(c,left,top,w,h,0,0,w,h);
+            const bytes = bitmap.getImageData(0,0,w,h).data;
+            if (bytes.every(v => v===0)) return "clear";
+            if (bytes.every((v,i) => i%4===3 ? v===255 : v===before[i%4])) return "before";
+            return null;
+        };
+        if (read()!=="before") return false;
+        const controller = new AbortController(), signal = controller.signal;
+        const changes = new MutationObserver(() => stop());
+        let index = 0, click, result, timer, frame, confirmed = false;
+        const stop = () => {
+            controller.abort();
+            changes.disconnect();
+            cancelAnimationFrame(frame);
+            clearTimeout(timer);
+            delete globalThis[key];
+        };
+        // Loss of read access or a sampled reversion permanently withdraws
+        // this trial, even if a later timer restores the expected pixels.
+        const sample = () => {
+            try { return read(); } catch { stop(); return null; }
+        };
+        const confirm = () => {
+            if (sample()!=="clear") return stop();
+            confirmed = true;
+            frame = requestAnimationFrame(confirm);
+        };
+        // Require the same trusted dispatch at capture and bubble. A later
+        // task cannot supply a missing transition, even with identical RGB.
+        const capture = e => {
+            if (!e.isTrusted) return;
+            if (e.type!==["mousedown","mouseup","click"][index++] ||
+                e.target!==c || e.clientX!==x || e.clientY!==y || e.button!==0 ||
+                e.buttons!==(e.type==="mousedown" ? 1 : 0) || sample()!=="before") return stop();
+            if (e.type==="click" && e.pointerType==="mouse") click = e;
+        };
+        for (const kind of ["mousedown","mouseup","click"])
+            addEventListener(kind,capture,{capture:true,passive:true,signal});
+        addEventListener("click", e => {
+            if (!e.isTrusted) return;
+            if (e!==click) return stop();
+            result = sample();
+            if (result==="clear") frame = requestAnimationFrame(confirm);
+        }, {passive:true,signal});
+        globalThis[key] = {stop: id => { if (id===token) stop(); }, finish: (id,after) => {
+            if (id!==token) return null;
+            stop();
+            if (!result || sample()!=="clear" || !background.every((v,i)=>v===after[i])) return null;
+            if (result==="clear" && !confirmed) return null;
+            return result==="clear";
+        }};
+        changes.observe(document,{subtree:true,childList:true,attributes:true});
+        timer = setTimeout(stop, 5000);
+        return true;
+    })"#;
+
+    fn uniform(rgb: &[u8]) -> Option<&[u8]> {
+        let color = rgb.get(..3)?;
+        rgb.chunks(3).all(|p| p == color).then_some(color)
+    }
+
+    pub(crate) fn arm(
+        port: &mut ProfilePort,
+        doc: &OwnedDocument,
+        witness: &x11::Witness,
+        point: (u16, u16),
+        region: (u16, u16, u16, u16),
+        before: &[u8],
+    ) -> Option<Self> {
+        let (l, t, w, h) = region;
+        if !doc.handoff_eligible() || w == 0 || h == 0 || w > 128 || h > 128 {
+            return None;
+        }
+        let color = Self::uniform(before)?;
+        let viewport @ (vw, vh, dx, dy) = port.owned_viewport(doc, witness).ok()?;
+        let (x, y) = (f64::from(point.0) - dx, f64::from(point.1) - dy);
+        let (l, t) = (f64::from(l) - dx, f64::from(t) - dy);
+        if dx.fract() != 0.0
+            || dy.fract() != 0.0
+            || !(0.0..vw).contains(&x)
+            || !(0.0..vh).contains(&y)
+            || l < 0.0
+            || t < 0.0
+            || l + f64::from(w) > vw
+            || t + f64::from(h) > vh
+        {
+            return None;
+        }
+        let args = json!([x, y, l, t, w, h, color]);
+        let token = port.port.seq;
+        let expression = format!(r#"{}({args},"{token}")"#, Self::ARM);
+        let probe = Self {
+            document: doc.clone(),
+            token,
+            viewport,
+        };
+        if FeedbackRegion::check_paint(&mut port.port, doc, &expression).is_err() {
+            probe.stop(port);
+            return None;
+        }
+        Some(probe)
+    }
+
+    pub(crate) fn stop(self, port: &mut ProfilePort) {
+        // A lost attachment leaves the renderer's bounded timer as backup.
+        if port.port.valid {
+            port.owned_deadline();
+            let expression = format!(
+                r#"globalThis[Symbol.for("standpoint.canvas.probe")]?.stop("{}")"#,
+                self.token
+            );
+            let _ = port.port.evaluate_in(self.document.world, &expression);
+        }
+    }
+
+    pub(crate) fn check_stopped(port: &mut ProfilePort, doc: &OwnedDocument) -> Result<()> {
+        port.owned_deadline();
+        FeedbackRegion::check_paint(
+            &mut port.port,
+            doc,
+            r#"!(Symbol.for("standpoint.canvas.probe") in globalThis)"#,
+        )
+    }
+
+    pub(crate) fn finish(
+        &self,
+        port: &mut ProfilePort,
+        doc: &OwnedDocument,
+        witness: &x11::Witness,
+        rgb: &[u8],
+    ) -> Option<bool> {
+        if self.document != *doc || self.viewport != port.owned_viewport(doc, witness).ok()? {
+            return None;
+        }
+        let expression = format!(
+            r#"globalThis[Symbol.for("standpoint.canvas.probe")]?.finish("{}",{})"#,
+            self.token,
+            json!(Self::uniform(rgb)?)
+        );
+        let answer = port.port.evaluate_in(doc.world, &expression).ok()?;
+        answer["result"]["value"].as_bool()
+    }
+}
+
 impl BrowserRasterReadback {
     pub(crate) fn text_field(&self) -> Option<&BrowserField> {
         match &self.effect {
@@ -4142,6 +4476,8 @@ pub(crate) struct ProfilePort {
     clipboard: Option<(OwnedDocument, u64, String)>,
     edit: Option<BrowserEdit>,
     tab_view: Vec<Value>,
+    tab_destinations: Vec<(String, String)>,
+    local_document: Option<LocalDocument>,
     step_end: Option<Instant>,
     motion: u64,
     pending_hover: Option<PendingHover>,
@@ -4423,6 +4759,8 @@ impl ProfilePort {
             clipboard: None,
             edit: None,
             tab_view: Vec::new(),
+            tab_destinations: Vec::new(),
+            local_document: None,
             step_end: None,
             motion: 0,
             pending_hover: None,
@@ -4674,7 +5012,8 @@ impl ProfilePort {
         let tabs = self.port.tabs.as_ref().unwrap();
         let mut selected = None;
         let mut view = Vec::new();
-        for (_, row, active) in visibility
+        let mut destinations = Vec::new();
+        for (id, row, active) in visibility
             .into_iter()
             .filter(|(id, _, _)| tabs.contains(id))
         {
@@ -4683,8 +5022,10 @@ impl ProfilePort {
                 selected = Some(row.clone());
             }
             view.push(tab_view_row(row, view.len() + 1, active));
+            destinations.push((id, row["url"].as_str().unwrap_or_default().to_owned()));
         }
         self.tab_view = view;
+        self.tab_destinations = destinations;
         Ok((window, selected.ok_or_else(rotated_document)?))
     }
     pub(crate) fn read(
@@ -4763,6 +5104,23 @@ impl ProfilePort {
         )?;
         let watch = self.startup_lifecycle(url, None)?;
         self.with_lifecycle(watch, |this| this.join_owned_ready(p, x, w, url, end))
+    }
+
+    pub(crate) fn open_local_document(
+        &mut self,
+        surface: OwnedSurface<'_>,
+        local: LocalDocument,
+    ) -> Result<()> {
+        let (p, x, w) = surface;
+        let before = self.owned_document(p, x, w)?;
+        let action = BrowserInput::TabUrl {
+            target: before.target.clone(),
+            url: local.source.clone(),
+        };
+        self.local_document = Some(local);
+        let (_, offer) = self.tab_projection(&before, false, true);
+        self.owned_tab_input(surface, &before, &offer, &action, &mut false)?;
+        Ok(())
     }
 
     fn join_owned_ready(
@@ -4958,7 +5316,7 @@ impl ProfilePort {
         let frame = dialog.frame()?;
         let target = field(page, "/targetId")?;
         let page_url = field(page, "/url")?;
-        if browser_url(page_url).is_err()
+        if !qualified_document_url(page_url, self.local_document.as_ref())
             || (page_url == "about:blank") != (requested_url == "about:blank")
         {
             return Ok(None);
@@ -4975,9 +5333,14 @@ impl ProfilePort {
                 "stale_browser_target",
             )?;
         } else {
-            browser_url(&dialog.url)?;
             require(
-                dialog.url == page_url || browser_origin(&dialog.url) == browser_origin(page_url),
+                qualified_document_url(&dialog.url, self.local_document.as_ref()),
+                "unsupported_browser_url",
+            )?;
+            let origin = browser_origin(page_url);
+            require(
+                dialog.url == page_url
+                    || (!origin.is_empty() && browser_origin(&dialog.url) == origin),
                 "stale_browser_target",
             )?;
         }
@@ -5486,9 +5849,10 @@ impl ProfilePort {
         let root = self
             .port
             .document_from(&frames, true, self.port.root_frame.as_deref())?;
-        let url = checked_frame_url(page, &root, &frames)?;
+        let url = checked_frame_url(page, &root, &frames, self.local_document.as_ref())?;
         require(status["url"] == url, "rotated_document")?;
-        let (history_entry, history_back, history_forward) = navigation_history(&history, &url)?;
+        let (history_entry, history_back, history_forward) =
+            navigation_history(&history, &url, self.local_document.as_ref())?;
         let world = self
             .port
             .owned_world
@@ -5604,7 +5968,7 @@ impl ProfilePort {
             self.owned_domains_ready = true;
         }
         let (frames, root) = self.owned_root()?;
-        let frame_url = checked_frame_url(&page, &root, &frames)?;
+        let frame_url = checked_frame_url(&page, &root, &frames, self.local_document.as_ref())?;
         let world = self.port.owned_world(
             target,
             &root,
@@ -5630,7 +5994,7 @@ impl ProfilePort {
         self.enable_focus_emulation()?;
         let (history_entry, history_back, history_forward) = if self.port.tabs.is_some() {
             let history = self.port.read_query(ReadQuery::History)?;
-            navigation_history(&history, &frame_url)?
+            navigation_history(&history, &frame_url, self.local_document.as_ref())?
         } else {
             (None, None, None)
         };
@@ -5664,16 +6028,28 @@ impl ProfilePort {
         })
     }
 
-    pub(crate) fn tab_projection(&self, doc: &OwnedDocument, key: bool, typing: bool) -> Value {
-        let count = self.tab_view.len();
+    fn tab_shortcuts(&self, doc: &OwnedDocument) -> Vec<&'static str> {
+        let count = self.tab_destinations.len();
         let mut shortcuts = Vec::new();
-        if key {
+        if let Some(index) = self
+            .tab_destinations
+            .iter()
+            .position(|(id, _)| id == &doc.target)
+        {
             if count < MAX_OWNED_TABS {
                 shortcuts.push("ctrl+t");
             }
             if count > 1 {
-                shortcuts.push("ctrl+tab");
-                if doc.tab_selected {
+                let (_, next_url) = &self.tab_destinations[(index + 1) % count];
+                if qualified_document_url(next_url, self.local_document.as_ref()) {
+                    shortcuts.push("ctrl+tab");
+                }
+                if doc.tab_selected
+                    && self.tab_destinations.iter().all(|(id, url)| {
+                        id == &doc.target
+                            || qualified_document_url(url, self.local_document.as_ref())
+                    })
+                {
                     shortcuts.push("ctrl+w");
                 }
             }
@@ -5686,23 +6062,64 @@ impl ProfilePort {
                 }
             }
         }
-        json!({
+        shortcuts
+    }
+
+    pub(crate) fn tab_projection(
+        &self,
+        doc: &OwnedDocument,
+        key: bool,
+        typing: bool,
+    ) -> (Value, TabOffer) {
+        let offer = TabOffer {
+            destinations: self.tab_destinations.clone(),
+            shortcuts: if key {
+                self.tab_shortcuts(doc)
+            } else {
+                Vec::new()
+            },
+            navigate: typing && doc.tab_selected && doc.root.url == "about:blank",
+        };
+        let projection = json!({
             "tabs":self.tab_view,
-            "tab_shortcuts":shortcuts,
-            "tab_url":typing && doc.tab_selected && doc.root.url == "about:blank",
+            "tab_shortcuts":offer.shortcuts,
+            "tab_url":offer.navigate,
             "tab_selected":doc.tab_selected,
-        })
+        });
+        (projection, offer)
     }
 
     pub(crate) fn owned_tab_input(
         &mut self,
         surface: OwnedSurface<'_>,
         doc: &OwnedDocument,
+        offer: &TabOffer,
         input: &BrowserInput,
         attempted: &mut bool,
     ) -> Result<(Value, OwnedDocument)> {
         let (p, x, w) = surface;
+        require(
+            match input {
+                BrowserInput::TabKey { keysym, .. } => offer
+                    .shortcuts
+                    .iter()
+                    .any(|key| keysym.eq_ignore_ascii_case(key)),
+                BrowserInput::TabUrl { .. } => offer.navigate,
+                _ => false,
+            },
+            "unsupported_capability",
+        )?;
         self.check_owned_document(p, x, w, doc)?;
+        require(
+            offer.destinations == self.tab_destinations
+                && self.port.tabs.as_ref().is_some_and(|tabs| {
+                    tabs.targets
+                        .iter()
+                        .map(|tab| &tab.id)
+                        .eq(offer.destinations.iter().map(|(id, _)| id))
+                }),
+            "rotated_document",
+        )?;
         x11::grabbed(x, || {
             require(
                 x11::browser_surface(x, w)?.is_empty(),
@@ -5720,6 +6137,18 @@ impl ProfilePort {
         sample: impl FnMut(&mut Self) -> Result<OwnedDocument>,
     ) -> Result<(Value, OwnedDocument)> {
         let watch = match input {
+            BrowserInput::TabUrl { url, .. }
+                if self
+                    .local_document
+                    .as_ref()
+                    .is_some_and(|local| local.source == *url) =>
+            {
+                let local = self.local_document.as_ref().unwrap();
+                self.navigation_lifecycle(
+                    doc,
+                    NavigationWake::ExactUrl(Some(local.content.clone())),
+                )
+            }
             // A loading document can still schedule a refresh. Its load
             // closes that window when the lifecycle subscription is live.
             BrowserInput::TabUrl { .. } => self
@@ -5758,6 +6187,7 @@ impl ProfilePort {
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let before: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
         let mut next = None;
+        let mut switch_url = None;
         let mut navigation = None;
         let mut history = None;
         match input {
@@ -5803,6 +6233,12 @@ impl ProfilePort {
                     .position(|tab| tab.id == doc.target)
                     .ok_or_else(|| Fault::refuse("stale_target"))?;
                 let id = tabs.targets[(index + 1) % tabs.targets.len()].id.clone();
+                let (_, url) = self
+                    .tab_destinations
+                    .get((index + 1) % tabs.targets.len())
+                    .filter(|(target, _)| target == &id)
+                    .ok_or_else(rotated_document)?;
+                switch_url = Some(url.clone());
                 self.port.input_rpc(
                     "Target.activateTarget",
                     json!({"targetId":id}),
@@ -5820,26 +6256,32 @@ impl ProfilePort {
                 } else {
                     ("forward", doc.history_forward.as_ref())
                 };
-                let entry_id = entry
+                let entry = entry
                     .filter(|_| doc.tab_selected)
-                    .map(|entry| entry.id)
                     .ok_or_else(unsupported_capability)?;
                 self.port.input_rpc(
                     "Page.navigateToHistoryEntry",
-                    json!({"entryId":entry_id}),
+                    json!({"entryId":entry.id}),
                     true,
                     attempted,
                 )?;
-                history = Some((operation, entry_id));
+                history = Some((operation, entry));
             }
             BrowserInput::TabUrl { url, .. } => {
+                let local = self
+                    .local_document
+                    .as_ref()
+                    .filter(|local| local.source == *url);
                 require(
-                    doc.tab_selected && doc.root.url == "about:blank" && http_navigation_url(url),
+                    doc.tab_selected
+                        && doc.root.url == "about:blank"
+                        && (local.is_some() || http_navigation_url(url)),
                     "unsupported_capability",
                 )?;
+                let destination = local.map_or(url, |local| &local.content);
                 let reply = self.port.input_rpc(
                     "Page.navigate",
-                    json!({"url":url,"frameId":doc.root.frame}),
+                    json!({"url":destination,"frameId":doc.root.frame}),
                     true,
                     attempted,
                 )?;
@@ -5851,7 +6293,7 @@ impl ProfilePort {
                 )?;
                 let loader = field(&reply, "/loaderId")?;
                 require(loader != doc.root.loader, "unsettled_browser_input")?;
-                navigation = Some(loader.to_owned());
+                navigation = Some((loader.to_owned(), local.is_some()));
             }
             _ => return Err(Fault::refuse("unsupported_capability")),
         }
@@ -5874,22 +6316,38 @@ impl ProfilePort {
                     );
                     // Join the sampled root to the attributed head of the
                     // issued navigation, never to a matching URL alone.
-                    let proves_navigation = navigation.as_deref().is_some_and(|reply| {
-                        let head = match &self.port.lifecycle {
-                            Some(watch) => watch.settled_head(reply, end),
-                            None => Some(reply.to_owned()),
-                        };
+                    let proves_navigation = navigation.as_ref().is_some_and(|(reply, local)| {
                         ids == before
-                            && head.is_some_and(|head| {
-                                after.proves_tab_navigation(doc, &head, &actual)
-                            })
+                            && if *local {
+                                after.tab_selected
+                                    && after.same_page(doc)
+                                    && after.root.loader == *reply
+                                    && after.history_entry.is_some()
+                                    && after.history_entry != doc.history_entry
+                                    && self
+                                        .local_document
+                                        .as_ref()
+                                        .is_some_and(|file| file.content == actual)
+                            } else {
+                                let head = match &self.port.lifecycle {
+                                    Some(watch) => watch.settled_head(reply, end),
+                                    None => Some(reply.to_owned()),
+                                };
+                                head.is_some_and(|head| {
+                                    after.proves_tab_navigation(doc, &head, &actual)
+                                })
+                            }
                     });
-                    let effect = if let Some((operation, entry_id)) = history {
-                        (ids == before
+                    let proves_history = history.is_some_and(|(_, entry)| {
+                        ids == before
                             && after.tab_selected
                             && after.same_page(doc)
-                            && after.history_entry == Some(entry_id))
-                        .then_some(operation)
+                            && actual == entry.url
+                            && after.history_entry == Some(entry.id)
+                    });
+                    let effect = if let Some((operation, _)) = history {
+                        (proves_history && previous_navigation.as_ref() == Some(&after))
+                            .then_some(operation)
                     } else if navigation.is_some() {
                         require(Instant::now() < end, "unsettled_browser_input")?;
                         (proves_navigation && previous_navigation.as_ref() == Some(&after))
@@ -5901,7 +6359,12 @@ impl ProfilePort {
                             && after.target != doc.target)
                             .then_some("close")
                     } else if next.as_ref().is_some_and(|id| before.contains(id)) {
-                        (active && ids == before).then_some("switch")
+                        (active
+                            && ids == before
+                            && switch_url
+                                .as_ref()
+                                .is_some_and(|url| *url == actual || *url == after.root.url))
+                        .then_some("switch")
                     } else {
                         (active && added == 1 && removed == 0 && after.root.url == "about:blank")
                             .then_some("open")
@@ -5918,11 +6381,16 @@ impl ProfilePort {
                         let mut proof = json!({"kind":"tab_changed","operation":operation,
                                               "before_count":before.len(),"after_count":ids.len()});
                         if navigation.is_some() || history.is_some() {
-                            proof["url_sha256"] = json!(crate::frame::digest(actual.as_bytes()));
+                            let local = self.local_document.as_ref().and_then(|file| {
+                                file.fragment(&actual)
+                                    .map(|suffix| format!("{}{suffix}", file.source))
+                            });
+                            let settled = local.as_deref().unwrap_or(&actual);
+                            proof["url_sha256"] = json!(crate::frame::digest(settled.as_bytes()));
                         }
                         return Ok((proof, after));
                     }
-                    previous_navigation = proves_navigation.then_some(after);
+                    previous_navigation = (proves_navigation || proves_history).then_some(after);
                 }
                 Err(e)
                     if matches!(
@@ -5935,7 +6403,8 @@ impl ProfilePort {
                 Err(e) => return Err(e),
             }
             require(
-                self.port.wait_lifecycle(end, navigation.as_deref())?,
+                self.port
+                    .wait_lifecycle(end, navigation.as_ref().map(|(loader, _)| loader.as_str()))?,
                 "unsettled_browser_input",
             )?;
         }
@@ -13723,7 +14192,7 @@ mod tests {
             {"id":12,"url":url},
         ]});
         assert_eq!(
-            navigation_history(&history, url).unwrap(),
+            navigation_history(&history, url, None).unwrap(),
             (
                 Some(11),
                 Some(HistoryNeighbor {
@@ -13739,16 +14208,16 @@ mod tests {
         history["entries"][0]["url"] = json!("chrome://settings/");
         history["entries"][2]["url"] = json!("file:///example");
         assert_eq!(
-            navigation_history(&history, url).unwrap(),
+            navigation_history(&history, url, None).unwrap(),
             (Some(11), None, None)
         );
         history["entries"][2] = history["entries"][1].clone();
         assert_eq!(
-            navigation_history(&history, url).unwrap(),
+            navigation_history(&history, url, None).unwrap(),
             (Some(11), None, None)
         );
         assert_eq!(
-            navigation_history(&history, "https://example.test/page")
+            navigation_history(&history, "https://example.test/page", None)
                 .unwrap_err()
                 .code,
             "rotated_document"
@@ -13756,19 +14225,22 @@ mod tests {
         for index in [json!(-1), json!(3), json!("1"), Value::Null] {
             history["currentIndex"] = index;
             assert_eq!(
-                navigation_history(&history, url).unwrap_err().code,
+                navigation_history(&history, url, None).unwrap_err().code,
                 "invalid_cdp_reply"
             );
         }
         history["currentIndex"] = json!(1);
         history["entries"][0]["id"] = json!("10");
         assert_eq!(
-            navigation_history(&history, url).unwrap_err().code,
+            navigation_history(&history, url, None).unwrap_err().code,
             "invalid_cdp_reply"
         );
         for index in [-1, 0] {
             let empty = json!({"currentIndex":index,"entries":[]});
-            assert_eq!(navigation_history(&empty, url).unwrap(), (None, None, None));
+            assert_eq!(
+                navigation_history(&empty, url, None).unwrap(),
+                (None, None, None)
+            );
         }
     }
 

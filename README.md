@@ -4,11 +4,11 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Why use Standpoint?](docs/WHY.md)
 
-Python owns session custody, observation projection and MCP recovery. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks the effect. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run`. Clients use live route eligibility, proof requirements and budgets to submit bounded plans, then can rejoin the verified prefix after a lost reply. The Lab indexes source fixtures, historical installed runs and release qualification. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan)
+Python owns session custody, observation projection and MCP recovery. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks the effect. Dynamic MCP Profile D negotiates `standpoint_run` with `result.run`. Clients use the advertised routes, proof requirements and budgets, and can rejoin the verified prefix after a lost reply. Owned sessions support an opt-in private viewer for human handback. An operator-linked existing selection has a separate Up/Down proposal path. The Lab indexes source fixtures, historical installed runs and release qualification. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
 
 ## Support
 
-Version 0.0.31 improves bounded Browser edits, large gedit inserts and fresh Chrome close. MCP also offers an opt-in private viewer for human takeover and return. Full installed qualification is pending. [Release notes](CHANGELOG.md#0031--2026-12-18)
+Version 0.0.32 adds qualified local HTML and text documents in owned Chrome, reports Program accessibility coverage and improves Program reads during private viewer capture. Full installed qualification is pending. [Release notes](CHANGELOG.md#0032--2026-12-18)
 
 | Surface | Evidence |
 |---|---|
