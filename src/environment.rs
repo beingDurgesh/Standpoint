@@ -1740,6 +1740,7 @@ struct BrowserClosePhases {
 
 /// A Program's WM_DELETE_WINDOW allowance before its group drains.
 const PROGRAM_NOTIFY_GRACE: Duration = Duration::from_secs(1);
+const BROWSER_HELPER_TERM_GRACE: Duration = Duration::from_millis(100);
 /// An instance escapee's TERM allowance before KILL.
 const ESCAPEE_TERM_GRACE: Duration = Duration::from_secs(1);
 
@@ -2462,7 +2463,7 @@ impl Group {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.close_with_term_grace(None)
+        self.close_with_term_grace(None, false)
     }
 
     fn live_members(&self) -> io::Result<Vec<TermSurvivor>> {
@@ -2517,7 +2518,11 @@ impl Group {
         Ok(members)
     }
 
-    fn close_with_term_grace(&mut self, mut phases: Option<&mut BrowserClosePhases>) -> Result<()> {
+    fn close_with_term_grace(
+        &mut self,
+        mut phases: Option<&mut BrowserClosePhases>,
+        browser_notified: bool,
+    ) -> Result<()> {
         let reap_started;
         if !self.reaped {
             // The unreaped direct child pins the PGID through the last signal.
@@ -2535,23 +2540,51 @@ impl Group {
             }
             self.status()?;
             let handle = pidfd_open(self.pgid, PidfdFlags::empty()).ok();
-            let signal = |sig| match kill_process_group(self.pgid, sig) {
-                Ok(()) => Ok("sent"),
-                Err(Errno::SRCH) => Ok("absent"),
-                Err(e) => Err(Fault::cleanup_io(e)),
+            let signal = |sig, leader_only| {
+                let result = if leader_only {
+                    rustix::process::kill_process(self.pgid, sig)
+                } else {
+                    kill_process_group(self.pgid, sig)
+                };
+                match result {
+                    Ok(()) => Ok("sent"),
+                    Err(Errno::SRCH) => Ok("absent"),
+                    Err(e) => Err(Fault::cleanup_io(e)),
+                }
             };
+            // Profile idle can precede Chrome's exit. Signal the browser first
+            // so it can shut down its children through the normal exit path.
             let term_started = Instant::now();
-            let term = signal(Signal::TERM)?;
-            if let Some(phases) = phases.as_deref_mut() {
-                phases.group_term = Some(ClosePhase::finished(term_started, term));
-            }
+            let mut term =
+                ClosePhase::finished(term_started, signal(Signal::TERM, browser_notified)?);
             let started = Instant::now();
             let deadline = open_cleanup_grace(started + Duration::from_secs(2));
             let leader_exited =
                 self.wait_exit(handle.as_ref(), deadline, Duration::from_millis(10))?;
             if let Some(phases) = phases.as_deref_mut() {
+                let helper_signal_ns = if browser_notified && leader_exited {
+                    let group_started = Instant::now();
+                    let group_term =
+                        ClosePhase::finished(group_started, signal(Signal::TERM, false)?);
+                    if group_term.outcome == "sent" {
+                        term.outcome = group_term.outcome;
+                    }
+                    term.elapsed_ns += group_term.elapsed_ns;
+                    group_term.elapsed_ns
+                } else {
+                    0
+                };
+                phases.group_term = Some(term);
                 // The leader stays unreaped while survivors get the rest of the grace.
                 // A zombie cannot respond to TERM.
+                let (deadline, interval) = if browser_notified {
+                    (
+                        deadline.min(Instant::now() + BROWSER_HELPER_TERM_GRACE),
+                        Duration::from_millis(5),
+                    )
+                } else {
+                    (deadline, Duration::from_millis(25))
+                };
                 let (exited, survivors) = loop {
                     let members = self.live_members().ok();
                     if leader_exited && members.as_ref().is_some_and(Vec::is_empty) {
@@ -2561,7 +2594,7 @@ impl Group {
                     if !leader_exited || remaining.is_zero() {
                         break (false, members);
                     }
-                    thread::sleep(remaining.min(Duration::from_millis(25)));
+                    thread::sleep(remaining.min(interval));
                 };
                 // Report this wait; keep the close method across retries.
                 let escalated = !exited
@@ -2569,15 +2602,18 @@ impl Group {
                         .group_term_grace
                         .as_ref()
                         .is_some_and(|phase| phase.escalated);
+                let mut timing = ClosePhase::waited(started, exited, "exited");
+                // The follow-up signal is already counted in group_term.
+                timing.elapsed_ns = timing.elapsed_ns.saturating_sub(helper_signal_ns);
                 phases.group_term_grace = Some(GroupTermGrace {
-                    timing: ClosePhase::waited(started, exited, "exited"),
+                    timing,
                     survivors,
                     escalated,
                 });
             }
             reap_started = Instant::now();
             // Descendants can outlive a leader that exited during TERM grace.
-            signal(Signal::KILL)?;
+            signal(Signal::KILL, false)?;
             if !self.wait_exit(
                 handle.as_ref(),
                 open_cleanup_deadline(Instant::now() + Duration::from_secs(2)),
@@ -3389,6 +3425,22 @@ fn launch_ancestry(pid: u32, birth: u64, root: (u32, u64), group: Pid) -> Option
     }
 }
 
+async fn private_bus_stream(
+    socket: &Path,
+    bus: (u32, u64),
+    reason: &str,
+) -> Result<tokio::net::UnixStream> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let peer = stream.peer_cred()?;
+    require(
+        peer.uid() == getuid().as_raw()
+            && peer.pid() == i32::try_from(bus.0).ok()
+            && x11::start(bus.0)? == bus.1,
+        reason,
+    )?;
+    Ok(stream)
+}
+
 fn private_bus_owner(
     socket: &Path,
     bus: (u32, u64),
@@ -3405,14 +3457,7 @@ fn private_bus_owner(
     runtime
         .block_on(async {
             tokio::time::timeout_at(until.into(), async {
-                let stream = tokio::net::UnixStream::connect(socket).await?;
-                let peer = stream.peer_cred()?;
-                require(
-                    peer.uid() == getuid().as_raw()
-                        && peer.pid() == i32::try_from(bus.0).ok()
-                        && x11::start(bus.0)? == bus.1,
-                    UNPROVED,
-                )?;
+                let stream = private_bus_stream(socket, bus, UNPROVED).await?;
                 let connection = zbus::connection::Builder::unix_stream(stream)
                     .auth_mechanism(zbus::AuthMechanism::External)
                     .build()
@@ -3453,6 +3498,63 @@ fn private_bus_owner(
             .map_err(|_| Fault::refuse(UNPROVED))?
         })
         .map_err(|_| Fault::refuse(UNPROVED))
+}
+
+struct AccessibilityBus(String);
+
+#[zbus::interface(name = "org.a11y.Bus")]
+impl AccessibilityBus {
+    fn get_address(&self) -> &str {
+        &self.0
+    }
+}
+
+struct AccessibilityStatus;
+
+#[zbus::interface(name = "org.a11y.Status")]
+impl AccessibilityStatus {
+    #[zbus(property)]
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn screen_reader_enabled(&self) -> bool {
+        false
+    }
+}
+
+fn publish_accessibility_bus(
+    access: &ProgramAccess,
+    address: &str,
+    deadline: Instant,
+) -> Result<(zbus::Connection, tokio::runtime::Runtime)> {
+    const UNAVAILABLE: &str = "ax_discovery_unavailable";
+    const PATH: &str = "/org/a11y/bus";
+    let until = deadline.min(Instant::now() + startup_span(4.0));
+    in_time(until, UNAVAILABLE)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let connection = runtime.block_on(async {
+        tokio::time::timeout_at(until.into(), async {
+            let stream = private_bus_stream(&access.socket, access.bus, UNAVAILABLE).await?;
+            // Both discovery and the explicit AT-SPI address lead to the verified registry.
+            zbus::connection::Builder::unix_stream(stream)
+                .auth_mechanism(zbus::AuthMechanism::External)
+                .serve_at(PATH, AccessibilityBus(address.to_owned()))
+                .and_then(|builder| builder.serve_at(PATH, AccessibilityStatus))
+                .and_then(|builder| builder.name("org.a11y.Bus"))
+                .map_err(Fault::runtime)?
+                .build()
+                .await
+                .map_err(Fault::runtime)
+        })
+        .await
+        .map_err(|_| Fault::refuse(UNAVAILABLE))?
+    })?;
+    Ok((connection, runtime))
 }
 
 fn libreoffice_profile(home: &Path) -> Result<()> {
@@ -4284,6 +4386,7 @@ pub struct Owned {
     display_image: Option<FileIdentity>,
     program: Option<Program>,
     program_access: Option<ProgramAccess>,
+    program_bus_service: Option<(zbus::Connection, tokio::runtime::Runtime)>,
 }
 impl Owned {
     pub fn new(work: &Path, display: u16) -> Result<Self> {
@@ -4320,6 +4423,7 @@ impl Owned {
             display_image: None,
             program: None,
             program_access: None,
+            program_bus_service: None,
         })
     }
 
@@ -5079,7 +5183,13 @@ impl Owned {
                 image: binary.image,
             };
             access.wait_ready()?;
-            let dependency = access.image.witnessed(pid, start, UNAVAILABLE)?;
+            let mut dependency = access.image.witnessed(pid, start, UNAVAILABLE)?;
+            dependency["discovery"] = dependency_result(
+                publish_accessibility_bus(&access, address, deadline).map(|service| {
+                    self.program_bus_service = Some(service);
+                    json!({"status":"witnessed","name":"org.a11y.Bus"})
+                }),
+            );
             Ok((access, dependency))
         })();
         if startup.is_err() {
@@ -5861,8 +5971,12 @@ impl Owned {
     fn reap_group(&mut self, index: usize) -> Result<()> {
         let group = &mut self.children[index];
         let app = self.program.as_ref().and_then(|p| p.app);
-        if self.profile_child == Some(group.pgid) || app == Some(group.pgid) {
-            group.close_with_term_grace(Some(&mut self.close_phases))?;
+        let is_profile = self.profile_child == Some(group.pgid);
+        if is_profile || app == Some(group.pgid) {
+            group.close_with_term_grace(
+                Some(&mut self.close_phases),
+                is_profile && self.owned_browser && self.notified,
+            )?;
         } else {
             group.close()?;
         }
@@ -6231,6 +6345,7 @@ impl Owned {
         if !self.children.is_empty() {
             return Err(first.unwrap());
         }
+        self.program_bus_service.take();
         let cleanup_started = Instant::now();
         let proxy_socket_gone = cleanup_proved(self.remove_pending_proxy_socket(), &mut first);
         let helpers_gone = !self.profile_cloned

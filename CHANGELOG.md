@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.0.34 — 2026-12-18
+
+The delta starts at REL33 Product integration `3010cfe00a4cbe90559f35c51a96efbbd0e2c46e` and Lab receipt `d100177c1cbdfefea8856cd3eeb5d781fd8e8467` [MEASURED]. For issue #84, `lab.lock` advances from `46eec70641a899324debdf2dbba630691472cf8e` to Lab integration HEAD `fd9ecc1f32486d4b276a9065ac8488776baa056e` [MEASURED]. The pin equals Lab HEAD at the cut and satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
+### MCP session lifecycle and replies
+
+- **MU34** [Owned Browser close] After an owned Chrome session is notified, `standpoint_session_close` now sends SIGTERM to the Browser leader, waits for its exit, then sends SIGTERM to helpers with a bounded 100 ms grace [CITED]. The prior group-wide drain reached about 2,002 ms on x86_64. The aarch64 Lab receipt records a median of at most 400 ms across 4/4 passing live Chrome close cases [CITED]. A matched x86_64 after measurement is absent (Product `cedbca4`, Lab receipt `e8d6992`).
+- **HV040** [Browser MCP reply timing] `standpoint_propose` now reports exclusive Browser hover time in `dispatch_breakdown.hover`. Previously the time was included in `cdp` or `dispatch_input`. Nested CDP waits are deducted once, and the timing-v1 stages are preserved [CITED]. Matched before/after timing is absent (Product `ceb5a26`, Lab receipt `fa681b3`).
+- **MU37** [Program accessibility discovery] A private Program session bus previously returned `ServiceUnknown` to standard AT-SPI discovery. The resident now serves `org.a11y.Bus.GetAddress` and `org.a11y.Status`, pointing clients at the verified private registry while keeping D-Bus service activation disabled [CITED]. Matched before/after timing is absent (Product `3e7a1c6`, Lab receipt `84058da`).
+- **HV043** [Bound MCP proposals] `standpoint_propose` reuses the serialized facade lease check for opaque contexts and still rechecks lease and publication after claim. The Lab fixture counted 8 to 7 Browser status calls and 9 to 8 Program status calls [CITED]. Refused proposals still avoid claim and dispatch where admission fails. Matched before/after timing is absent (Product `eceee82`, Lab receipt `fd9ecc1`).
+
+### Internal audit, compaction and evidence
+
+- **HV050** [X11 implementation] Shared DAMAGE and RECORD helpers replace duplicate request assembly and validation in `src/x11.rs`. The Lab wire tests found byte and sequencing parity and preserved refusal behavior. The receipt measured a decrease of 474 o200k_base tokens [CITED]. Hosted x86_64 and ProDesk measurements are absent (Product `1865037`, Lab receipt `b7037f1`).
+- **MAP33** [Documentation and Lab projections] Refreshes the Product and Lab evidence maps, restores the frozen expanded tool-map digest, and adds stale-coordinate and guard-mutation contrasts. From MAP32, the Product map moved from 30,140 bytes and 7,813 o200k_base tokens to 29,994 bytes and 7,821 tokens. The Lab map moved from 15,136 bytes and 4,227 tokens to 14,988 bytes and 4,150 tokens. The tool-map check recorded 16 MCP tools and zero drift [CITED]. Matched throughput is absent (Product `6a46293`, Lab receipt `97f0bd6`).
+
+**Inherited wheel packaging and compaction.** WHL1 synchronized the wheel inventory after planner retirement and restored offline source-wheel and bootstrap builds. Its receipt inventories 85 tracked paths, with 38 wheel-source and 47 source-only [CITED] (Product `ecba49f`, Lab receipt `6363d63`). The historical compaction census at `6f7b390` measured a decrease from 860,048 to about 766,000 o200k_base tokens [CITED]. A fresh census is absent.
+
+**Known issue (#56).** The external report of inert clicks settling during 600 ms and 1,000 ms hover fades remains open [CITED]. An installed rerun of the original report is absent. P9R fixed PERF9's early hover release for multi-frame fades. On the historical X86C cut (`fc5b3d6`), paint starting roughly 325–450 ms after motion could still let an inert visual click report `SETTLED` [CITED]. AUDP9R followed in v0.0.16 and is inherited by the REL34 base. Its Lab contrasts returned `UNPROVED` for 380 ms delayed hover paint and a 400 ms delayed CSS fade [CITED] (Product `ad4330b`, Lab receipt `c1d0032`). [#56](https://github.com/oguirado/Standpoint/issues/56)
+
+**Linux x86_64 assets.** Published v0.0.33 includes the x86_64 wheel, installer and checksums [CITED]. Hosted qualification for v0.0.34 is absent. [v0.0.33 assets](https://github.com/oguirado/Standpoint/releases/tag/v0.0.33)
+
 ## 0.0.33 — 2026-12-18
 
 The delta starts at REL32 Product integration `a6b803284c55c5aa2971f45285fade06820f1dad` and Lab receipt `14fb12df63d7748e5f0c6f76cb23232fad2fc516` [CITED]. For issue #84, `lab.lock` advances from `bf992f0703f7f007f652389e3e0845051439b1aa` to Lab integration HEAD `46eec70641a899324debdf2dbba630691472cf8e`. The Product pin equals Lab HEAD at this cut [MEASURED], satisfying the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)

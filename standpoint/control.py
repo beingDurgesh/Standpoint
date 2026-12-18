@@ -696,11 +696,11 @@ class Dispatcher:
                 return _reply(request, sha, Outcome(False, claim))
             return self._execute_claim(request, identity, sha, pending=claim if polling else None)
 
-    def _execute_claim(self, request, identity, sha, *, pending=None):
+    def _execute_claim(self, request, identity, sha, *, pending=None, admitted=None):
         request_id, op = request["request_id"], request["op"]
         if request["dry_run"]:
             outcome = _hold(op, "dry_run", "submit_new_request")
-        elif not self._has_lease(request, identity):
+        elif not (self._has_lease(request, identity) if admitted is None else admitted):
             outcome = Outcome(False, "NO_LEASE")
         else:
             try:

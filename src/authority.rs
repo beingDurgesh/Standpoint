@@ -162,6 +162,15 @@ pub(crate) fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+fn timed_proposal_hover<T>(proposal: bool, hover: impl FnOnce() -> T) -> T {
+    // The Run timing seal uses the public stage inventory.
+    if proposal {
+        timed("hover", hover)
+    } else {
+        hover()
+    }
+}
+
 pub(crate) fn native_timing() -> Option<Value> {
     TIMING.with_borrow(|current| {
         current
@@ -3300,15 +3309,17 @@ impl Binding {
                     phase = "pre_hover";
                     // OwnedBrowser is admitted only by open_owned_browser with Placement::New.
                     b.port.trace_click_phase("hover_ms");
-                    b.port.hover_control(&at.document, &self.w, field, || {
-                        if let Some(press) = &mut press {
-                            press.check()?;
-                        }
-                        let motion = hover_browser_field(&self.x, &self.w, field)?;
-                        if let Some(press) = &mut press {
-                            press.moved();
-                        }
-                        Ok(motion)
+                    timed_proposal_hover(press.is_none(), || {
+                        b.port.hover_control(&at.document, &self.w, field, || {
+                            if let Some(press) = &mut press {
+                                press.check()?;
+                            }
+                            let motion = hover_browser_field(&self.x, &self.w, field)?;
+                            if let Some(press) = &mut press {
+                                press.moved();
+                            }
+                            Ok(motion)
+                        })
                     })?;
                     phase = "pre_reproject";
                     owned_cdp_deadline(&mut b.port)?;
@@ -4375,6 +4386,7 @@ impl Binding {
         let program_click = self.program.as_ref().and_then(|_| raster?.program_click(g));
         let unbound_raster_click = raster.is_some_and(|proof| proof.unbound_click(g));
         let stage_click = focus.is_none() && (program_click.is_some() || unbound_raster_click);
+        let measure_hover = self.owned_browser.is_some() && run_hover.is_none();
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
         let moved = Cell::new(false);
@@ -4865,14 +4877,16 @@ impl Binding {
                 } else {
                     probe
                 };
-                let stage = StagedRasterClick::start(
-                    wake,
-                    hit.expect("witnessed raster click"),
-                    owned_hit,
-                    probe,
-                    run_hover,
-                    &moved,
-                )?;
+                let stage = timed_proposal_hover(measure_hover, || {
+                    StagedRasterClick::start(
+                        wake,
+                        hit.expect("witnessed raster click"),
+                        owned_hit,
+                        probe,
+                        run_hover,
+                        &moved,
+                    )
+                })?;
                 #[cfg(test)]
                 if let (Some(canvas), Some(probe)) = (&mut dead.canvas, &stage.probe) {
                     canvas.actual(probe);
@@ -5028,12 +5042,14 @@ impl Binding {
             if let Some(stage) = &mut staged {
                 let stage: &mut StagedRasterClick<'_> = stage;
                 let proof = raster.expect("staged raster proof");
-                let waited = stage.wait(
-                    run_hover,
-                    Some((proof, &mut || {
-                        x11::captured_region(&self.x, &self.w, proof.region)
-                    })),
-                );
+                let waited = timed_proposal_hover(measure_hover, || {
+                    stage.wait(
+                        run_hover,
+                        Some((proof, &mut || {
+                            x11::captured_region(&self.x, &self.w, proof.region)
+                        })),
+                    )
+                });
                 #[cfg(test)]
                 if waited.is_ok()
                     && stage.early

@@ -17,6 +17,7 @@ use std::{
 use std::{io, os::fd::AsFd};
 use x11rb::{
     connection::{Connection, RequestConnection, SequenceNumber},
+    cookie::{Cookie, VoidCookie},
     errors::{ConnectionError, ReplyError},
     protocol::{Event, res, xinput, xproto::*, xtest},
     rust_connection::{DefaultStream, RustConnection},
@@ -1398,11 +1399,7 @@ impl<'a> HoverDamage<'a> {
         let opcode = extension.major_opcode;
         // DAMAGE 1.0 suffices for RawRectangles. Use the existing raw extension
         // transport because this build of x11rb has no generated DAMAGE binding.
-        let mut query = extension_request::<12>(opcode, 0);
-        query[4..8].copy_from_slice(&1u32.to_ne_bytes());
-        let version = x
-            .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
-            .raw_reply()?;
+        let version = ext_reply(x, &ext_words::<12>(opcode, 0, &[1]))?.raw_reply()?;
         if version.len() != 32 || wire_u32(&version, 8) != 1 {
             return Ok(None);
         }
@@ -1417,13 +1414,9 @@ impl<'a> HoverDamage<'a> {
                 return Ok(None);
             }
             let id = x.generate_id().map_err(Fault::runtime)?;
-            let mut create = extension_request::<16>(opcode, 1);
-            create[4..8].copy_from_slice(&id.to_ne_bytes());
-            create[8..12].copy_from_slice(&drawable.to_ne_bytes());
+            let create = ext_words::<16>(opcode, 1, &[id, drawable]);
             require(cleanup_room(), "deadline")?;
-            let request = x
-                .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])
-                .inspect_err(|_| disconnect(x))?;
+            let request = ext_void(x, &create).inspect_err(|_| disconnect(x))?;
             request.check().inspect_err(|error| {
                 if !matches!(error, ReplyError::X11Error(_)) {
                     // The server may have created the watch before the check failed.
@@ -1535,11 +1528,7 @@ impl Drop for HoverDamage<'_> {
         // Only this destroy and its acknowledgement get a teardown budget.
         // Restore the action cutoff before returning to the caller.
         let _teardown = XDeadline(END.replace(Some(Instant::now() + HOVER_DAMAGE_TEARDOWN)));
-        let mut destroy = extension_request::<8>(self.opcode, 2);
-        destroy[4..8].copy_from_slice(&self.id.to_ne_bytes());
-        let result = self
-            .x
-            .send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])
+        let result = ext_void(self.x, &ext_words::<8>(self.opcode, 2, &[self.id]))
             .map_err(ReplyError::from)
             .and_then(|request| request.check());
         match result {
@@ -1967,18 +1956,15 @@ pub(crate) mod canvas {
                 "unsupported_button",
             )?;
             if DROP_DAMAGE.take() {
-                let mut destroy = extension_request::<8>(self.opcode, 2);
-                destroy[4..8].copy_from_slice(&self.audit.generation.to_ne_bytes());
-                x.send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])?
-                    .check()?;
+                ext_void(x, &ext_words::<8>(self.opcode, 2, &[self.audit.generation]))?.check()?;
             }
             // A checked DamageSubtract on our RawRectangles object proves
             // the subscription is still live. It cannot certify inertness.
-            let mut fence = extension_request::<16>(self.opcode, 3);
-            fence[4..8].copy_from_slice(&self.audit.generation.to_ne_bytes());
-            match x
-                .send_request_without_reply(&[io::IoSlice::new(&fence)], vec![])?
-                .check()
+            match ext_void(
+                x,
+                &ext_words::<16>(self.opcode, 3, &[self.audit.generation]),
+            )?
+            .check()
             {
                 Ok(()) => (),
                 Err(ReplyError::X11Error(_)) => return Err(self.lost_coverage("lost_damage")),
@@ -2572,11 +2558,8 @@ pub(crate) mod rest {
             )?;
             let unavailable = || Fault::refuse("rest_unavailable");
             let extension = x.extension_information("DAMAGE")?.ok_or_else(unavailable)?;
-            let mut query = extension_request::<12>(extension.major_opcode, 0);
-            query[4..8].copy_from_slice(&1u32.to_ne_bytes());
-            let version = x
-                .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
-                .raw_reply()?;
+            let version =
+                ext_reply(x, &ext_words::<12>(extension.major_opcode, 0, &[1]))?.raw_reply()?;
             require(
                 version.len() == 32 && wire_u32(&version, 8) == 1,
                 "rest_unavailable",
@@ -2656,13 +2639,10 @@ pub(crate) mod rest {
             // RawRectangles on the witnessed drawable: every paint to it or to
             // an inferior, in its own coordinates.
             let id = x.generate_id().map_err(Fault::runtime)?;
-            let mut create = extension_request::<16>(self.opcode, 1);
-            create[4..8].copy_from_slice(&id.to_ne_bytes());
-            create[8..12].copy_from_slice(&self.witness.xid.to_ne_bytes());
+            let create = ext_words::<16>(self.opcode, 1, &[id, self.witness.xid]);
             self.damage = id;
             self.audit.generation = id;
-            x.send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
-                .check()?;
+            ext_void(x, &create)?.check()?;
             Ok(())
         }
 
@@ -2675,10 +2655,7 @@ pub(crate) mod rest {
         pub(crate) fn retire(&mut self, x: &X) -> Audit {
             let mut clean = true;
             if self.damage != 0 {
-                let mut destroy = extension_request::<8>(self.opcode, 2);
-                destroy[4..8].copy_from_slice(&self.damage.to_ne_bytes());
-                clean &= x
-                    .send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])
+                clean &= ext_void(x, &ext_words::<8>(self.opcode, 2, &[self.damage]))
                     .map_err(ReplyError::from)
                     .and_then(|request| request.check())
                     .is_ok()
@@ -2936,10 +2913,7 @@ pub(crate) mod rest {
             )?;
             match LOSE.take() {
                 Some("damage") => {
-                    let mut destroy = extension_request::<8>(self.opcode, 2);
-                    destroy[4..8].copy_from_slice(&self.damage.to_ne_bytes());
-                    x.send_request_without_reply(&[io::IoSlice::new(&destroy)], vec![])?
-                        .check()?;
+                    ext_void(x, &ext_words::<8>(self.opcode, 2, &[self.damage]))?.check()?;
                 }
                 Some("mask") => {
                     let id = *self.hit.windows.last().unwrap();
@@ -2958,12 +2932,7 @@ pub(crate) mod rest {
                 _ => {}
             }
             // A checked DamageSubtract proves the subscription is still live.
-            let mut fence = extension_request::<16>(self.opcode, 3);
-            fence[4..8].copy_from_slice(&self.damage.to_ne_bytes());
-            match x
-                .send_request_without_reply(&[io::IoSlice::new(&fence)], vec![])?
-                .check()
-            {
+            match ext_void(x, &ext_words::<16>(self.opcode, 3, &[self.damage]))?.check() {
                 Ok(()) => (),
                 Err(ReplyError::X11Error(_)) => return Err(self.lost("lost_damage")),
                 Err(error) => return Err(error.into()),
@@ -3734,6 +3703,29 @@ fn extension_request<const N: usize>(opcode: u8, minor: u8) -> [u8; N] {
     request
 }
 
+fn ext_words<const N: usize>(opcode: u8, minor: u8, words: &[u32]) -> [u8; N] {
+    let mut request = extension_request::<N>(opcode, minor);
+    let (body, _) = request[4..].as_chunks_mut::<4>();
+    for (slot, word) in body[..words.len()].iter_mut().zip(words) {
+        *slot = word.to_ne_bytes();
+    }
+    request
+}
+
+fn ext_void<'a>(
+    x: &'a X,
+    request: &[u8],
+) -> std::result::Result<VoidCookie<'a, X>, ConnectionError> {
+    x.send_request_without_reply(&[io::IoSlice::new(request)], vec![])
+}
+
+fn ext_reply<'a>(
+    x: &'a X,
+    request: &[u8],
+) -> std::result::Result<Cookie<'a, X, u8>, ConnectionError> {
+    x.send_request_with_reply(&[io::IoSlice::new(request)], vec![])
+}
+
 fn wire_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_ne_bytes(bytes[offset..offset + 2].try_into().unwrap())
 }
@@ -3751,6 +3743,13 @@ fn record_payload(packet: &[u8]) -> Result<&[u8]> {
     Ok(&packet[32..])
 }
 
+fn check_record_start(start: &[u8]) -> Result<()> {
+    require(
+        record_payload(start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
+        "record_unavailable",
+    )
+}
+
 fn record_opcode(observer: &X) -> Result<u8> {
     let opcode = observer
         .extension_information("RECORD")?
@@ -3759,9 +3758,7 @@ fn record_opcode(observer: &X) -> Result<u8> {
     let mut query = extension_request::<8>(opcode, 0);
     query[4..6].copy_from_slice(&1u16.to_ne_bytes());
     query[6..8].copy_from_slice(&13u16.to_ne_bytes());
-    let version = observer
-        .send_request_with_reply::<u8>(&[io::IoSlice::new(&query)], vec![])?
-        .raw_reply()?;
+    let version = ext_reply(observer, &query)?.raw_reply()?;
     require(
         record_payload(&version)?.is_empty()
             && wire_u16(&version, 8) == 1
@@ -4128,39 +4125,31 @@ impl<'a> PingRecord<'a> {
     }
 
     fn create(&self) -> Result<()> {
-        let mut create = extension_request::<52>(self.opcode, 1);
-        create[4..8].copy_from_slice(&self.context.to_ne_bytes());
-        create[12..16].copy_from_slice(&2u32.to_ne_bytes());
-        create[16..20].copy_from_slice(&1u32.to_ne_bytes());
-        create[20..24].copy_from_slice(&self.host.to_ne_bytes());
-        create[24..28].copy_from_slice(&self.owner.to_ne_bytes());
+        let mut create = ext_words::<52>(
+            self.opcode,
+            1,
+            &[self.context, 0, 2, 1, self.host, self.owner],
+        );
         create[28..30].fill(SEND_EVENT_REQUEST);
-        self.observer
-            .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
+        ext_void(self.observer, &create)?
             .check()
             .map_err(Fault::from)
     }
 
     /// Enable recording, then require the server's RECORD_START reply.
     fn enable(&mut self) -> Result<()> {
-        let mut enable = extension_request::<8>(self.opcode, 5);
-        enable[4..8].copy_from_slice(&self.context.to_ne_bytes());
+        let enable = ext_words::<8>(self.opcode, 5, &[self.context]);
         #[cfg(test)]
         if tests::ping_enable_unsent() {
             return Err(Fault::refuse("record_unavailable"));
         }
-        let enabled = self
-            .observer
-            .send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
+        let enabled = ext_reply(self.observer, &enable)?;
         self.sequence = enabled.sequence_number();
         self.enabling = true;
         let start = enabled.raw_reply()?;
         #[cfg(test)]
         let start = tests::ping_start(start);
-        require(
-            record_payload(&start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
-            "record_unavailable",
-        )
+        check_record_start(&start)
     }
 
     /// Release a context whose startup failed. Cleanup is best effort under
@@ -4182,10 +4171,7 @@ impl<'a> PingRecord<'a> {
         if !cleanup_room() {
             return Err(Fault::refuse("deadline"));
         }
-        let mut command = extension_request::<8>(self.opcode, request);
-        command[4..8].copy_from_slice(&self.context.to_ne_bytes());
-        x.send_request_without_reply(&[io::IoSlice::new(&command)], vec![])?
-            .check()?;
+        ext_void(x, &ext_words::<8>(self.opcode, request, &[self.context]))?.check()?;
         Ok(())
     }
 
@@ -4303,27 +4289,14 @@ impl InputRecord {
         )?
         .check()?;
         let context = observer.generate_id().map_err(Fault::runtime)?;
-        let mut create = extension_request::<48>(opcode, 1);
-        create[4..8].copy_from_slice(&context.to_ne_bytes());
+        let mut create = ext_words::<48>(opcode, 1, &[context, 0, 1, 1, 3]); // AllClients
         create[8] = RECORD_SEQUENCE;
-        create[12..16].copy_from_slice(&1u32.to_ne_bytes());
-        create[16..20].copy_from_slice(&1u32.to_ne_bytes());
-        create[20..24].copy_from_slice(&3u32.to_ne_bytes()); // AllClients
         create[24..26].fill(NO_OPERATION_REQUEST);
         create[40..42].copy_from_slice(&[KEY_PRESS_EVENT, GE_GENERIC_EVENT]);
-        observer
-            .send_request_without_reply(&[io::IoSlice::new(&create)], vec![])?
-            .check()?;
-        let mut enable = extension_request::<8>(opcode, 5);
-        enable[4..8].copy_from_slice(&context.to_ne_bytes());
-        let enabled =
-            observer.send_request_with_reply::<u8>(&[io::IoSlice::new(&enable)], vec![])?;
+        ext_void(&observer, &create)?.check()?;
+        let enabled = ext_reply(&observer, &ext_words::<8>(opcode, 5, &[context]))?;
         let sequence = enabled.sequence_number();
-        let start = enabled.raw_reply()?;
-        require(
-            record_payload(&start)?.is_empty() && start[1] == RECORD_START && start[9] == 0,
-            "record_unavailable",
-        )?;
+        check_record_start(&enabled.raw_reply()?)?;
         Ok(Self {
             observer,
             opcode,
@@ -4497,10 +4470,11 @@ impl RecordedInput {
             )?;
         }
         self.end = Some(record_marker(x)?);
-        let mut disable = extension_request::<8>(self.record.opcode, 6);
-        disable[4..8].copy_from_slice(&self.record.context.to_ne_bytes());
-        x.send_request_without_reply(&[io::IoSlice::new(&disable)], vec![])?
-            .check()?;
+        ext_void(
+            x,
+            &ext_words::<8>(self.record.opcode, 6, &[self.record.context]),
+        )?
+        .check()?;
         Ok(self)
     }
 

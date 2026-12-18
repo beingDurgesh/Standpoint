@@ -34,7 +34,7 @@ from standpoint.session import digest, json_bytes
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 _NATIVE_WORK = {"atspi", "cdp", "dispatch_input", "launch", "observe_capture", "settle_probe"}
 _NATIVE_WAIT = {"poll_wait", "queue_wait", "settle_wait"}
-_NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch"}
+_NATIVE_STAGES = _NATIVE_WORK | _NATIVE_WAIT | {"dispatch", "hover"}
 _DISPATCH_COMPONENTS = ("program_readback", "discarded_capture", "marks", "successor_projection")
 _PROGRAM_COMPONENTS = ("ocr", "open_readiness", "program_open", "program_observe", "request_bookkeeping")
 _DISPATCH_PRIORITY = ("program_readback", "discarded_capture", "ocr", "marks", "successor_projection",
@@ -681,7 +681,8 @@ def _bound_proposal(dispatcher, request, identity, sha, opaque, action, call):
                 spend.spent = True
             dispatcher._pending_proposals.add(key)
         try:
-            reply = dispatcher._execute_claim(request, identity, sha)
+            # Reuse the serialized facade lease check; BoundControl._propose rechecks lease and publication under lock.
+            reply = dispatcher._execute_claim(request, identity, sha, admitted=admitted)
         finally:
             with dispatcher._contexts_lock:
                 dispatcher._pending_proposals.remove(key)
@@ -909,7 +910,7 @@ def _encode_tool_reply(message_id, reply, image, *, started, admitted, dispatche
     elapsed, excluded = _timing_buckets(started, admitted, dispatched, projected, finished, spans, queue_wait)
     timing = _timing_report(elapsed, finished - started)
     timings = {"timing": timing}
-    if dispatch_spans and any(stage["name"] == "dispatch" for stage in timing["stages"]):
+    if (dispatch_spans or excluded) and any(stage["name"] == "dispatch" for stage in timing["stages"]):
         components = _dispatch_components(dispatch_spans, excluded, admitted, dispatched)
         if components.keys() - {"request_bookkeeping"}:
             timings["dispatch_breakdown"] = _tool_dispatch_breakdown(elapsed, components)
@@ -1016,7 +1017,7 @@ def _native_window(record, admitted, dispatched):
 def _dispatch_components(spans, native_exclusions, admitted, dispatched):
     # Mixed native windows compact repeated slices. Their first timestamps
     # cannot locate the native residual within the window.
-    events = [(point, "native", change) for begin, end in native_exclusions
+    events = [(point, "native", change) for begin, end, _ in native_exclusions
               for point, change in ((begin, 1), (end, -1))]
     for name, begin, end in spans:
         if (name in _DISPATCH_PRIORITY and type(begin) is int and type(end) is int
@@ -1024,6 +1025,8 @@ def _dispatch_components(spans, native_exclusions, admitted, dispatched):
             events.extend(((begin, name, 1), (end, name, -1)))
 
     active, elapsed = Counter(), Counter()
+    if hover := sum(stages.get("hover", 0) for _, _, stages in native_exclusions):
+        elapsed["hover"] = hover
     previous = admitted
     for point, name, change in sorted(events):
         if point > previous and not active["native"]:
@@ -1052,9 +1055,10 @@ def _timing_buckets(started, admitted, dispatched, projected, finished, spans, q
             continue
         add("dispatch", begin - cursor)
         for name, duration in breakdown.items():
-            add(name, duration)
+            # Native rows are already exclusive of their nested waits.
+            add("dispatch" if name == "hover" else name, duration)
         if breakdown.keys() != {"dispatch"}:
-            excluded.append((begin, end))
+            excluded.append((begin, end, breakdown))
         cursor = end
     add("dispatch", dispatched - cursor)
     add("project", projected - dispatched)
@@ -1093,8 +1097,12 @@ def _tool_dispatch_breakdown(elapsed, components):
     components["unattributed"] = duration - sum(components.values())
     breakdown = {}
     present = [name for name in _PROGRAM_COMPONENTS if components[name]]
+    if components["hover"] or "cdp" in elapsed:
+        present.append("hover")
     for component in (*_DISPATCH_COMPONENTS, *present, "unattributed"):
         part = components[component]
+        if component == "successor_projection" and components["hover"] and not part:
+            continue
         breakdown[component] = _timing_ms(offset, part)
         offset += part
     return breakdown
