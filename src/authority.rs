@@ -1729,6 +1729,27 @@ impl ProgramEdit {
         Ok(sample)
     }
 
+    fn capture_probe(
+        &mut self,
+        w: &Witness,
+        title: &str,
+        main: u32,
+        multiple: bool,
+        mode: ProgramRead<'_>,
+    ) -> Result<ProgramSample> {
+        let sample = self.probe(w, Some(title), main, multiple, mode)?;
+        #[cfg(test)]
+        if let Some(after) = tests::AFTER_PROGRAM_PRE_PROBE.take() {
+            after(&sample);
+        }
+        if sample.retained {
+            // A poll's retained sample predates this capture. Pair two live reads.
+            self.probe(w, Some(title), main, multiple, ProgramRead::Recheck(None))
+        } else {
+            Ok(sample)
+        }
+    }
+
     fn expects_editor(w: &Witness, main: u32) -> bool {
         w.xid == main && w.executable.file_name().is_some_and(|name| name == "gedit")
     }
@@ -3665,7 +3686,7 @@ impl Binding {
             } else {
                 ProgramRead::Recheck(None)
             };
-            let result = editor.probe(&w, Some(&title), main, multiple, mode);
+            let result = editor.capture_probe(&w, &title, main, multiple, mode);
             authority_live()?;
             Some(result)
         } else {
@@ -13626,6 +13647,7 @@ mod tests {
     type CanvasVote = RefCell<Option<Box<dyn FnOnce(bool)>>>;
     type HoverDocumentCheck = RefCell<Option<Box<dyn FnMut(bool) -> Result<()>>>>;
     type ProbeObserver = RefCell<Option<Box<dyn FnMut(&str, Instant, Option<Instant>)>>>;
+    type ProgramPreProbe = RefCell<Option<Box<dyn FnOnce(&ProgramSample)>>>;
     type FinalCapture = RefCell<Option<Box<dyn FnOnce(&Binding) -> Option<(Frame, Vec<u8>)>>>>;
     type RasterJoin = RefCell<Option<Box<dyn FnOnce(&RasterTrial, &Frame, Instant)>>>;
     thread_local! {
@@ -13635,6 +13657,7 @@ mod tests {
         pub(super) static AFTER_CANVAS_MOTION: Interposition = const { RefCell::new(None) };
         pub(super) static CANVAS_LEG_END: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_CAPTURE_REFRESH: Interposition = const { RefCell::new(None) };
+        pub(super) static AFTER_PROGRAM_PRE_PROBE: ProgramPreProbe = const { RefCell::new(None) };
         pub(super) static RASTER_LEARNED: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
         pub(super) static RASTER_EVAL_NS: Cell<u64> = const { Cell::new(0) };
         pub(super) static RASTER_JOIN: RasterJoin = const { RefCell::new(None) };
@@ -14500,6 +14523,7 @@ mod tests {
                 environment::FileIdentity::open(&python, Path::new("/usr"), "fixture_image")
                     .unwrap();
             let expand = work.join("expand");
+            let edit = work.join("edit");
             let launch = environment::Launch::Argv {
                 argv: vec![
                     python.to_str().unwrap().into(),
@@ -14520,6 +14544,10 @@ window.show_all()
 button.grab_focus()
 
 def expand():
+    edit = Path(sys.argv[2])
+    if edit.exists():
+        entry.set_text("updated while polling")
+        edit.unlink()
     if not Path(sys.argv[1]).exists():
         return True
     for _ in range(400):
@@ -14533,6 +14561,7 @@ Gtk.main()
 "#
                     .into(),
                     expand.to_str().unwrap().into(),
+                    edit.to_str().unwrap().into(),
                 ],
             };
             let kind = Kind::Ordinary;
@@ -14549,7 +14578,109 @@ Gtk.main()
             let access = owned
                 .take_program_access()
                 .unwrap_or_else(|| panic!("{launch_info}"));
-            let mut reader = ProgramReader::new(access).unwrap();
+            let reader = ProgramReader::new(access).unwrap();
+            let title = "joined raster fixture";
+            let mut editor = ProgramEdit {
+                reader: Ok(reader),
+                startup_read: false,
+                raster_access: None,
+                publication: None,
+                history: None,
+                last_insert: None,
+            };
+            let until = Instant::now() + PROGRAM_STARTUP_BUDGET;
+            let old = loop {
+                if let Ok(sample) = editor.probe(
+                    &drawable,
+                    Some(title),
+                    drawable.xid,
+                    false,
+                    ProgramRead::Recheck(None),
+                ) && sample
+                    .snapshot
+                    .editable
+                    .as_ref()
+                    .is_ok_and(|edit| !edit.focused)
+                {
+                    break sample;
+                }
+                assert!(retry_poll(until), "registered unfocused editor");
+            };
+            AFTER_PROGRAM_PRE_PROBE.set(Some(Box::new(move |sample| {
+                assert!(
+                    sample.retained,
+                    "expected poll retention, walk failure={:?}, editable error={:?}",
+                    sample.snapshot.walk_failure,
+                    sample.snapshot.editable.as_ref().err()
+                );
+                assert!(sample.snapshot.walk_failure.is_none() && sample.snapshot.editable.is_ok());
+                eprintln!(
+                    "AXOBS1 Observe: retained, walk_failure=None, editable=Ok, budget_cap_ms={}",
+                    PROGRAM_READ_BUDGET.as_millis()
+                );
+                fs::write(&edit, []).unwrap();
+                let until = Instant::now() + PROGRAM_READ_BUDGET;
+                while edit.exists() {
+                    assert!(retry_poll(until), "fixture edit completed");
+                }
+            })));
+            let before = editor
+                .capture_probe(
+                    &drawable,
+                    title,
+                    drawable.xid,
+                    false,
+                    ProgramRead::Observe {
+                        expects_editor: true,
+                    },
+                )
+                .unwrap();
+            let after = editor
+                .probe(
+                    &drawable,
+                    Some(title),
+                    drawable.xid,
+                    false,
+                    ProgramRead::Recheck(None),
+                )
+                .unwrap();
+            assert!(!before.retained && !after.retained);
+            assert!(
+                before.snapshot.walk_failure.is_none() && after.snapshot.walk_failure.is_none()
+            );
+            assert!(before.snapshot.editable.is_ok() && after.snapshot.editable.is_ok());
+            assert!(old.receiver == before.receiver && before.receiver == after.receiver);
+            let editable =
+                |sample: &ProgramSample| sample.snapshot.editable.as_ref().unwrap().view("");
+            let (old_view, new_view) = (editable(&old), editable(&before));
+            let changed: Vec<_> = old_view
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter_map(|(name, value)| (new_view[name] != *value).then_some(name.as_str()))
+                .collect();
+            assert_eq!(changed, ["text"]);
+            assert!(
+                ProgramEdit::join(before, after, true).is_ok(),
+                "poll expiry must refresh the editable before capture"
+            );
+            let fresh = editor
+                .probe(
+                    &drawable,
+                    Some(title),
+                    drawable.xid,
+                    false,
+                    ProgramRead::Recheck(None),
+                )
+                .unwrap();
+            assert_eq!(
+                ProgramEdit::join(old, fresh, true).err().unwrap().code,
+                "ax_editable_changed"
+            );
+            eprintln!(
+                "AXOBS1 Recheck: direct/direct, walk_failure=None/None, editable=Ok/Ok, receiver equal, stale field changes={changed:?}, refreshed pair joined"
+            );
+            let mut reader = editor.reader.unwrap();
             let mut probe = |check: fn(&ProgramSample) -> bool| {
                 let until = Instant::now() + PROGRAM_STARTUP_BUDGET;
                 loop {

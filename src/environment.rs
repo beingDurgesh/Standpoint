@@ -1719,6 +1719,8 @@ impl ClosePhase {
 #[derive(Default, Serialize)]
 struct BrowserClosePhases {
     #[serde(skip_serializing_if = "Option::is_none")]
+    window_notify: Option<ClosePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cdp_release: Option<ClosePhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_idle_after_notify: Option<ClosePhase>,
@@ -6228,7 +6230,17 @@ impl Owned {
             };
         };
         let notification = if !self.profile_cloned || self.check_profile_roots().is_ok() {
-            with_open_cleanup_grace(|| notify(self, profile))
+            let started = Instant::now();
+            let notification = with_open_cleanup_grace(|| notify(self, profile));
+            if self.owned_browser
+                && let Ok(sent) = notification
+            {
+                self.close_phases.window_notify = Some(ClosePhase::finished(
+                    started,
+                    if sent { "sent" } else { "not_sent" },
+                ));
+            }
+            notification
         } else {
             Ok(false)
         };

@@ -238,6 +238,7 @@ impl ProgramReceiver {
 pub(crate) struct ProgramSample {
     pub(crate) receiver: ProgramReceiver,
     pub(crate) snapshot: ProgramSnapshot,
+    pub(crate) retained: bool,
     _control_wake: Option<Arc<ControlWake>>,
 }
 
@@ -1102,6 +1103,7 @@ impl ProgramReader {
                         spreadsheet: window.spreadsheet,
                     },
                     snapshot: window.snapshot,
+                    retained: false,
                     _control_wake: watch.clone(),
                 };
                 if !matches!(
@@ -1144,7 +1146,9 @@ impl ProgramReader {
                     error.code,
                     started.elapsed().as_millis()
                 );
-                snapshot.ok_or(error)
+                let mut sample = snapshot.ok_or(error)?;
+                sample.retained = true;
+                Ok(sample)
             }
             result => result,
         }
@@ -2527,6 +2531,7 @@ mod editable_tests {
                     spreadsheet: window.spreadsheet,
                 },
                 snapshot: window.snapshot,
+                retained: false,
                 _control_wake: None,
             }
         };

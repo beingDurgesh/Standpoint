@@ -5,7 +5,7 @@ backend-path = ["install/linux"]
 
 [project]
 name = "standpoint"
-version = "0.0.36"
+version = "0.0.37"
 description = "MCP control of isolated browser and desktop sessions on Linux"
 license = "AGPL-3.0-only"
 readme = "README.md"

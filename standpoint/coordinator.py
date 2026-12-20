@@ -1274,6 +1274,7 @@ _SECRETS_REMOVAL = ("proxy", "proxy_lifecycle", "socket_absent", "removal_proved
 
 
 _BROWSER_CLOSE_PHASES = (
+    ("window_notify", ("sent", "not_sent")),
     ("cdp_release", ("released",)),
     ("profile_idle_after_notify", ("idle", "expired")),
     ("profile_idle_after_owner_term", ("idle", "expired")),
