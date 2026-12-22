@@ -1485,13 +1485,9 @@ impl<'b> Grounding<'b> {
             window.check()?;
             r.encode()?;
             let f = self.frame()?;
-            let expected = if pending.proposal.is_some() {
-                StepStatus::Settled
-            } else {
-                StepStatus::Passed
-            };
             require(
-                r.status == expected
+                r.goes_on()
+                    && (r.status == StepStatus::Passed) == pending.proposal.is_none()
                     && r.index == self.index
                     && self.plan.as_ref().is_none_or(|(digest, policy)| {
                         *digest == r.plan_digest && *policy == r.evidence_policy
@@ -2405,8 +2401,9 @@ impl Grounding<'_> {
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
             let covered = popups.iter().any(|&p| x11::covers(p, field.center()));
             let select = field.row.get("select").is_some();
+            let requested = matches!(step.expect, Some(Expect::Delivery {}));
             require(
-                (!select || step.wait_until.is_some())
+                (!select || step.wait_until.is_some() && !requested)
                     && browser_actions(
                         browser.click && !covered,
                         browser.type_text,
@@ -2420,7 +2417,7 @@ impl Grounding<'_> {
                 if field.edit_key(keysym));
             let edit = field.editable() && !select && (action != "key" || edit_key);
             require(
-                !edit || !matches!(step.expect, Some(Expect::Document {})),
+                !edit || !requested && !matches!(step.expect, Some(Expect::Document {})),
                 "unsupported_expectation",
             )?;
             if action == "click" {
@@ -2496,26 +2493,66 @@ impl Grounding<'_> {
         proof: &Value,
         window: &StepWindow<'_>,
     ) -> Result<()> {
-        let pin = &guard.pin;
         if proposal.is_some() {
-            // The provider owns delivery and proof. Accept a successor only
-            // after exactly one spent grant and one known control advance.
-            let b = &self.binding;
-            require(
-                !b.uncertain
-                    && b.grant.is_none()
-                    && b.credits.contains(&pin.frame)
-                    && pin.epoch.checked_add(1) == Some(b.control)
-                    && pin.sequence == b.sequence,
-                "unjoined_effect",
-            )?;
-            self.control = b.control;
-            self.capture(window)?;
+            self.succeed(&guard, window)?;
         } else {
             self.validate(window)?;
-            pin.check(self.frame()?, window)?;
+            guard.pin.check(self.frame()?, window)?;
         }
         let after = self.current_rows(proposal.is_some())?;
+        self.hand_over(guard, after, proposal, proof, window)
+    }
+
+    /// The provider owns delivery and proof. Accept a successor only after
+    /// exactly one spent grant and one known control advance.
+    pub(super) fn succeed(
+        &mut self,
+        guard: &SemanticGuard<'_>,
+        window: &StepWindow<'_>,
+    ) -> Result<()> {
+        let (b, pin) = (&self.binding, &guard.pin);
+        require(
+            !b.uncertain
+                && b.grant.is_none()
+                && b.credits.contains(&pin.frame)
+                && pin.epoch.checked_add(1) == Some(b.control)
+                && pin.sequence == b.sequence,
+            "unjoined_effect",
+        )?;
+        self.control = b.control;
+        self.capture(window)
+    }
+
+    /// The next step starts from the page that a delivery's condition left,
+    /// not from the one that its click did.
+    pub(super) fn finish_delivery(
+        &mut self,
+        guard: SemanticGuard<'_>,
+        proposal: &str,
+        window: &StepWindow<'_>,
+    ) -> Result<()> {
+        let end = window
+            .deadline()
+            .min(Instant::now() + Duration::from_secs(1));
+        let after = loop {
+            self.capture(window)?;
+            match self.current_rows(true) {
+                // The condition can be met while its controls still move.
+                Err(e) if e.code == "stale_browser_target" && retry_poll(end) => {}
+                rows => break rows?,
+            }
+        };
+        self.hand_over(guard, after, Some(proposal), &Value::Null, window)
+    }
+
+    fn hand_over(
+        &mut self,
+        guard: SemanticGuard<'_>,
+        after: Vec<Row>,
+        proposal: Option<&str>,
+        proof: &Value,
+        window: &StepWindow<'_>,
+    ) -> Result<()> {
         let popups = proposal
             .and(self.binding.owned_browser.as_ref())
             .and_then(|b| b.publication.as_ref())
@@ -2610,6 +2647,16 @@ impl Grounding<'_> {
         result
     }
 
+    /// The issued target must still be live, in place and unchanged.
+    pub(super) fn admit(
+        &mut self,
+        guard: &SemanticGuard<'_>,
+        window: &mut StepWindow<'_>,
+    ) -> Result<()> {
+        guard.pin.check(self.frame()?, window)?;
+        window.observe(&mut Reprobe { run: self, guard })
+    }
+
     /// The caller supplies its existing provider executor, or a read-only
     /// predicate verifier for a PASSED step. Only a fresh ID crosses this seam.
     pub(super) fn execute_semantic(
@@ -2624,11 +2671,7 @@ impl Grounding<'_> {
                 guard.step.is_read() == proposal.is_none(),
                 "invalid_input_step",
             )?;
-            guard.pin.check(self.frame()?, window)?;
-            window.observe(&mut Reprobe {
-                run: self,
-                guard: &guard,
-            })?;
+            self.admit(&guard, window)?;
             let proof = execute(self.binding, guard.id(), window)?;
             require(
                 !proof.is_null() && proof["kind"] != "unproved",

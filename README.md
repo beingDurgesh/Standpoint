@@ -8,7 +8,7 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.39 supports clicks after scrolling, simpler action requests, faster opens for programs without an accessibility bridge, and Browser page text and waits. Full installed qualification is pending. [Release notes](CHANGELOG.md#0039--2026-12-22)
+Version 0.0.40 supports exact text in Browser editors, bounded Runs that press several buttons using page conditions, and live session windows with human control. Full installed qualification is pending. [Release notes](CHANGELOG.md#0040--2026-12-22)
 
 | Surface | Evidence |
 |---|---|
@@ -28,6 +28,10 @@ Use the [standalone installation guide](docs/AGENT_INSTALL.md) for verified rele
 ## Connect an MCP client
 
 Use the installed stdio command and private server environment. [Client setup and independent gedit save check](docs/AGENT_INSTALL.md#connect-your-mcp-client)
+
+## Watch a session and take control
+
+Run `standpoint view` on your desktop to see your live sessions and open one in a window. Its button gives you the mouse and keyboard, and gives them back to the AI. `standpoint mcp --viewer desktop` opens a window for each new session. [Windows, control and limits](docs/RUNBOOK.md#watch-a-session-and-take-control)
 
 ## Viewer origin for VM consoles
 

@@ -75,6 +75,13 @@
       "pattern": "^(?:[^\\u0000-\\u001f\\u007f-\\u009f]|[\\t\\n])+(?![\\s\\S])",
       "description": "NFC text up to 1024 UTF-8 bytes after normalization. Literal tab requires a currently offered exact-text-multiline receiver."
     },
+    "OwnedText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 14336,
+      "pattern": "^(?:[^\\u0000-\\u001f\\u007f-\\u009f]|\\n)+(?![\\s\\S])",
+      "description": "Exact text for the focused target. A Browser field or rich editor takes accents and line breaks, up to 14336 UTF-8 bytes as JSON, where a line break, quote or backslash counts twice. Repeat the action for a longer text, up to 65536 UTF-16 units per field. A slider takes its value as a number. Program and serial sessions refuse everything beyond 1024 printable ASCII characters and line feeds."
+    },
     "Point": {
       "type": "object",
       "additionalProperties": false,
@@ -133,7 +140,12 @@
           "required": ["kind", "keysym"],
           "properties": {"kind": {"const": "key"}, "keysym": {"$ref": "#/$defs/OwnedKeysym"}}
         },
-        {"$ref": "#/$defs/MinimalAction/oneOf/2"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "text"],
+          "properties": {"kind": {"const": "type"}, "text": {"$ref": "#/$defs/OwnedText"}}
+        },
         {
           "type": "object",
           "additionalProperties": false,
@@ -242,6 +254,24 @@
         "mark_id": {"type": "null"}
       }
     },
+    "OwnedType": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "x", "y", "keysym", "text", "ms", "element_id", "mark_id"],
+      "properties": {
+        "kind": {"const": "type"},
+        "x": {"type": "null"},
+        "y": {"type": "null"},
+        "keysym": {"type": "null"},
+        "text": {"$ref": "#/$defs/OwnedText"},
+        "ms": {"type": "null"},
+        "element_id": {
+          "oneOf": [{"type": "null"}, {"const": "browser-field"}],
+          "description": "The focused field of a Browser view. Required for text beyond TypeText."
+        },
+        "mark_id": {"type": "null"}
+      }
+    },
     "OwnedDecision": {
       "type": "object",
       "additionalProperties": false,
@@ -251,7 +281,7 @@
         "observation": {"$ref": "#/$defs/Decision/properties/observation"},
         "action": {"oneOf": [
           {"$ref": "#/$defs/Click"}, {"$ref": "#/$defs/OwnedKey"},
-          {"$ref": "#/$defs/Type"}, {"$ref": "#/$defs/Copy"}, {"$ref": "#/$defs/Paste"}
+          {"$ref": "#/$defs/OwnedType"}, {"$ref": "#/$defs/Copy"}, {"$ref": "#/$defs/Paste"}
         ]},
         "expectation": {"$ref": "#/$defs/Expectation"},
         "confidence": {"$ref": "#/$defs/Decision/properties/confidence"},

@@ -8,7 +8,7 @@ On a dynamic connection, check `tools/list` for `standpoint_run` and read `resul
 
 Select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` with its opaque top-level `context`, a new `run_id`, `steps` and `timeout_ms`. Copy `schema` from `result.run.request` and `evidence_policy` from `result.run.evidence_policy`. Give each input at least the advertised `min_room_ms` for its route. The GUI routes are CDP, AT-SPI and visual. Check [serial eligibility](#provisioned-vm-console) separately after opening a prepared VM. Omit the control-v2 fields `request_id` and `dry_run` in both modes.
 
-For Browser runs, use `result.run.cdp_steps` to match the observed target and expected proof. Activations and Enter use its `activation_min_room_ms`. Use the advertised initial budget for editable focus clicks. The reduced HV042 floor applies to qualified internal rechecks on the same focus probe. An acknowledged raster click can end `UNPROVED` with `region_change_unproved` when click-bound readback is missing. Before typing into a retained native datalist target, check the top-level `limitations` in `standpoint_observe` for `unproved_browser_popup:datalist-<id>`. Use individual proposals for Browser selects and same-document script-button change proof. Public Run reserves `skill`, `chain`, `settlement` and `max_in_flight`. [Route evidence](../MAP.md#bounded-runs-over-mcp)
+For Browser runs, use `result.run.cdp_steps` to match the observed target and expected proof. Activations and Enter use its `activation_min_room_ms`. Use the advertised initial budget for editable focus clicks. The reduced HV042 floor applies to qualified internal rechecks on the same focus probe. An acknowledged raster click can end `UNPROVED` with `region_change_unproved` when click-bound readback is missing. Before typing into a retained native datalist target, check the top-level `limitations` in `standpoint_observe` for `unproved_browser_popup:datalist-<id>`. Use individual proposals for Browser selects and to prove a script button's change. A Run can only [press it without proof](#press-a-button-without-proof). Public Run reserves `skill`, `chain`, `settlement` and `max_in_flight`. [Route evidence](../MAP.md#bounded-runs-over-mcp)
 
 Match each target to its actions and proof. Issued IDs take `click`, `type` or `key` with `state`, `value` or `document`. A `point` or `match` takes `click_at`, `right_click`, `scroll`, `type` or `key` with `region`. Serial plans use `session`. For a form, click each field, type into the same ID, then submit once. In a Browser, observe again after a `point` step before using IDs. A plan that mismatches them returns `REFUSED` before input with `result.path`, such as `/steps/1/target`, and the admitted kinds in `result.expected`. If `next_action` offers the same context, correct that step and execute with a new `run_id` without observing again. Otherwise observe first. [Run proof routes](../MAP.md#bounded-runs-over-mcp)
 
@@ -21,7 +21,22 @@ To wait for a Browser answer, send a `wait` step with one of these `wait_until` 
 
 The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around that control, or the page. `appears` needs one new visible match. `text_stable` needs text that differs from the start of the wait and then stays the same. `result.receipts[].matched` gives the match and its box, or the digest, length and stable time of the text. A pause in a stream also satisfies `text_stable`, so prefer `appears` when the page adds a control at the end. For a wait longer than one step, observe after `wait_unmet` and send the same predicate again, with the same container ID even when that control left the view. The first baseline holds until input is sent, so an answer that arrives between two Runs still counts. Observe before starting: what is already there never matches. `ambiguous_target`, `container_lost` and `rotated_document` end the wait early.
 
-Read the ordered `result.receipts` and `result.verified_prefix`. An `UNPROVED` effect stops prefix advancement. The native clock is in `result.timing`. The enclosing reply carries MCP timing and can provide a verified session `context` for the next observe or close. Observe again before starting a new plan. [Run proof routes and evidence](../MAP.md#bounded-runs-over-mcp)
+### Press a button without proof
+
+Nothing can prove beforehand what a menu, Load more or script Save button will do, so a Run refuses that click unless you ask for it with `expect: {"kind": "delivery"}`:
+
+```json
+{"action": {"kind": "click"}, "target": {"kind": "id", "id": "<issued ID>"}, "expect": {"kind": "delivery"},
+ "wait_until": {"kind": "appears", "container": {"kind": "id", "id": "<issued ID>"}, "role": "menuitem", "name": "Export"}, "timeout_ms": 10000}
+```
+
+The click goes once to any issued control that is not a text field or select, and needs the route's `min_room_ms`. Its step is always `UNPROVED` with `native_outcome: "delivered"`. Without `wait_until` the Run stops there, and `reason` tells what the page showed: `effect_unproved` when it changed during the click, `browser_click_effect_unobserved`, `browser_dom_changed_before_press`, `rotated_document` or `js_dialog_open`.
+
+With `wait_until`, the Run goes on once `appears`, `text_stable` or a `node` property such as `expanded` is met in the same document. A `node` state that already holds returns `condition_already_met` and sends nothing. The condition proves a state of the page, not that the click caused it: a page that adds the match by itself, or redraws it after different text, meets it too. After `wait_unmet`, observe and send the same predicate in a `wait` step. Its baseline is still the one from before the click, and a later click that is refused unsent keeps it. Observe again to use a control that the click added.
+
+### Read the reply
+
+Read the ordered `result.receipts` and `result.verified_prefix`. An `UNPROVED` effect stops prefix advancement, even when a met condition let the Run go on. `result.stop_index` names the step that stopped. Never send an `UNPROVED` click again without observing its result. The native clock is in `result.timing`. The enclosing reply carries MCP timing and can provide a verified session `context` for the next observe or close. Observe again before starting a new plan. [Run proof routes and evidence](../MAP.md#bounded-runs-over-mcp)
 
 After reply loss, `PENDING` or `RUN_REPLY_UNCERTAIN`, keep the owning session and connection open. Send only `schema`, `mode: "rejoin"` and the original `run_id`. Rejoin reads the committed prefix without repeating input. A changed plan under that ID yields `run_body_changed`. A missing or foreign binding yields `unknown_run`. Inspect the application after a stop and keep input fenced while delivery remains uncertain. [Run contract](../contracts/standpoint-run-v1.schema.json)
 
@@ -42,7 +57,7 @@ Chrome singleton sockets and relocated private endpoints use the MCP process's `
 
    A refused proposal or run can return `send_instead`, the complete next call as `tool` and `arguments`: your corrected call, or an observe when the context is not live. Check that it does what you want and send it unchanged.
 
-   Omit `successor_include` for the default compact successor. Pass `"successor_include": ["targets"]` to lift the compact target cap or `"successor_include": []` to skip the view. Native discovery still has its own bounds. Compact views cap targets at 24, or 12 for Calculator and Program views offering `type`.
+   Omit `successor_include` for the default compact successor. Pass `"successor_include": ["targets"]` to lift the compact target cap or `"successor_include": []` to skip the view. `successor_include` and `ready_include` take the same words as `include` on observe. `text` adds [page 1 of the page text](#read-the-text-of-a-page) to the view, and `["text"]` alone adds it to the compact view. Native discovery still has its own bounds. Compact views cap targets at 24, or 12 for Calculator and Program views offering `type`.
 
 5. **Verify.** Read the proposal reply first. After `SETTLED`, check the effect independently. If the reply is lost, delivery is pending or uncertain, or a short `timeout_ms` ends the wait, call `standpoint_wait_verify` on the same connection. Give the wait its own request ID and look up the original proposal without redispatching.
 
@@ -62,7 +77,7 @@ To recover a visual mark crowded out of a compact view, call `standpoint_observe
 
 If the successor is absent, focus or the document changed, or a proposal returns `STALE_FRAME`, `invalid_context` or `mixed_forms`, call `standpoint_observe` with the latest verified session binding. Select the target again and use the fresh view's context in one proposal form. After a historical reply without current context or a `NO_LEASE` refusal, recover authority first. For `HOLD` with reason `session_busy` and next action `retry_original`, wait for `retry_after_ms` and retry the same proposal. On `INPUT_UNCERTAIN`, recover the original delivery before further input, then observe from current authority.
 
-`UNPROVED` calls for independent readback before choosing the next action. Follow `result.next_action`: `read_result_observation` names a usable view in the same reply. Observe again for a late effect. MU38 Lab fixtures settled Browser canvas clicks and drags when prompt paint was tied to the press or swept path and the perimeter stayed stable. Timer, fade and outside paint controls stayed `UNPROVED`. The installed reproduction remains pending. [Canvas and hover evidence](../MAP.md#promises) · [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
+`UNPROVED` with `delivered` means that the input arrived and its effect was not proved. The session goes on, whatever the window did. Read the application independently before choosing the next action, and never repeat the input on this reply alone. Follow `result.next_action`: `read_result_observation` names a usable view in the same reply. Observe again for a late effect. MU38 Lab fixtures settled Browser canvas clicks and drags when prompt paint was tied to the press or swept path and the perimeter stayed stable. Timer, fade and outside paint controls stayed `UNPROVED`. The installed reproduction remains pending. [Canvas and hover evidence](../MAP.md#promises) · [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
 
 After `CLEANUP_UNPROVED`, repeat `standpoint_session_close` on the same connection with the same opaque context and a fresh `request_id`. Replaying the original ID retrieves its recorded outcome. When `error_detail.reason` is `program_residual`, `error_detail.next_action` names remaining custody and reports the disposition of the private display. After `CLOSED`, the original ID can still recover a retained reply and cleanup authority is retired.
 
@@ -145,6 +160,26 @@ Close with `standpoint_session_close`. Chrome gets five seconds to write its coo
 
 `standpoint profile-list` names the kept profiles and reports each one as `available`, `in_use` or `unsafe`. Over MCP, `standpoint_launch_list` with `kind: "browser"` and `include_profiles: true` returns the same rows in `result.persistent.profiles`. `standpoint profile-delete <name>` deletes one profile and its sign-ins for good. It refuses a profile that is in use. There is no MCP tool for deletion.
 
+### Watch a session and take control
+
+`standpoint view` lists your live Browser and Program sessions with their window or page title and who controls each one: `AI`, `human`, or `none` when a session takes no input. With an ID, or when there is only one session, it opens that session in a window of the current desktop:
+
+```bash
+standpoint view 5d6dc6
+```
+
+`standpoint mcp --viewer desktop` opens a window for every new session. Give the server the desktop's `DISPLAY` and `XAUTHORITY`. The windows leave the keyboard focus where it is, and close with their session. No tool can open one. A window that fails to open leaves the session as it is, and `viewer.json` says why.
+
+The bar has one state and one button. **Take control** waits up to five seconds for an AI action in flight. Then the bar turns orange, and your mouse and keyboard act in the session until you press **Stop**. The session borrows your keyboard layout from the first key that differs, and gets its own back before the AI does. The picture keeps its proportions at any size.
+
+Closing or losing the window lets go of every key and leaves control with you: open the window again and press **Stop**. Until then the AI's calls answer `NO_LEASE` with `human_return_pending`, and afterwards `human_returned` with `next_action: session_resume`.
+
+- One window at a time has control. Others can watch.
+- The window needs an X display, which a Wayland desktop offers through Xwayland. It never opens on a display that Standpoint made for a session, where the AI's input could reach the button.
+- Custody ends when a menu, popup or dialog covers the session's window during your turn. The session then accepts no more input. Close it and open another.
+- The list shows a page title as the AI last observed it, and the program's name before that.
+- Nothing you type is written to a receipt or a log.
+
 ## Hand over an existing selection
 
 Use this route only with a cooperating application on a private X11 display. The owner chooses a visible, focused window or a linked tab and stops other input until detach. Ordinary `host attach` stays read-only. The grant permits only `Up` and `Down` on a selection. The observation exposes its index, with no pixels, labels, text entry, clipboard, Run or tab switching.
@@ -195,7 +230,7 @@ The transport projects the top-level `next_action` and `retryable` pair for mapp
 <!-- BEGIN TOOL MAP REFUSALS -->
 `tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
 
-**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. The page waits appears and text_stable need a Browser and a wait step. They send no input and prove no earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
+**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. It stops the Run unless its wait_until was unmet before the click (else condition_already_met, not sent) and is met after it in the same document. The condition proves a page state, not that the click caused it. The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. A wait step sends no input. Neither proves an earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
 
 | Reply or symptom | Retryable | Next action |
 |---|---|---|

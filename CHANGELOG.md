@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.0.40 — 2026-12-22
+
+### What you will notice
+
+- Enter accents, line breaks and long passages in Browser editors.
+- Let a Run press several buttons in order as the page reaches each condition.
+- Watch a live session in a window, take control and give it back.
+- Keep working after a delivered action changes a program's window, when Standpoint can still prove control.
+- Get page text with the first view or the view after an action.
+
+### Browser
+
+- **RICH1** Use `type` in eligible Browser fields and rich editors for exact text of up to 14,336 UTF-8 bytes as JSON in each call, repeated up to 65,536 UTF-16 units in a field [CITED], including accents and line breaks, with readback, and act on offered ARIA menu choices and sliders across eligible redraws. Rich text and controls on redraw previously lacked that proof, and oversized text still refuses before input (timing not measured, Product `b0d2c21`, Lab `63829bd` and `401abbf`) [CITED].
+
+### Programs
+
+- **LAW1** A delivered action that changes an owned window can now return `UNPROVED` and let the agent observe and continue when custody is still proved. Lost acknowledgments and human takeover still fence input, and a delivered Browser action whose page is lost advises `inspect_session` (timing not measured, Product `da3cf19`, Lab `7a6b7fc` and `f05e4be`) [CITED].
+
+### Runs
+
+- **CDPW1** A Run can now press a Browser button that formerly refused without state or document proof, using `expect.kind: delivery`, and continue to the next button when a previously unmet `wait_until` condition matches in the same document. Each click remains `UNPROVED` with `native_outcome: delivered` outside `verified_prefix`, and without a qualifying match the Run stops (timing not measured, Product `8da8460`, Lab `cb823c0` and `3dd9ff1`) [CITED].
+
+### Replies
+
+- **INC1** Ask for `text` in `ready_include` or `successor_include` to read the first page of visible Browser text alongside the view, previously available via a separate observe. If reading fails, check `text.reason` in the view while retaining the open or action result (timing not measured, Product `9372cc5`, Lab `8c5b1c4`) [CITED].
+- **REL39** The public smoke now checks that discovery advertises the single `context` and `action` proposal form for agents to use (timing not measured, Product `4cc3634`) [CITED].
+
+### Viewer
+
+- **VIEW1** Use `standpoint view` to list and watch sessions or `standpoint mcp --viewer desktop` to open a live window for each new session, with **Take control** and **Stop** to return it. The agent can follow `next_action: session_resume` after the human returns control (timing not measured, Product `e7f8e76`, Lab `20f970f`) [CITED]. [Watch a session](docs/RUNBOOK.md#watch-a-session-and-take-control)
+
+### For agents that already use 0.0.39
+
+Keep using the compact `standpoint_propose` call with `context` and `action`. A refused expanded Browser text decision can now offer the compact call in `send_instead`. Request page text with `ready_include` on open or `successor_include` on propose and read `result.observation.text`. For an opted-in Run click, read `result.receipts[].matched` for the page condition and `native_outcome` for delivery. When a delivered action returns `UNPROVED`, follow the reply's next action and use a fresh view when offered. If the reply is lost or delivery is unknown, recover it before sending further input. After a viewer handback, call `standpoint_session_resume` and observe again. [Request and reply examples](docs/RUNBOOK.md#browser-and-program-sessions)
+
+### Known issues
+
+- A click that does nothing can return `SETTLED` if something less than 48 pixels from the pointer changes on its own just after the press. This was seen in this cut and in v0.0.38 and v0.0.39 with an inert button beside a label updating every one to three seconds. A farther label did not trigger it [CITED].
+- A position click whose effect lands outside the named region can be delivered and return `UNPROVED` after about 2 s in a Program or 4 s on a page [CITED].
+- A blinking caret can trigger `stale_region` before input is sent, in about half the attempts on one page with a focused field [CITED]. Observe again and retry.
+- Links with the `download` attribute are omitted from offers, and downloads are blocked [CITED].
+- A Run can be refused on a page containing a frame. At 80% page zoom, observation can fail, and at 150%, clicks can be refused [CITED].
+
+### Release evidence
+
+The Product integration range is `6250e74..9372cc5`. `lab.lock` pins Lab HEAD `8c5b1c48efbc9564ec3855c626bd401a3ad72af3` [MEASURED], satisfying the exact-pair revision rule. Full installed exact-pair qualification and matched timing for this cut are absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
 ## 0.0.39 — 2026-12-22
 
 ### What you will notice
@@ -63,6 +110,10 @@ Fixes are in progress. AI testers have yet to replay the linked issues on this v
 The Product range is `8ef8d96..8a341d9` and `lab.lock` pins Lab HEAD `c9498c1b7d2409631c9521ad312b83db9a9b18ce` [MEASURED]. The pin satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
 
 Between v0.0.38 and `5753942`, none of the measured actions slowed [CITED]. One pass through the internal web suite at `80d66ec` solved 84 of 95 tasks [CITED]. Passes differ by several tasks.
+
+In paired runs on one x86_64 virtual machine with the control passing, v0.0.39 versus v0.0.38 brought Tk open from 5.76 to 0.77 s, a click from 4.22 to 2.72 s, and the fixed sequence from 56.2 to 21.2 s [CITED]. Chrome and GTK showed no difference above the noise. No measured action was slower [CITED].
+
+On 95 web tasks with a small model and three passes each, the earlier tester package (v11) solved 250 of 285 attempts and `4cc3634` solved 267 of 285. Malformed calls fell from 17.6% to 12.4% [CITED].
 
 ## 0.0.38 — 2026-12-22
 

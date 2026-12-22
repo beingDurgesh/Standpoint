@@ -691,6 +691,8 @@ struct Port {
     // A read that ran out of time, by its first request ID.
     cut: Option<(u64, PageMark)>,
     seq: u64,
+    // An input went out and the reply to its last event did not come back.
+    unanswered: bool,
     session: Option<String>,
     root_frame: Option<String>,
     generation: u64,
@@ -1398,6 +1400,7 @@ impl Port {
             valid: true,
             cut: None,
             seq: 0,
+            unanswered: false,
             session: None,
             root_frame: None,
             generation: 0,
@@ -1610,14 +1613,18 @@ impl Port {
             Ok(())
         })();
         *attempted = self.seq != before;
+        self.unanswered = *attempted && result.is_err();
         result
     }
 
     fn dispatch_key(&mut self, key: &EditorKey, attempted: &mut bool) -> Result<()> {
-        for event in key.events() {
-            self.input_rpc("Input.dispatchKeyEvent", event, true, attempted)?;
-        }
-        Ok(())
+        let result = key.events().into_iter().try_for_each(|event| {
+            self.input_rpc("Input.dispatchKeyEvent", event, true, attempted)
+                .map(drop)
+        });
+        // The key is down until the reply to its release.
+        self.unanswered = *attempted && result.is_err();
+        result
     }
 
     fn rpc(&mut self, method: &str, params: Value, target: bool) -> Result<Value> {
@@ -1636,6 +1643,7 @@ impl Port {
         let reply = self.rpc(method, params, target);
         let sent = self.seq != before;
         *attempted |= sent;
+        self.unanswered = sent && reply.is_err();
         if sent && self.cut.take().is_some() {
             // Input without its reply stays uncertain.
             self.valid = false;
@@ -3015,9 +3023,78 @@ struct BrowserNode {
 enum BrowserControl {
     Field,
     SingleLine,
+    /// The host of a `contenteditable` region. Its text lives in child nodes.
+    Rich,
     Select,
+    Slider,
     Activate,
     Download,
+    /// Any of the above while the page disables it. Reported, never operated.
+    Disabled,
+}
+
+/// A field holds at most this many UTF-16 units before and after an insertion.
+const FIELD_UNITS: usize = 64 * 1024;
+/// One insertion RPC. A longer text is sent in pieces, each read back in full
+/// before the next one leaves.
+const CHUNK_UNITS: usize = 4096;
+/// Chrome's time for a line break grows with the lines already in the editor.
+/// This many still fit one reply.
+const CHUNK_BREAKS: usize = 64;
+/// How long an inserted text must stay as it was sent.
+const STEADY_TEXT: Duration = Duration::from_millis(150);
+/// The public key receipt carries selection offsets up to this one.
+const KEY_OFFSETS: usize = 8192;
+/// Nodes that a page may put in place of one control during a single action.
+const REDRAWS: usize = 4;
+
+fn valid_field_text(text: &str, multiline: bool) -> bool {
+    !text.is_empty()
+        && text.encode_utf16().count() <= FIELD_UNITS
+        && text
+            .chars()
+            .all(|c| !c.is_control() || multiline && c == '\n')
+}
+
+/// Cut a text into bounded pieces. A cut inside a word keeps white space and
+/// line breaks away from the ends, where an editor would rewrite them. Without
+/// such a place, any boundary that splits no combined character will do.
+fn chunks(text: &str) -> Vec<&str> {
+    let mut rest = text;
+    let mut pieces = Vec::new();
+    loop {
+        let (mut units, mut breaks, mut previous) = (0, 0, None);
+        let (mut word, mut any, mut full) = (None, None, None);
+        for (at, c) in rest.char_indices() {
+            if let Some(before) = previous {
+                // U+200D joins emoji. Marks and selectors extend the last character.
+                let joined = matches!(before, '\u{200d}')
+                    || matches!(c, '\u{200d}' | '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}'
+                        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{fe20}'..='\u{fe2f}' | '\u{1f3fb}'..='\u{1f3ff}');
+                if !joined {
+                    any = Some(at);
+                    if char::is_alphanumeric(before) && c.is_alphanumeric() {
+                        word = Some(at);
+                    }
+                }
+            }
+            breaks += usize::from(c == '\n');
+            if units + c.len_utf16() > CHUNK_UNITS || breaks > CHUNK_BREAKS {
+                full = Some(at);
+                break;
+            }
+            units += c.len_utf16();
+            previous = Some(c);
+        }
+        let Some(full) = full else {
+            pieces.push(rest);
+            return pieces;
+        };
+        let (piece, tail) = rest.split_at(word.or(any).unwrap_or(full));
+        pieces.push(piece);
+        rest = tail;
+    }
 }
 
 fn check_click_point(sample: &Value, [x, y]: [i64; 2], [sx, sy]: [i64; 2]) -> Result<()> {
@@ -3052,8 +3129,12 @@ impl BrowserField {
 
     fn projected(node: BrowserNode, point: [i64; 2], row: Value) -> Self {
         let download = node.kind == BrowserControl::Download;
+        let enabled = !matches!(
+            node.kind,
+            BrowserControl::Download | BrowserControl::Disabled
+        );
         let mut field = Self { node, point, row };
-        field.row["enabled"] = json!(!download);
+        field.row["enabled"] = json!(enabled);
         field.row["editable"] = json!(field.editable());
         if download {
             field.row["blocked_reason"] = json!("download_unproved");
@@ -3064,30 +3145,42 @@ impl BrowserField {
     pub(crate) fn editable(&self) -> bool {
         matches!(
             self.node.kind,
-            BrowserControl::Field | BrowserControl::SingleLine | BrowserControl::Select
+            BrowserControl::Field
+                | BrowserControl::SingleLine
+                | BrowserControl::Rich
+                | BrowserControl::Select
+                | BrowserControl::Slider
         )
     }
 
     pub(crate) fn text_receiver(&self) -> Option<&'static str> {
         match self.node.kind {
             BrowserControl::SingleLine => Some("single_line"),
-            BrowserControl::Field => Some("multiline"),
+            BrowserControl::Field | BrowserControl::Rich => Some("multiline"),
             _ => None,
         }
+    }
+
+    fn multiline(&self) -> bool {
+        self.text_receiver() == Some("multiline")
     }
 
     pub(crate) fn edit_key(&self, keysym: &str) -> bool {
         self.text_receiver().is_some()
             && (browser_edit_key(keysym)
-                || self.node.kind == BrowserControl::Field
+                || self.multiline()
                     && (keysym.eq_ignore_ascii_case("enter")
                         || keysym.eq_ignore_ascii_case("return")))
     }
 
-    fn refuse_download(&self) -> Result<()> {
+    fn refuse_inert(&self) -> Result<()> {
         require(
             self.node.kind != BrowserControl::Download,
             "download_unproved",
+        )?;
+        require(
+            self.node.kind != BrowserControl::Disabled,
+            "unsupported_capability",
         )
     }
 
@@ -3185,13 +3278,73 @@ impl BrowserField {
             && band(t, b, ot, ob)
     }
 
-    /// The same node at the same point, re-rendered in place.
-    fn same_target(&self, other: &Self) -> bool {
-        self.node.backend == other.node.backend
-            && self.point == other.point
+    /// Another node that now draws this control: same identity, box and focus.
+    fn drawn_as(&self, other: &Self) -> bool {
+        self.point == other.point
             && self.row["box"] == other.row["box"]
             && self.row["focused"] == other.row["focused"]
             && self.same_control(other)
+    }
+
+    /// A script control without a native activation. Its own state is its proof.
+    fn scripted(&self) -> bool {
+        self.node.kind == BrowserControl::Activate && self.node.activation["aria"] == true
+    }
+
+    fn publishes_state(&self) -> bool {
+        self.scripted()
+            || ["expanded", "checked", "selected"]
+                .iter()
+                .any(|state| self.row["states"][state].is_boolean())
+    }
+
+    /// The same node at the same point, re-rendered in place.
+    fn same_target(&self, other: &Self) -> bool {
+        self.node.backend == other.node.backend && self.drawn_as(other)
+    }
+}
+
+/// The controls of one publication and the nodes that draw them now. A page
+/// can redraw a control without any visible change. The published control then
+/// keeps its identity, and `redrawn` leads to the node that must be proved
+/// again before each input.
+struct Published {
+    frame: String,
+    sequence: u64,
+    document: OwnedDocument,
+    fields: Vec<BrowserField>,
+    redrawn: HashMap<i64, i64>,
+}
+
+impl Published {
+    fn rebind(&mut self, mut current: Vec<BrowserField>) -> Vec<BrowserField> {
+        self.redrawn.clear();
+        let live: HashSet<i64> = current.iter().map(BrowserField::backend).collect();
+        let known: HashSet<i64> = self.fields.iter().map(BrowserField::backend).collect();
+        let (gone, fresh): (Vec<_>, Vec<_>) = (
+            self.fields
+                .iter()
+                .filter(|old| !live.contains(&old.backend()))
+                .collect(),
+            (0..current.len())
+                .filter(|&i| !known.contains(&current[i].backend()))
+                .collect(),
+        );
+        for old in &gone {
+            let mut matches = fresh.iter().filter(|&&i| old.drawn_as(&current[i]));
+            let (Some(&i), None) = (matches.next(), matches.next()) else {
+                continue;
+            };
+            if gone.iter().filter(|old| old.drawn_as(&current[i])).count() != 1 {
+                continue;
+            }
+            let field = &mut current[i];
+            self.redrawn.insert(old.backend(), field.node.backend);
+            field.node.backend = old.node.backend;
+            field.row["id"] = old.row["id"].clone();
+            field.row["container"] = old.row["container"].clone();
+        }
+        current
     }
 }
 
@@ -3270,6 +3423,95 @@ struct FieldValue {
     backward: bool,
 }
 
+#[derive(Deserialize)]
+struct InsertSample {
+    field: Option<FieldValue>,
+    blocked: bool,
+}
+
+enum Insertion {
+    Proved {
+        value: FieldValue,
+        pieces: usize,
+        reresolved: bool,
+    },
+    /// Delivery is known, the requested text is not. The rest was never sent.
+    Stopped(Value),
+}
+
+fn stop_reason(now: Option<&FieldValue>, exact: bool) -> &'static str {
+    match now {
+        None => "browser_editor_replaced",
+        Some(_) if !exact => "browser_text_rewritten",
+        Some(now) if now.focused => "browser_caret_moved",
+        Some(_) => "browser_focus_moved",
+    }
+}
+
+/// What the editor holds against what the insertion asked for.
+fn insertion_stop(
+    reason: &str,
+    (wanted, caret): (&str, usize),
+    actual: Option<&FieldValue>,
+    (inserted, bytes): (usize, usize),
+) -> Value {
+    let mut stop = json!({"kind":"unproved","reason":reason,"text_bytes":bytes,
+        "proved_text_bytes":inserted,"wanted_sha256":crate::frame::digest(wanted.as_bytes()),
+        "wanted_units":wanted.encode_utf16().count(),"wanted_caret":caret});
+    let Some(actual) = actual else {
+        return stop;
+    };
+    stop["actual_sha256"] = json!(crate::frame::digest(actual.value.as_bytes()));
+    stop["actual_units"] = json!(actual.value.encode_utf16().count());
+    stop["actual_caret"] = json!([actual.start, actual.end]);
+    stop["focused"] = json!(actual.focused);
+    let same = wanted
+        .char_indices()
+        .zip(actual.value.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(wanted.len().min(actual.value.len()), |((at, _), _)| at);
+    if wanted != actual.value {
+        let excerpt = |text: &str| text[same..].chars().take(48).collect::<String>();
+        stop["difference"] = json!({"at_unit":wanted[..same].encode_utf16().count(),
+            "wanted":excerpt(wanted),"actual":excerpt(&actual.value)});
+    }
+    stop
+}
+
+#[derive(Clone, Deserialize)]
+struct SliderState {
+    native: bool,
+    focused: bool,
+    value: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    blocked: bool,
+}
+
+fn slider_number(text: &str) -> Option<f64> {
+    (text.len() <= 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-')))
+    .then(|| text.parse::<f64>().ok())
+    .flatten()
+    .filter(|value| value.is_finite())
+}
+
+/// Pages write steps such as 0.1 with the usual rounding noise.
+fn same_number(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+fn slider_effect(now: &SliderState, wanted: f64, keys: usize) -> Value {
+    if !same_number(now.value, wanted) {
+        return json!({"kind":"unproved","reason":"browser_slider_value_changed",
+                      "value":now.value,"wanted":wanted,"keys":keys});
+    }
+    let value = now.value.to_string();
+    json!({"kind":"field_value","sha256":crate::frame::digest(value.as_bytes()),"keys":keys})
+}
+
 #[derive(Clone, Copy)]
 enum EditRead<'a> {
     Click,
@@ -3300,6 +3542,180 @@ pub(crate) struct RunField<'a> {
 type OwnedSurface<'a> = (&'a crate::profile::Candidate, &'a x11::X, &'a x11::Witness);
 
 const INSERT_ROOM: Duration = Duration::from_millis(250);
+
+// Page-side helpers of the field, inventory and pointer reads. They run in the
+// isolated world, where the page cannot replace them. A control can sit in an
+// open shadow root, take slotted children, or be drawn again as another node.
+macro_rules! composed {
+    () => {
+        r#"
+    const up = node => node.assignedSlot || node.parentElement ||
+        (node.getRootNode() instanceof ShadowRoot ? node.getRootNode().host : null);
+    const at = (root, x, y) => {
+        let hit = root.elementFromPoint?.(x, y) ?? null;
+        for (let depth = 0; depth < 64 && hit?.shadowRoot; depth++) {
+            const inner = hit.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        return hit;
+    };
+    // The hit of a text slotted into a control is the host, outside the control.
+    const slotted = (node, hit, x, y) => node.getRootNode() instanceof ShadowRoot &&
+        [...node.querySelectorAll("slot")].some(slot => slot.assignedNodes({flatten:true}).some(text => {
+            if (text.nodeType !== 3 || text.parentNode !== hit) return false;
+            const range = document.createRange();
+            range.selectNodeContents(text);
+            return [...range.getClientRects()].some(r => x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+        }));
+    const hits = (node, x, y) => {
+        const hit = node.isConnected ? at(node.getRootNode(), x, y) : null;
+        for (let n = hit; n; n = up(n)) if (n === node) return true;
+        return !!hit && slotted(node, hit, x, y);
+    };
+    const holdsFocus = node => {
+        for (let root; ; node = root.host) {
+            root = node.getRootNode();
+            if (root.activeElement !== node) return false;
+            if (!(root instanceof ShadowRoot)) return root === document;
+        }
+    };
+    const shown = node => node.isConnected && node.getClientRects().length > 0 &&
+        node.checkVisibility({opacityProperty:true, visibilityProperty:true});
+    const drawing = (node, label) => {
+        const {x, y, width, height} = node.getBoundingClientRect();
+        return JSON.stringify([node.localName, node.getAttribute("role"), node.getAttribute("type"),
+            label && node.getAttribute("aria-label"), x, y, width, height]);
+    };
+    const heir = (x, y, wanted, label) => {
+        for (let n = at(document, x, y); n; n = up(n)) if (drawing(n, label) === wanted) return n;
+        return null;
+    };
+"#
+    };
+}
+
+// One text model for native fields and `contenteditable` hosts. Each block
+// starts a line, `<br>` ends one, and a filler that only props a line open has
+// no character. The caret uses the same UTF-16 offsets as the text.
+macro_rules! field_text {
+    () => {
+        r#"
+    const LIMIT = 65536;
+    // `seek` also finds the innermost place of one offset, as [node, offset].
+    const richText = (host, seek = null) => {
+        const root = host.getRootNode(), focused = holdsFocus(host);
+        let ends = [];
+        let backward = false;
+        if (focused) {
+            const selection = (root.getSelection ? root : document).getSelection();
+            if (!selection?.rangeCount) return null;
+            let range = selection.getRangeAt(0);
+            if (!host.contains(range.startContainer) && selection.getComposedRanges)
+                range = selection.getComposedRanges({shadowRoots:root === document ? [] : [root]})[0];
+            if (!host.contains(range?.startContainer) || !host.contains(range.endContainer)) return null;
+            ends = [[range.startContainer, range.startOffset], [range.endContainer, range.endOffset]];
+            backward = selection.direction === "backward";
+        }
+        const literal = ({whiteSpace, whiteSpaceCollapse}) =>
+            /^(preserve|break)/.test(whiteSpaceCollapse || "") || /^(pre|break)/.test(whiteSpace);
+        const points = [];
+        // line: 0 at its start, 1 with content, 2 closed by the end of a block.
+        let out = "", line = 0, held = null, place = null;
+        const mark = found => { if (held) held.marks.push(found); else found(out.length); };
+        const settle = keep => {
+            if (!held) return;
+            if (keep) out += held.text;
+            for (const found of held.marks) found(out.length);
+            held = null;
+        };
+        const begin = () => { settle(true); if (line === 2) out += "\n"; line = 1; };
+        const marks = (node, offset) => {
+            ends.forEach(([n, o], k) => { if (n === node && o === offset) mark(at => { points[k] = at; }); });
+            if (seek === null || out.length + 2 < seek) return;
+            mark(at => {
+                if (at === seek && (node.nodeType === 3 || place?.[0].nodeType !== 3)) place = [node, offset];
+            });
+        };
+        const text = (node, exact) => {
+            const data = node.data;
+            if (/^[\u200b\u2060\ufeff]*$/.test(data)) {
+                ends.forEach(([n], k) => { if (n === node) mark(at => { points[k] = at; }); });
+                return;
+            }
+            const own = seek !== null || ends.some(([n]) => n === node);
+            for (let i = 0; i < data.length; i++) {
+                const c = data[i], space = !exact && /[ \t\n\r\f]/.test(c);
+                if (!space) begin();
+                if (own) marks(node, i);
+                if (space) {
+                    if (line === 1 && !held) held = {text:" ", marks:[]};
+                } else if (exact && c === "\n") {
+                    held = {text:"\n", marks:[]};
+                } else {
+                    out += c;
+                }
+            }
+            if (own) marks(node, data.length);
+        };
+        const walk = (node, exact) => {
+            let i = 0;
+            for (const child of node.childNodes) {
+                marks(node, i++);
+                if (child.nodeType === 3) { text(child, exact); continue; }
+                if (child.nodeType !== 1) continue;
+                const style = getComputedStyle(child);
+                if (child.localName === "br") {
+                    begin();
+                    held = {text:"\n", marks:[]};
+                } else if (style.display !== "none") {
+                    const block = !/^(inline|contents|ruby)/.test(style.display);
+                    if (block) {
+                        settle(false);
+                        if (line) out += "\n";
+                        line = 0;
+                    }
+                    walk(child, literal(style));
+                    if (block) {
+                        settle(false);
+                        if (line === 1) line = 2;
+                    }
+                }
+                if (out.length > LIMIT) return;
+            }
+            marks(node, i);
+        };
+        walk(host, literal(getComputedStyle(host)));
+        settle(false);
+        if (out.length > LIMIT || focused && (points[0] === undefined || points[1] === undefined)) return null;
+        if (seek !== null) return place;
+        return {focused, value:out, start:points[0] ?? 0, end:points[1] ?? 0, backward};
+    };
+    const fieldText = node => {
+        const rich = node.isContentEditable && !node.parentElement?.isContentEditable;
+        if (!node.isConnected || node.ownerDocument !== document || !document.hasFocus() ||
+            node.matches(":disabled") || node.readOnly ||
+            node.getAttribute("aria-disabled") === "true" || node.getAttribute("aria-readonly") === "true" ||
+            !(rich || node.localName === "textarea" ||
+              node.localName === "input" && /^(text|search|tel|url)$/.test(node.type)) ||
+            !rich && node.value.length > LIMIT) return null;
+        for (let n = node; n; n = up(n)) {
+            const hints = ["name", "id", "aria-label"].map(k => n.getAttribute(k) || "")
+                .join("").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+            const tokens = (n.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+            if ((n.getAttribute("type") || "").toLowerCase() === "password" ||
+                /password|creditcard|cardnumber|ccnumber|onetimecode|otp|cvv|cvc/.test(hints) ||
+                tokens.some(t => /^(?:one-time-code|current-password|new-password)$/.test(t) ||
+                                 t.startsWith("cc-"))) return null;
+        }
+        if (rich) return richText(node);
+        return {focused:holdsFocus(node), value:node.value,
+                start:node.selectionStart, end:node.selectionEnd,
+                backward:node.selectionDirection === "backward"};
+    };
+"#
+    };
+}
 
 enum TypingSurface {
     Clear(Vec<u8>),
@@ -3775,6 +4191,8 @@ struct Delivery<'a, 'b> {
     replaced: Option<BrowserField>,
     // Passive facts of a legacy click. They never decide the delivery.
     feedback: Option<&'a mut ClickFeedback>,
+    // The caller asked for this click without proof. No route is waited for.
+    requested: bool,
 }
 
 impl<'a, 'b> Delivery<'a, 'b> {
@@ -3792,6 +4210,7 @@ impl<'a, 'b> Delivery<'a, 'b> {
             verified: None,
             replaced: None,
             feedback: None,
+            requested: false,
         }
     }
 
@@ -4223,10 +4642,24 @@ pub(crate) struct BrowserRasterReadback {
 
 enum BrowserRasterEffect {
     Focus(BrowserField, FieldValue),
-    Text(BrowserField, FieldValue, String, usize),
+    /// The field, its value before, the wanted value and caret, and the value
+    /// that an editor held when it proved them.
+    Text(
+        BrowserField,
+        FieldValue,
+        String,
+        usize,
+        std::cell::RefCell<Option<String>>,
+    ),
     Navigation,
     Key(BrowserField, FieldValue, KeyReadback),
     Selection(BrowserField, FieldValue),
+    /// A script control that publishes a state of its own. The page keeps the
+    /// witness of its trusted click until it is read or its time ends.
+    Control {
+        proved: std::cell::Cell<bool>,
+        until: std::cell::Cell<Option<Instant>>,
+    },
     Dismiss,
     Menu {
         before: Vec<[i64; 4]>,
@@ -4455,9 +4888,9 @@ impl BrowserRasterReadback {
 
     pub(crate) fn text_value_sha256(&self) -> Option<String> {
         match &self.effect {
-            BrowserRasterEffect::Text(_, _, value, _) => {
-                Some(crate::frame::digest(value.as_bytes()))
-            }
+            BrowserRasterEffect::Text(_, _, value, _, held) => Some(crate::frame::digest(
+                held.borrow().as_ref().unwrap_or(value).as_bytes(),
+            )),
             _ => None,
         }
     }
@@ -4465,6 +4898,8 @@ impl BrowserRasterReadback {
     pub(crate) fn reports_semantic(&self) -> bool {
         match &self.effect {
             BrowserRasterEffect::Menu { exposed, .. } => exposed.get(),
+            // Its pixels carry the public effect. The state only binds them.
+            BrowserRasterEffect::Control { .. } => false,
             _ => true,
         }
     }
@@ -4625,6 +5060,35 @@ pub(crate) fn browser_edit_key(keysym: &str) -> bool {
     )
 }
 
+/// Whether the focus is in an editor that the page marks as read-only or
+/// disabled. Chrome still edits such a `contenteditable`. It is no field of the
+/// view, and strokes that need no field must not write into it either.
+const CLOSED_EDITOR: &str = r#"(() => {
+    let node = document.activeElement;
+    while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement;
+    if (!node?.isContentEditable) return false;
+    while (node.parentElement?.isContentEditable) node = node.parentElement;
+    return ["aria-readonly", "aria-disabled"].some(name => node.getAttribute(name) === "true");
+})()"#;
+
+/// X keys that change the text of a focused editor.
+fn writes_text(keys: &[u32]) -> bool {
+    let Some((key, modifiers)) = keys.split_last() else {
+        return false;
+    };
+    match key {
+        // BackSpace, Return, keypad Enter and Delete.
+        0xff08 | 0xff0d | 0xff8d | 0xffff => true,
+        _ if modifiers.contains(&0xffe9) => false,
+        // Ctrl with b, i, u, v, x, y or z.
+        _ if modifiers.contains(&0xffe3) => {
+            matches!(key, 0x62 | 0x69 | 0x75 | 0x76 | 0x78..=0x7a)
+        }
+        // Printable characters and the keypad.
+        _ => matches!(key, 0x20..=0x7e | 0xffaa..=0xffb9 | 0xffbd),
+    }
+}
+
 impl KeyReadback {
     fn proves(&self, before: &FieldValue, after: &FieldValue) -> bool {
         if before == after {
@@ -4674,6 +5138,20 @@ struct BrowserEdit {
 impl FieldValue {
     fn proves_replacement(&self, (value, caret): &(String, usize)) -> bool {
         self.focused && &self.value == value && self.start == *caret && self.end == *caret
+    }
+
+    /// The text of an insertion, up to `caret`, is exactly in place. Around it
+    /// Chrome may swap a space and U+00A0, its form of a space that would
+    /// otherwise collapse at the edge of a run.
+    fn took(&self, before: &FieldValue, wanted: &str, caret: usize) -> bool {
+        let (mut now, mut unit) = (self.value.chars(), 0);
+        wanted.chars().all(|want| {
+            let inserted = (before.start..caret).contains(&unit);
+            unit += want.len_utf16();
+            now.next().is_some_and(|c| {
+                c == want || !inserted && matches!((c, want), (' ', '\u{a0}') | ('\u{a0}', ' '))
+            })
+        }) && now.next().is_none()
     }
 
     fn offsets(&self) -> Result<(usize, usize)> {
@@ -4815,6 +5293,9 @@ pub(crate) struct ProfilePort {
     deferred_h1: Option<h1::Cleanup>,
     deferred_c1: Option<String>,
     scope: Option<FieldScope>,
+    published: Option<Published>,
+    /// Session and world where an insertion guard may still be listening.
+    armed_insert: Option<(String, i64)>,
     wait: Option<page_wait::Baseline>,
     download_anchors: Option<(u64, u64)>,
 }
@@ -5102,6 +5583,8 @@ impl ProfilePort {
             deferred_h1: None,
             deferred_c1: None,
             scope: None,
+            published: None,
+            armed_insert: None,
             wait: None,
             download_anchors: None,
         }
@@ -5112,6 +5595,7 @@ impl ProfilePort {
     }
     pub(crate) fn clear_owned_world(&mut self) {
         self.scope = None;
+        self.published = None;
         self.download_anchors = None;
         if let Some(hover) = self.pending_hover.take() {
             self.deferred_hover_release = Some(hover.session);
@@ -5581,6 +6065,11 @@ impl ProfilePort {
 
     pub(crate) fn clear_download_triggered(&mut self) {
         self.port.download_triggered = false;
+    }
+
+    /// Whether the last input has the reply to its last event.
+    pub(crate) fn input_answered(&self) -> bool {
+        !self.port.unanswered
     }
 
     pub(crate) fn read_cut(&self) -> bool {
@@ -6190,7 +6679,7 @@ impl ProfilePort {
             ])?;
             require(point["frameId"] == doc.root.frame, "foreign_frame")?;
             require(
-                point["backendNodeId"] == control.node.backend,
+                point["backendNodeId"] == self.live_node(control.node.backend),
                 "stale_browser_target",
             )?;
             [contexts, targets, window, frames, history]
@@ -6816,13 +7305,67 @@ impl ProfilePort {
         published: &BrowserField,
     ) -> Result<(BrowserField, bool)> {
         let scoped = self.scope.is_some();
-        let current = match self.owned_fields(doc, w, frame_id, sequence) {
+        let mut current = match self.owned_fields(doc, w, frame_id, sequence) {
             Err(error) if scoped && error.code == "stale_browser_target" => {
                 self.owned_fields(doc, w, frame_id, sequence)?
             }
             current => current?,
         };
-        current_control(published, &current).map(|(field, replaced)| (field.clone(), replaced))
+        for _ in 1..REDRAWS {
+            // Between two nodes of a redraw the control has none.
+            if current_control(published, &current).is_ok()
+                || self.published.is_none()
+                || !self.detached(doc, published.node.backend)?
+            {
+                break;
+            }
+            current = self.owned_fields(doc, w, frame_id, sequence)?;
+        }
+        current_control(published, &current).map(|(field, replaced)| {
+            let redrawn = self.live_node(field.node.backend) != field.node.backend;
+            (field.clone(), replaced || redrawn)
+        })
+    }
+
+    /// The node that draws a published control now.
+    fn live_node(&self, backend: i64) -> i64 {
+        self.published
+            .as_ref()
+            .and_then(|published| published.redrawn.get(&backend))
+            .copied()
+            .unwrap_or(backend)
+    }
+
+    /// Project again after the page replaced the node of a published control
+    /// and before any input. True only when exactly one node of the same
+    /// document now draws that control with the same identity, box and focus.
+    /// A pointer that had landed on the old node must also hit the new one.
+    fn rebind(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        field: &BrowserField,
+        landed: bool,
+    ) -> Result<bool> {
+        let backend = field.node.backend;
+        let Some(published) = self.published.as_ref().filter(|at| at.document == *doc) else {
+            return Ok(false);
+        };
+        let known = published.redrawn.contains_key(&backend);
+        let (frame, sequence) = (published.frame.clone(), published.sequence);
+        if self.detached(doc, backend)? {
+            let current = self.owned_fields(doc, w, &frame, sequence)?;
+            if !current.iter().any(|now| field.same_target(now)) {
+                return Ok(false);
+            }
+        } else if !known {
+            return Ok(false);
+        }
+        if !landed {
+            return Ok(true);
+        }
+        let landed = self.control_details(doc, backend, "land", field.point);
+        Ok(self.release_controls(landed)? == true)
     }
 
     /// A read that fails because the page detached the node: a null sample
@@ -6877,6 +7420,11 @@ impl ProfilePort {
                 }
                 Ok(None) => {}
                 Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => {}
+                // The page drew the field again. The whole document tells which
+                // node now holds it, if any does.
+                Err(e)
+                    if e.code == "stale_browser_target"
+                        && self.detached(doc, scope.field.backend())? => {}
                 Err(e) => return Err(e),
             }
             require(
@@ -6884,6 +7432,55 @@ impl ProfilePort {
                 "rotated_document",
             )?;
         }
+        let mut projections = 1;
+        let (fields, mut scope, has_download, revision) = loop {
+            let (fields, scope, has_download, revision, torn) =
+                self.project_fields(doc, w, frame_id, sequence)?;
+            // The page replaced nodes between the reads of one projection. A
+            // control is then missing although the page never stopped showing it.
+            if !torn || projections == REDRAWS {
+                break (fields, scope, has_download, revision);
+            }
+            projections += 1;
+        };
+        let fields = match &mut self.published {
+            Some(published)
+                if published.frame == frame_id
+                    && published.sequence == sequence
+                    && published.document == *doc =>
+            {
+                let fields = published.rebind(fields);
+                if !published.redrawn.is_empty() {
+                    scope = None;
+                }
+                fields
+            }
+            published => {
+                *published = Some(Published {
+                    frame: frame_id.into(),
+                    sequence,
+                    document: doc.clone(),
+                    fields: fields.clone(),
+                    redrawn: HashMap::new(),
+                });
+                fields
+            }
+        };
+        self.scope = scope;
+        self.download_anchors = has_download.then_some((doc.root.generation, revision));
+        Ok(fields)
+    }
+
+    /// One reading of the whole document. The flag tells that a node of the
+    /// reading was gone before the reading ended.
+    #[allow(clippy::type_complexity)]
+    fn project_fields(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        frame_id: &str,
+        sequence: u64,
+    ) -> Result<(Vec<BrowserField>, Option<FieldScope>, bool, u64, bool)> {
         #[cfg(test)]
         let trace_start = self
             .port
@@ -6891,6 +7488,7 @@ impl ProfilePort {
             .as_ref()
             .map(|_| (mono_ns(), self.port.seq));
         let revision = self.port.world_revision;
+        let mut torn = false;
         let ax = self.port.full_ax_tree(Some(&doc.root.frame))?;
         ax_root(list(&ax, "nodes")?, &doc.root.frame)?;
         let dom = self.port.dom_snapshot()?;
@@ -6940,6 +7538,7 @@ impl ProfilePort {
                     }
                     node.activation =
                         self.control_details(doc, node.backend, "activation", point)?;
+                    torn |= node.activation["kind"] == "detached";
                     if !safe_activation(&node.activation) {
                         continue;
                     }
@@ -6971,6 +7570,16 @@ impl ProfilePort {
                     }
                     select_room -= bytes;
                     row["select"] = details["select"].take();
+                } else if node.kind == BrowserControl::Slider {
+                    #[cfg(test)]
+                    {
+                        k += 1;
+                    }
+                    let state = self.slider_rpc(doc, node.backend, "read", Value::Null, None)?;
+                    if state.is_null() {
+                        continue;
+                    }
+                    row["focused"] = state["focused"].clone();
                 } else if node.kind == BrowserControl::SingleLine && row["focused"] == true {
                     #[cfg(test)]
                     {
@@ -7026,9 +7635,10 @@ impl ProfilePort {
                 "previous_id":previous_id,"last_id":self.port.seq,"k":k,
                 "eligible":eligible,"projected":fields.len(),"truncated":snapshot["truncated"]}));
         }
-        self.scope = scope;
-        self.download_anchors = has_download.then_some((doc.root.generation, revision));
-        Ok(fields)
+        for backend in unmatched_controls(&ax, &dom)?.into_iter().take(3) {
+            torn |= !torn && self.detached(doc, backend)?;
+        }
+        Ok((fields, scope, has_download, revision, torn))
     }
 
     fn bind_scope(&mut self, doc: &OwnedDocument, control: &BrowserField) -> Result<bool> {
@@ -7191,6 +7801,7 @@ impl ProfilePort {
         if let Some(session) = self.deferred_c1.take() {
             let _ = self.release_control_group(session, c1::GROUP);
         }
+        self.disarm_insert();
     }
 
     fn resolve_control(&mut self, doc: &OwnedDocument, backend: i64) -> Result<String> {
@@ -7203,7 +7814,19 @@ impl ProfilePort {
         backend: i64,
         group: &str,
     ) -> Result<String> {
-        let obj = self.port.resolve_node(backend, doc.world, group)?;
+        let backend = self.live_node(backend);
+        let obj = match self.port.resolve_node(backend, doc.world, group) {
+            // The renderer is well and no longer knows the node. The page
+            // replaced it, and nothing was sent to it.
+            Err(error)
+                if self.port.valid
+                    && self.published.is_some()
+                    && error.code == "foreign_or_failed_reply" =>
+            {
+                return Err(Fault::refuse("stale_browser_target"));
+            }
+            obj => obj?,
+        };
         if group == c1::GROUP {
             require(
                 obj["object"]["type"] == "object" && obj["object"]["subtype"] == "node",
@@ -7223,9 +7846,125 @@ impl ProfilePort {
         control: &BrowserField,
         motion: impl FnOnce() -> Result<x11::HoverMotion>,
     ) -> Result<()> {
-        control.refuse_download()?;
+        control.refuse_inert()?;
         let motion = self.begin_hover(doc, w, control, None, |_| motion())?;
         self.finish_hover(control, motion, None)
+    }
+
+    // Arm the witness of the coming pointer motion. Returns its promise.
+    fn arm_hover(
+        &mut self,
+        doc: &OwnedDocument,
+        control: &BrowserField,
+        screen: [i64; 2],
+        window: Option<&StepWindow<'_>>,
+    ) -> Result<String> {
+        let [x, y] = control.point;
+        let id = self.resolve_control(doc, control.node.backend)?;
+        let end = self.port.transport.end();
+        let budget = window
+            .map_or(end, |w| end.min(w.deadline()))
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let timeout = if window.is_some() {
+            budget.min(1000)
+        } else {
+            // Allow for CDP arming, renderer timer delay, and reply and release.
+            budget.saturating_sub(300)
+        };
+        require(timeout > 0, "child_deadline")?;
+        let armed = self.port.call("Runtime.callFunctionOn", json!({
+            "objectId":id, "objectGroup":"standpoint-owned-control",
+            "arguments":[{"value":x},{"value":y},{"value":timeout},{"value":window.is_some()},
+                         {"value":screen[0]},{"value":screen[1]}],
+            "functionDeclaration":concat!("function(x, y, timeout, run, sx, sy) {", composed!(), r#"
+                if (!this.isConnected || this.ownerDocument !== document) return null;
+                // A page overlay raised by the parked pointer, such as a
+                // link preview card, may cover the point until the pointer
+                // moves. Arm on the unchanged own box; the landing sample
+                // below still requires this node as the hit-test winner.
+                const own = this.getBoundingClientRect();
+                if (!hits(this, x, y) &&
+                    !(x >= own.left && x < own.right && y >= own.top && y < own.bottom))
+                    return null;
+                // The page can redraw the control under the pointer. The sample
+                // then follows the node drawn in the same place. The inventory
+                // proves its role, name and box again before the press.
+                const drawn = drawing(this, true);
+                let node = this;
+                let landed = false, wrongPoint = false;
+                const sample = new Promise(resolve => {
+                    let frame, previous;
+                    const finish = value => {
+                        removeEventListener("pointermove", moved, true);
+                        cancelAnimationFrame(frame);
+                        clearTimeout(timer);
+                        resolve(value);
+                    };
+                    const moved = e => {
+                        if (!e.isTrusted || e.pointerType !== "mouse" || e.buttons !== 0) return;
+                        const {clientX, clientY, screenX, screenY} = e;
+                        if (run) {
+                            removeEventListener("pointermove", moved, true);
+                        } else {
+                            // An intermediate move can arrive before the checked X11
+                            // landing. A move away also invalidates a pending sample.
+                            if (clientX !== x || clientY !== y || screenX !== sx || screenY !== sy) {
+                                cancelAnimationFrame(frame);
+                                previous = null;
+                                landed = false;
+                                wrongPoint = true;
+                                return;
+                            }
+                            if (landed) return;
+                            landed = true;
+                        }
+                        const sample = () => {
+                            if (!run && !node.isConnected) {
+                                node = heir(x, y, drawn, true) ?? node;
+                                previous = null;
+                            }
+                            const rect = node.getBoundingClientRect();
+                            let hit = node.isConnected && document.hasFocus() && hits(node, x, y);
+                            // A CSS transition may be in its delay phase
+                            // while both the geometry and pixels are still.
+                            if (run) for (let n=this; hit && n; n=n.parentElement) {
+                                const animations = n === this ? n.getAnimations({subtree:true}) : n.getAnimations();
+                                if (animations.some(a => a.pending || a.playState === "running"))
+                                    hit = false;
+                            }
+                            if (hit && previous && rect.x === previous.x && rect.y === previous.y &&
+                                rect.width === previous.width && rect.height === previous.height) {
+                                globalThis[Symbol.for("standpoint.owned.hover")] = new WeakSet([node]);
+                                finish({clientX, clientY, screenX, screenY});
+                                return;
+                            }
+                            previous = hit ? rect : null;
+                            frame = requestAnimationFrame(sample);
+                        };
+                        frame = requestAnimationFrame(sample);
+                    };
+                    const timer = setTimeout(() => {
+                        finish(!run && !landed ? {timeout: wrongPoint ? "point" : "motion"} : null);
+                    }, timeout);
+                    addEventListener("pointermove", moved, true);
+                });
+                if (run) return sample;
+                return Object.assign(sample, {
+                    waitForNativeMotion() {
+                        // Count quiet time after the caller has sent native motion.
+                        let timer;
+                        const quiet = new Promise(resolve => {
+                            timer = setTimeout(() => {
+                                if (!landed && !wrongPoint) resolve({quiet: true});
+                            }, 150);
+                        });
+                        return Promise.race([sample, quiet]).finally(() => clearTimeout(timer));
+                    }
+                });
+            }"#)
+        }))?;
+        Self::hover_promise(&armed).map(str::to_owned)
     }
 
     fn begin_hover(
@@ -7251,108 +7990,24 @@ impl ProfilePort {
         if let Some(window) = window.as_deref_mut() {
             window.prepare_input(Input::Browser)?;
         }
-        let [x, y] = control.point;
         let [cx, cy] = control.center();
         let screen = [i64::from(w.x) + cx, i64::from(w.y) + cy];
         let result = (|| {
-            let id = self.resolve_control(doc, control.node.backend)?;
-            let end = self.port.transport.end();
-            let budget = window
-                .as_deref()
-                .map_or(end, |w| end.min(w.deadline()))
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            let timeout = if window.is_some() {
-                budget.min(1000)
-            } else {
-                // Allow for CDP arming, renderer timer delay, and reply and release.
-                budget.saturating_sub(300)
+            let mut redraws = 0;
+            let promise = loop {
+                match self.arm_hover(doc, control, screen, window.as_deref()) {
+                    // Nothing moved yet. The page redrew the control after the
+                    // projection, so arm on the node that draws it now.
+                    Err(_)
+                        if window.is_none()
+                            && redraws < REDRAWS
+                            && self.rebind(doc, w, control, false)? =>
+                    {
+                        redraws += 1;
+                    }
+                    armed => break armed?,
+                }
             };
-            require(timeout > 0, "child_deadline")?;
-            let armed = self.port.call("Runtime.callFunctionOn", json!({
-                "objectId":id, "objectGroup":"standpoint-owned-control",
-                "arguments":[{"value":x},{"value":y},{"value":timeout},{"value":window.is_some()},
-                             {"value":screen[0]},{"value":screen[1]}],
-                "functionDeclaration":r#"function(x, y, timeout, run, sx, sy) {
-                    if (!this.isConnected || this.ownerDocument !== document) return null;
-                    // A page overlay raised by the parked pointer, such as a
-                    // link preview card, may cover the point until the pointer
-                    // moves. Arm on the unchanged own box; the landing sample
-                    // below still requires this node as the hit-test winner.
-                    const own = this.getBoundingClientRect();
-                    if (!this.contains(document.elementFromPoint(x, y)) &&
-                        !(x >= own.left && x < own.right && y >= own.top && y < own.bottom))
-                        return null;
-                    let landed = false, wrongPoint = false;
-                    const sample = new Promise(resolve => {
-                        let frame, previous;
-                        const finish = value => {
-                            removeEventListener("pointermove", moved, true);
-                            cancelAnimationFrame(frame);
-                            clearTimeout(timer);
-                            resolve(value);
-                        };
-                        const moved = e => {
-                            if (!e.isTrusted || e.pointerType !== "mouse" || e.buttons !== 0) return;
-                            const {clientX, clientY, screenX, screenY} = e;
-                            if (run) {
-                                removeEventListener("pointermove", moved, true);
-                            } else {
-                                // An intermediate move can arrive before the checked X11
-                                // landing. A move away also invalidates a pending sample.
-                                if (clientX !== x || clientY !== y || screenX !== sx || screenY !== sy) {
-                                    cancelAnimationFrame(frame);
-                                    previous = null;
-                                    landed = false;
-                                    wrongPoint = true;
-                                    return;
-                                }
-                                if (landed) return;
-                                landed = true;
-                            }
-                            const sample = () => {
-                                const rect = this.getBoundingClientRect();
-                                let hit = this.isConnected && document.hasFocus() &&
-                                    this.contains(document.elementFromPoint(x, y));
-                                // A CSS transition may be in its delay phase
-                                // while both the geometry and pixels are still.
-                                if (run) for (let n=this; hit && n; n=n.parentElement) {
-                                    const animations = n === this ? n.getAnimations({subtree:true}) : n.getAnimations();
-                                    if (animations.some(a => a.pending || a.playState === "running"))
-                                        hit = false;
-                                }
-                                if (hit && previous && rect.x === previous.x && rect.y === previous.y &&
-                                    rect.width === previous.width && rect.height === previous.height) {
-                                    globalThis[Symbol.for("standpoint.owned.hover")] = new WeakSet([this]);
-                                    finish({clientX, clientY, screenX, screenY});
-                                    return;
-                                }
-                                previous = hit ? rect : null;
-                                frame = requestAnimationFrame(sample);
-                            };
-                            frame = requestAnimationFrame(sample);
-                        };
-                        const timer = setTimeout(() => {
-                            finish(!run && !landed ? {timeout: wrongPoint ? "point" : "motion"} : null);
-                        }, timeout);
-                        addEventListener("pointermove", moved, true);
-                    });
-                    if (run) return sample;
-                    return Object.assign(sample, {
-                        waitForNativeMotion() {
-                            // Count quiet time after the caller has sent native motion.
-                            let timer;
-                            const quiet = new Promise(resolve => {
-                                timer = setTimeout(() => {
-                                    if (!landed && !wrongPoint) resolve({quiet: true});
-                                }, 150);
-                            });
-                            return Promise.race([sample, quiet]).finally(() => clearTimeout(timer));
-                        }
-                    });
-                }"#
-            }))?;
-            let promise = Self::hover_promise(&armed)?.to_owned();
             self.trace_click_phase("arm_ms");
             require(
                 self.port.world_revision == revision
@@ -7519,7 +8174,11 @@ impl ProfilePort {
         require(original(&self.port), "rotated_document")
     }
 
-    const CONTROL_DETAILS: &str = r#"function (operation, x, y) {
+    const CONTROL_DETAILS: &str = concat!(
+        "function (operation, x, y) {",
+        composed!(),
+        r#"
+        if (!this.isConnected && operation === "activation") return {kind:"detached"};
         if (!this.isConnected || this.ownerDocument !== document ||
             this.matches(":disabled")) return null;
         if (operation === "datalist") {
@@ -7557,23 +8216,78 @@ impl ProfilePort {
             }, 2000);
             return true;
         }
-        if (operation === "watch_effect") {
+        if (operation === "covers") return hits(this, x, y);
+        if (operation === "land") {
+            // The pointer already landed at this point on the node that this one replaced.
+            const key = Symbol.for("standpoint.owned.hover");
+            if (globalThis[key] && hits(this, x, y)) globalThis[key] = new WeakSet([this]);
+            return globalThis[key]?.has(this) === true;
+        }
+        if (operation === "watch_effect" || operation === "watch_raster") {
             const key = Symbol.for("standpoint.owned.effect");
             globalThis[key]?.abort.abort();
             const abort = new AbortController(), signal = abort.signal;
-            const watch = {abort, pressed:false, click:null, clicked:false, quiet:true, changed:false};
+            // A page can answer after the click has been dispatched. Later work of
+            // the page is no proof, but the state that this control itself
+            // publishes is: its check, its expansion, the popup it announces, or
+            // the menu that closes on the chosen item.
+            const drawn = drawing(this, false);
+            const current = () => this.isConnected ? this : heir(x, y, drawn, false);
+            const flags = ["aria-checked", "aria-pressed", "aria-selected", "aria-expanded"];
+            const state = node => node && JSON.stringify([...flags.map(flag => node.getAttribute(flag)),
+                node.checked ?? null, node.indeterminate ?? null,
+                node.matches(":disabled") || node.getAttribute("aria-disabled") === "true"]);
+            const announced = this.getAttribute("aria-haspopup");
+            const popup = announced === "true" ? "menu" :
+                /^(menu|listbox|tree|grid|dialog)$/.test(announced) ? announced : null;
+            const popups = role => {
+                const found = [];
+                for (let root = this.getRootNode(); root; root = root instanceof ShadowRoot ? root.host.getRootNode() : null) {
+                    found.push(...root.querySelectorAll(`[role="${role}"]`));
+                }
+                return found.filter(shown);
+            };
+            let menu = null;
+            if (/^menuitem/.test(this.getAttribute("role"))) {
+                for (menu = up(this); menu && menu.getAttribute("role") !== "menu";) menu = up(menu);
+            }
+            const closed = () => !shown(menu) && !popups("menu").some(node => {
+                const box = node.getBoundingClientRect();
+                return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+            });
+            const armed = state(this);
+            const watch = {abort, pressed:false, click:null, clicked:false, quiet:true, changed:false, since:null,
+                held:null, direct:false,
+                own() {
+                    const {held} = this;
+                    if (!this.clicked || !held) return false;
+                    const now = state(current());
+                    return !!now && held.state === armed && now !== held.state ||
+                        !!popup && popups(popup).some(node => !held.popups.includes(node)) ||
+                        held.menu && closed();
+                }};
             // Attribute only records delivered while the trusted click still
             // dispatches. Microtasks of each listener run before its phase ends,
             // even when a handler stops propagation; later tasks run after it.
-            const observer = new MutationObserver(() => {
-                if (watch.click?.eventPhase) watch.changed = true; else if (!watch.pressed) watch.quiet = false;
+            const observer = new MutationObserver(records => {
+                if (watch.click?.eventPhase) {
+                    watch.changed = true;
+                    const node = current();
+                    watch.direct ||= records.some(record => record.target === node && flags.includes(record.attributeName));
+                } else if (!watch.pressed) watch.quiet = false;
             });
-            observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+            for (let root = this.getRootNode(); root; root = root instanceof ShadowRoot ? root.host.getRootNode() : null)
+                observer.observe(root, {subtree:true, childList:true, attributes:true, characterData:true});
             signal.addEventListener("abort", () => observer.disconnect());
-            const own = event => event.isTrusted && this.contains(event.target);
+            const own = event => {
+                if (!event.isTrusted) return false;
+                const node = current();
+                return !!node && (event.composedPath().includes(node) || node.contains(event.target));
+            };
             addEventListener("pointerdown", event => {
                 if (!own(event) || watch.pressed) return;
                 if (observer.takeRecords().length) watch.quiet = false;
+                watch.held = {state:state(current()), popups:popup ? popups(popup) : [], menu:!!menu && shown(menu)};
                 watch.pressed = true;
             }, {capture:true, signal});
             addEventListener("click", event => {
@@ -7582,14 +8296,20 @@ impl ProfilePort {
                 watch.click = event;
                 watch.clicked = true;
             }, {capture:true, signal});
+            // A native check changes no markup. Its own trusted event says so.
+            addEventListener("change", event => {
+                if (watch.clicked && own(event)) watch.direct = true;
+            }, {capture:true, signal});
             // The page can still move after the last read. Whatever slid under
             // the point must not take the one press that follows this call.
+            // The same control drawn again in its place still takes it.
             let foreign;
             for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"])
                 addEventListener(type, event => {
                     if (!event.isTrusted) return;
                     if (type === "pointerdown") foreign = foreign === undefined &&
-                        event.clientX === x && event.clientY === y && !event.composedPath().includes(this);
+                        event.clientX === x && event.clientY === y &&
+                        !event.composedPath().includes(this) && !own(event);
                     if (!foreign) return;
                     event.preventDefault();
                     event.stopImmediatePropagation();
@@ -7598,8 +8318,9 @@ impl ProfilePort {
             setTimeout(() => {
                 abort.abort();
                 if (globalThis[key] === watch) delete globalThis[key];
-            }, 2000);
-            return true;
+            }, operation === "watch_raster" ? 5000 : 2000);
+            return popup || menu || "checked" in this && /^(checkbox|radio)$/.test(this.type) ||
+                flags.some(flag => this.hasAttribute(flag)) ? "state" : true;
         }
         if (operation === "read_submit") {
             const watch = globalThis[submitKey];
@@ -7609,14 +8330,19 @@ impl ProfilePort {
             return this.form === watch.form && watch.event?.defaultPrevented === true;
         }
         if (operation === "hit") {
-            for (let node = document.elementFromPoint(x, y); node; node = node.parentElement) {
+            // Content without a role of its own belongs to the control, also when
+            // it is a custom element such as an icon. An inner control does not.
+            const inner = /^(a|audio|button|details|embed|fencedframe|form|iframe|frame|input|label|object|option|select|summary|textarea|video)$/;
+            const hit = at(this.getRootNode(), x, y);
+            for (let node = hit; node; node = up(node)) {
                 if (node === this) return true;
-                if (!/^(span|div|b|i|em|strong|small|mark|s|u|img|svg|path|g)$/.test(node.localName) ||
-                    node.matches("[tabindex],[role],[contenteditable],[onclick],[onmousedown],[onmouseup]")) {
-                    return false;
+                const role = (node.getAttribute("role") ?? "").trim().toLowerCase();
+                if (inner.test(node.localName) || !/^(|img|image|none|presentation|generic|text)$/.test(role) ||
+                    node.matches("[tabindex],[contenteditable],[onclick],[onmousedown],[onmouseup]")) {
+                    return !!hit && slotted(this, hit, x, y);
                 }
             }
-            return false;
+            return !!hit && slotted(this, hit, x, y);
         }
         const base = document.querySelector("base[target]");
         const sameTab = target => !target || target.toLowerCase() === "_self";
@@ -7628,7 +8354,7 @@ impl ProfilePort {
                     rel:this.getAttribute("rel"), ping:this.getAttribute("ping")};
         }
         const entering = operation === "enter";
-        if (entering && document.activeElement !== this) return null;
+        if (entering && !holdsFocus(this)) return null;
         const form = this.form;
         let submit = this;
         if (entering && form) {
@@ -7636,7 +8362,10 @@ impl ProfilePort {
                 node.form === form && /^(submit|image)$/.test(node.type)) || null;
             if (submit && submit.matches(":disabled")) return null;
         }
-        if (!form || (!entering && this.type !== "submit")) return {kind:"script", type:this.type};
+        if (!form || (!entering && this.type !== "submit"))
+            return /^(button|input)$/.test(this.localName) && this.type !== "checkbox" &&
+                /^(|button)$/.test((this.getAttribute("role") ?? "").trim().toLowerCase())
+                ? {kind:"script", type:this.type} : {kind:"script", type:this.type, aria:true};
         const attr = name => submit && submit.hasAttribute("form" + name);
         const target = (attr("target") ? submit.formTarget : form.target) || baseTarget;
         const method = attr("method") ? submit.formMethod : form.method;
@@ -7647,7 +8376,8 @@ impl ProfilePort {
                 name:submit && submit.name, value:submit && submit.value,
                 nativeSelect:!entering && Array.from(form.elements).some(node =>
                     node instanceof HTMLSelectElement && !node.multiple && !node.matches(":disabled"))};
-    }"#;
+    }"#
+    );
 
     fn control_details(
         &mut self,
@@ -7883,6 +8613,252 @@ impl ProfilePort {
         self.release_controls(result)
     }
 
+    // A native range takes its value directly, as a select does. Any other
+    // slider only promises its keys, so it is stepped and read after each one.
+    const SLIDER: &str = concat!(
+        "function (operation, argument) {",
+        composed!(),
+        r#"
+        const native = this instanceof HTMLInputElement && this.type === "range";
+        const off = name => this.getAttribute(name) === "true";
+        if (!this.isConnected || this.ownerDocument !== document || !document.hasFocus() ||
+            this.matches(":disabled") || off("aria-disabled") || off("aria-readonly")) return null;
+        const number = text => text === null || !text.trim() || !Number.isFinite(+text) ? null : +text;
+        const read = () => ({native, focused:holdsFocus(this),
+            value:native ? +this.value : number(this.getAttribute("aria-valuenow")),
+            min:number(native ? this.min || "0" : this.getAttribute("aria-valuemin")),
+            max:number(native ? this.max || "100" : this.getAttribute("aria-valuemax"))});
+        const key = Symbol.for("standpoint.owned.slider"), guard = globalThis[key];
+        const state = read();
+        if (state.value === null) return null;
+        if (operation === "read") return {...state, blocked:guard?.node === this && guard.blocked};
+        // A thumb can keep its input hidden behind itself. Only a node around
+        // the slider may win the hit instead of it. A cover is neither.
+        const reached = () => {
+            const [x, y] = argument, hit = at(this.getRootNode(), x, y);
+            if (hits(this, x, y)) return true;
+            for (let n = up(this); n; n = up(n)) if (n === hit) return true;
+            return false;
+        };
+        if (operation === "reached") return reached();
+        if (operation === "focus") {
+            if (!reached()) return "stale_browser_target";
+            if (state.focused) return "browser_effect_already_present";
+            this.focus({preventScroll:true});
+            return "sent";
+        }
+        if (!state.focused) return "stale_browser_target";
+        if (operation === "accepts") {
+            const probe = this.cloneNode(false);
+            probe.value = argument;
+            return +probe.value === +argument;
+        }
+        if (operation === "set") {
+            if (+this.value !== argument.from) return "stale_browser_target";
+            this.value = argument.to;
+            this.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
+            this.dispatchEvent(new Event("change", {bubbles:true}));
+            return "sent";
+        }
+        if (operation === "arm") {
+            guard?.abort.abort();
+            if (state.value !== argument) return "stale_browser_target";
+            const abort = new AbortController(), next = {node:this, abort, blocked:false};
+            globalThis[key] = next;
+            addEventListener("keydown", event => {
+                if (!event.isTrusted) return;
+                abort.abort();
+                if (holdsFocus(this) && read().value === argument) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                next.blocked = true;
+            }, {capture:true, signal:abort.signal});
+            setTimeout(() => { abort.abort(); if (globalThis[key] === next) delete globalThis[key]; }, 2000);
+            return "ready";
+        }
+        return null;
+    }"#
+    );
+
+    fn slider_rpc(
+        &mut self,
+        doc: &OwnedDocument,
+        backend: i64,
+        operation: &str,
+        argument: Value,
+        attempted: Option<&mut bool>,
+    ) -> Result<Value> {
+        let id = self.resolve_control(doc, backend)?;
+        let params = json!({
+            "objectId":id, "returnByValue":true,
+            "arguments":[{"value":operation},{"value":argument}],
+            "functionDeclaration":Self::SLIDER
+        });
+        let mut reply = if let Some(attempted) = attempted {
+            self.port
+                .input_rpc("Runtime.callFunctionOn", params, true, attempted)?
+        } else {
+            self.port.call("Runtime.callFunctionOn", params)?
+        };
+        require(
+            reply.get("exceptionDetails").is_none(),
+            "stale_browser_target",
+        )?;
+        Ok(reply["result"]["value"].take())
+    }
+
+    fn slider_state(&mut self, doc: &OwnedDocument, backend: i64) -> Result<SliderState> {
+        let state = self.slider_rpc(doc, backend, "read", Value::Null, None)?;
+        serde_json::from_value(state).map_err(|_| Fault::refuse("stale_browser_target"))
+    }
+
+    fn slider_input(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        input: &BrowserInput,
+        attempted: &mut bool,
+    ) -> Result<Value> {
+        let result = (|| {
+            surface.check_document(self, doc)?;
+            surface.guard(field, input, false, false)?;
+            let backend = field.node.backend;
+            let before = self.slider_state(doc, backend)?;
+            let point = json!(field.point);
+            let sent = |reply: Value, attempted: &mut bool| {
+                if reply != "sent" {
+                    // The page function answered before it changed anything.
+                    *attempted = false;
+                    return Err(Fault::refuse(select_refusal(&reply)));
+                }
+                Ok(())
+            };
+            let text = match input {
+                BrowserInput::Click { .. } => {
+                    let reply = self.slider_rpc(doc, backend, "focus", point, Some(attempted))?;
+                    sent(reply, attempted)?;
+                    let proof = self.slider_state(doc, backend).and_then(|after| {
+                        require(after.focused, "unsettled_browser_input")?;
+                        surface.check_document(self, doc)
+                    });
+                    return Ok(proof.map_or_else(unproved, |()| json!({"kind":"focused_control"})));
+                }
+                BrowserInput::Type { text, .. } => text,
+                _ => return Err(unsupported_capability()),
+            };
+            let wanted = slider_number(text)
+                .filter(|wanted| {
+                    before.min.is_none_or(|min| min <= *wanted)
+                        && before.max.is_none_or(|max| *wanted <= max)
+                })
+                .ok_or_else(|| Fault::refuse("invalid_browser_text"))?;
+            require(before.focused, "stale_browser_target")?;
+            require(
+                !same_number(before.value, wanted),
+                "browser_effect_already_present",
+            )?;
+            require(
+                self.slider_rpc(doc, backend, "reached", point, None)? == true,
+                "stale_browser_target",
+            )?;
+            if !before.native {
+                return self.step_slider(surface, doc, backend, &before, wanted, attempted);
+            }
+            require(
+                self.slider_rpc(doc, backend, "accepts", json!(text), None)? == true,
+                "invalid_browser_text",
+            )?;
+            let change = json!({"from":before.value,"to":text});
+            let reply = self.slider_rpc(doc, backend, "set", change, Some(attempted))?;
+            sent(reply, attempted)?;
+            let proof = self.slider_state(doc, backend).and_then(|after| {
+                surface.check_document(self, doc)?;
+                Ok(slider_effect(&after, wanted, 0))
+            });
+            Ok(proof.unwrap_or_else(unproved))
+        })();
+        self.release_controls(result)
+    }
+
+    /// Step a slider that only answers to keys. Each key leaves after the
+    /// previous one was read back, and only while the value approaches.
+    fn step_slider(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        backend: i64,
+        before: &SliderState,
+        wanted: f64,
+        attempted: &mut bool,
+    ) -> Result<Value> {
+        const KEYS: usize = 250;
+        let cutoff = self.service_deadline(Duration::from_secs(3));
+        let end = cutoff - cutoff.saturating_duration_since(Instant::now()) / 4;
+        let mut now = before.clone();
+        let mut forward = wanted > now.value;
+        let mut sent = 0;
+        let reached = loop {
+            if same_number(now.value, wanted) {
+                break true;
+            }
+            if sent == KEYS || Instant::now() >= end || crate::authority::authority_live().is_err()
+            {
+                break false;
+            }
+            let armed = self.slider_rpc(doc, backend, "arm", json!(now.value), None);
+            match armed {
+                Ok(armed) if armed == "ready" => {}
+                Ok(_) if sent == 0 => return Err(Fault::refuse("stale_browser_target")),
+                Err(error) if sent == 0 => return Err(error),
+                _ => break false,
+            }
+            let name = if forward { "right" } else { "left" };
+            let key = EditorKey::new(name).ok_or_else(unsupported_capability)?;
+            self.port.dispatch_key(&key, attempted)?;
+            sent += 1;
+            let settle = end.min(Instant::now() + Duration::from_millis(250));
+            let mut retry = Backoff::default();
+            let after = loop {
+                match self.slider_state(doc, backend) {
+                    Ok(after) if after.blocked => {
+                        if sent == 1 {
+                            // The page never saw the key.
+                            *attempted = false;
+                            return Err(Fault::refuse("stale_browser_target"));
+                        }
+                        break None;
+                    }
+                    Ok(after) if after.value != now.value => break Some(after),
+                    Err(error) if !self.port.valid => return Err(error),
+                    _ if !retry.wait(settle) => break None,
+                    _ => {}
+                }
+            };
+            let Some(after) = after else {
+                break false;
+            };
+            let (old, new) = (wanted - now.value, wanted - after.value);
+            let step = (after.value - now.value).abs();
+            now = after;
+            if new.abs() >= old.abs() && sent == 1 {
+                // The page reads the arrows the other way round.
+                forward = !forward;
+            } else if new.abs() >= old.abs() || new * old < 0.0 {
+                break false;
+            }
+            if new.abs() / step > (KEYS - sent) as f64 {
+                break false;
+            }
+        };
+        surface.check_document(self, doc)?;
+        let mut effect = slider_effect(&now, wanted, sent);
+        if !reached {
+            effect["reason"] = json!("browser_slider_value_unreached");
+        }
+        Ok(effect)
+    }
+
     fn field_value(&mut self, doc: &OwnedDocument, control: &BrowserField) -> Result<FieldValue> {
         self.bound_field(doc, control, FieldBinding::Inspect)
     }
@@ -7923,57 +8899,41 @@ impl ProfilePort {
         binding: FieldBinding,
         paint: Option<u64>,
     ) -> Result<Value> {
-        let obj =
-            self.port
-                .resolve_node(control.node.backend, doc.world, "standpoint-owned-field")?;
+        let obj = self.port.resolve_node(
+            self.live_node(control.node.backend),
+            doc.world,
+            "standpoint-owned-field",
+        )?;
         let result = field(&obj, "/object/objectId").and_then(|id| self.port.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId":id, "returnByValue":true,
                 "arguments":[{"value":join},{"value":control.point},{"value":binding},
                              {"value":paint.map(|token| token.to_string())}],
-                "functionDeclaration":r#"function (join, point, binding, token) {
-                const sample = () => {
-                if (!this.isConnected || this.ownerDocument !== document ||
-                    !document.hasFocus() || this.matches(":disabled") || this.readOnly ||
-                    (this.localName !== "textarea" &&
-                     !(this.localName === "input" && /^(text|search|tel|url)$/.test(this.type))) ||
-                    this.value.length > 8192) return null;
-                for (let node = this; node; node = node.parentElement) {
-                    const hints = ["name", "id", "aria-label"].map(k => node.getAttribute(k) || "")
-                        .join("").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-                    const tokens = (node.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
-                    if ((node.getAttribute("type") || "").toLowerCase() === "password" ||
-                        /password|creditcard|cardnumber|ccnumber|onetimecode|otp|cvv|cvc/.test(hints) ||
-                        tokens.some(t => /^(?:one-time-code|current-password|new-password)$/.test(t) ||
-                                         t.startsWith("cc-"))) return null;
-                }
-                return {focused:document.activeElement === this, value:this.value,
-                        start:this.selectionStart, end:this.selectionEnd,
-                        backward:this.selectionDirection === "backward"};
-                };
+                "functionDeclaration":concat!("function (join, point, binding, token) {",
+                    composed!(), field_text!(), r#"
                 const key = Symbol.for("standpoint.owned.edit");
                 const landed = globalThis[Symbol.for("standpoint.owned.hover")]?.has(this) === true;
                 const recheck = binding === "recheck" || binding === "after_tooltip";
                 const same = (binding !== "pin_click" || landed) &&
-                    (binding !== "pin_type" || document.elementFromPoint(...point) === this) &&
+                    (binding !== "pin_type" || hits(this, ...point)) &&
                     (!recheck || globalThis[key]?.has(this) === true);
                 if (binding === "after_tooltip") {
-                    if (!same || document.elementFromPoint(...point) !== this) return null;
+                    if (!same || !hits(this, ...point)) return null;
                     const {x, y, width, height} = this.getBoundingClientRect();
-                    return {field:sample(), bounds:[x, y, width, height]};
+                    return {field:fieldText(this), bounds:[x, y, width, height]};
                 }
                 if (same && (binding === "pin_click" || binding === "pin_type"))
                     globalThis[key] = new WeakSet([this]);
                 if (!join) {
                     if (!same && binding === "pin_type") return {same};
-                    return same ? sample() : null;
+                    return same ? fieldText(this) : null;
                 }
-                return {...$visibility, field:sample(), pageFocus:document.hasFocus(), same,
+                return {...$visibility, field:fieldText(this), pageFocus:document.hasFocus(), same,
                     reverted:token !== null && globalThis[Symbol.for("standpoint.owned.paint")]?.reverted(this, token),
-                    hit:document.elementFromPoint(...point) === this,
+                    hit:hits(this, ...point),
                     landed};
-            }"#.replace("$visibility",LIVE_VISIBILITY)
+            }"#).replace("$visibility",LIVE_VISIBILITY)
             }),
         ));
         let release = self.port.release_objects("standpoint-owned-field");
@@ -7984,6 +8944,281 @@ impl ProfilePort {
             "unproved_browser_field",
         )?;
         Ok(reply["result"]["value"].take())
+    }
+
+    // Insertion goes to whatever holds the focus when it arrives. This guard
+    // holds the pinned editor to the sample that was proved before it, inside
+    // the same page task as the edit. An edit anywhere else is cancelled.
+    const INSERT_GUARD: &str = concat!(
+        "function (operation, point, offset) {",
+        composed!(),
+        field_text!(),
+        r#"
+        const key = Symbol.for("standpoint.owned.insert"), guard = globalThis[key];
+        if (operation !== "caret") {
+            // An acknowledged insertion or a new one ends the guard of any node.
+            guard?.abort.abort();
+            delete globalThis[key];
+        }
+        if (operation === "read") {
+            const own = guard?.node === this;
+            return {field:fieldText(this), blocked:own && guard.blocked, seen:own && guard.seen};
+        }
+        if (operation === "caret") {
+            // Chrome counts one character per inserted line break and two per
+            // paragraph, so its caret stops short of the text it inserted.
+            const place = holdsFocus(this) && this.isContentEditable ? richText(this, offset) : null;
+            const root = this.getRootNode();
+            if (place) (root.getSelection ? root : document).getSelection().collapse(...place);
+            return {field:fieldText(this), blocked:false, seen:false};
+        }
+        const before = hits(this, ...point) ? fieldText(this) : null;
+        if (!before?.focused) return {field:before, blocked:false, seen:false};
+        const expected = JSON.stringify(before), abort = new AbortController();
+        const next = {node:this, abort, blocked:false, seen:false};
+        addEventListener("beforeinput", event => {
+            if (!event.isTrusted) return;
+            // One insertion can raise more events after its first change.
+            if (!next.blocked && (next.seen ? holdsFocus(this) : JSON.stringify(fieldText(this)) === expected)) {
+                next.seen = true;
+                return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            next.blocked = true;
+        }, {capture:true, signal:abort.signal});
+        globalThis[key] = next;
+        setTimeout(() => {
+            abort.abort();
+            if (globalThis[key] === next) delete globalThis[key];
+        }, 3000);
+        return {field:before, blocked:false, seen:false};
+    }"#
+    );
+
+    fn insert_guard(
+        &mut self,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        operation: &str,
+        caret: usize,
+    ) -> Result<InsertSample> {
+        let id = self.resolve_control(doc, field.node.backend)?;
+        if operation == "arm" {
+            self.armed_insert = self.port.session.clone().map(|at| (at, doc.world));
+        }
+        let reply = self.port.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId":id, "returnByValue":true,
+                "arguments":[{"value":operation},{"value":field.point},{"value":caret}],
+                "functionDeclaration":Self::INSERT_GUARD
+            }),
+        );
+        let mut reply = self.release_controls(reply)?;
+        require(
+            reply.get("exceptionDetails").is_none(),
+            "unproved_browser_field",
+        )?;
+        if operation == "read" {
+            self.armed_insert = None;
+        }
+        serde_json::from_value(reply["result"]["value"].take())
+            .map_err(|_| Fault::refuse("unproved_browser_field"))
+    }
+
+    /// End a guard whose insertion was refused, stopped or failed before its
+    /// readback. It would cancel the next edit of the page. The editor may be
+    /// gone by now, so this asks the world and not the node. A dialog or a
+    /// spent deadline leaves it to the next action.
+    fn disarm_insert(&mut self) {
+        let Some((session, world)) = self.armed_insert.take() else {
+            return;
+        };
+        if !self.port.valid || self.port.session.as_ref() != Some(&session) {
+            return;
+        }
+        let ended = self.port.evaluate_in(
+            world,
+            r#"(() => {
+                const key = Symbol.for("standpoint.owned.insert");
+                globalThis[key]?.abort.abort();
+                delete globalThis[key];
+            })()"#,
+        );
+        if ended.is_err_and(|error| error.code != "foreign_or_failed_reply") && self.port.valid {
+            self.armed_insert = Some((session, world));
+        }
+    }
+
+    /// Insert a text into one editor piece by piece. Every piece needs the
+    /// exact value and caret left by the previous one, so a page that rewrites
+    /// the text, moves the focus or swaps the editor stops the rest. A piece
+    /// leaves again only if the guard cancelled it before any field took it.
+    fn insert_pieces(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        before: &FieldValue,
+        text: &str,
+        attempted: &mut bool,
+    ) -> Result<Insertion> {
+        let cutoff = self.service_deadline(Duration::from_secs(4));
+        // Stop while the closing reads still fit. A read cut by the deadline
+        // would cost the document sample that the proof needs.
+        let limit = cutoff - cutoff.saturating_duration_since(Instant::now()) / 4;
+        let pieces = chunks(text);
+        let stop = |reason: &str, wanted: (&str, usize), now: Option<&FieldValue>, proved| {
+            let stop = insertion_stop(reason, wanted, now, (proved, text.len()));
+            Ok(Insertion::Stopped(stop))
+        };
+        let mut value = before.clone();
+        let mut current = field.clone();
+        let (mut sent, mut proved, mut cancelled) = (0, 0, 0);
+        while let Some(piece) = pieces.get(sent) {
+            let kept = (value.value.as_str(), value.start);
+            if Instant::now() >= limit || crate::authority::authority_live().is_err() {
+                require(sent > 0, "stale_browser_target")?;
+                return stop("deadline", kept, Some(&value), proved);
+            }
+            let mut armed = self.insert_sample(doc, &current, "arm", 0)?;
+            while armed.is_none() && sent + cancelled > 0 && Instant::now() < limit {
+                // The page can draw the editor again after each piece.
+                match self.replacing_field(surface, doc, field, &current)? {
+                    Some(next) => current = next,
+                    None => std::thread::sleep(Duration::from_millis(8)),
+                }
+                armed = self.insert_sample(doc, &current, "arm", 0)?;
+            }
+            let armed = armed.and_then(|armed| armed.field);
+            if armed.as_ref() != Some(&value) {
+                let exact = armed.as_ref().is_some_and(|now| now.value == value.value);
+                // Nothing left, or the one cancelled piece reached no text.
+                require(sent > 0 || cancelled > 0 && !exact, "stale_browser_target")?;
+                *attempted = true;
+                return stop(
+                    stop_reason(armed.as_ref(), exact),
+                    kept,
+                    armed.as_ref(),
+                    proved,
+                );
+            }
+            let wanted = value.replace(piece)?;
+            let request = json!({"text":piece});
+            self.port
+                .input_rpc("Input.insertText", request, true, attempted)?;
+            let end = limit.min(Instant::now() + Duration::from_millis(700));
+            let mut retry = Backoff::default();
+            let mut last = None;
+            let mut operation = "read";
+            let after = loop {
+                match self.insert_sample(doc, &current, operation, wanted.1)? {
+                    Some(sample) if sample.blocked => break None,
+                    Some(InsertSample {
+                        field: Some(now), ..
+                    }) => {
+                        let exact = now.took(&value, &wanted.0, wanted.1);
+                        if exact && now.focused && (now.start, now.end) == (wanted.1, wanted.1) {
+                            break Some(now);
+                        }
+                        operation = if now.focused && exact {
+                            "caret"
+                        } else {
+                            "read"
+                        };
+                        last = Some(now);
+                    }
+                    _ => {
+                        if let Some(next) = self.replacing_field(surface, doc, field, &current)? {
+                            current = next;
+                        }
+                    }
+                }
+                if !retry.wait(end) {
+                    let exact = last
+                        .as_ref()
+                        .is_some_and(|now| now.took(&value, &wanted.0, wanted.1));
+                    let proved = proved + if exact { piece.len() } else { 0 };
+                    let reason = stop_reason(last.as_ref(), exact);
+                    return stop(reason, (&wanted.0, wanted.1), last.as_ref(), proved);
+                }
+            };
+            if let Some(after) = after {
+                value = after;
+                proved += piece.len();
+                sent += 1;
+                continue;
+            }
+            // The guard cancelled the piece. The next pass proves the editor
+            // and its unchanged text again, or stops.
+            *attempted = sent > 0;
+            cancelled += 1;
+            if cancelled == REDRAWS {
+                require(sent > 0, "stale_browser_target")?;
+                return stop("browser_focus_moved", kept, None, proved);
+            }
+        }
+        // An editor can turn a mention or a link into its own content just
+        // after the edit. The text counts once it has stayed as it was sent.
+        let steady = Instant::now() + STEADY_TEXT;
+        let limit = limit.max(steady);
+        let kept = (value.value.as_str(), value.start);
+        let mut retry = Backoff::default();
+        loop {
+            let last = !retry.wait(steady);
+            let sample = self.insert_sample(doc, &current, "read", 0)?;
+            match sample.and_then(|sample| sample.field) {
+                Some(now) if now == value => {
+                    if last {
+                        break;
+                    }
+                }
+                None if Instant::now() < limit => {
+                    // The next pass reads the node that took over.
+                    match self.replacing_field(surface, doc, field, &current)? {
+                        Some(next) => current = next,
+                        None => std::thread::sleep(Duration::from_millis(8)),
+                    }
+                }
+                now => {
+                    let exact = now.as_ref().is_some_and(|now| now.value == value.value);
+                    let proved = if exact { proved } else { 0 };
+                    return stop(stop_reason(now.as_ref(), exact), kept, now.as_ref(), proved);
+                }
+            }
+        }
+        self.check_owned_text_frame(doc, None)?;
+        surface.check_document(self, doc)?;
+        self.edit = (pieces.len() == 1 && before.value != value.value).then(|| BrowserEdit {
+            document: doc.clone(),
+            backend: current.node.backend,
+            before: before.value.clone(),
+            after: value.value.clone(),
+        });
+        let reresolved = current.node.backend != field.node.backend;
+        Ok(Insertion::Proved {
+            value,
+            pieces: pieces.len(),
+            reresolved,
+        })
+    }
+
+    /// `None` when the page replaced the editor before the sample.
+    fn insert_sample(
+        &mut self,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        operation: &str,
+        caret: usize,
+    ) -> Result<Option<InsertSample>> {
+        match self.insert_guard(doc, field, operation, caret) {
+            Err(error) if error.code == "stale_browser_target" || self.detach_candidate(&error) => {
+                Ok(None)
+            }
+            Ok(sample) if sample.field.is_none() && !sample.blocked => Ok(None),
+            sample => sample.map(Some),
+        }
     }
 
     // Both sides of an edit use a fresh, connected backend object. Read the
@@ -8045,7 +9280,9 @@ impl ProfilePort {
                 crate::authority::before_browser_click_document_recheck();
             }
             confirm()?;
-            let current = this.join_identity(doc, &proof, (!focus).then_some(field))?;
+            // The hit of an editor is its text, which the sample above joined.
+            let hit = (!focus && field.node.kind != BrowserControl::Rich).then_some(field);
+            let current = this.join_identity(doc, &proof, hit)?;
             require(current == *doc, "rotated_document")?;
             Ok(Some(value))
         })
@@ -8064,6 +9301,7 @@ impl ProfilePort {
                 let active = document.activeElement;
                 while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
                 if (embeds(active)) return false;
+                if ({CLOSED_EDITOR}) return "closed";
                 if (point === null) return true;
                 let hit = document.elementFromPoint(...point);
                 while (hit?.shadowRoot) {{
@@ -8077,6 +9315,7 @@ impl ProfilePort {
         );
         let result = self.port.evaluate_in(doc.world, &statement)?;
         let status = &result["result"]["value"];
+        require(*status != "closed", "unproved_browser_field")?;
         require(*status == true || status.is_object(), "foreign_frame")?;
         if let Some(point) = point {
             // The page may have scrolled since its projection.
@@ -8166,6 +9405,56 @@ impl ProfilePort {
         gesture: &Gesture,
         region: (u16, u16, u16, u16),
     ) -> Result<Option<BrowserRasterReadback>> {
+        let mut current: Option<Vec<BrowserField>> = None;
+        for _ in 1..REDRAWS {
+            let fields = current.as_deref().unwrap_or(fields);
+            match self.prepare_raster_once(doc, w, fields, issued, gesture, region) {
+                // Nothing was sent. Prove the same controls on their new nodes.
+                Err(error)
+                    if error.code == "stale_browser_target" || self.detach_candidate(&error) =>
+                {
+                    let Some(next) = self.redrawn(doc, w, fields)? else {
+                        return Err(error);
+                    };
+                    current = Some(next);
+                }
+                result => return result,
+            }
+        }
+        let fields = current.as_deref().unwrap_or(fields);
+        self.prepare_raster_once(doc, w, fields, issued, gesture, region)
+    }
+
+    /// Another projection of the publication, if the page has changed what it
+    /// finds: other nodes for the same controls, or other controls.
+    fn redrawn(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        fields: &[BrowserField],
+    ) -> Result<Option<Vec<BrowserField>>> {
+        let Some(published) = self.published.as_ref().filter(|at| at.document == *doc) else {
+            return Ok(None);
+        };
+        let nodes = published.redrawn.clone();
+        let (frame, sequence) = (published.frame.clone(), published.sequence);
+        let next = self.owned_fields(doc, w, &frame, sequence)?;
+        let moved = self
+            .published
+            .as_ref()
+            .is_some_and(|published| published.redrawn != nodes);
+        Ok((moved || next != fields).then_some(next))
+    }
+
+    fn prepare_raster_once(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        fields: &[BrowserField],
+        issued: Option<&[BrowserField]>,
+        gesture: &Gesture,
+        region: (u16, u16, u16, u16),
+    ) -> Result<Option<BrowserRasterReadback>> {
         if matches!(gesture, Gesture::Pointer(PointerAction::RightClick(_))) {
             let (_, _, left, top) = self.owned_viewport(doc, w)?;
             let (x, y, width, height) = region;
@@ -8239,7 +9528,10 @@ impl ProfilePort {
         let matches_gesture = |field: &&BrowserField| {
             !matches!(
                 field.node.kind,
-                BrowserControl::Select | BrowserControl::Download
+                BrowserControl::Select
+                    | BrowserControl::Slider
+                    | BrowserControl::Download
+                    | BrowserControl::Disabled
             ) && matches_gesture(field)
         };
         let mut candidates = fields.iter().filter(matches_gesture);
@@ -8247,13 +9539,22 @@ impl ProfilePort {
             self.check_owned_text_frame(doc, candidates.clone().next().map(|field| field.point))?;
         }
         if let Some(issued) = issued {
-            let mut observed = issued.iter().filter(matches_gesture).peekable();
+            // A script control only binds its own state below, and only when the
+            // view already listed it. Its live states may differ from the view.
+            let bound = |field: &&BrowserField| !field.scripted() && matches_gesture(field);
+            let mut observed = issued.iter().filter(bound).peekable();
             require(
-                observed.peek().is_none() || observed.eq(candidates.clone()),
+                observed.peek().is_none()
+                    || observed.eq(candidates.clone().filter(|field| !field.scripted())),
                 "stale_browser_target",
             )?;
         }
         let Some(first) = candidates.next() else {
+            // The text frame check above already covers a text.
+            if matches!(gesture, Gesture::Chord(keys) if writes_text(keys)) {
+                let closed = self.port.evaluate_in(doc.world, CLOSED_EDITOR)?;
+                require(closed["result"]["value"] == false, "unproved_browser_field")?;
+            }
             return Ok(None);
         };
         let effect = match gesture {
@@ -8267,10 +9568,13 @@ impl ProfilePort {
                 }
                 let mut target = None;
                 for field in std::iter::once(first).chain(candidates) {
-                    let same_node = hit["backendNodeId"] == field.node.backend;
+                    let same_node = hit["backendNodeId"] == self.live_node(field.node.backend);
+                    let rich = field.node.kind == BrowserControl::Rich;
                     if same_node
-                        || !field.editable() && {
-                            let hit = self.control_details(doc, field.node.backend, "hit", point);
+                        || (rich || !field.editable()) && {
+                            // An editor owns whatever its text is made of.
+                            let rule = if rich { "covers" } else { "hit" };
+                            let hit = self.control_details(doc, field.node.backend, rule, point);
                             self.release_controls(hit)? == true
                         }
                     {
@@ -8289,10 +9593,28 @@ impl ProfilePort {
                         self.release_controls(activation)? == field.node.activation,
                         "stale_browser_target",
                     )?;
-                    if !field.navigates() {
+                    if field.navigates() {
+                        BrowserRasterEffect::Navigation
+                    } else if field.publishes_state()
+                        && matches!(gesture, Gesture::Click(..))
+                        && issued.is_some_and(|issued| {
+                            issued.iter().any(|old| {
+                                old.backend() == field.backend() && old.same_control(field)
+                            })
+                        })
+                    {
+                        let watch =
+                            self.control_details(doc, field.node.backend, "watch_raster", point);
+                        if self.release_controls(watch)? != "state" {
+                            return Ok(None);
+                        }
+                        BrowserRasterEffect::Control {
+                            proved: false.into(),
+                            until: None.into(),
+                        }
+                    } else {
                         return Ok(None);
                     }
-                    BrowserRasterEffect::Navigation
                 }
             }
             _ => {
@@ -8304,31 +9626,39 @@ impl ProfilePort {
                         // filtered candidate would fall through as no field at all.
                         require(field.overlaps(region), "focused_field_outside_region")?;
                         if text.contains('\t') {
-                            require(
-                                field.node.kind == BrowserControl::Field,
-                                "literal_tab_unsupported",
-                            )?;
+                            require(field.multiline(), "literal_tab_unsupported")?;
                             require(
                                 issued.is_some_and(|fields| fields.contains(field)),
                                 "unproved_browser_field",
                             )?;
                         }
+                        // Plain ASCII reaches this route as key strokes. There a line
+                        // break is Enter, which sends the message of a chat editor.
+                        // `type` inserts the same text without any key.
+                        let strokes = text.is_ascii() && !text.contains('\t');
                         require(
-                            !text.contains('\n') || field.node.kind == BrowserControl::Field,
+                            !text.contains('\n')
+                                || field.multiline()
+                                    && !(strokes && field.node.kind == BrowserControl::Rich),
                             "multiline_text_unsupported",
                         )?;
                         let before = self.field_value(doc, field)?;
                         require(before.focused, "stale_browser_target")?;
                         let (wanted, caret) = before.replace(text)?;
                         require(
-                            wanted.encode_utf16().count() <= 8192,
+                            wanted.encode_utf16().count() <= FIELD_UNITS,
                             "invalid_browser_text",
                         )?;
                         require(
                             wanted != before.value || before.start != before.end,
                             "browser_effect_already_present",
                         )?;
-                        BrowserRasterEffect::Text(field.clone(), before, wanted, caret)
+                        BrowserRasterEffect::Text(field.clone(), before, wanted, caret, None.into())
+                    }
+                    // Keys in an editor follow its own rules and its visual lines.
+                    // Their paint stays the proof.
+                    Gesture::Chord(_) if field.node.kind == BrowserControl::Rich => {
+                        return Ok(None);
                     }
                     Gesture::Chord(key)
                         if key.as_slice() == [0xff0d]
@@ -8361,7 +9691,7 @@ impl ProfilePort {
                             ];
                             let hit = self.port.read_query(ReadQuery::Hit(point))?;
                             if hit["frameId"] != doc.root.frame
-                                || hit["backendNodeId"] != field.node.backend
+                                || hit["backendNodeId"] != self.live_node(field.node.backend)
                             {
                                 return Ok(None);
                             }
@@ -8453,6 +9783,32 @@ impl ProfilePort {
                 && after.root.loader != before.root.loader
                 && after.root.url != "about:blank");
         }
+        if let BrowserRasterEffect::Control { proved, until } = &proof.effect {
+            if !proved.get() && after == before {
+                let read = format!("{READ_EFFECT}(false)");
+                let read = self.port.evaluate_in(after.world, &read)?;
+                proved.set(matches!(
+                    read["result"]["value"].as_array().map(Vec::as_slice),
+                    Some(
+                        [Value::Bool(true), Value::Bool(true), Value::Bool(true), ..,]
+                            | [Value::Bool(true), _, _, Value::Bool(true)]
+                    )
+                ));
+            }
+            if proved.get() {
+                let (p, x, w) = surface;
+                self.check_owned_document(p, x, w, after)?;
+                return Ok(true);
+            }
+            // The page had its time. Without a state the paint stays unbound,
+            // which ends the wait as for any other unbound click.
+            let end = until
+                .get()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+            until.set(Some(end));
+            require(after == before && Instant::now() < end, "child_deadline")?;
+            return Ok(false);
+        }
         if after != before {
             return Ok(false);
         }
@@ -8467,13 +9823,31 @@ impl ProfilePort {
                             || current.end != prior.end)
                 })
             }
-            BrowserRasterEffect::Text(field, _, value, caret) => {
+            BrowserRasterEffect::Text(field, prior, value, caret, held) => {
                 self.check_owned_text_frame(after, Some(field.point))?;
-                self.field_value(after, field).map(|current| {
-                    current.focused
-                        && &current.value == value
-                        && current.start == *caret
-                        && current.end == *caret
+                let mut current = self.field_value(after, field);
+                if field.node.kind == BrowserControl::Rich
+                    && let Err(error) = &current
+                    && self.detach_candidate(error)
+                    && let Some(next) = self.replacing_field(surface, after, field, field)?
+                    && let Some(published) = &mut self.published
+                {
+                    // The page drew the editor again after the input.
+                    published
+                        .redrawn
+                        .insert(field.node.backend, next.node.backend);
+                    current = self.field_value(after, field);
+                }
+                current.map(|current| {
+                    let text = &current.value == value
+                        || field.node.kind == BrowserControl::Rich
+                            && current.took(prior, value, *caret);
+                    let proved =
+                        current.focused && text && current.start == *caret && current.end == *caret;
+                    if proved {
+                        held.replace(Some(current.value));
+                    }
+                    proved
                 })
             }
             BrowserRasterEffect::Key(field, before, readback) => self
@@ -8512,14 +9886,16 @@ impl ProfilePort {
                     && (*dx == 0 || moved(true, *dx))
                     && (*dy == 0 || moved(false, *dy))
             }),
-            BrowserRasterEffect::Navigation => unreachable!("checked navigation"),
+            BrowserRasterEffect::Navigation | BrowserRasterEffect::Control { .. } => {
+                unreachable!("checked above")
+            }
         };
         match self.check_owned_document(p, x, w, after) {
             Err(error) if error.code == "rotated_document" => return Ok(false),
             result => result?,
         }
         if matches!(proved, Ok(true))
-            && let BrowserRasterEffect::Text(field, prior, value, _)
+            && let BrowserRasterEffect::Text(field, prior, value, ..)
             | BrowserRasterEffect::Key(field, prior, KeyReadback::Text(value, _)) = &proof.effect
             && &prior.value != value
         {
@@ -8548,24 +9924,70 @@ impl ProfilePort {
         text: &str,
         attempted: &mut bool,
     ) -> Result<()> {
-        let BrowserRasterEffect::Text(field, before, _, _) = &proof.effect else {
+        let inserted = self.insert_guarded_text(surface, proof, text, attempted);
+        self.disarm_insert();
+        inserted
+    }
+
+    fn insert_guarded_text(
+        &mut self,
+        surface: OwnedSurface<'_>,
+        proof: &BrowserRasterReadback,
+        text: &str,
+        attempted: &mut bool,
+    ) -> Result<()> {
+        let BrowserRasterEffect::Text(field, before, wanted, caret, _) = &proof.effect else {
             return Err(Fault::refuse("unproved_browser_field"));
         };
         require(
             crate::action::valid_visual_text(text)
-                && (!text.contains(['\n', '\t']) || field.node.kind == BrowserControl::Field),
+                && (!text.contains(['\n', '\t']) || field.multiline()),
             "invalid_browser_text",
         )?;
         let (p, x, w) = surface;
+        let guarded = field.node.kind == BrowserControl::Rich;
         self.check_owned_document(p, x, w, &proof.document)?;
         self.check_owned_text_frame(&proof.document, Some(field.point))?;
-        require(
-            self.field_value(&proof.document, field)? == *before,
-            "stale_browser_target",
-        )?;
-        self.check_owned_document(p, x, w, &proof.document)?;
+        let mut redraws = 0;
+        loop {
+            let ready = (|| -> Result<()> {
+                require(
+                    self.field_value(&proof.document, field)? == *before,
+                    "stale_browser_target",
+                )?;
+                self.check_owned_document(p, x, w, &proof.document)?;
+                if guarded {
+                    let armed = self.insert_guard(&proof.document, field, "arm", 0)?;
+                    require(armed.field.as_ref() == Some(before), "stale_browser_target")?;
+                }
+                Ok(())
+            })();
+            match ready {
+                Err(error)
+                    if guarded
+                        && redraws < REDRAWS
+                        && (error.code == "stale_browser_target"
+                            || self.detach_candidate(&error))
+                        && self.rebind(&proof.document, w, field, false)? =>
+                {
+                    redraws += 1;
+                }
+                ready => break ready?,
+            }
+        }
         self.port
             .input_rpc("Input.insertText", json!({"text":text}), true, attempted)?;
+        if guarded && let Ok(after) = self.insert_guard(&proof.document, field, "read", 0) {
+            let now = after.field;
+            if after.blocked && now.as_ref().is_none_or(|now| now.value == before.value) {
+                // The guard cancelled the edit before it reached any field.
+                *attempted = false;
+                return Err(Fault::refuse("stale_browser_target"));
+            }
+            if now.is_some_and(|now| now.start != *caret && now.took(before, wanted, *caret)) {
+                let _ = self.insert_guard(&proof.document, field, "caret", *caret);
+            }
+        }
         Ok(())
     }
 
@@ -8636,8 +10058,8 @@ impl ProfilePort {
         require(
             !*attempted
                 && doc.tab_selected
-                && field.editable()
-                && field.node.kind != BrowserControl::Select
+                && field.text_receiver().is_some()
+                && field.node.kind != BrowserControl::Rich
                 && (matches!(
                     input,
                     BrowserInput::Click { .. } | BrowserInput::Type { .. }
@@ -8776,18 +10198,22 @@ impl ProfilePort {
         attempted: &mut bool,
     ) -> Result<(Value, Option<OwnedDocument>)> {
         let mut delivery = Delivery::new(attempted, None, None);
-        let result = self.deliver_input(surface, doc, field, input, generation, &mut delivery);
-        match result {
-            Err(error)
-                if delivery.acknowledged
-                    && error.code != "js_dialog_open"
-                    && (input.clipboard_action() == Some("paste")
-                        || matches!(input, BrowserInput::Key { .. })) =>
-            {
-                Ok((unproved(error), None))
-            }
-            result => result,
-        }
+        self.deliver_input(surface, doc, field, input, generation, &mut delivery)
+    }
+
+    /// The same click for a caller that asked for its delivery alone.
+    pub(crate) fn owned_requested_click(
+        &mut self,
+        surface: OwnedSurface<'_>,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        input: &BrowserInput,
+        generation: u64,
+        attempted: &mut bool,
+    ) -> Result<(Value, Option<OwnedDocument>)> {
+        let mut delivery = Delivery::new(attempted, None, None);
+        delivery.requested = true;
+        self.deliver_input(surface, doc, field, input, generation, &mut delivery)
     }
 
     /// The same legacy input, collecting the passive facts of its click.
@@ -8867,8 +10293,11 @@ impl ProfilePort {
         surface.check_document(self, doc)?;
         let view = self.owned_viewport(doc, surface.witness())?;
         let hit = self.port.read_query(ReadQuery::Hit(field.point))?;
+        // The sample below proves the hit of an editor, which lands on its text.
         require(
-            hit["frameId"] == doc.root.frame && hit["backendNodeId"] == field.node.backend,
+            hit["frameId"] == doc.root.frame
+                && (field.node.kind == BrowserControl::Rich
+                    || hit["backendNodeId"] == self.live_node(field.node.backend)),
             "stale_browser_target",
         )?;
         let mut sample = self.field_sample(doc, field, false, FieldBinding::AfterTooltip, None)?;
@@ -8884,6 +10313,9 @@ impl ProfilePort {
         Ok(view)
     }
 
+    /// Deliver one input. A page can redraw the control while its proof is
+    /// read. As long as nothing was sent, the node that draws the same control
+    /// now goes through the whole proof again.
     fn deliver_input(
         &mut self,
         surface: impl EditSurface,
@@ -8893,13 +10325,48 @@ impl ProfilePort {
         generation: u64,
         delivery: &mut Delivery<'_, '_>,
     ) -> Result<(Value, Option<OwnedDocument>)> {
-        field.refuse_download()?;
+        let click = matches!(input, BrowserInput::Click { .. });
+        let mut redraws = 0;
+        loop {
+            match self.deliver_once(surface, doc, field, input, generation, delivery) {
+                Err(error)
+                    if !*delivery.attempted
+                        && delivery.window.is_none()
+                        && self.published.is_some()
+                        && redraws < REDRAWS
+                        && (error.code == "stale_browser_target"
+                            || self.detach_candidate(&error))
+                        && self.rebind(doc, surface.witness(), field, click)? =>
+                {
+                    redraws += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn deliver_once(
+        &mut self,
+        surface: impl EditSurface,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        input: &BrowserInput,
+        generation: u64,
+        delivery: &mut Delivery<'_, '_>,
+    ) -> Result<(Value, Option<OwnedDocument>)> {
+        field.refuse_inert()?;
+        if field.node.kind == BrowserControl::Slider {
+            return self
+                .slider_input(surface, doc, field, input, delivery.attempted)
+                .map(|effect| (effect, None));
+        }
         if field.node.kind == BrowserControl::Select {
             return self
                 .select_input(surface, doc, field, input, delivery.attempted)
                 .map(|effect| (effect, None));
         }
         let edit_key = matches!(input, BrowserInput::Key { keysym, .. } if field.edit_key(keysym));
+        let rich = field.node.kind == BrowserControl::Rich;
         let confirm = || surface.confirm();
         let sample = match input {
             BrowserInput::Click { .. } if field.editable() => {
@@ -8974,7 +10441,7 @@ impl ProfilePort {
             let (start, end) = before.offsets()?;
             let selected = &before.value[start..end];
             require(
-                crate::action::valid_text(selected, false),
+                valid_field_text(selected, field.multiline()),
                 "invalid_clipboard_text",
             )?;
             Some(selected.to_owned())
@@ -8991,9 +10458,11 @@ impl ProfilePort {
                     let [x, y] = field.point;
                     let hit = self.port.read_query(ReadQuery::Hit([x, y]))?;
                     require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
-                    if hit["backendNodeId"] != field.node.backend {
-                        require(!field.editable(), "stale_browser_target")?;
-                        let hit = self.control_details(doc, field.node.backend, "hit", field.point);
+                    if hit["backendNodeId"] != self.live_node(field.node.backend) {
+                        let rich = field.node.kind == BrowserControl::Rich;
+                        require(rich || !field.editable(), "stale_browser_target")?;
+                        let rule = if rich { "covers" } else { "hit" };
+                        let hit = self.control_details(doc, field.node.backend, rule, field.point);
                         require(self.release_controls(hit)? == true, "stale_browser_target")?;
                     }
                 }
@@ -9003,12 +10472,12 @@ impl ProfilePort {
                 let text = insertion.as_deref().unwrap();
                 let before = before.as_ref().ok_or_else(unsupported_capability)?;
                 require(
-                    before.focused && crate::action::valid_text(text, false),
+                    before.focused && valid_field_text(text, field.multiline()),
                     "invalid_browser_text",
                 )?;
                 let next = before.replace(text)?;
                 require(
-                    next.0.encode_utf16().count() <= 8192,
+                    next.0.encode_utf16().count() <= FIELD_UNITS,
                     "invalid_browser_text",
                 )?;
                 require(
@@ -9031,7 +10500,7 @@ impl ProfilePort {
                     require(
                         !keysym.eq_ignore_ascii_case("enter")
                             && !keysym.eq_ignore_ascii_case("return")
-                            || field.node.kind == BrowserControl::Field,
+                            || field.multiline(),
                         "unsupported_capability",
                     )?;
                     if dismiss {
@@ -9108,24 +10577,31 @@ impl ProfilePort {
             None
         };
         if matches!(input, BrowserInput::Click { .. }) {
-            let watch_submit = if field.handles_submit() {
+            let watch_submit = if !delivery.requested && field.handles_submit() {
                 let capture =
                     self.control_details(doc, field.node.backend, "watch_submit", field.point);
-                self.release_controls(capture)? == true
+                let armed = self.release_controls(capture)?;
+                // Nothing is armed on a node that the page already replaced.
+                require(!armed.is_null(), "stale_browser_target")?;
+                armed == true
             } else {
                 false
             };
             // A script control proves its click by a DOM change made while its own
-            // trusted click dispatches. Run steps keep their navigation contract.
-            let watch_effect = before.is_none()
+            // trusted click dispatches. A requested click reports the same change,
+            // whatever its control, and never waits for a document that may not come.
+            let watch_effect = if before.is_none()
                 && !watch_submit
-                && delivery.window.is_none()
-                && field.node.activation["kind"] == "script"
-                && {
-                    let capture =
-                        self.control_details(doc, field.node.backend, "watch_effect", field.point);
-                    self.release_controls(capture)? == true
-                };
+                && (delivery.requested || field.node.activation["kind"] == "script")
+            {
+                let capture =
+                    self.control_details(doc, field.node.backend, "watch_effect", field.point);
+                let armed = self.release_controls(capture)?;
+                require(!armed.is_null(), "stale_browser_target")?;
+                (armed == true || armed == "state").then_some(armed == "state")
+            } else {
+                None
+            };
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
             return self.with_lifecycle(watch, |this| {
@@ -9140,8 +10616,8 @@ impl ProfilePort {
                         json!({"kind":"form_submitted","trusted":true,"default_prevented":true}),
                         None,
                     ))
-                } else if watch_effect {
-                    this.script_click_effect(surface, doc)
+                } else if let Some(state) = watch_effect {
+                    this.script_click_effect(surface, doc, state)
                 } else {
                     surface
                         .successor(this, doc)
@@ -9174,6 +10650,37 @@ impl ProfilePort {
                     Err(error) => Err(error),
                 }
             });
+        }
+        if let Some(text) = insertion.as_deref()
+            && delivery.window.is_none()
+            && (field.node.kind == BrowserControl::Rich || chunks(text).len() > 1)
+        {
+            let before = before.as_ref().expect("checked editor");
+            let inserted =
+                self.insert_pieces(surface, doc, field, before, text, delivery.attempted);
+            self.disarm_insert();
+            let mut effect = match inserted? {
+                Insertion::Stopped(effect) => return Ok((effect, None)),
+                Insertion::Proved {
+                    value,
+                    pieces,
+                    reresolved,
+                } => {
+                    let mut effect = json!({"kind":"field_value","pieces":pieces,
+                        "sha256":crate::frame::digest(value.value.as_bytes())});
+                    if reresolved {
+                        effect["reresolved"] = json!(true);
+                    }
+                    effect
+                }
+            };
+            if parked {
+                effect["pointer_park"] = json!(true);
+            }
+            if paste {
+                effect["clipboard_sha256"] = json!(crate::frame::digest(text.as_bytes()));
+            }
+            return Ok((effect, None));
         }
         match input {
             _ if insertion.is_some() => {
@@ -9268,7 +10775,14 @@ impl ProfilePort {
                 }
             };
             let settled = if let Some(proof) = &key_readback {
-                proof.proves(before.as_ref().expect("issued key field"), &after)
+                let before = before.as_ref().expect("issued key field");
+                // Enter sends the text of a chat editor, which then holds none.
+                let submitted = rich
+                    && key.as_ref().is_some_and(|key| key.key == "Enter")
+                    && after.focused
+                    && after.value.is_empty()
+                    && !before.value.is_empty();
+                submitted || proof.proves(before, &after)
             } else {
                 wanted
                     .as_ref()
@@ -9293,7 +10807,12 @@ impl ProfilePort {
                         after: after.value.clone(),
                     });
                 }
-                let mut effect = if key_readback.is_some() {
+                let mut effect = if key_readback.is_some()
+                    && delivery.window.is_none()
+                    && after.end > KEY_OFFSETS
+                {
+                    unproved(Fault::refuse("browser_selection_out_of_range"))
+                } else if key_readback.is_some() {
                     json!({"kind":"field_key","sha256":crate::frame::digest(after.value.as_bytes()),
                     "focused":after.focused,"selection":[after.start,after.end]})
                 } else if let Some((value, _)) = wanted {
@@ -9335,25 +10854,18 @@ impl ProfilePort {
     // replaced document to the navigation proof. Polling stays within the first
     // three quarters of the transport budget and the closing read within the
     // next eighth, so no read is in flight at the cutoff.
+    // A control that publishes a state of its own gets a longer window for it.
     fn script_click_effect(
         &mut self,
         surface: impl EditSurface,
         doc: &OwnedDocument,
+        state: bool,
     ) -> Result<(Value, Option<OwnedDocument>)> {
-        const READ: &str = r#"(finish => {
-            const key = Symbol.for("standpoint.owned.effect"), watch = globalThis[key];
-            if (!watch) return null;
-            if (finish || !watch.quiet || watch.changed) {
-                watch.abort.abort();
-                delete globalThis[key];
-            }
-            return [watch.clicked, watch.quiet, watch.changed];
-        })"#;
         let cutoff = self.service_deadline(Duration::from_secs(2));
         let budget = cutoff.saturating_duration_since(Instant::now());
         let (end, tail) = (cutoff - budget / 4, cutoff - budget / 8);
-        let end = end
-            .min(browser_click_focus_deadline().min(Instant::now() + Duration::from_millis(300)));
+        let window = Duration::from_millis(if state { 1000 } else { 300 });
+        let end = end.min(browser_click_focus_deadline().min(Instant::now() + window));
         let mut retry = Backoff::default();
         let mut last = false;
         loop {
@@ -9361,7 +10873,8 @@ impl ProfilePort {
                 Instant::now() < if last { tail } else { end },
                 "browser_click_effect_unobserved",
             )?;
-            let read = match self.port.evaluate_in(doc.world, &format!("{READ}({last})")) {
+            let read = format!("{READ_EFFECT}({last})");
+            let read = match self.port.evaluate_in(doc.world, &read) {
                 Err(error) if error.code == "rotated_document" => {
                     let successor = surface.successor(self, doc)?;
                     return Ok((json!({"kind":"document_changed"}), Some(successor)));
@@ -9373,7 +10886,10 @@ impl ProfilePort {
                 "browser_click_effect_unobserved",
             )?;
             match read["result"]["value"].as_array().map(Vec::as_slice) {
-                Some([Value::Bool(true), Value::Bool(true), Value::Bool(true)]) => {
+                Some(
+                    [Value::Bool(true), Value::Bool(true), Value::Bool(true), ..]
+                    | [Value::Bool(true), _, _, Value::Bool(true)],
+                ) => {
                     return match surface.check_document(self, doc) {
                         Err(error) if error.code == "rotated_document" => {
                             let successor = surface.successor(self, doc)?;
@@ -9382,7 +10898,9 @@ impl ProfilePort {
                         checked => checked.map(|()| (json!({"kind":"dom_changed"}), None)),
                     };
                 }
-                Some([_, Value::Bool(false), _]) => {
+                Some([_, Value::Bool(false), _, rest @ ..])
+                    if last || !state || rest.is_empty() =>
+                {
                     return Err(Fault::refuse("browser_dom_changed_before_press"));
                 }
                 Some(_) if !last => last = !retry.wait(end),
@@ -9394,6 +10912,7 @@ impl ProfilePort {
     /// Whether the page detached this node, as when it re-renders a control.
     fn detached(&mut self, doc: &OwnedDocument, backend: i64) -> Result<bool> {
         const GROUP: &str = "standpoint-owned-replaced";
+        let backend = self.live_node(backend);
         let obj = match self.port.resolve_node(backend, doc.world, GROUP) {
             Ok(obj) => obj,
             // The renderer no longer knows the node at all.
@@ -9428,11 +10947,11 @@ impl ProfilePort {
         if !field.editable() || !self.detached(doc, current.node.backend)? {
             return Ok(None);
         }
-        // This private projection never publishes. Keep the fused scope of
-        // the issued publication out of it.
-        let scope = self.scope.take();
+        // This private projection never publishes. Keep the fused scope and
+        // the nodes of the issued publication out of it.
+        let (scope, published) = (self.scope.take(), self.published.take());
         let fields = self.owned_fields(doc, surface.witness(), "replacement", 1);
-        self.scope = scope;
+        (self.scope, self.published) = (scope, published);
         let mut matches = fields?.into_iter().filter(|candidate| {
             candidate.node.backend != current.node.backend
                 && candidate.node.backend != field.node.backend
@@ -9726,8 +11245,34 @@ impl ProfilePort {
     }
 }
 
-const ACTIONS: [&str; 9] = [
-    "button", "link", "textbox", "combobox", "checkbox", "radio", "menuitem", "tab", "option",
+// [clicked, quiet before the press, changed by the click, own state changed].
+// An own state that changed after the dispatch must also hold. A page that keeps
+// flipping it by itself does not prove this click.
+const READ_EFFECT: &str = r#"(finish => {
+    const key = Symbol.for("standpoint.owned.effect"), watch = globalThis[key];
+    if (!watch) return null;
+    watch.since = watch.own() ? watch.since ?? performance.now() : null;
+    const settled = watch.since !== null && (watch.direct || performance.now() - watch.since >= 150);
+    if (finish || settled || watch.quiet && watch.changed) {
+        watch.abort.abort();
+        delete globalThis[key];
+    }
+    return [watch.clicked, watch.quiet, watch.changed, settled];
+})"#;
+
+const ACTIONS: [&str; 12] = [
+    "button",
+    "link",
+    "textbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "slider",
+    "tab",
+    "option",
 ];
 const REPEATED: [&str; 3] = ["article", "listitem", "row"];
 const GRAPH_CAP: usize = 100_000;
@@ -9797,6 +11342,41 @@ fn tristate(v: &Value) -> Value {
         _ => Value::Null,
     }
 }
+/// Named controls of the accessibility tree that the DOM snapshot, taken a
+/// moment later, no longer has.
+fn unmatched_controls(ax: &Value, snapshot: &Value) -> Result<Vec<i64>> {
+    let known: HashSet<i64> = list(&snapshot["documents"][0]["nodes"], "backendNodeId")?
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    Ok(list(ax, "nodes")?
+        .iter()
+        .filter(|n| {
+            n["ignored"] == false
+                && n["name"]["value"]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty())
+                && matches!(
+                    n["role"]["value"].as_str(),
+                    Some(
+                        "button"
+                            | "link"
+                            | "textbox"
+                            | "searchbox"
+                            | "combobox"
+                            | "checkbox"
+                            | "menuitem"
+                            | "menuitemcheckbox"
+                            | "menuitemradio"
+                            | "slider"
+                    )
+                )
+        })
+        .filter_map(|n| n["backendDOMNodeId"].as_i64())
+        .filter(|backend| !known.contains(backend))
+        .collect())
+}
+
 fn node_id(window: &str, backend: i64) -> String {
     crate::frame::digest(format!("{window}:{backend}").as_bytes())[..24].to_owned()
 }
@@ -9992,6 +11572,8 @@ fn element_projection(
     let mut parent: Vec<Option<usize>> = Vec::with_capacity(count);
     let mut attrs = Vec::with_capacity(count);
     let mut forbidden = vec![false; count];
+    // Whether the content of this node belongs to a `contenteditable` region.
+    let mut editing = vec![false; count];
     let mut depth = vec![0usize; count];
     let mut unique = HashSet::new();
     for i in 0..count {
@@ -10018,6 +11600,11 @@ fn element_projection(
         forbidden[i] = sensitive(&map)
             || property(by_backend.get(&b).copied(), "protected") == true
             || up.is_some_and(|u| forbidden[u]);
+        editing[i] = match map.get("contenteditable").map(String::as_str) {
+            Some("" | "true" | "plaintext-only") => true,
+            Some("false") => false,
+            _ => up.is_some_and(|u| editing[u]),
+        };
         backend.push(b);
         parent.push(up);
         attrs.push(map);
@@ -10166,41 +11753,56 @@ fn element_projection(
             let native = string(strings, &names[i])?.to_ascii_lowercase();
             let attr = |name| attrs[i].get(name).map(String::as_str);
             let download = native == "a" && attr("href").is_some() && attr("download").is_some();
-            if !tainted[i] && (download || prop("disabled") != true && attr("disabled").is_none()) {
+            if !tainted[i] {
+                let named = !name.trim().is_empty();
+                let input = attr("type").unwrap_or("text");
+                let element = !matches!(native.as_str(), "input" | "select" | "textarea");
+                let host = element && editing[i] && !parent[i].is_some_and(|u| editing[u]);
+                // Chrome reports no read-only property for an editing host.
+                let writable = prop("readonly") != true
+                    && attr("readonly").is_none()
+                    && attr("aria-readonly") != Some("true");
                 let kind = if download {
                     Some(BrowserControl::Download)
+                } else if host {
+                    writable.then_some(BrowserControl::Rich)
                 } else if native == "select"
                     && attr("multiple").is_none()
                     && matches!(r, "combobox" | "listbox")
                 {
                     Some(BrowserControl::Select)
-                } else if matches!(r, "textbox" | "searchbox" | "combobox")
-                    && prop("readonly") != true
-                    && attr("readonly").is_none()
+                } else if matches!(r, "textbox" | "searchbox" | "combobox") && !element && writable
                 {
                     match native.as_str() {
                         "textarea" => Some(BrowserControl::Field),
-                        "input"
-                            if matches!(
-                                attr("type").unwrap_or("text"),
-                                "text" | "search" | "tel" | "url"
-                            ) =>
-                        {
+                        "input" if matches!(input, "text" | "search" | "tel" | "url") => {
                             Some(BrowserControl::SingleLine)
                         }
                         _ => None,
                     }
-                } else if !name.trim().is_empty()
-                    && match (r, native.as_str()) {
-                        ("link", "a") => attr("href").is_some(),
-                        ("button", "button") => attr("type") != Some("reset"),
-                        ("button", "input") => attr("type") == Some("submit"),
+                } else if named && r == "slider" && writable && (element || input == "range") {
+                    Some(BrowserControl::Slider)
+                } else if named
+                    && match r {
+                        "link" => native == "a" && attr("href").is_some(),
+                        "button" if native == "button" => attr("type") != Some("reset"),
+                        "button" => element || matches!(input, "submit" | "button"),
+                        "checkbox" => element || input == "checkbox",
+                        "menuitem" | "menuitemcheckbox" | "menuitemradio" => element,
                         _ => false,
                     }
                 {
                     Some(BrowserControl::Activate)
                 } else {
                     None
+                };
+                let disabled = prop("disabled") == true
+                    || attr("disabled").is_some()
+                    || attr("aria-disabled") == Some("true");
+                let kind = match kind {
+                    Some(BrowserControl::Download) => kind,
+                    Some(_) if disabled => Some(BrowserControl::Disabled),
+                    kind => kind,
                 };
                 if let Some(kind) = kind {
                     let has_list_attribute = kind == BrowserControl::SingleLine
@@ -10215,7 +11817,16 @@ fn element_projection(
                 }
             }
         }
-        let row = element_row(n, &id, name, bounds, container);
+        let mut row = element_row(n, &id, name, bounds, container);
+        if owned_fields
+            .as_deref()
+            .and_then(|fields| fields.get(&id))
+            .is_some_and(|(node, _)| node.kind == BrowserControl::Rich)
+            && !matches!(r, "textbox" | "searchbox" | "combobox")
+        {
+            // An editor without a role still takes text.
+            row["role"] = json!("textbox");
+        }
         rows.push((i, row["actionable"] == true, bounds[2] * bounds[3], row));
         if r == "StaticText" {
             text.push((i, name));
@@ -11675,16 +13286,18 @@ pub(crate) mod page_wait {
     /// The isolated world keeps the container and its first text across Runs.
     /// Its observers stop with the wait's own deadline.
     const BEGIN: &str = r#"
-        const slot = Symbol.for("standpoint.owned.wait");
-        const old = globalThis[slot], kept = previous !== null && old?.token === previous;
+        const slot = Symbol.for("standpoint.owned.wait"), last = globalThis[slot];
+        // The wait of a click that was never sent stays in front of the one it put aside.
+        const held = token => [last, last?.aside].find(state => state?.token === token);
+        const old = held(previous);
         // Without a point, the caller named the container of the wait it continues.
-        let root = x === null ? kept && old.locate() : anchored ? up(anchor) : document.elementFromPoint(x, y);
-        if (root === false || x === null && root === null) return null;
-        if (x !== null) root = around(root);
+        const root = x === null ? old?.locate() :
+            around(anchored ? up(anchor) : document.elementFromPoint(x, y));
         if (!root) return null;
-        old?.stop();
-        const resumed = kept && old.locate() === root;
-        const state = resumed ? old : {revision: 0, base: null, text: null, since: 0, lost: null};
+        last?.stop();
+        const resumed = old !== undefined && old.locate() === root;
+        const state = resumed ? old : {revision: 0, base: null, text: null, since: 0, lost: null, aside: held(aside)};
+        if (state.aside) state.aside.aside = null;
         const label = node => [node.localName, node.id, node.getAttribute("role"),
                                node.getAttribute("aria-label")].join("\n");
         state.pin = node => {
@@ -11867,6 +13480,9 @@ pub(crate) mod page_wait {
         control: u64,
         want: Want,
         known: Vec<Seen>,
+        /// The unmet wait that a click's own condition put aside until the
+        /// click is sent.
+        aside: Option<Box<Self>>,
     }
 
     /// One Run step's progress. It proves nothing across steps.
@@ -12037,7 +13653,8 @@ pub(crate) mod page_wait {
             result.and_then(|value| release.map(|()| value))
         }
 
-        /// Take the baseline, or continue the one that an unmet wait left.
+        /// Take the baseline, or continue the one that an unmet wait left. A
+        /// `fresh` one puts that wait aside.
         pub(crate) fn begin_wait(
             &mut self,
             doc: &OwnedDocument,
@@ -12045,20 +13662,21 @@ pub(crate) mod page_wait {
             want: Want,
             control: u64,
             life: Duration,
+            fresh: bool,
         ) -> Result<Progress> {
             self.wait_document(doc)?;
-            let previous = self.wait.take().filter(|old| {
-                old.control == control && old.want == want && old.document == doc.root
+            let mut previous = self.wait.take().filter(|old| {
+                old.control == control && (fresh || old.want == want) && old.document == doc.root
             });
-            require(
-                anchor.control.is_some()
-                    || previous
-                        .as_ref()
-                        .is_some_and(|old| old.ids.contains(&anchor.id)),
-                "invalid_anchor",
-            )?;
+            if fresh {
+                self.wait = previous.take();
+            }
             let result = self.wait_baseline(doc, anchor, &want, previous, control, life);
-            self.wait = Some(self.wait_release(result)?);
+            let baseline = self
+                .wait_release(result)
+                .inspect_err(|_| self.stop_wait(doc))?;
+            let aside = self.wait.take().map(Box::new);
+            self.wait = Some(Baseline { aside, ..baseline });
             Ok(Progress {
                 want,
                 reported: None,
@@ -12077,6 +13695,13 @@ pub(crate) mod page_wait {
             control: u64,
             life: Duration,
         ) -> Result<Baseline> {
+            require(
+                anchor.control.is_some()
+                    || previous
+                        .as_ref()
+                        .is_some_and(|old| old.ids.contains(&anchor.id)),
+                "invalid_anchor",
+            )?;
             let issued = anchor.control.as_ref();
             let node = match issued
                 .map(|at| self.port.resolve_node(at.backend, doc.world, GROUP))
@@ -12095,9 +13720,10 @@ pub(crate) mod page_wait {
                 "Runtime.callFunctionOn",
                 json!({"executionContextId":doc.world,"returnByValue":true,
                     "functionDeclaration":format!(
-                        "function (anchor, x, y, previous, token, text, life) {{{CONTAINER}{BEGIN}}}"),
+                        "function (anchor, x, y, previous, aside, token, text, life) {{{CONTAINER}{BEGIN}}}"),
                     "arguments":[node, {"value":point.map(|p| p[0])}, {"value":point.map(|p| p[1])},
-                        {"value":previous.as_ref().map(|old| &old.token)}, {"value":token},
+                        {"value":previous.as_ref().map(|old| &old.token)},
+                        {"value":self.wait.as_ref().map(|old| &old.token)}, {"value":token},
                         {"value":matches!(want, Want::TextStable { .. })},
                         {"value":life.as_millis() as u64}]}),
             )?;
@@ -12140,6 +13766,7 @@ pub(crate) mod page_wait {
                 control,
                 want: want.clone(),
                 known,
+                aside: None,
             })
         }
 
@@ -12301,6 +13928,14 @@ pub(crate) mod page_wait {
             }))
         }
 
+        /// An unmet wait continues only until input past this control epoch.
+        pub(crate) fn carry_wait(&mut self, control: u64) {
+            if let Some(baseline) = &mut self.wait {
+                baseline.control = control;
+                baseline.aside = None;
+            }
+        }
+
         /// Read one page of the text around an issued control, or of the whole
         /// document. Every page comes with the digest of the text it was cut from.
         pub(crate) fn container_text(
@@ -12372,16 +14007,30 @@ pub(crate) mod page_wait {
             Ok(reply["result"]["value"].take())
         }
 
-        /// A wait that ended has no baseline to continue. An unmet one keeps it.
-        pub(crate) fn end_wait(&mut self, doc: &OwnedDocument) {
-            self.wait = None;
-            if self.port.valid && self.wait_document(doc).is_ok() {
+        /// A wait that ended has no baseline to continue. An unmet one keeps it,
+        /// and so does the one behind the wait of a click that was `unsent`.
+        pub(crate) fn end_wait(&mut self, doc: &OwnedDocument, unsent: bool) {
+            let aside = self.wait.take().and_then(|ended| ended.aside);
+            self.wait = aside.filter(|_| unsent).map(|aside| *aside);
+            self.stop_wait(doc);
+        }
+
+        /// Stop the page's observers. An open dialog pauses the page, so there
+        /// they stop at the wait's own deadline.
+        fn stop_wait(&mut self, doc: &OwnedDocument) {
+            if crate::authority::authority_live().is_ok()
+                && self.port.valid
+                && self.wait_document(doc).is_ok()
+            {
                 self.owned_deadline();
-                let slot = STATE.trim_start_matches("globalThis");
-                let _ = self.port.evaluate_in(
-                    doc.world,
-                    &format!("{STATE}?.stop(); delete globalThis{slot}"),
-                );
+                let drop = if self.wait.is_some() {
+                    String::new()
+                } else {
+                    format!("; delete {STATE}")
+                };
+                let _ = self
+                    .port
+                    .evaluate_in(doc.world, &format!("{STATE}?.stop(){drop}"));
             }
         }
     }

@@ -102,6 +102,10 @@ _RISK_ALIASES = {
     "enviar": "send", "publicar": "publish", "destructivo": "destructive",
 }
 _PRINCIPAL = ("caller", "agent_instance")
+# The resident reads a request header of 16 KiB. The rest of the header needs less than 2 KiB.
+_TYPED_BYTES = _CONTRACTS.documents["decision-v1.schema.json"]["$defs"]["OwnedText"]["maxLength"]
+_TYPE_TEXT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/TypeText"})
+_BROWSER_FIELD = "browser-field"
 _SESSION_FIELDS = _DEFS["Session"]["properties"].keys()
 
 # BEGIN GENERATED RUN INPUT SCHEMA
@@ -115,7 +119,7 @@ RUN_INPUT = json.loads(r'''{
         "Token":{"type":"string","minLength":1},
         "Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
         "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"}]},
-        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect","timeout_ms"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"$ref":"#/$defs/WaitUntil"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
+        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect","timeout_ms"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/PageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
         "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}}]},
         "Locator":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"point"},"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},{"description":"Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.","type":"object","additionalProperties":false,"required":["kind","ref","search","offset","await_ms"],"properties":{"kind":{"const":"match"},"ref":{"type":"object","additionalProperties":false,"required":["box"],"properties":{"box":{"$ref":"#/$defs/Box"}}},"search":{"$ref":"#/$defs/Box"},"offset":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},"await_ms":{"$ref":"#/$defs/StepTimeout"}}},{"type":"object","additionalProperties":false,"required":["kind","relation"],"properties":{"kind":{"const":"relation"},"relation":{"$ref":"#/$defs/Relation"}}},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"session"}}}]},
         "U32":{"type":"integer","minimum":0,"maximum":4294967295},
@@ -124,13 +128,13 @@ RUN_INPUT = json.loads(r'''{
         "Relation":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","anchor","role","name"],"properties":{"kind":{"const":"child"},"anchor":{"$ref":"#/$defs/Anchor"},"role":{"$ref":"#/$defs/Token"},"name":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","anchor"],"properties":{"kind":{"enum":["controlled_by","labelled_by","focus_successor"]},"anchor":{"$ref":"#/$defs/Anchor"}}}]},
         "Anchor":{"description":"An issued context ID or the index of an earlier successful step.","oneOf":[{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["step"],"properties":{"step":{"$ref":"#/$defs/Index"}}}]},
         "Index":{"type":"integer","minimum":0,"maximum":15},
-        "Expect":{"description":"Select the proof route. The server derives value and region evidence. Unsupported combinations fail with unsupported_expectation.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["state","value","document"]}}},{"type":"object","additionalProperties":false,"required":["kind","box"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"}}}]},
+        "Expect":{"description":"Select the proof route. The server derives value and region evidence. Unsupported combinations fail with unsupported_expectation. delivery asks for no proof: it clicks a Browser button, link or other control that is not a text field, and the step is always UNPROVED. The Run stops there unless the step's wait_until, unmet before the click, is met after it in the same document.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["state","value","document","delivery"]}}},{"type":"object","additionalProperties":false,"required":["kind","box"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"}}}]},
         "Predicate":{"oneOf":[{"description":"Digest must have been issued for this box in the bound observation.","type":"object","additionalProperties":false,"required":["kind","box","sha256"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"},"sha256":{"$ref":"#/$defs/Digest"}}},{"type":"object","additionalProperties":false,"required":["kind","target","property","equals"],"properties":{"kind":{"const":"node"},"target":{"$ref":"#/$defs/Locator"},"property":{"$ref":"#/$defs/Token"},"equals":{"type":["string","boolean"]}}},{"type":"object","additionalProperties":false,"required":["kind","target","exact"],"properties":{"kind":{"const":"text"},"target":{"$ref":"#/$defs/Locator"},"exact":{"type":"string"}}}]},
         "Digest":{"type":"string","pattern":"^[0-9a-f]{64}(?![\\s\\S])"},
         "WaitUntil":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"description":"Require an event after the watermark and a live non-event predicate.","type":"object","additionalProperties":false,"required":["kind","source","type","scope","state"],"properties":{"kind":{"const":"event"},"source":{"$ref":"#/$defs/Token"},"type":{"$ref":"#/$defs/Token"},"scope":{"$ref":"#/$defs/Token"},"state":{"$ref":"#/$defs/Predicate"}}}]},
-        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}}}}},
-        "PageWait":{"description":"Browser wait steps only. The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around the issued control, else the page. It survives redraws. Stops: wait_unmet, ambiguous_target, container_lost, rotated_document. After wait_unmet, observe and send the same wait again, with the same container ID even when that control left the view. It keeps its first baseline until input is sent.","oneOf":[{"description":"One new visible match by exact accessible role and name. Native admission limits the name to 180 bytes as compact UTF-8 JSON. A match that was there when the wait began never counts.","type":"object","additionalProperties":false,"required":["kind","container","role","name"],"properties":{"kind":{"const":"appears"},"container":{"$ref":"#/$defs/IssuedControl"},"role":{"type":"string","pattern":"^[A-Za-z0-9]{1,32}(?![\\s\\S])"},"name":{"type":"string","maxLength":120,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The container's text differs from the start of the wait and then stays the same for for_ms, at most the step's timeout_ms.","type":"object","additionalProperties":false,"required":["kind","container","for_ms"],"properties":{"kind":{"const":"text_stable"},"container":{"$ref":"#/$defs/IssuedControl"},"for_ms":{"$ref":"#/$defs/StepTimeout"}}}]},
+        "PageWait":{"description":"Browser wait steps, and clicks that expect delivery. The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around the issued control, else the page. It survives redraws. Stops: wait_unmet, ambiguous_target, container_lost, rotated_document. After wait_unmet, observe and send the same wait again, with the same container ID even when that control left the view. It keeps its first baseline until input is sent.","oneOf":[{"description":"One new visible match by exact accessible role and name. Native admission limits the name to 180 bytes as compact UTF-8 JSON. A match that was there when the wait began never counts.","type":"object","additionalProperties":false,"required":["kind","container","role","name"],"properties":{"kind":{"const":"appears"},"container":{"$ref":"#/$defs/IssuedControl"},"role":{"type":"string","pattern":"^[A-Za-z0-9]{1,32}(?![\\s\\S])"},"name":{"type":"string","maxLength":120,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The container's text differs from the start of the wait and then stays the same for for_ms, at most the step's timeout_ms.","type":"object","additionalProperties":false,"required":["kind","container","for_ms"],"properties":{"kind":{"const":"text_stable"},"container":{"$ref":"#/$defs/IssuedControl"},"for_ms":{"$ref":"#/$defs/StepTimeout"}}}]},
         "IssuedControl":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
+        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}}}}},
         "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
         "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
         "Prefix":{"type":"integer","minimum":0,"maximum":16},
@@ -427,6 +431,9 @@ def _violation(value, schema, path):
         if not matches and any(errors[0].data["path"].startswith(path + "/") for errors in alternatives):
             # Among equally deep forms, describe the one that needs the fewest corrections.
             yield from max(alternatives, key=lambda errors: (errors[0].data["path"].count("/"), -len(errors)))
+        elif value == "null" and not matches and "string" in _types(schema) and {"type": "null"} in branches:
+            # A quoted null in a slot that also takes a literal still means JSON null.
+            yield from alternatives[branches.index({"type": "null"})]
         else:
             yield InvalidRequest(-32602, path, "invalid", _expected(schema), accepts=_accepts(schema),
                                  received=_received(value, schema))
@@ -478,6 +485,11 @@ def _violation(value, schema, path):
                 valid = (isinstance(value, str) and schema.get("minLength", 0) <= len(value)
                          <= schema.get("maxLength", math.inf)
                          and ("pattern" not in schema or re.search(schema["pattern"], value) is not None))
+                if (isinstance(value, str) and path.endswith("/action/text") and schema.get("maxLength") == _TYPED_BYTES
+                        and len(json.dumps(value, ensure_ascii=False).encode("utf-8")) - 2 > _TYPED_BYTES):
+                    yield InvalidRequest(-32602, path, "byte_limit",
+                                         f"at most {_TYPED_BYTES} UTF-8 bytes as JSON, the rest in another action")
+                    return
                 if not valid and isinstance(value, str) and path.endswith("/action/keysym"):
                     yield (InvalidRequest(-32602, path, "pattern", "key name or shortcut matching the proposal schema",
                                           pattern=schema["pattern"]) if value else
@@ -538,6 +550,11 @@ def visual_text(text, path):
     return text
 
 
+def _browser_text(action):
+    """Whether only a Browser field takes this text. Any other lane refuses the receiver that names one."""
+    return action["kind"] == "type" and next(_violation(action["text"], _TYPE_TEXT, ""), None) is not None
+
+
 def _canonical_op(name):
     return _ALIASES.get(name, name)
 
@@ -591,7 +608,8 @@ def _null_slots(value, forms):
     slots = {}
     for form in forms:
         for key, spec in form["properties"].items():
-            slots.setdefault(key, set()).add(spec.get("type"))
+            # The receiver of a type action is null or the literal of a Browser field.
+            slots.setdefault(key, set()).update(option.get("type") for option in spec.get("oneOf", (spec,)))
     result = {key: item for key, item in value.items() if item is not None or key in slots}
     for key, types in slots.items():
         if "null" in types and (key not in value or value[key] == "null" and "string" not in types):
@@ -868,6 +886,8 @@ def _minimal_decision(observation, action):
     slots = dict.fromkeys(("x", "y", "keysym", "text", "ms", "element_id", "mark_id")) | action
     region = slots.pop("region", None)
     slots.update(element_id=slots.pop("target", slots["mark_id"]), mark_id=None)
+    if _browser_text(action):
+        slots["element_id"] = _BROWSER_FIELD
     return dict(schema="cu.action/v1", observation=observation, action=slots, confidence=1, need_reasoning=None,
                 expectation={"kind": "changed_region" if region else "state_change", "region": region})
 
@@ -923,6 +943,9 @@ class OperationRegistry:
         if "action" in params or not isinstance(decision.get("action"), dict):
             return None
         action = {key: value for key, value in decision["action"].items() if value is not None}
+        if action.get("kind") == "type" and action.get("element_id") == _BROWSER_FIELD:
+            # The compact form of type names no receiver. _minimal_decision adds this one where the text needs it.
+            del action["element_id"]
         expected = decision.get("expectation")
         for key, value in (("target" if action.get("kind") == "click" else "mark_id", action.pop("element_id", None)),
                            ("region", expected.get("region") if isinstance(expected, dict) else None)):
@@ -978,6 +1001,9 @@ class OperationRegistry:
             action = decision["action"]
             path = "/action/text" if mcp else "/args/decision/action/text"
             args = dict(args, decision=dict(decision, action=dict(action, text=visual_text(action["text"], path))))
+        if decision and decision["action"]["element_id"] is None and _browser_text(decision["action"]):
+            raise InvalidRequest(-32602, f"{'' if mcp else '/args'}/decision/action/element_id", "invalid",
+                                 f"{_BROWSER_FIELD} for text beyond 1024 printable ASCII characters")
         if "risk_ceiling" in args:
             risk = args["risk_ceiling"]
             args = args | {"risk_ceiling": _RISK_ALIASES.get(risk, risk)}

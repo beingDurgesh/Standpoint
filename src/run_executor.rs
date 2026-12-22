@@ -607,10 +607,11 @@ impl SettlementScheduler for SerialScheduler<'_> {
                     && receipt.evidence_policy == plan.evidence_policy,
                 "receipt_mismatch",
             )?;
-            let success = matches!(receipt.status, Settled | Passed);
+            let success = receipt.goes_on();
             if success {
                 require(
                     (receipt.status == Passed) == step.is_read()
+                        && receipt.proved() != matches!(step.expect, Some(Expect::Delivery {}))
                         && out.last().is_none_or(|prior| {
                             prior.epoch[1] == receipt.epoch[0]
                                 && prior.sequence[1] <= receipt.sequence[0]
@@ -711,7 +712,9 @@ fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
         && matches!(fault.code.as_str(), "cancelled" | "disconnected")
     {
         CancelledBeforeInput
-    } else if r.proposal_id.is_none() || r.wait_outcome.as_deref() == Some("unmet") {
+    } else if !r.delivered()
+        && (r.proposal_id.is_none() || r.wait_outcome.as_deref() == Some("unmet"))
+    {
         Deviated
     } else if r.dispatch_count == Some(1) {
         Unproved
@@ -732,7 +735,7 @@ fn reserve(r: &Receipt) -> Result<()> {
     bound["stability_ms"] = json!(u32::MAX);
     bound["stability_policy"] = json!("semantic-visible");
     bound["evidence_digest"] = json!(r.plan_digest);
-    bound["native_outcome"] = json!("verified");
+    bound["native_outcome"] = json!("delivered");
     bound["wait_outcome"] = json!("verified");
     bound["custody"] = json!(Custody::Released);
     bound["dispatch_count"] = Value::Null;
@@ -918,6 +921,8 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         };
         let mut replacement = None;
         let mut raster = None;
+        let mut handover = None;
+        let last = usize::from(index) + 1 == self.journal.plan().steps.len();
         let ready = with_child_deadline(window.deadline(), || match local.as_ref() {
             Ok(mapped) => {
                 self.prepare(mapped.as_ref().unwrap_or(step), proposal.as_deref(), window)
@@ -951,6 +956,8 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                     subjects: &self.subjects,
                     raster: &mut raster,
                     document_frame: None,
+                    handover: &mut handover,
+                    last,
                 };
                 let result = with_child_deadline(action.window.deadline(), || {
                     reserve(action.r)?;
@@ -980,9 +987,14 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 match result {
                     Ok(value) => {
                         replacement = value;
-                        r.status = if step.is_read() { Passed } else { Settled };
                         r.custody = Custody::Released;
-                        r.reason = "verified".into();
+                        (r.status, r.reason) = if r.delivered() {
+                            (Unproved, "effect_unproved".into())
+                        } else if step.is_read() {
+                            (Passed, "verified".into())
+                        } else {
+                            (Settled, "verified".into())
+                        };
                     }
                     Err(fault) => {
                         stop(
@@ -1045,7 +1057,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         }
         if matches!(step.expect, Some(Expect::Document {})) && receipt.status == Settled {
             self.stop = Some(Fault::refuse("rotated_document"));
-        } else if !region_read && matches!(receipt.status, Settled | Passed) {
+        } else if !region_read && receipt.goes_on() {
             // Cancellation after a sync cannot erase its durable result.
             // Retire J and stop the next ordinal without touching its target.
             // Only project after Run::step has checked and sealed the
@@ -1078,7 +1090,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                         *value = replacement;
                     }
                 }
-                Err(error) => self.stop = Some(error),
+                Err(error) => self.stop = Some(handover.unwrap_or(error)),
             }
         }
         #[cfg(test)]
@@ -2746,6 +2758,9 @@ struct Attempt<'a, 'w> {
     subjects: &'a HashMap<String, Subject>,
     raster: &'a mut Option<RasterObservation>,
     document_frame: Option<String>,
+    /// Why the next step cannot start from the page a delivery left.
+    handover: &'a mut Option<Fault>,
+    last: bool,
 }
 
 impl Attempt<'_, '_> {
@@ -2756,6 +2771,12 @@ impl Attempt<'_, '_> {
         ready: Ready<'_>,
         keep_value: bool,
     ) -> Result<Option<Box<BrowserRasterReadback>>> {
+        let ready = match ready {
+            Ready::Semantic(guard) if matches!(step.expect, Some(Expect::Delivery {})) => {
+                return self.deliver(run, step, *guard).map(|()| None);
+            }
+            ready => ready,
+        };
         let r = &mut *self.r;
         let trace = &mut *self.trace;
         let window = &mut *self.window;
@@ -2769,12 +2790,9 @@ impl Attempt<'_, '_> {
                     .wait_until
                     .as_ref()
                     .ok_or_else(|| Fault::refuse("invalid_read_step"))?;
-                let proof = if let Some(id) = page_wait(step) {
-                    let Some(Subject::Container(anchor)) = self.subjects.get(&container_key(id))
-                    else {
-                        return Err(Fault::refuse("invalid_anchor"));
-                    };
-                    let found = wait_page(run.binding, state, anchor, window)?;
+                let proof = if let Some(anchor) = page_anchor(step, self.subjects)? {
+                    let armed = arm_page(run.binding, state, anchor, window, false)?;
+                    let found = poll_page(run.binding, armed, window)?;
                     let proof = json!({"predicate":frame::digest(&serde_json::to_vec(state)?),
                         "matched":found});
                     r.matched = Some(found);
@@ -3081,6 +3099,85 @@ impl Attempt<'_, '_> {
     }
 }
 
+impl Attempt<'_, '_> {
+    /// Press a control whose effect nothing proves, because the caller asked
+    /// for it. The step stays UNPROVED. Only the caller's own condition, unmet
+    /// before the click, lets the Run go on in the same document. It names a
+    /// state of the page, never what caused it.
+    fn deliver(
+        &mut self,
+        run: &mut Grounding<'_>,
+        step: &Step,
+        guard: SemanticGuard<'_>,
+    ) -> Result<()> {
+        let (r, window) = (&mut *self.r, &mut *self.window);
+        let proposal = r.proposal_id.clone().unwrap_or_default();
+        run.admit(&guard, window)?;
+        let b = &mut *run.binding;
+        let target = guard.id().to_owned();
+        let subject = Subject::from_binding(b, &target)?;
+        precondition(b, step, Some(&subject), self.subjects, window)?;
+        let until = step.wait_until.as_ref();
+        let (mut page, mut selected) = (None, None);
+        if let Some(predicate) = until {
+            if let Some(anchor) = page_anchor(step, self.subjects)? {
+                // Too little room refuses before the condition touches the page.
+                window.prepare_input(Input::Browser)?;
+                page = Some(arm_page(b, predicate, anchor, window, true)?);
+            } else {
+                selected = predicate_target(step, predicate, Some(&subject), self.subjects)?;
+                let met = sample(b, predicate, selected, window)?;
+                require(!met, "condition_already_met")?;
+            }
+        }
+        let sent = (|| {
+            let (effect, _) = Delivery {
+                b: &mut *run.binding,
+                window,
+                r,
+                trace: self.trace,
+            }
+            .browser_transition(step, BrowserInput::Click { target })?;
+            r.native_outcome = Some("delivered".into());
+            let reason = match effect["kind"].as_str() {
+                Some("document_changed") => "rotated_document",
+                Some("modal_opened") => "js_dialog_open",
+                Some("unproved") if until.is_none() => {
+                    effect["reason"].as_str().unwrap_or("effect_unproved")
+                }
+                _ => "effect_unproved",
+            };
+            let Some(predicate) = until.filter(|_| reason == "effect_unproved") else {
+                return Err(Fault::refuse(reason));
+            };
+            run.succeed(&guard, window).map(|()| predicate)
+        })();
+        let b = &mut *run.binding;
+        // A condition that is never polled ends with its click.
+        if let (Err(_), Some((document, _)), Some(browser)) = (&sent, &page, &mut b.owned_browser) {
+            browser.port.end_wait(document, r.dispatch_count == Some(0));
+        }
+        let predicate = sent?;
+        let result = match page {
+            Some(armed) => poll_page(b, armed, window).map(Some),
+            None => wait(b, predicate, selected, self.owner, window, false).map(|_| None),
+        };
+        r.matched = result.inspect_err(|e| {
+            if e.code == "wait_unmet" {
+                r.wait_outcome = Some("unmet".into());
+            }
+        })?;
+        r.wait_outcome = Some("verified".into());
+        // The condition was met, whatever the page does next. Only a following
+        // step needs the page to hold still.
+        if !self.last {
+            *self.handover = run.finish_delivery(guard, &proposal, window).err();
+        }
+        self.trace.successor_id = run.frame().ok().map(|f| f.frame_id.clone());
+        Ok(())
+    }
+}
+
 fn current(b: &Binding) -> Result<&Frame> {
     b.holder.ai()?;
     let f = &b
@@ -3210,6 +3307,17 @@ fn page_wait(step: &Step) -> Option<&str> {
     match step.wait_until.as_ref()?.container()? {
         Locator::Id { id } => Some(id),
         _ => None,
+    }
+}
+
+fn page_anchor<'a>(
+    step: &Step,
+    subjects: &'a HashMap<String, Subject>,
+) -> Result<Option<&'a Anchor>> {
+    match page_wait(step).map(|id| subjects.get(&container_key(id))) {
+        None => Ok(None),
+        Some(Some(Subject::Container(anchor))) => Ok(Some(anchor)),
+        Some(_) => Err(Fault::refuse("invalid_anchor")),
     }
 }
 
@@ -3925,12 +4033,26 @@ impl Source for PageProbe<'_> {
     }
 }
 
-fn wait_page(
+fn page_port(b: &mut Binding) -> Result<&mut crate::cdp::ProfilePort> {
+    let browser = b
+        .owned_browser
+        .as_mut()
+        .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+    owned_cdp_deadline(&mut browser.port)?;
+    Ok(&mut browser.port)
+}
+
+type PageWait = (crate::cdp::OwnedDocument, Progress);
+
+/// Take the baseline of a page wait. A `fresh` one never continues the
+/// baseline that an earlier unmet wait left, and puts it aside.
+fn arm_page(
     b: &mut Binding,
     predicate: &Predicate,
     anchor: &Anchor,
-    window: &mut StepWindow<'_>,
-) -> Result<run_protocol::Matched> {
+    window: &StepWindow<'_>,
+    fresh: bool,
+) -> Result<PageWait> {
     let want = match predicate {
         Predicate::Appears { role, name, .. } => Want::Appears {
             role: role.clone(),
@@ -3945,45 +4067,57 @@ fn wait_page(
     current(b)?;
     let document = PageProbe::document(b, window)?;
     let control = b.control;
-    let port = |b: &mut Binding| -> Result<()> {
-        let browser = b
-            .owned_browser
-            .as_mut()
-            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
-        owned_cdp_deadline(&mut browser.port)
-    };
-    port(b)?;
     let life = window.deadline().saturating_duration_since(Instant::now());
-    let browser = b.owned_browser.as_mut().expect("checked above");
-    let result = browser
-        .port
-        .begin_wait(&document, anchor, want, control, life)
-        .and_then(|progress| {
-            window.observe(&mut PageProbe {
-                b: &mut *b,
-                document: document.clone(),
-                progress,
-            })
-        });
-    let result = result.map_err(|e| match e.code.as_str() {
+    let begun = page_port(b)?.begin_wait(&document, anchor, want, control, life, fresh);
+    match begun {
+        Ok(progress) => Ok((document, progress)),
+        Err(e) => Err(page_fault(b, e)),
+    }
+}
+
+fn poll_page(
+    b: &mut Binding,
+    (document, progress): PageWait,
+    window: &mut StepWindow<'_>,
+) -> Result<run_protocol::Matched> {
+    // The click that a wait was armed for is part of its chain.
+    let control = b.control;
+    page_port(b)?.carry_wait(control);
+    let result = window.observe(&mut PageProbe {
+        b: &mut *b,
+        document: document.clone(),
+        progress,
+    });
+    end_page(b, &document, result)
+}
+
+fn end_page<T>(
+    b: &mut Binding,
+    document: &crate::cdp::OwnedDocument,
+    result: Result<T>,
+) -> Result<T> {
+    let result = result.map_err(|e| page_fault(b, e));
+    // The next Run of a chain continues an unmet or interrupted wait.
+    if !matches!(&result, Err(e) if matches!(e.code.as_str(), "wait_unmet" | "cancelled" | "disconnected"))
+        && let Ok(port) = page_port(b)
+    {
+        port.end_wait(document, false);
+    }
+    result
+}
+
+fn page_fault(b: &mut Binding, e: Fault) -> Fault {
+    match e.code.as_str() {
         "deadline" | "child_deadline" => Fault::refuse("wait_unmet"),
         // The renderer drops the isolated world with its document. The
         // navigation event can arrive after the failed read.
         "foreign_or_failed_reply" | "stale_target"
-            if port(b).is_ok() && check_document(b).is_err() =>
+            if page_port(b).is_ok() && check_document(b).is_err() =>
         {
             Fault::refuse("rotated_document")
         }
         _ => e,
-    });
-    // The next Run of a chain continues an unmet or interrupted wait.
-    if !matches!(&result, Err(e) if matches!(e.code.as_str(), "wait_unmet" | "cancelled" | "disconnected"))
-        && port(b).is_ok()
-        && let Some(browser) = b.owned_browser.as_mut()
-    {
-        browser.port.end_wait(&document);
     }
-    result
 }
 
 fn capture(b: &Binding, area: Rect) -> Result<Vec<u8>> {
@@ -4068,6 +4202,8 @@ enum Feedback {
     Stable(Visible),
     Navigation(Box<Navigation>),
     JoinedSince(u64),
+    /// Acknowledged input that the caller asked for without proof.
+    Delivered,
 }
 
 struct Visible {
@@ -4342,10 +4478,7 @@ impl Delivery<'_, '_> {
             .ok_or_else(|| Fault::refuse("owned_browser_required"))?
             .sample_source_access();
         let epoch = (b.geometry, b.control);
-        let next = b
-            .control
-            .checked_add(1)
-            .ok_or_else(|| Fault::refuse("invalid_epoch"))?;
+        require(b.control < u64::MAX, "invalid_epoch")?;
         let browser = b
             .owned_browser
             .as_mut()
@@ -4395,9 +4528,12 @@ impl Delivery<'_, '_> {
         };
         require(attempted, "unjoined_effect")?;
         self.trace.acknowledged(self.r);
-        b.refresh()?;
-        require((b.geometry, b.control) == epoch, "stale_frame")?;
-        b.control = next;
+        let refreshed = b.refresh();
+        let kept = (b.geometry, b.control) == epoch;
+        // The input spends its epoch. The events of its window have their own.
+        b.control += 1;
+        refreshed?;
+        require(kept, "stale_frame")?;
         if effect["kind"] == "unproved" {
             return Err(Fault::refuse(
                 effect["reason"].as_str().unwrap_or("unjoined_effect"),
@@ -4456,11 +4592,8 @@ impl Delivery<'_, '_> {
             return Err(Fault::refuse("delivery_uncertain"));
         }
         self.trace.acknowledged(self.r);
-        // The checked write has acknowledged, but the delivery window may have closed.
-        if self.window.check().is_err() {
-            b.uncertain = true;
-            return Err(Fault::refuse("delivery_uncertain"));
-        }
+        // The delivery window may have closed since the ACK. That stops the plan, not the session.
+        self.window.check()?;
         Ok(baseline)
     }
 
@@ -4582,11 +4715,12 @@ fn key(keysym: &str) -> Result<Vec<u32>> {
 /// absolute deadline and takes a fresh local baseline after that hover.
 pub(super) struct BrowserPress<'a, 'w> {
     window: &'a mut StepWindow<'w>,
-    kind: Input,
+    pub(super) kind: Input,
     area: Rect,
     pressed: &'a mut Vec<u8>,
     moved: &'a mut bool,
     condition: Option<&'a Predicate>,
+    pub(super) requested: bool,
 }
 
 impl BrowserPress<'_, '_> {
@@ -4796,14 +4930,14 @@ impl Delivery<'_, '_> {
             "unsupported_capability",
         )?;
         let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
-        let document = matches!(step.expect, Some(Expect::Document {}));
-        let supported = if document {
-            navigation && field.navigates()
-        } else {
-            !navigation || form
+        let requested = matches!(step.expect, Some(Expect::Delivery {}));
+        let supported = match step.expect {
+            Some(Expect::Document {}) => navigation && field.navigates(),
+            Some(Expect::Delivery {}) => navigation,
+            _ => !navigation || form,
         };
         require(supported, "unsupported_expectation")?;
-        let kind = if navigation {
+        let kind = if navigation && !requested {
             Input::Navigation
         } else {
             Input::Browser
@@ -4856,7 +4990,7 @@ impl Delivery<'_, '_> {
         } else {
             None
         };
-        let readback = if form {
+        let readback = if form || requested {
             None
         } else {
             let fields = at
@@ -4892,6 +5026,7 @@ impl Delivery<'_, '_> {
             pressed: &mut pressed,
             moved: &mut self.r.motion,
             condition: step.precondition.as_ref(),
+            requested,
         };
         self.trace.input_ns = Some(mono_ns());
         let result = b.browser_input_checked(&id, input, Some(press));
@@ -4899,8 +5034,9 @@ impl Delivery<'_, '_> {
             self.r.dispatch_count = None;
         }
         let (ack, _) = result?;
+        // Window events after the input add to its epoch.
         if ack["frame_id"] != id
-            || ack["control_epoch"].as_u64() != self.r.epoch[0].checked_add(1)
+            || ack["control_epoch"].as_u64() <= Some(self.r.epoch[0])
             || ack["sequence"] != self.r.sequence[0]
         {
             self.r.dispatch_count = None;
@@ -4912,11 +5048,11 @@ impl Delivery<'_, '_> {
         if let Some(interpose) = AFTER_BROWSER_TRANSITION_ACK.take() {
             interpose();
         }
-        if self.window.check().is_err() {
-            b.uncertain = true;
-            return Err(Fault::refuse("delivery_uncertain"));
-        }
+        self.window.check()?;
         let effect = ack["effect"].clone();
+        if requested {
+            return Ok((effect, Feedback::Delivered));
+        }
         if effect["kind"] == "unproved" {
             return Err(Fault::refuse(
                 effect["reason"].as_str().unwrap_or("unjoined_effect"),

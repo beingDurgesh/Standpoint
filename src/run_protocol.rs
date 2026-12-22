@@ -439,9 +439,14 @@ pub enum Action {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Expect {
     State {},
-    Region { r#box: Rect },
+    Region {
+        r#box: Rect,
+    },
     Value {},
     Document {},
+    /// Known delivery alone. The step ends UNPROVED and stops the Run, unless
+    /// its own `wait_until`, unmet before the click, is met after it.
+    Delivery {},
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -695,12 +700,19 @@ impl Step {
         if let Some(predicate) = &self.precondition {
             predicate.check(frame, index, self.timeout_ms, false)?;
         }
+        let delivery = matches!(self.expect, Some(Expect::Delivery {}));
         if let Some(predicate) = &self.wait_until {
-            // A page wait has a start of its own. An input step or a single
-            // sample does not.
+            // A page wait has a start of its own. A proved input step or a
+            // single sample does not.
             require(
-                predicate.container().is_none() || matches!(self.action, Action::Wait {}),
+                predicate.container().is_none()
+                    || delivery
+                    || matches!(self.action, Action::Wait {}),
                 "wait_step_required",
+            )?;
+            require(
+                !delivery || !matches!(predicate, Predicate::Event { .. }),
+                "invalid_event",
             )?;
             predicate.check(frame, index, self.timeout_ms, true)?;
         }
@@ -737,7 +749,8 @@ impl Step {
                 ));
             }
         };
-        // Name the field to correct with the kinds this target admits there.
+        // Name the field to correct with the kinds that can prove this target.
+        // `delivery` proves nothing, so it is never offered as a correction.
         // contracts/wire.py recomputes both from the submitted plan.
         let unsupported = |field: &str, kinds: &str| {
             let path = format!("/steps/{index}/{field}/kind");
@@ -772,8 +785,10 @@ impl Step {
             Expect::Region { .. } => "region",
             Expect::Value {} => "value",
             Expect::Document {} => "document",
+            Expect::Delivery {} => "delivery",
         };
-        if !proofs.split(" | ").any(|kind| kind == proof) {
+        let pressed = delivery && route == Route::Cdp && matches!(self.action, Action::Click {});
+        if !pressed && !proofs.split(" | ").any(|kind| kind == proof) {
             return Err(unsupported("expect", proofs));
         }
         frame
@@ -1078,6 +1093,24 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    /// Settled inputs and passed reads. Nothing else counts in the prefix.
+    pub fn proved(&self) -> bool {
+        matches!(self.status, StepStatus::Settled | StepStatus::Passed)
+    }
+
+    /// The next step may run: this one is proved, or it is a requested
+    /// delivery whose own condition was met. That one stays UNPROVED.
+    pub fn goes_on(&self) -> bool {
+        self.proved()
+            || self.status == StepStatus::Unproved
+                && self.delivered()
+                && self.wait_outcome.as_deref() == Some("verified")
+    }
+
+    pub(crate) fn delivered(&self) -> bool {
+        self.native_outcome.as_deref() == Some("delivered")
+    }
+
     fn check(&self) -> Result<()> {
         require(
             usize::from(self.index) < MAX_STEPS
@@ -1099,7 +1132,8 @@ impl Receipt {
         use StepStatus::*;
         require(
             self.matched.as_ref().is_none_or(|found| {
-                self.status == Passed
+                self.status != Settled
+                    && self.goes_on()
                     && self.wait_outcome.as_deref() == Some("verified")
                     && match found {
                         Matched::Appears { .. } => true,
@@ -1108,7 +1142,7 @@ impl Receipt {
             }),
             "invalid_receipt",
         )?;
-        if matches!(self.status, Settled | Passed) {
+        if self.goes_on() {
             let [old_epoch, epoch] = self.epoch;
             let [old_sequence, sequence] = self.sequence;
             require(
@@ -1119,16 +1153,23 @@ impl Receipt {
                 "invalid_receipt",
             )?;
             require(
-                if self.status == Settled {
-                    (epoch > old_epoch || sequence > old_sequence)
-                        && self
-                            .stability_policy
-                            .as_deref()
-                            .is_some_and(|p| !p.trim().is_empty())
-                        && self.stability_ms.is_some_and(|ms| ms <= self.elapsed_ms)
-                        && self.native_outcome.as_deref() == Some("verified")
-                } else {
-                    self.evidence_digest.is_some() || self.wait_outcome.is_some()
+                match self.status {
+                    Settled => {
+                        (epoch > old_epoch || sequence > old_sequence)
+                            && self
+                                .stability_policy
+                                .as_deref()
+                                .is_some_and(|p| !p.trim().is_empty())
+                            && self.stability_ms.is_some_and(|ms| ms <= self.elapsed_ms)
+                            && self.native_outcome.as_deref() == Some("verified")
+                    }
+                    Passed => self.evidence_digest.is_some() || self.wait_outcome.is_some(),
+                    // A requested delivery is acknowledged and carries no proof.
+                    _ => {
+                        self.ack == Some(true)
+                            && self.proposal_id.is_some()
+                            && self.evidence_digest.is_none()
+                    }
                 },
                 "invalid_receipt",
             )?;
@@ -1285,25 +1326,28 @@ impl Reply {
                 "receipt_mismatch",
             )?;
         }
-        let prefix = self
-            .receipts
-            .iter()
-            .take_while(|r| matches!(r.status, Settled | Passed))
-            .count();
+        self.check_progress()
+    }
+
+    /// The proved prefix and the step that stopped. The Run can go on past a
+    /// delivery, so the stop can lie behind the prefix.
+    pub(crate) fn check_progress(&self) -> Result<()> {
+        use StepStatus::*;
+        let count =
+            |goes: fn(&Receipt) -> bool| self.receipts.iter().take_while(|r| goes(r)).count();
         require(
-            prefix == usize::from(self.verified_prefix),
+            usize::from(self.verified_prefix) == count(Receipt::proved),
             "invalid_prefix",
         )?;
-        let suffix = &self.receipts[prefix..];
+        let reached = count(Receipt::goes_on);
+        let rest = &self.receipts[reached..];
         require(
             match self.status {
-                RunStatus::Completed => {
-                    prefix > 0 && suffix.is_empty() && self.stop_index.is_none()
-                }
-                RunStatus::Pending => suffix.is_empty() && self.stop_index.is_none(),
+                RunStatus::Completed => reached > 0 && rest.is_empty() && self.stop_index.is_none(),
+                RunStatus::Pending => rest.is_empty() && self.stop_index.is_none(),
                 RunStatus::Stopped | RunStatus::Cancelled => {
-                    self.stop_index == Some(self.verified_prefix)
-                        && suffix.split_first().is_some_and(|(stop, tail)| {
+                    self.stop_index.map(usize::from) == Some(reached)
+                        && rest.split_first().is_some_and(|(stop, tail)| {
                             stop.status != NotAttempted
                                 && tail
                                     .iter()

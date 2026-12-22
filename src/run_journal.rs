@@ -219,7 +219,7 @@ impl Record {
 
     fn check_intent(&self, intent: &Intent) -> Result<()> {
         require(
-            self.receipts.last().is_none_or(|r| verified(r.status)),
+            self.receipts.last().is_none_or(Receipt::goes_on),
             "corrupt_journal",
         )?;
         self.begin_step(
@@ -343,30 +343,28 @@ impl Record {
         for (index, r) in self.receipts.iter().enumerate() {
             self.check_receipt(index, r)?;
         }
-        let prefix = self
-            .receipts
-            .iter()
-            .take_while(|r| verified(r.status))
-            .count();
-        let (status, stop_index, reason) = if let Some(stop) = self.receipts.get(prefix) {
-            require(self.receipts.len() == prefix + 1, "corrupt_journal")?;
+        let count =
+            |goes: fn(&Receipt) -> bool| self.receipts.iter().take_while(|r| goes(r)).count();
+        let (prefix, reached) = (count(Receipt::proved), count(Receipt::goes_on));
+        let (status, stop_index, reason) = if let Some(stop) = self.receipts.get(reached) {
+            require(self.receipts.len() == reached + 1, "corrupt_journal")?;
             let status = if stop.status == StepStatus::CancelledBeforeInput {
                 RunStatus::Cancelled
             } else {
                 RunStatus::Stopped
             };
             let (epoch, sequence, reason) = (stop.epoch[1], stop.sequence[1], stop.reason.clone());
-            for i in prefix + 1..total {
+            for i in reached + 1..total {
                 let mut skipped = self.receipt(i, None, epoch, sequence)?;
                 skipped.status = StepStatus::NotAttempted;
                 skipped.dispatch_count = Some(0);
                 skipped.reason = "not_attempted".into();
-                skipped.custody.clone_from(&self.receipts[prefix].custody);
+                skipped.custody.clone_from(&self.receipts[reached].custody);
                 skipped.encode()?;
                 self.receipts.push(skipped);
             }
-            (status, Some(prefix as u8), reason)
-        } else if prefix == total {
+            (status, Some(reached as u8), reason)
+        } else if reached == total {
             (RunStatus::Completed, None, "completed".into())
         } else {
             (RunStatus::Pending, None, "pending".into())
@@ -395,10 +393,6 @@ impl Record {
         )?;
         Ok(reply)
     }
-}
-
-fn verified(status: StepStatus) -> bool {
-    matches!(status, StepStatus::Settled | StepStatus::Passed)
 }
 
 // A run owns one fixed extent: a claim and at most two frames per step.
@@ -1144,7 +1138,7 @@ impl<'a> Run<'a> {
             self.staged = Some(flight);
         }
         let committed = &self.record.receipts[i];
-        self.fenced = !verified(committed.status);
+        self.fenced = !committed.goes_on();
         Ok(committed)
     }
 }

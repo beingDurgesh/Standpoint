@@ -146,6 +146,9 @@ class ObservationEvidence:
 
 
 def public_target(identity, role, name, bounds, *, enabled, focused, editable, source, actions, select=None):
+    if role == "slider" and source == "cdp":
+        # A focused slider takes its value through type. No key effect names a slider value.
+        actions = [action for action in actions if action != "key"]
     row = {"id": identity, "role": role, "name": name, "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True)),
            "enabled": enabled, "focused": focused, "editable": editable, "source": source, "actions": actions}
     if select is not None:

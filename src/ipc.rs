@@ -793,6 +793,7 @@ fn run_capabilities() -> Value {
         "select": "unsupported_capability",
         "activation_min_room_ms": RunInput::Navigation.room().as_millis() as u32,
         "click": {
+            "delivery": {"editable": "unsupported_expectation", "activation": "unproved"},
             "state": {"editable": "settles", "activation": "unsupported_expectation",
                       "handled_form_submit": "settles"},
             "document": {"editable": "unsupported_expectation", "activation": "unsupported_expectation",
@@ -1029,31 +1030,18 @@ struct StepIdentity {
 fn verify_snapshot(saved: &run::Reply, proof: Option<&RunProof>) -> Result<()> {
     use run::{RunStatus::*, StepStatus::*};
     let rows = &saved.receipts;
-    let prefix = rows
-        .iter()
-        .take_while(|r| matches!(r.status, Settled | Passed))
-        .count();
     require(
-        !saved.evidence_policy.is_empty()
-            && rows.len() <= run::MAX_STEPS
-            && usize::from(saved.verified_prefix) == prefix,
+        !saved.evidence_policy.is_empty() && rows.len() <= run::MAX_STEPS,
         "invalid_prefix",
     )?;
-    let tail = &rows[prefix..];
+    saved.check_progress()?;
     require(
-        match saved.status {
-            Completed => prefix > 0 && tail.is_empty() && saved.stop_index.is_none(),
-            Pending => tail.is_empty() && saved.stop_index.is_none() && prefix < run::MAX_STEPS,
-            Stopped | Cancelled => {
-                saved.stop_index == Some(saved.verified_prefix)
-                    && tail.split_first().is_some_and(|(stop, rest)| {
-                        stop.status != NotAttempted
-                            && (saved.status == Cancelled) == (stop.status == CancelledBeforeInput)
-                            && rest
-                                .iter()
-                                .all(|r| r.status == NotAttempted && r.custody == stop.custody)
-                    })
+        match saved.stop_index {
+            Some(at) => {
+                (saved.status == Cancelled)
+                    == (rows[usize::from(at)].status == CancelledBeforeInput)
             }
+            None => saved.status == Completed || rows.len() < run::MAX_STEPS,
         },
         "invalid_stop_index",
     )?;

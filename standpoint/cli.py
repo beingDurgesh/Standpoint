@@ -34,7 +34,7 @@ from uuid import uuid4
 from contracts.wire import WireError, positive, sha256
 from standpoint.computer_use import (
     ComputerUseError, PlannerRefused, UnsettledAction, _proposal_digest, cancel_native_frame, describe_native_frame,
-    validate_proposal_reply,
+    native_status, validate_proposal_reply,
 )
 from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
 from standpoint.coordinator import (
@@ -198,6 +198,12 @@ def _parser(*, host_errors=False):
     deletion = commands.add_parser(
         "profile-delete", help="delete one persistent browser profile and the sign-ins it keeps")
     deletion.add_argument("name", help="name given to the profile when a session opened it")
+    view = commands.add_parser(
+        "view", help="watch a live session in a window of this desktop, and take control of it",
+        description="List this user's live sessions and who controls each one. With an ID, or when there is only "
+                    "one session, open its window. Closing the window leaves the session as it is.",
+    )
+    view.add_argument("session", nargs="?", metavar="ID", help="session to open, as listed or longer")
     run = commands.add_parser(
         "run", help="retired task execution or an explicitly attached native replay",
         epilog="Native attachment form: standpoint run --task-file TASK_FILE --fixture-dir FIXTURE_DIR "
@@ -226,8 +232,9 @@ def _parser(*, host_errors=False):
     control = commands.add_parser("control", help="dispatch Standpoint control requests as JSON lines")
     control.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     for command in (mcp, control):
-        command.add_argument("--viewer", choices=("private", "none"), default="none",
-                             help="omit the passive viewer (default), or opt into a private Xvfb seat")
+        command.add_argument("--viewer", choices=("private", "desktop", "none"), default="none",
+                             help="none (default), a live window on this desktop for each new session, "
+                                  "or a passive viewer on a private Xvfb seat")
         command.epilog = (
             "Task-free sessions retain the newest proved-closed runs. Set STANDPOINT_MAX_RETAINED_RUNS "
             "to a nonnegative decimal integer (0 prunes every proved-closed run). "
@@ -1272,6 +1279,97 @@ class _SessionViewer:
             raise first_error
 
 
+class _DesktopWindow:
+    """Show a session in a live window on the display of whoever started this command."""
+
+    process = None
+
+    def start(self, allocation, focus="quiet"):
+        display = CALLER_DISPLAY.fullmatch(os.environ.get("DISPLAY", ""))
+        require(display is not None, "a window needs a local X display in DISPLAY")
+        binding = allocation.binding
+        argv = [_viewer_binary(), "--socket", allocation.socket, "--session", binding["session"],
+                "--display", f":{display[1]}", "--xauthority",
+                os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority",
+                "--target", f"{binding['display']},{binding['xauthority']}", "--window", focus]
+        # The window may outlive this command, so its log is not a file of the run.
+        with os.fdopen(os.memfd_create("viewer"), "w+b") as log:
+            self.process = subprocess.Popen(argv, env=VIEWER_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=log, start_new_session=True)
+            with self.process.stdout as ready:
+                try:
+                    event, _ = _read_json_line(ready.fileno(), b"", time.monotonic() + 5, name="viewer")
+                    require(event.get("event") == "ready", "the viewer ended before it showed its window")
+                except WireError as error:
+                    self.close()
+                    log.seek(0)
+                    raise WireError(log.read(4096).decode(errors="replace").strip() or str(error)) from error
+        return {"status": "desktop", "pid": self.process.pid}
+
+    def close(self, *, dispose=False):
+        if self.process is not None:
+            _stop_process(self.process)
+
+
+def _page_title(resident, session):
+    """The page title that the server of this Browser session holds from the AI's last observation."""
+    with suppress(OSError, TypeError, ValueError):
+        server = re.search(r"^PPid:\t(\d+)", (resident / "status").read_text(), re.M)[1]
+        for fd in Path(f"/proc/{server}/fd").iterdir():
+            with suppress(OSError):
+                if os.readlink(fd) == f"/memfd:standpoint-{session} (deleted)":
+                    return fd.read_text()
+    return ""
+
+
+def _live_sessions():
+    """This user's Program and Browser sessions, from the residents that serve them now."""
+    from standpoint._native import Client
+
+    for process in Path("/proc").iterdir():
+        try:
+            if not process.name.isdecimal() or process.stat().st_uid != os.getuid():
+                continue
+            argv = (process / "cmdline").read_text().split("\0")
+            if Path(argv[0]).name != "standpoint-host" or "--work-dir" not in argv:
+                continue
+            run = Path(argv[argv.index("--work-dir") + 1]).parent
+            private_directory(run)
+            opened = json.loads((run / "allocation.json").read_bytes())
+            binding, host = opened["session"], opened["resources"]["host"]
+            socket = host["socket"]
+            require(host["pid"] == int(process.name) and binding["mode"] == "owned", "foreign resident")
+            client = Client(Path(socket["path"]), peer=(socket["dev"], socket["ino"], host["pid"], host["start_time"]))
+            require(client.verify_peer() == binding["host"], "foreign resident")
+            status = native_status(client.session(binding["session"]))
+            windows = status.get("program_windows", {}).get("windows") or [
+                {"title": _page_title(process, binding["session"])}]
+            title = max(windows, key=lambda row: row.get("focused", False))["title"]
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            # A resident that is starting, closing or borrowed has no session to watch.
+            continue
+        holder = "none" if status.get("input_fenced") else status["holder"]
+        yield SimpleNamespace(
+            id=binding["session"], binding=binding, socket=socket["path"],
+            control={"ai": "AI", "human": "human"}.get(holder, "none"),
+            title="".join(filter(str.isprintable, title)) or Path(binding["binding"]["executable"]).name)
+
+
+def _view(wanted):
+    sessions = sorted(_live_sessions(), key=lambda row: row.id)
+    if wanted is None:
+        print("ID      CONTROL  SESSION" if sessions else "No live sessions.")
+        for row in sessions:
+            print(f"{row.id[:6]}  {row.control:<7}  {row.title}")
+        if len(sessions) != 1:
+            return OK
+    else:
+        sessions = [row for row in sessions if row.id.startswith(wanted)]
+        require(len(sessions) == 1, f"{len(sessions)} live sessions match {wanted}")
+    _DesktopWindow().start(sessions[0], "front")
+    return OK
+
+
 class _RunViewer:
     """Own a native viewer and collect its independent X11 observations."""
 
@@ -2190,10 +2288,23 @@ def _verified_stop(binding, session, reply, display):
             "binding": binding["binding"], "removed_verified": True}
 
 
+def _retry_busy(fn, *args, seconds=1.5):
+    """Repeat a call that the resident refused before running it, as while a viewer samples the session."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return fn(*args)
+        except ValueError as error:
+            if ("session_busy" not in (getattr(error, "code", None), getattr(error.__cause__, "code", None))
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(.02)
+
+
 def _close_visual(binding, session, display, receipt):
     proof = receipt["stop"] = {"session": session.id}
     try:
-        proof["native"] = session.close()
+        proof["native"] = _retry_busy(session.close, seconds=5)
     except ValueError as exc:
         proof["native"] = {"rc": getattr(exc, "rc", None), "code": getattr(exc, "code", None),
                            "detail": getattr(exc, "detail", str(exc))}
@@ -3052,10 +3163,11 @@ def _reclaim_transports(runs):
 class _DynamicAllocation:
     """One coordinator actor's private resident, display and application custody."""
 
-    def __init__(self, runs, launch, *, selected_release=None, show_viewer=False):
+    def __init__(self, runs, launch, *, selected_release=None, show_viewer=False, desktop=False):
         self.runs, self.launch = runs, launch
         self.selected_release = selected_release
         self.show_viewer, self.viewer = show_viewer, None
+        self.desktop = desktop
         suffix = b64encode(uuid4().bytes, altchars=b"-_").decode("ascii").rstrip("=")
         self.run_id = f"s{suffix}"
         self.run = runs / self.run_id
@@ -3180,14 +3292,15 @@ class _DynamicAllocation:
                                self.receipt, "receipt_output_error")
 
     def start_viewer(self):
-        if not self.show_viewer:
+        if not self.show_viewer and not self.desktop:
             return
-        self.viewer = _SessionViewer()
+        self.viewer = _DesktopWindow() if self.desktop else _SessionViewer()
         receipt = {"backend": "x11", "native_wayland": "wayland_unsupported"}
         try:
             receipt.update(self.viewer.start(self))
         except OPERATION_ERRORS as error:
-            receipt.update(status="unavailable", reason=getattr(error, "code", None) or "viewer_startup_unproved")
+            reason = str(error) if self.desktop else "viewer_startup_unproved"
+            receipt.update(status="unavailable", reason=getattr(error, "code", None) or reason)
             try:
                 self._close_viewer()
             except OPERATION_ERRORS:
@@ -3209,19 +3322,7 @@ class _DynamicAllocation:
     def verify_human_return(self, status):
         """Prove the returning receiver and release the frame credit before the agent observes."""
         self._check_paths()
-        deadline = time.monotonic() + 1.5
-
-        def retry_busy(fn, *args):
-            while True:
-                try:
-                    return fn(*args)
-                except ValueError as error:
-                    if ("session_busy" not in (getattr(error, "code", None), getattr(error.__cause__, "code", None))
-                            or time.monotonic() >= deadline):
-                        raise
-                    time.sleep(.02)
-
-        frame = retry_busy(self.session.capture)
+        frame = _retry_busy(self.session.capture)
         failed, cancel_detail = False, None
         try:
             meta = _native_reply(frame.metadata, "invalid returning frame")
@@ -3229,7 +3330,7 @@ class _DynamicAllocation:
                     for k in ("host", "session", "control_epoch")), "invalid returning receiver")
             binding = self.binding["binding"]
             if "instance" in self.binding:
-                retry_busy(program_window, self.session, binding, meta, status)
+                _retry_busy(program_window, self.session, binding, meta, status)
             else:
                 require(all(meta[k] == binding[k] for k in ("xid", "pid", "start_time")),
                         "foreign returning receiver")
@@ -3962,8 +4063,9 @@ def _serve_control(args, runs, *, selected_release=None):
             return allocation
         if launch["kind"] == "vm":
             return _PreparedVmAllocation(runs, launch, selected_release=selected_release)
+        viewer = getattr(args, "viewer", "none")
         return _DynamicAllocation(runs, launch, selected_release=selected_release,
-                                  show_viewer=getattr(args, "viewer", "none") == "private")
+                                  show_viewer=viewer == "private", desktop=viewer == "desktop")
 
     with cancel.signals():
         for name, reason in _reclaim_transports(runs).items():
@@ -4149,6 +4251,8 @@ def main(argv=None):
             require(args.viewer_geometry is None, "--viewer-geometry is unavailable for attached runs")
         if args.command == "tasks":
             raise WireError("TASKS_RETIRED")
+        if args.command == "view":
+            return _view(args.session)
         if args.command in {"mcp", "control"}:
             require(all(value is None for value in (args.task, args.profile, args.surface, args.entry,
                                                     args.storage_key, args.open_file)), "TASK_ALLOCATION_RETIRED")

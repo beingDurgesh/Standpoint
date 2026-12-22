@@ -184,7 +184,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm", "contracts/launch-v1.schema.json#/$defs/Receiver"],
           "handler": "standpoint.coordinator:SessionActor.open",
           "guards": ["transport principal", "approved launch or task", "owned binding or operator-linked receiver and lease publication"],
-          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned session and request a ready view with ready_include and optional ocr_languages.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
+          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned session and request a ready view with ready_include and optional ocr_languages. ready_include takes the words of include on observe.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
           "proof": [
             {
               "level": "custody_verified",
@@ -197,7 +197,7 @@
           "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
           "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
           "description": "Open an owned session or adopt one operator-linked selection by receiver id. A Browser profile with mode persistent keeps its sign-ins under name.",
-          "input_sha256": "6f9401303acbdc8682f9cd44c8f1b5e786924731ccc85336816dfaed22c403c9",
+          "input_sha256": "bea85e6454275e2938c9983e9a55b8e374db6a2110a8e53d212aa0f6cd5f2c3e",
           "branches": {
             "launch": ["program", "browser", "vm", "receiver"]
           }
@@ -466,7 +466,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
-          "live_offers": ["Submit an action for the current observation and request a successor view.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
+          "live_offers": ["Submit an action for the current observation and request a successor view. successor_include takes the words of include on observe.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "In a Browser view, type enters accents and line breaks exactly in the focused field or rich editor, and moves a focused slider to a number. Disabled controls have enabled false and no actions.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
@@ -480,8 +480,8 @@
           "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts letters, digits, arithmetic operators, Enter, navigation keys, F1–F12 and KP_* keypad keys. Optional Ctrl, Alt and Shift modifiers are written in that order. The private keymap determines the available physical keys and keypad state.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "foreign_clipboard_owner", "clipboard_source_unproved"],
-          "description": "Act on a fresh observation. context is the top-level context string of its reply, and action is a kind that its capabilities.actions lists. type takes ASCII and key takes a few keys. type_visible and key_visible take the rest. A region is where the change should show.",
-          "input_sha256": "5a8079e468b2c04a2d6aaf028a67837aac66e3e46bbe45ec2bd0e16922abb553",
+          "description": "Act on a fresh observation. context is the top-level context string of its reply, and action is a kind that its capabilities.actions lists. type takes ASCII, and accents and line breaks too in a Browser field. key takes a few keys. type_visible and key_visible take the rest. A region is where the change should show.",
+          "input_sha256": "ef3757bd135a6568bad98ad8beb42388ca864130b0527d8f610a01f2e16cfe6a",
           "branches": {
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"]
           }
@@ -697,7 +697,7 @@
           "profiles": ["D", "P", "P-viewer"],
           "surfaces": ["Browser"],
           "lane": "cdp",
-          "parameters": ["text"],
+          "parameters": ["text", "profile D adds Unicode and line breaks up to 14336 UTF-8 bytes as JSON, in fields of up to 65536 UTF-16 units"],
           "executor": "standpoint/coordinator.py::OwnedBrowser.execute → src/cdp.rs::ProfilePort::owned_input",
           "effect": "Exact replacement joined to structured-field-value and a stable focused field.",
           "proof": [
@@ -949,7 +949,7 @@
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
-          "parameters": ["NFC text up to 1024 UTF-8 bytes after normalization", "region", "literal tab and line feed require a focused textarea for exact insertion"],
+          "parameters": ["NFC text up to 1024 UTF-8 bytes after normalization", "region", "literal tab and line feed require a focused textarea or rich editor for exact insertion", "ASCII text with line feeds in a rich editor requires type"],
           "executor": "standpoint/coordinator.py::SessionActor.propose → src/authority.rs::Visual::execute_visual",
           "effect": "Proved focus and changed crop. Exact editable text joins the owned document, field value and selection.",
           "proof": [
@@ -1316,11 +1316,11 @@
           ],
           "remedies": ["-32602", "REFUSED", "RUN_REPLY_UNCERTAIN"],
           "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with only schema, mode and the original run_id on the owning connection. When a REFUSED reply has result.path, correct that step. Reuse its context with a new run_id only if next_action offers it.",
-          "limits": ["Use the evidence policy and route limits in result.run.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof.", "The page waits appears and text_stable need a Browser and a wait step. They send no input and prove no earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
+          "limits": ["Use the evidence policy and route limits in result.run.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof.", "A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. It stops the Run unless its wait_until was unmet before the click (else condition_already_met, not sent) and is met after it in the same document. The condition proves a page state, not that the click caused it.", "The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. A wait step sends no input. Neither proves an earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
           "cost": "One bounded native call for execute or rejoin.",
-          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation", "wait_step_required"],
-          "description": "Execute a bounded plan from a live observation, whose top-level context string it spends, or rejoin its committed prefix. Batch form work: click each field's issued ID (expect state), type into the same ID (expect value), then end with one supported submit. Skip the click where the view already offers type. In a Browser, submit with a click on the submit or link ID, or Enter in a form field (expect document). Issued IDs take click, type or key. A point or match takes click_at, right_click, scroll, type or key, with expect region and the box that should change. In a Browser, observe again after a point step before using IDs. Target session is only for serial VMs. Copy evidence_policy from result.run. Give each step more than its route's min_room_ms, and Browser submits and Enter more than cdp_steps.activation_min_room_ms. Leave the same room for the last step in the run's timeout_ms. To wait for a Browser answer, use a wait step with wait_until appears (one new button or link by role and name) or text_stable (the text changed, then stayed the same for for_ms), and an issued control inside the watched pane as container. After wait_unmet, observe and send the same wait again with the same container ID. A refusal with result.path names the step to correct.",
-          "input_sha256": "c340edec82c788ebbaabed5b43bf9687010ecb5c624447d89c1597a83e0d5301"
+          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation", "wait_step_required", "condition_already_met"],
+          "description": "Execute a bounded plan from a live observation, whose top-level context string it spends, or rejoin its committed prefix. Batch form work: click each field's issued ID (expect state), type into the same ID (expect value), then end with one supported submit. Skip the click where the view already offers type. In a Browser, submit with a click on the submit or link ID, or Enter in a form field (expect document). Issued IDs take click, type or key. A point or match takes click_at, right_click, scroll, type or key, with expect region and the box that should change. In a Browser, observe again after a point step before using IDs. Target session is only for serial VMs. Copy evidence_policy from result.run. Give each step more than its route's min_room_ms, and Browser submits and Enter more than cdp_steps.activation_min_room_ms. Leave the same room for the last step in the run's timeout_ms. To wait for a Browser answer, use a wait step with wait_until appears (one new button or link by role and name) or text_stable (the text changed, then stayed the same for for_ms), and an issued control inside the watched pane as container. A script button (a menu, Load more, Save) proves nothing beforehand and is refused unless you ask: expect delivery clicks it, reports UNPROVED and stops. Give that step a wait_until that is not true yet, such as appears, and the Run goes on once it is met. Never resend an UNPROVED click before observing. After wait_unmet, observe and send the same wait again with the same container ID. A refusal with result.path names the step to correct.",
+          "input_sha256": "f047044727f0c3b1cafaeceac889da8236b420ebd2bb2b451df2ed736441fcc6"
         }
       ]
     },
@@ -1670,6 +1670,28 @@
             {
               "level": "custody_verified",
               "predicate": "Hold the profile's exclusive lease, prove that no browser runs on it and remove its directory.",
+              "evidence": "absent"
+            }
+          ]
+        }
+      ]
+    },
+    "standpoint.cli.view": {
+      "mcp_name": null,
+      "aliases": [],
+      "purpose": "Let a person watch a live session on their desktop and take control of it.",
+      "lane_profiles": ["CLI"],
+      "cli": ["view"],
+      "variants": [
+        {
+          "profiles": ["CLI"],
+          "template": "cli-main",
+          "handler": "standpoint.cli:_view",
+          "live_offers": ["List this user's live sessions and who controls each one.", "Open one session's window on the current desktop."],
+          "proof": [
+            {
+              "level": "read_only",
+              "predicate": "Pin each resident of this user before reading its session. Only an acknowledged take in the window opens an input channel.",
               "evidence": "absent"
             }
           ]

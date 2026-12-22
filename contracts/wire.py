@@ -63,7 +63,9 @@ def _step_expected(steps, path):
     if match[2] == "action/kind":
         return "unsupported_expectation", () if admitted else {actions}
     proofs = ({"region"} if target in ("point", "match") else {"value"} if action == "type" else
-              {"state"} if target == "session" else {"state", "state | document"})
+              # A Browser admits a requested delivery on this click. Only a Program names a correction.
+              {"state"} if target == "session" or (action, proof) == ("click", "delivery") else
+              {"state", "state | document"})
     return "unsupported_expectation", {kinds for kinds in proofs if admitted and proof not in kinds.split(" | ")}
 
 

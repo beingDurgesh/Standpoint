@@ -1041,6 +1041,8 @@ struct WatchedWindows {
     program: Option<ProgramWindows>,
     /// The startup dialog of the next `enroll_program`.
     startup: Option<StartupDialog>,
+    /// The display revision of the last input, plus this resident's own focus moves since.
+    sent: u64,
     /// Active Program drawable and deferred normal departures into its descendants.
     child_focus: Option<(u32, u8)>,
     /// Also observe events consumed by refresh and publication during settlement.
@@ -1100,8 +1102,6 @@ struct ProgramInput {
     acknowledged: Instant,
     /// Windows from this index on opened after the input.
     next: u32,
-    /// The display revision at the ACK, plus this resident's own focus moves.
-    revision: u64,
     /// The ACK epoch, plus one for each keyboard grab inside the receiver.
     control: u64,
     grabbed: bool,
@@ -3365,9 +3365,7 @@ impl Binding {
                 })?;
                 let revision = d.revision;
                 let moved = checked_focus_program(x, &w, &mut d, &owned);
-                if let Some(input) = &mut windows.input {
-                    input.revision += d.revision - revision;
-                }
+                self.dead.sent += d.revision - revision;
                 moved?;
             }
             let path = if with_focus {
@@ -3436,9 +3434,23 @@ impl Binding {
         .ok_or_else(|| Fault::refuse("stale_frame"))?;
         let d = deadline_display_lock(&p.display)?;
         d.idle()?;
-        require(d.revision == input.revision, "custody_unavailable")?;
+        require(d.revision == self.dead.sent, "custody_unavailable")?;
         require(!input.foreign, "foreign_focus")?;
         Ok(input)
+    }
+
+    /// Whether this display is private and nobody but the agent had it since the last input. It is
+    /// asked after the input, so an expired deadline cannot answer for the person.
+    fn agent_kept(&self) -> bool {
+        self.owned.is_some()
+            && !self.uncertain
+            && !self.retired
+            && self.holder.ai().is_ok()
+            && self.program.as_ref().is_none_or(|p| {
+                p.display
+                    .lock()
+                    .is_ok_and(|d| d.idle().is_ok() && d.revision == self.dead.sent)
+            })
     }
 
     /// Prove the window that the last checked input left active in this Program. Nothing is sent.
@@ -3800,7 +3812,12 @@ impl Binding {
         } else {
             Some(at.field(input.target())?)
         };
-        let room = modal_key.map_or_else(|| browser_input_cap(&input, field), |_| Duration::ZERO);
+        let room = match (&press, modal_key) {
+            (_, Some(_)) => Duration::ZERO,
+            // A run reserves a document only for the step that proves one.
+            (Some(press), None) => press.kind.room(),
+            (None, None) => browser_input_cap(&input, field),
+        };
         require_child_room(room)?;
         let epoch = (self.geometry, self.control);
         let next = self
@@ -3816,7 +3833,7 @@ impl Binding {
         // Passive facts of a legacy click for the private V1 observer. The
         // run's checked press proves its own visible effect.
         let mut feedback = None;
-        let result = timed("cdp", || -> Result<Output> {
+        let result = timed("cdp", || -> Result<Value> {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
                 .publication
@@ -3950,6 +3967,16 @@ impl Binding {
                         &mut attempted,
                         feedback,
                     ),
+                    None if press.as_ref().is_some_and(|press| press.requested) => {
+                        b.port.owned_requested_click(
+                            surface,
+                            &at.document,
+                            field,
+                            &input,
+                            next,
+                            &mut attempted,
+                        )
+                    }
                     None => b.port.owned_input(
                         surface,
                         &at.document,
@@ -3983,20 +4010,7 @@ impl Binding {
             self.refresh()?;
             require((self.geometry, self.control) == epoch, "stale_frame")?;
             authority_live()?;
-            self.control = next;
-            // Only the issued node newly focused by this acknowledged click
-            // carries the local facts. They ride beside the effect and never
-            // change it.
-            let facts = (effect == json!({"kind":"focused_control"}))
-                .then(|| feedback.as_ref()?.evidence())
-                .flatten();
-            let mut reply = json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
-                       "control_epoch":next,"effect":effect});
-            if let Some(facts) = facts {
-                reply["feedback"] = facts;
-                bound_click_feedback(&mut reply);
-            }
-            Ok(json_output(reply))
+            Ok(effect)
         });
         if click {
             self.owned_browser
@@ -4005,17 +4019,44 @@ impl Binding {
                 .port
                 .finish_click_trace();
         }
-        self.finish_browser_input(result, attempted, click, phase)
+        let effect = self.finish_browser_input(result, attempted, click, phase)?;
+        // The input spends its epoch. The events of its window have their own.
+        self.control += 1;
+        // Only the issued node newly focused by this acknowledged click
+        // carries the local facts. They ride beside the effect and never
+        // change it.
+        let facts = (effect == json!({"kind":"focused_control"}))
+            .then(|| feedback.as_ref()?.evidence())
+            .flatten();
+        let mut reply = json!({"frame_id":id,"sequence":self.sequence,"target":input.target(),
+                   "control_epoch":self.control,"effect":effect});
+        if let Some(facts) = facts {
+            reply["feedback"] = facts;
+            bound_click_feedback(&mut reply);
+        }
+        Ok(json_output(reply))
     }
 
+    /// The wire has the word on the arrival. After it, an error only leaves the effect unproved.
     fn finish_browser_input(
         &mut self,
-        result: Result<Output>,
+        result: Result<Value>,
         attempted: bool,
         click: bool,
         phase: &str,
-    ) -> Result<Output> {
+    ) -> Result<Value> {
         if attempted && let Err(error) = &result {
+            if self
+                .owned_browser
+                .as_ref()
+                .is_some_and(|browser| browser.port.input_answered())
+            {
+                let mut effect = json!({"kind":"unproved","reason":error.code});
+                if click {
+                    effect["diagnostic"] = json!(click_fault("post_effect", error.clone()).detail);
+                }
+                return Ok(effect);
+            }
             self.uncertain = true;
             self.revoke();
             let mut fault = Fault::refuse("delivery_uncertain");
@@ -4724,6 +4765,7 @@ impl Binding {
                 self.revoke();
             }
             require(self.grant.is_some(), "invalid_grant")?;
+            self.dead.sent = d.revision;
         }
         require(self.geometry == issued.0, "stale_geometry")?;
         require(self.control == issued.1, "stale_focus")?;
@@ -5013,6 +5055,8 @@ impl Binding {
             })
             .transpose()?;
         let mut attempted = false;
+        // The last release of this input has its reply. No later event takes that back.
+        let mut acknowledged = false;
         // The server of a Browser drag whose release is not proved.
         let mut held = None;
         let mut pointer_events = None;
@@ -5708,9 +5752,7 @@ impl Binding {
             };
             #[cfg(not(test))]
             let delivery = delivery.and_then(|delivery| delivery.end(&self.x).ok());
-            if d.is_none() {
-                x11::focus(&self.x, target)?;
-            }
+            acknowledged = true;
             Ok((delivery, None))
         };
         let mut dispatch = |mut staged: Option<_>| {
@@ -5857,29 +5899,22 @@ impl Binding {
                         &mut attempted,
                     )
                 })?;
+                acknowledged = true;
             }
             Ok(outcome)
         });
-        let outcome = if let Some(selection) = selection {
+        let result = if let Some(selection) = selection {
             let delivered = outcome.and_then(|outcome| {
                 selection.transfer(&self.w, transfer.expect("selection text"))?;
                 Ok(outcome)
             });
             let cleared = selection.clear();
+            // An offer that is still up can hand its text over later.
+            acknowledged &= cleared.is_ok();
             delivered.and_then(|outcome| cleared.map(|()| outcome))
         } else {
             outcome
         };
-        let result = outcome.and_then(|delivery| {
-            if d.is_none() {
-                self.refresh()?;
-                require(
-                    (self.geometry, self.control, self.w.xid) == (issued.0, issued.1, target),
-                    "delivery_uncertain",
-                )?;
-            }
-            Ok(delivery)
-        });
         #[cfg(test)]
         if let (Some(certificate), Err(error)) = (&rested, &result) {
             // The sealed credit was not turned into a known click.
@@ -5897,7 +5932,7 @@ impl Binding {
         {
             proof.stop_canvas(self);
         }
-        if attempted && result.is_err() {
+        if attempted && !acknowledged {
             self.uncertain = true;
             self.revoke();
             if let Some(server) = held {
@@ -5913,7 +5948,11 @@ impl Binding {
             }
             return Err(Fault::refuse("delivery_uncertain"));
         }
-        let delivery = result?;
+        let delivery = if acknowledged {
+            result.unwrap_or_default()
+        } else {
+            result?
+        };
         // H0: prove the bracket after ungrabbing X. Exactly this client's
         // checked press and release, the scoped receiver and source, and no
         // motion requested, delivered or raw. Anything less is not a known
@@ -6063,7 +6102,10 @@ impl Binding {
             a.destination = Some(w.clone());
             a.cut = FocusCut::Leaving;
             a.restack = true;
-            checked_focus_program(x, &w, &mut d, &members)?;
+            let revision = d.revision;
+            let moved = checked_focus_program(x, &w, &mut d, &members);
+            self.dead.sent += d.revision - revision;
+            moved?;
             drain(a, &mut self.dead)?;
             a.restack = false;
             a.valid()?;
@@ -8274,9 +8316,11 @@ fn bound_editable_reply(reply: &mut Value) -> Result<()> {
                 return Ok(());
             }
         }
-        let count = reply["terminal"]["dispatch_count"].take();
-        reply["terminal"] =
-            json!({"status":"unknown","dispatch_count":count,"reason":"ax_text_extent"});
+        // The effect goes. The facts of the wire stay.
+        let terminal = reply["terminal"].as_object_mut().unwrap();
+        terminal.retain(|key, _| matches!(key.as_str(), "dispatch_count" | "before" | "ack"));
+        terminal.insert("status".into(), json!("unproved"));
+        terminal.insert("reason".into(), json!("ax_text_extent"));
     }
     Ok(())
 }
@@ -8493,6 +8537,8 @@ impl Job {
             Err(e) => {
                 observation["status"] = json!(if observation["dispatch_count"] == 0 {
                     "refused"
+                } else if observation["ack"].is_object() && binding.agent_kept() {
+                    "unproved"
                 } else {
                     "unknown"
                 });
@@ -13676,7 +13722,6 @@ impl Visual {
                 receiver: source.xid,
                 acknowledged,
                 next: windows.next,
-                revision: q.focus.0,
                 control: b.control,
                 grabbed: false,
                 held: false,
@@ -13705,11 +13750,11 @@ impl Visual {
         {
             edit.history = None;
         }
-        if focus.is_some() && !delivery.is_some_and(|d| d.proved) {
-            b.uncertain = true;
-            b.revoke();
-            return Err(Fault::refuse("delivery_uncertain"));
-        }
+        // The server's record proves the receiver. The ACK has already proved the arrival.
+        require(
+            focus.is_none() || delivery.is_some_and(|d| d.proved),
+            "unjoined_effect",
+        )?;
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_SETTLE);
         // The Lab lane takes the armed proof at this split point. Its window

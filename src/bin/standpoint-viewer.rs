@@ -1,13 +1,12 @@
-//! Native passive X11 presentation. Only an acknowledged take opens an input channel.
+//! Native passive X11 presentation. Only an acknowledged take opens an input channel. A small process
+//! keeps that channel, so losing the window never takes the turn away from the human.
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use standpoint_engine::{
     Fault, Result,
     action::mono_ns,
-    authority::{
-        Operation,
-        custody::{Input, retryable_delivery, retryable_reconciliation},
-    },
+    authority::{Operation, custody::Input},
     budget::{Kind, RequestBudget},
     frame::{self, Frame},
     ipc::{self, Control},
@@ -19,8 +18,17 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     env,
-    io::Write,
-    path::PathBuf,
+    io::{BufRead, BufReader, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        linux::net::SocketAddrExt,
+        unix::{
+            net::{SocketAddr, UnixListener, UnixStream},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -43,6 +51,11 @@ const OBSERVE: Duration = Duration::from_secs(3);
 /// Receipt lines that may wait behind a stalled stdout reader.
 const RECEIPT_QUEUE: usize = 1024;
 const POLL: Duration = Duration::from_millis(80);
+/// Pace of a desktop window that is hidden, or whose picture stopped changing.
+const STILL: Duration = Duration::from_millis(250);
+/// How long a click on the button may wait for control, its acknowledgement included.
+const TAKE: Duration = Duration::from_secs(5);
+const BACKGROUND: [u8; 3] = [48, 54, 57];
 const EVENT_BATCH: usize = 128;
 type PendingPaint = (serde_json::Value, u16, u16, bool);
 
@@ -50,27 +63,38 @@ struct Viewer {
     socket: PathBuf,
     peer: ipc::PeerPin,
     session: String,
-    origin: (i16, i16),
+    place: Place,
+    seat: Seat,
     x: X,
-    /// The observation's own connection to display `display`, opened on first use and again after a
+    /// The observation's own connection to the seat, opened on first use and again after a
     /// runtime fault; `x` restores focus and never carries an observation.
     observer: Option<X>,
-    display: u16,
-    cookie: Vec<u8>,
     surface: Option<Surface>,
     frame: Option<Frame>,
-    control: Option<Control>,
+    pixels: Vec<u8>,
+    /// The human's turn.
+    control: Option<Hold>,
+    /// When no event was waiting. A later click may have waited since then.
+    drained: u64,
+    /// A click on the button that has no answer yet.
+    asked: Option<Hold>,
     prior_focus: Option<u32>,
-    held_keys: BTreeSet<u8>,
-    pressed_button: Option<bool>,
-    viewport_buttons: BTreeSet<u8>,
-    viewport_pointer: Option<(u16, u16)>,
-    status: String,
+    /// The left button went down on the bar's button.
+    pressed: bool,
+    /// Where the window shows its last complete presentation, and the size of that frame. Input
+    /// has no meaning while there is none.
+    presented: Option<(Layout, (u16, u16))>,
+    /// Where the pointer last was on the picture.
+    at: (u16, u16),
+    hidden: bool,
+    ready: bool,
     dirty: bool,
     try_early: bool,
     invalidated: Option<&'static str>,
     paints: u64,
     coalesced: u64,
+    /// Samples since the picture last changed.
+    still: u32,
     steals: u64,
     /// Last submitted presentation awaiting observation: its paint event, content size and
     /// whether the window could still be showing its content from an earlier presentation.
@@ -81,9 +105,146 @@ struct Viewer {
     stop: Arc<AtomicBool>,
     poll: Instant,
 }
+/// An X display and the authority file that opens it.
+struct Seat {
+    number: u16,
+    authority: PathBuf,
+}
+/// What a window is for.
+enum Place {
+    Endpoints,
+    /// The picture at its own size on a private seat, where every paint is witnessed.
+    Fixed((i16, i16)),
+    /// A window of the user's desktop with this title. It asks for no focus when `quiet`.
+    Desktop {
+        title: String,
+        quiet: bool,
+    },
+}
 /// Window size of a `width`×`height` frame: content, a gutter up to 300 pixels wide, and the bar.
 fn surface(width: u16, height: u16) -> (u32, u32) {
     (u32::from(width).max(300), u32::from(height) + BAR)
+}
+/// Where a window shows the picture, `[left, top, width, height]`, above its bar.
+#[derive(Clone, Copy)]
+struct Layout {
+    size: (u16, u16),
+    picture: [u16; 4],
+    bar: u16,
+}
+impl Layout {
+    /// The whole picture, centred above a bar `scale` times as high, up to `scale` times its size.
+    fn fit(size: (u16, u16), (width, height): (u16, u16), scale: u16) -> Self {
+        let bar = (BAR as u16 * scale).min(size.1);
+        let room = size.1 - bar;
+        let k = f32::from(scale)
+            .min(f32::from(size.0) / f32::from(width))
+            .min(f32::from(room) / f32::from(height));
+        let [w, h] = [width, height].map(|n| (f32::from(n) * k).round() as u16);
+        Self {
+            size,
+            picture: [(size.0 - w) / 2, (room - h) / 2, w, h],
+            bar,
+        }
+    }
+    /// The session's pixel under a point of the window.
+    fn point(&self, (x, y): (i16, i16), (width, height): (u16, u16)) -> Option<(u16, u16)> {
+        let [left, top, w, h] = self.picture;
+        let axis = |at: i16, from: u16, shown: u16, real: u16| {
+            let at = u32::try_from(i32::from(at) - i32::from(from)).ok()?;
+            (at < u32::from(shown))
+                .then(|| ((2 * at + 1) * u32::from(real) / (2 * u32::from(shown))) as u16)
+        };
+        Some((axis(x, left, w, width)?, axis(y, top, h, height)?))
+    }
+    fn on_button(&self, (x, y): (i16, i16), human: bool) -> bool {
+        let [.., left, _, right] = self.pill(human);
+        (left..right).contains(&x) && i32::from(y) >= i32::from(self.size.1 - self.bar)
+    }
+    /// Pixels in a grid step of the pill, fewer where the window has no room for `PILL` full ones.
+    fn unit(&self) -> i16 {
+        (self.bar / 16).min(self.size.0 / PILL).max(1) as i16
+    }
+    /// Columns of the pill centred in the bar: its left edge, the state's text, and the button's
+    /// left edge, text and right edge, which also ends the pill.
+    fn pill(&self, human: bool) -> [i16; 5] {
+        let unit = self.unit();
+        let [state, action] = LABELS[usize::from(human)].map(|text| letters(text, |_| ()));
+        let end = 30 + state + action;
+        let left = (self.size.0 as i16 - end * unit) / 2;
+        [0, 13, 18 + state, 24 + state, end].map(|column| left + column * unit)
+    }
+}
+/// `rgb` at another size. Each pixel is the mean of the source pixels that it touches.
+fn resize(rgb: &[u8], (width, height): (u16, u16), (w, h): (u16, u16)) -> Vec<u8> {
+    let span = |i: u16, from: u16, to: u16| {
+        let (i, from, to) = (usize::from(i), usize::from(from), usize::from(to));
+        i * from / to..((i + 1) * from).div_ceil(to)
+    };
+    let pixels = rgb.as_chunks::<3>().0;
+    let mut out = Vec::with_capacity(3 * usize::from(w) * usize::from(h));
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sum, mut count) = ([0; 3], 0);
+            for row in span(y, height, h) {
+                for pixel in &pixels[row * usize::from(width)..][span(x, width, w)] {
+                    for (sum, &value) in sum.iter_mut().zip(pixel) {
+                        *sum += u32::from(value);
+                    }
+                    count += 1;
+                }
+            }
+            out.extend(sum.map(|sum| (sum / count) as u8));
+        }
+    }
+    out
+}
+
+/// The letters of the bar as pen strokes: digit pairs `xy` on a grid with the baseline at 7.
+const LETTERS: [(char, &str); 21] = [
+    ('O', "204062654727050220"),
+    ('S', "514010010213445556471706"),
+    ('T', "0060 3037"),
+    ('Y', "003360 3337"),
+    ('a', "4332120306173746 4247"),
+    ('b', "0007 0312324346371706"),
+    ('c', "4332120306173746"),
+    ('e', "04444332120306173746"),
+    ('g', "4332120306173746 4248391908"),
+    ('h', "0007 0312324347"),
+    ('i', "0207 0000"),
+    ('k', "0007 4205 1447"),
+    ('l', "0007"),
+    ('n', "0207 0312324347"),
+    ('o', "223254553727050422"),
+    ('p', "0209 0312324346371706"),
+    ('r', "0207 031232"),
+    ('s', "43321203143546371706"),
+    ('t', "10162737 0232"),
+    ('u', "0206173746 4247"),
+    ('v', "022742"),
+];
+/// The state and the button's label, while observing and while the human has control.
+const LABELS: [[&str; 2]; 2] = [["Observing", "Take control"], ["You have control", "Stop"]];
+/// Grid steps of the wider pill.
+const PILL: u16 = 144;
+
+/// Hand each pen stroke of `text` to `stroke`, and return its width in grid steps.
+fn letters(text: &str, mut stroke: impl FnMut(Vec<[i16; 2]>)) -> i16 {
+    let mut at = 0;
+    for c in text.chars() {
+        let mut width = i16::from(c == ' ');
+        let letter = LETTERS.iter().find(|letter| letter.0 == c);
+        for points in letter.map_or("", |letter| letter.1).split_terminator(' ') {
+            let points = points.as_bytes().as_chunks::<2>().0.iter().map(|&[x, y]| {
+                width = width.max(i16::from(x - b'0'));
+                [at + i16::from(x - b'0'), i16::from(y - b'0')]
+            });
+            stroke(points.collect());
+        }
+        at += width + 2;
+    }
+    at - 2
 }
 /// Digests presented since the last proven paint: the window could still show any of them. A fixed
 /// Bloom filter bounds the memory; a false hit only withholds a receipt, a presented digest always hits.
@@ -435,7 +596,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(x: &X, width: u16, height: u16, passive: Option<(i16, i16)>) -> Result<Self> {
+    fn new(x: &X, width: u16, height: u16, place: &Place) -> Result<Self> {
         let screen = &x.setup().roots[0];
         let depth = screen.root_depth;
         let format = x.setup().pixmap_formats.iter().find(|f| f.depth == depth);
@@ -452,23 +613,24 @@ impl Surface {
         let xid = x.generate_id().map_err(Fault::runtime)?;
         let gc = x.generate_id().map_err(Fault::runtime)?;
         let font = x.generate_id().map_err(Fault::runtime)?;
-        let (left, top) = passive.unwrap_or_default();
+        let form = matches!(place, Place::Endpoints);
+        let origin = match place {
+            Place::Fixed(origin) => Some(*origin),
+            _ => None,
+        };
+        let (left, top) = origin.unwrap_or_default();
         let mut events = EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
             | EventMask::KEY_PRESS
             | EventMask::KEY_RELEASE;
-        if passive.is_some() {
+        if !form {
             events |= EventMask::VISIBILITY_CHANGE
                 | EventMask::FOCUS_CHANGE
                 | EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
                 | EventMask::POINTER_MOTION;
         }
-        let background = layout.pixel(if passive.is_some() {
-            [48, 54, 57]
-        } else {
-            FORM_BG
-        });
+        let background = layout.pixel(if form { FORM_BG } else { BACKGROUND });
         x.create_window(
             depth,
             xid,
@@ -481,22 +643,22 @@ impl Surface {
             WindowClass::INPUT_OUTPUT,
             screen.root_visual,
             &CreateWindowAux::new()
-                .override_redirect(u32::from(passive.is_some()))
+                .override_redirect(u32::from(origin.is_some()))
                 .background_pixel(background)
                 .event_mask(events),
         )?
         .check()?;
-        let title: &[u8] = if passive.is_some() {
-            b"Standpoint"
-        } else {
-            b"Standpoint endpoints"
+        let title = match place {
+            Place::Endpoints => "Standpoint endpoints",
+            Place::Fixed(_) => "Standpoint",
+            Place::Desktop { title, .. } => title,
         };
         x.change_property8(
             PropMode::REPLACE,
             xid,
             AtomEnum::WM_NAME,
             AtomEnum::STRING,
-            title,
+            title.as_bytes(),
         )?
         .check()?;
         x.change_property8(
@@ -511,16 +673,24 @@ impl Surface {
         let delete = x.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
         x.change_property32(PropMode::REPLACE, xid, protocols, AtomEnum::ATOM, &[delete])?
             .check()?;
-        if passive.is_none() {
-            // Fixed size, with the same minimum and maximum size hints as the original form.
+        if origin.is_none() {
+            let (w, h) = (u32::from(width), u32::from(height));
             let mut hints = [0; 18];
-            hints[0] = (1 << 4) | (1 << 5);
-            hints[5..9].copy_from_slice(&[
-                width.into(),
-                height.into(),
-                width.into(),
-                height.into(),
-            ]);
+            if form {
+                // Fixed size, with the same minimum and maximum size hints as the original form.
+                hints[0] = (1 << 4) | (1 << 5);
+                hints[5..9].copy_from_slice(&[w, h, w, h]);
+            } else {
+                hints[0] = (1 << 4) | (1 << 7);
+                let least = 300 * u32::from(scale(x));
+                hints[5..7].copy_from_slice(&[least, least * h / w]);
+                hints[11..15].copy_from_slice(&[w, h, w, h]);
+            }
+            if matches!(place, Place::Desktop { quiet: true, .. }) {
+                let time = x.intern_atom(false, b"_NET_WM_USER_TIME")?.reply()?.atom;
+                x.change_property32(PropMode::REPLACE, xid, time, AtomEnum::CARDINAL, &[0])?
+                    .check()?;
+            }
             x.change_property32(
                 PropMode::REPLACE,
                 xid,
@@ -533,6 +703,8 @@ impl Surface {
         let mut options = CreateGCAux::new()
             .background(background)
             .foreground(layout.pixel([244, 247, 250]))
+            .cap_style(CapStyle::ROUND)
+            .join_style(JoinStyle::ROUND)
             .graphics_exposures(0);
         let fixed = match x.open_font(font, b"fixed")?.check() {
             Ok(()) => true,
@@ -563,12 +735,14 @@ impl Surface {
                 && e.type_ == self.protocols && e.format == 32 && e.data.as_data32()[0] == self.delete)
     }
 
-    fn point(&self, x: i16, y: i16) -> Option<(u16, u16)> {
-        let (x, y) = (u16::try_from(x).ok()?, u16::try_from(y).ok()?);
-        (x < self.width && y < self.height).then_some((x, y))
-    }
-
-    fn put_rgb(&self, x: &X, width: u16, height: u16, rgb: &[u8], limit: usize) -> Result<()> {
+    fn put_rgb(
+        &self,
+        x: &X,
+        (at_x, at_y): (u16, u16),
+        (width, height): (u16, u16),
+        rgb: &[u8],
+        limit: usize,
+    ) -> Result<()> {
         let (w, h) = (usize::from(width), usize::from(height));
         let limit = limit / 4 * 4;
         // Core request length includes the 24-byte PutImage header and final protocol padding.
@@ -579,7 +753,7 @@ impl Surface {
         // Tile origins are signed. At the far edge a full tile may overlap its predecessor.
         let (last_x, last_y) = (w - columns, h - rows);
         require(
-            last_x.max(last_y) <= i16::MAX as usize,
+            (last_x + usize::from(at_x)).max(last_y + usize::from(at_y)) <= i16::MAX as usize,
             "presentation_geometry_changed",
         )?;
         let stride = self.layout.stride(columns);
@@ -599,8 +773,8 @@ impl Surface {
                     self.gc,
                     columns as u16,
                     rows as u16,
-                    left as i16,
-                    y as i16,
+                    left as i16 + at_x as i16,
+                    y as i16 + at_y as i16,
                     0,
                     self.layout.depth,
                     &packed,
@@ -623,72 +797,47 @@ impl Surface {
         Ok(())
     }
 
-    fn fill(&self, x: &X, color: [u8; 3], rect: Rectangle) -> Result<()> {
-        x.change_gc(
-            self.gc,
-            &ChangeGCAux::new().foreground(self.layout.pixel(color)),
-        )?;
-        x.poly_fill_rectangle(self.xid, self.gc, &[rect])?;
-        Ok(())
-    }
-
-    fn bar(&self, x: &X, f: &Frame, human: bool, status: &str) -> Result<()> {
-        let y =
-            i16::try_from(f.height).map_err(|_| Fault::refuse("presentation_geometry_changed"))?;
-        let half = self.width / 2;
-        let gray = [48, 54, 57];
-        let blue = [37, 86, 107];
-        let [left, right] = if human { [gray, blue] } else { [blue, gray] };
-        if f.width < self.width {
-            self.fill(
-                x,
-                gray,
-                Rectangle {
-                    x: f.width as i16,
-                    y: 0,
-                    width: self.width - f.width,
-                    height: f.height,
-                },
-            )?;
+    /// The bar: one state and one button. All of it changes colour with the state.
+    fn bar(&self, x: &X, shown: &Layout, human: bool, pressed: bool) -> Result<()> {
+        const WHITE: [u8; 3] = [255; 3];
+        let [back, inner, dot, mut button, label] = if human {
+            [[194, 65, 12], [154, 52, 18], WHITE, WHITE, [154, 52, 18]]
+        } else {
+            let blue = [37, 99, 235];
+            [BACKGROUND, [68, 76, 81], [74, 222, 128], blue, WHITE]
+        };
+        if pressed {
+            button = button.map(|channel| channel / 4 * 3);
         }
-        self.fill(
-            x,
-            left,
-            Rectangle {
-                x: 0,
-                y,
-                width: half,
-                height: BAR as u16,
-            },
-        )?;
-        self.fill(
-            x,
-            right,
-            Rectangle {
-                x: half as i16,
-                y,
-                width: self.width - half,
-                height: BAR as u16,
-            },
-        )?;
-        x.change_gc(
-            self.gc,
-            &ChangeGCAux::new().foreground(self.layout.pixel([244, 247, 250])),
-        )?;
-        for (left, top, label) in [
-            (8, 14, "Tomar el mando"),
-            (half as i16 + 8, 14, "Devolver a la IA"),
-            (8, 27, status),
-        ] {
-            let mut data = vec![0, 0];
-            data.extend(
-                label
-                    .chars()
-                    .take(254)
-                    .map(|c| if c.is_ascii_graphic() { c as u8 } else { b' ' }),
-            );
-            data[0] = (data.len() - 2) as u8;
-            x.poly_text8(self.xid, self.gc, left, y.saturating_add(top), &data)?;
+        let unit = shown.unit();
+        let middle = (shown.size.1 - shown.bar / 2) as i16;
+        // The server draws every shape as a line with round ends.
+        let draw = |line: &[[i16; 2]], width: i16, color| -> Result<()> {
+            let pen = ChangeGCAux::new()
+                .foreground(self.layout.pixel(color))
+                .line_width(u32::from(width.unsigned_abs()));
+            x.change_gc(self.gc, &pen)?;
+            let points: Vec<_> = line.iter().map(|&[x, y]| Point { x, y }).collect();
+            x.poly_line(CoordMode::ORIGIN, self.xid, self.gc, &points)?;
+            Ok(())
+        };
+        let [left, state, start, action, end] = shown.pill(human);
+        let round = 6 * unit;
+        let level = |from, to| [[from, middle], [to, middle]];
+        draw(&level(0, shown.size.0 as i16), shown.bar as i16, back)?;
+        draw(&level(left + round, end - round), 2 * round, inner)?;
+        draw(&level(left + 7 * unit, left + 7 * unit), 4 * unit, dot)?;
+        draw(&level(start + round, end - round), 2 * round, button)?;
+        let texts = LABELS[usize::from(human)];
+        for (text, from, color) in [(texts[0], state, WHITE), (texts[1], action, label)] {
+            let mut strokes = Vec::new();
+            letters(text, |stroke| strokes.push(stroke));
+            for mut stroke in strokes {
+                for [x, y] in &mut stroke {
+                    (*x, *y) = (from + *x * unit, middle + (2 * *y - 7) * unit / 2);
+                }
+                draw(&stroke, unit, color)?;
+            }
         }
         x.sync()?;
         Ok(())
@@ -726,21 +875,30 @@ fn detectable_repeat(x: &X) -> Result<()> {
     Ok(())
 }
 
+/// Scale of a desktop window's bar, and of its picture at most: 2 on a 4K desktop. Monitors side by
+/// side share one X screen, so the tighter direction decides.
+fn scale(x: &X) -> u16 {
+    let screen = &x.setup().roots[0];
+    let scale = (screen.width_in_pixels / 1920).min(screen.height_in_pixels / 1080);
+    scale.max(1)
+}
+
 impl Viewer {
+    fn desktop(&self) -> bool {
+        matches!(self.place, Place::Desktop { .. })
+    }
+    fn scale(&self) -> u16 {
+        if self.desktop() { scale(&self.x) } else { 1 }
+    }
     fn update(&mut self, budget: &RequestBudget) -> Result<()> {
         let sampled_ns = mono_ns();
-        let mut sample = ipc::call_pinned_with_budget(
-            &self.socket,
-            Operation::ViewCapture {
-                session: self.session.clone(),
-            },
-            Some(self.peer),
-            budget,
-        )?;
-        let f = sample
-            .frame
-            .take()
-            .ok_or_else(|| Fault::refuse("missing_frame"))?;
+        let (f, pixels) = match view(&self.socket, self.peer, &self.session, budget) {
+            // The desktop keeps its last picture while the session cannot be read.
+            Err(e) if self.desktop() && self.frame.is_some() && !over(self.peer, &e) => {
+                return self.present(None);
+            }
+            seen => seen?,
+        };
         if self.trace {
             eprintln!(
                 "view_received frame={} sha256={} ns={}",
@@ -749,39 +907,35 @@ impl Viewer {
                 mono_ns()
             );
         }
-        sample
-            .credit
-            .take()
-            .ok_or_else(|| Fault::refuse("missing_credit"))?
-            .release()?;
-        let (width, height) = surface(f.width, f.height);
-        require(
-            width <= i16::MAX as u32 && height <= i16::MAX as u32,
-            "presentation_geometry_changed",
-        )?;
-        let (width, height) = (width as u16, height as u16);
-        let fresh = self.surface.is_none();
-        if fresh {
-            let surface = Surface::new(&self.x, width, height, Some(self.origin))?;
-            emit(json!({"event": "ready", "xid": surface.xid, "pid": std::process::id()}));
-            self.surface = Some(surface);
-        }
-        if self.frame.as_ref().is_some_and(|old| {
-            old.geometry_epoch != f.geometry_epoch || (old.width, old.height) != (f.width, f.height)
-        }) || self
-            .control
-            .as_ref()
-            .is_some_and(|c| c.epoch != f.control_epoch)
+        // The session refuses all input of a turn once its window has moved, so the turn is over.
+        if let Some(hold) = &mut self.control
+            && hold.geometry != f.geometry_epoch
         {
-            self.teardown()?;
-            self.status = "Geometry or custody changed".into();
+            let returned = hold.call(Some(Input::Return));
+            // A keeper that has not left yet is asked again, or leaves by itself.
+            let ended = hold.ended;
+            if let Err(e) = returned {
+                self.report(&e);
+            }
+            if ended {
+                self.teardown()?;
+            }
+        }
+        if self.surface.is_none() {
+            self.open(&f)?;
+        }
+        let old = self.frame.as_ref();
+        if old.is_some_and(|old| {
+            old.geometry_epoch != f.geometry_epoch || (old.width, old.height) != (f.width, f.height)
+        }) {
+            self.pressed = false;
             self.dirty = true;
         }
-        let s = self.surface.as_mut().unwrap();
-        let changed = self.frame.as_ref().is_none_or(|old| {
-            old.sha256 != f.sha256 || old.width != f.width || old.height != f.height
-        });
-        if !self.dirty && !changed {
+        self.still += 1;
+        if old.is_none_or(|old| old.sha256 != f.sha256) {
+            self.still = 0;
+        }
+        if !self.dirty && self.still > 0 {
             self.coalesced += 1;
             if let Some(sink) = &mut self.measurement {
                 sink.view("viewer.coalesced", self.coalesced, &f);
@@ -789,51 +943,125 @@ impl Viewer {
             self.frame = Some(f);
             return Ok(());
         }
-        let size = self.x.get_geometry(s.xid)?.reply()?;
-        if (width, height) != (size.width, size.height) {
+        self.pixels = pixels;
+        self.frame = Some(f);
+        self.present(Some(sampled_ns))
+    }
+    fn open(&mut self, f: &Frame) -> Result<()> {
+        let (width, height) = if self.desktop() {
+            // Up to six tenths of the screen, so the window leaves the user's own work in sight.
+            let (screen, scale) = (&self.x.setup().roots[0], self.scale());
+            let k = f32::from(scale)
+                .min(f32::from(screen.width_in_pixels) * 0.6 / f32::from(f.width))
+                .min(f32::from(screen.height_in_pixels) * 0.6 / f32::from(f.height));
+            let [width, height] = [f.width, f.height].map(|n| (f32::from(n) * k) as u32);
+            (
+                width.max(300 * u32::from(scale)),
+                height + BAR * u32::from(scale),
+            )
+        } else {
+            surface(f.width, f.height)
+        };
+        require(
+            width.max(height) <= i16::MAX as u32,
+            "presentation_geometry_changed",
+        )?;
+        let surface = Surface::new(&self.x, width as u16, height as u16, &self.place)?;
+        self.x.map_window(surface.xid)?.check()?;
+        self.surface = Some(surface);
+        Ok(())
+    }
+    /// Keep a private window at the size of its picture, and visible.
+    fn settle_size(&mut self, size: (u16, u16)) -> Result<()> {
+        let s = self.surface.as_mut().unwrap();
+        let old = self.x.get_geometry(s.xid)?.reply()?;
+        if size != (old.width, old.height) {
             self.x
                 .configure_window(
                     s.xid,
                     &ConfigureWindowAux::new()
-                        .width(u32::from(width))
-                        .height(u32::from(height)),
+                        .width(u32::from(size.0))
+                        .height(u32::from(size.1)),
                 )?
                 .check()?;
             let actual = self.x.get_geometry(s.xid)?.reply()?;
             require(
-                (actual.width, actual.height) == (width, height),
+                (actual.width, actual.height) == size,
                 "presentation_geometry_changed",
             )?;
         }
-        s.width = width;
-        s.height = height;
-        if fresh || self.x.get_window_attributes(s.xid)?.reply()?.map_state == MapState::UNMAPPED {
+        (s.width, s.height) = size;
+        if self.x.get_window_attributes(s.xid)?.reply()?.map_state == MapState::UNMAPPED {
             self.x.map_window(s.xid)?.check()?;
         }
+        Ok(())
+    }
+    /// Show a fresh frame, taken at `sampled_ns`, or repair the last one. Only a private window
+    /// leaves a paint receipt: proving a paint reads the screen back under a server grab.
+    fn present(&mut self, sampled_ns: Option<u64>) -> Result<()> {
+        let Some(f) = self
+            .frame
+            .as_ref()
+            .filter(|_| self.dirty || sampled_ns.is_some())
+        else {
+            return Ok(());
+        };
+        let extent = (f.width, f.height);
+        if !self.desktop() {
+            let (width, height) = surface(f.width, f.height);
+            self.settle_size((width as u16, height as u16))?;
+        }
+        let (s, f) = (self.surface.as_ref().unwrap(), self.frame.as_ref().unwrap());
+        let mut shown = Layout::fit((s.width, s.height), extent, self.scale());
+        if !self.desktop() {
+            // The paint witness reads the picture from the corner.
+            shown.picture[0] = 0;
+        }
         let submitted_ns = mono_ns();
-        let limit = usize::from(self.x.setup().maximum_request_length) * 4;
-        s.put_rgb(
-            &self.x,
-            f.width,
-            f.height,
-            &sample.bytes,
-            limit.saturating_sub(24),
-        )?;
-        s.bar(&self.x, &f, self.control.is_some(), &self.status)?;
-        self.pending = Some((
-            paint_event(&f, sampled_ns, submitted_ns),
-            f.width,
-            f.height,
-            self.shown.contains(&f.sha256),
-        ));
-        self.invalidated = None;
-        self.try_early = true;
+        let limit = (usize::from(self.x.setup().maximum_request_length) * 4).saturating_sub(24);
+        let [left, top, width, height] = shown.picture;
+        // The server clears an exposed or resized window by itself.
+        if let Some((old, _)) = self.presented.take()
+            && old.picture != shown.picture
+        {
+            self.x.clear_area(false, s.xid, 0, 0, 0, 0)?;
+        }
+        if width > 0 && height > 0 {
+            let resized;
+            let pixels = if (width, height) == extent {
+                &self.pixels
+            } else {
+                resized = resize(&self.pixels, extent, (width, height));
+                &resized
+            };
+            s.put_rgb(&self.x, (left, top), (width, height), pixels, limit)?;
+        }
+        if self.dirty {
+            let pressed = self.pressed || self.asked.is_some();
+            s.bar(&self.x, &shown, self.control.is_some(), pressed)?;
+        }
+        self.dirty = false;
+        self.presented = Some((shown, extent));
+        if !self.hidden && !std::mem::replace(&mut self.ready, true) {
+            emit(json!({"event": "ready", "xid": s.xid, "pid": std::process::id()}));
+        }
+        let Some(sampled_ns) = sampled_ns else {
+            return Ok(());
+        };
         self.paints += 1;
         if let Some(sink) = &mut self.measurement {
-            sink.view("viewer.paint_frame", self.paints, &f);
+            sink.view("viewer.paint_frame", self.paints, f);
         }
-        self.frame = Some(f);
-        self.dirty = false;
+        if !self.desktop() {
+            self.pending = Some((
+                paint_event(f, sampled_ns, submitted_ns),
+                f.width,
+                f.height,
+                self.shown.contains(&f.sha256),
+            ));
+            self.invalidated = None;
+            self.try_early = true;
+        }
         Ok(())
     }
     /// Report whether the pending presentation is the viewer's own unobscured window showing the
@@ -844,7 +1072,7 @@ impl Viewer {
             return;
         };
         let xid = surface.xid;
-        let (observer, display, cookie) = (&mut self.observer, self.display, &self.cookie);
+        let (observer, seat) = (&mut self.observer, &self.seat);
         let invalidated = self.invalidated;
         if let Some(paint) = settle(
             &mut self.pending,
@@ -857,7 +1085,7 @@ impl Viewer {
                 }
                 on_observer(
                     observer,
-                    || x11::connect(display, cookie, None),
+                    || seat.connect(),
                     |x| observe(x, xid, sha, width, height),
                 )
             },
@@ -865,12 +1093,10 @@ impl Viewer {
             emit(paint);
         }
     }
+    /// Let go of the control channel and give the focus of a private seat back.
     fn teardown(&mut self) -> Result<()> {
-        self.control.take();
-        self.held_keys.clear();
-        self.pressed_button = None;
-        self.viewport_buttons.clear();
-        self.viewport_pointer = None;
+        self.control = None;
+        self.dirty = true;
         let (Some(prior), Some(s)) = (self.prior_focus, &self.surface) else {
             return Ok(());
         };
@@ -910,59 +1136,70 @@ impl Viewer {
         self.prior_focus = None;
         Ok(())
     }
+    /// Codes only: a detail could carry what the human typed.
     fn report(&mut self, e: &Fault) {
         self.dirty = true;
-        self.status = e.code.clone();
-        eprintln!("control {e}");
+        eprintln!("control {}", e.code);
     }
-    fn button(&mut self, take: bool) -> Result<()> {
-        let s = self.surface.as_ref().unwrap();
-        if take {
-            require(self.control.is_none(), "already_acquired")?;
-            let prior = self.x.get_input_focus()?.reply()?.focus;
-            let lease =
-                Control::take_pinned(&self.socket, self.frame.as_ref().unwrap(), self.peer)?;
-            self.prior_focus = Some(prior);
-            self.status = format!("Human | epoch {}", lease.epoch);
-            self.control = Some(lease);
-            x11::grabbed(&self.x, || {
-                require(
-                    self.x.get_input_focus()?.reply()?.focus == prior,
-                    "focus_mismatch",
-                )?;
-                self.x
-                    .set_input_focus(InputFocus::PARENT, s.xid, 0u32)?
-                    .check()?;
-                x11::focus(&self.x, s.xid)
-            })?;
-        } else {
-            let lease = self
-                .control
-                .as_mut()
-                .ok_or_else(|| Fault::refuse("take_required"))?;
-            x11::focus(&self.x, s.xid)?;
-            let ack = match lease.input(Input::Return) {
-                Err(e) if retryable_reconciliation(&e) => {
-                    self.report(&e);
-                    return Ok(());
-                }
-                result => result?,
-            };
-            self.status = format!("AI | epoch {}", ack["control_epoch"]);
+    /// Give this window the keyboard. A window manager has usually done so already.
+    fn focus(&mut self) -> Result<()> {
+        let xid = self.surface.as_ref().unwrap().xid;
+        let prior = self.x.get_input_focus()?.reply()?.focus;
+        if prior != xid {
+            if !self.desktop() {
+                self.prior_focus = Some(prior);
+            }
+            self.x
+                .set_input_focus(InputFocus::PARENT, xid, 0u32)?
+                .check()?;
+        }
+        Ok(())
+    }
+    /// Read the keeper's answer to a click on the button, once there is one. Later it speaks unasked
+    /// only to leave, once the turn is over.
+    fn answered(&mut self) -> Result<()> {
+        let left = |hold: &Hold| readable(hold.channel.get_ref(), 0);
+        if let Some(hold) = self.control.as_mut().filter(|hold| left(hold))
+            && let Err(e) = hold.receive()
+        {
+            self.report(&e);
+            x11::deadline(Instant::now() + OBSERVE);
+            return self.teardown();
+        }
+        if let Some(mut hold) = self.asked.take_if(|hold| left(hold)) {
+            self.dirty = true;
+            hold.receive()?;
+            // Only a click on this window takes the keyboard. A rejoined turn waits for one.
+            let clicked = hold.keeper.is_some();
+            self.control = Some(hold);
+            if clicked {
+                self.focus()?;
+            }
+        }
+        Ok(())
+    }
+    fn button(&mut self) -> Result<()> {
+        self.dirty = true;
+        if let Some(hold) = &mut self.control {
+            hold.call(Some(Input::Return))?;
             self.teardown()?;
+        } else if self.asked.is_none() {
+            self.asked =
+                Some(Hold::join(&self.session).map_or_else(|| Hold::ask(self.drained), Ok)?);
         }
         Ok(())
     }
     fn invalidate(&mut self, reason: &'static str) {
         self.dirty = true;
-        self.pressed_button = None;
+        self.pressed = false;
         if self.pending.is_some() {
             self.invalidated = Some(reason);
         }
     }
 
     fn input(&mut self, event: Event) -> Result<()> {
-        let Some(s) = &self.surface else {
+        let desktop = self.desktop();
+        let Some(s) = &mut self.surface else {
             return Ok(());
         };
         let xid = s.xid;
@@ -971,12 +1208,18 @@ impl Viewer {
             Event::ConfigureNotify(e)
                 if e.window == xid && (e.width, e.height) != (s.width, s.height) =>
             {
+                if desktop {
+                    (s.width, s.height) = (e.width, e.height);
+                }
+                self.presented = None;
                 self.invalidate("presentation_geometry_changed");
-                self.teardown()?;
+            }
+            Event::MapNotify(e) if e.window == xid => {
+                self.dirty |= std::mem::replace(&mut self.hidden, false);
             }
             Event::UnmapNotify(e) if e.window == xid => {
+                self.hidden = desktop;
                 self.invalidate("window_not_viewable");
-                self.teardown()?;
             }
             Event::VisibilityNotify(e) if e.window == xid => {
                 if e.state == Visibility::UNOBSCURED {
@@ -987,6 +1230,7 @@ impl Viewer {
             }
             Event::FocusIn(e)
                 if e.event == xid
+                    && !desktop
                     && self.control.is_none()
                     && e.detail != NotifyDetail::POINTER
                     && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
@@ -994,106 +1238,69 @@ impl Viewer {
                 self.steals += 1;
                 emit(json!({"event": "steal", "ns": mono_ns()}));
             }
-            Event::FocusOut(e)
-                if e.event == xid
-                    && self.control.is_some()
-                    // Explicit focus from PointerRoot ends the pointer's implied focus first.
-                    && e.detail != NotifyDetail::POINTER
-                    && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
-            {
-                self.dirty = true;
-                self.teardown()?;
-                self.status = "Focus lost".into();
+            // No release arrives for a key that goes up elsewhere. Control stays with the human.
+            Event::FocusOut(e) if e.event == xid && e.detail != NotifyDetail::POINTER => {
+                if let Some(hold) = &mut self.control {
+                    hold.call(None)?;
+                }
             }
             _ => {}
         }
-        let Some(frame) = &self.frame else {
-            return Ok(());
-        };
-        let Some(s) = &self.surface else {
-            return Ok(());
-        };
-        let content = |x, y| {
-            s.point(x, y)
-                .filter(|&(x, y)| x < frame.width && y < frame.height)
+        let point = |x, y| {
+            self.presented
+                .and_then(|(shown, extent)| shown.point((x, y), extent))
         };
         match event {
             Event::MotionNotify(e) if e.event == xid && e.response_type & 0x80 == 0 => {
-                if let (Some((x, y)), Some(lease)) =
-                    (content(e.event_x, e.event_y), &mut self.control)
+                if let (Some((x, y)), Some(hold)) = (point(e.event_x, e.event_y), &mut self.control)
                 {
-                    x11::focus(&self.x, xid)?;
-                    lease.input(Input::Motion { x, y })?;
-                    self.viewport_pointer = Some((x, y));
+                    self.at = (x, y);
+                    hold.call(Some(Input::Motion { x, y }))?;
                 }
             }
             Event::ButtonPress(e) | Event::ButtonRelease(e)
-                if e.event == xid && e.response_type & 0x80 == 0 && (1..=3).contains(&e.detail) =>
+                if e.event == xid && e.response_type & 0x80 == 0 && (1..=5).contains(&e.detail) =>
             {
                 let down = e.response_type == BUTTON_PRESS_EVENT;
-                let number = e.detail;
-                let bar = s
-                    .point(e.event_x, e.event_y)
-                    .filter(|&(_, y)| y >= frame.height)
-                    .map(|(x, _)| x < s.width / 2);
-                let content = content(e.event_x, e.event_y);
-                let previous_bar = if number == 1 {
-                    std::mem::replace(&mut self.pressed_button, if down { bar } else { None })
-                } else {
-                    None
-                };
-                if !down && self.viewport_buttons.contains(&number) {
-                    let (x, y) = content
-                        .or(self.viewport_pointer)
-                        .expect("acknowledged press position");
-                    x11::focus(&self.x, xid)?;
-                    self.control.as_mut().unwrap().input(Input::Button {
-                        button: number,
-                        down,
-                        x,
-                        y,
-                    })?;
-                    self.viewport_buttons.remove(&number);
-                } else if down
-                    && let Some((x, y)) = content
-                    && let Some(lease) = &mut self.control
-                {
-                    x11::focus(&self.x, xid)?;
-                    lease.input(Input::Button {
-                        button: number,
-                        down,
-                        x,
-                        y,
-                    })?;
-                    self.viewport_pointer = Some((x, y));
-                    self.viewport_buttons.insert(number);
-                } else if !down
-                    && let Some(take) = previous_bar
-                    && bar == Some(take)
-                {
-                    self.dirty = true;
-                    self.button(take)?;
+                let point = point(e.event_x, e.event_y);
+                if e.detail == 1 {
+                    let human = self.control.is_some();
+                    let on = self
+                        .presented
+                        .is_some_and(|(shown, _)| shown.on_button((e.event_x, e.event_y), human));
+                    let pressed = std::mem::replace(&mut self.pressed, down && on);
+                    self.dirty |= pressed != self.pressed;
+                    if pressed && !down && on {
+                        return self.button();
+                    }
                 }
+                if self.control.is_none() || (down && point.is_none()) {
+                    return Ok(());
+                }
+                if down {
+                    self.focus()?;
+                }
+                // A release outside the picture ends the drag where it last was.
+                self.at = point.unwrap_or(self.at);
+                let (x, y) = self.at;
+                self.control.as_mut().unwrap().call(Some(Input::Button {
+                    button: e.detail,
+                    down,
+                    x,
+                    y,
+                }))?;
             }
             Event::KeyPress(e) | Event::KeyRelease(e)
                 if e.event == xid && e.response_type & 0x80 == 0 =>
             {
-                if let Some(lease) = &mut self.control {
+                if let Some(hold) = &mut self.control {
                     let code = e.detail;
-                    let down = e.response_type == KEY_PRESS_EVENT;
-                    if if down {
-                        self.held_keys.insert(code)
-                    } else {
-                        self.held_keys.remove(&code)
-                    } {
-                        x11::focus(&self.x, xid)?;
-                        let symbols = self.x.get_keyboard_mapping(code, 1)?.reply()?.keysyms;
-                        lease.input(Input::Key {
-                            code,
-                            symbols,
-                            down,
-                        })?;
-                    }
+                    let symbols = self.x.get_keyboard_mapping(code, 1)?.reply()?.keysyms;
+                    hold.call(Some(Input::Key {
+                        code,
+                        symbols,
+                        down: e.response_type == KEY_PRESS_EVENT,
+                    }))?;
                 }
             }
             _ => (),
@@ -1108,6 +1315,7 @@ impl Viewer {
             }
             x11::deadline(Instant::now() + OBSERVE);
             let Some(event) = self.x.poll_for_event()? else {
+                self.drained = mono_ns();
                 return Ok((true, false));
             };
             if self.surface.as_ref().is_some_and(|s| s.closes(&event)) {
@@ -1121,11 +1329,7 @@ impl Viewer {
                     return Err(e);
                 }
                 self.report(&e);
-                if self.prior_focus.is_some()
-                    && !retryable_delivery(&e)
-                    && !(e.rc == 2
-                        && matches!(e.code.as_str(), "already_acquired" | "unsupported_key"))
-                {
+                if self.control.as_ref().is_some_and(|hold| hold.ended) {
                     x11::deadline(Instant::now() + OBSERVE);
                     self.teardown()?;
                 }
@@ -1140,19 +1344,27 @@ impl Viewer {
             if closing {
                 return Ok(());
             }
-            if Instant::now() >= self.poll {
+            if let Err(e) = self.answered() {
+                self.report(&e);
+            }
+            // A desktop window answers a click or a new size at once.
+            if Instant::now() >= self.poll
+                || (self.dirty && self.desktop() && self.frame.is_some() && !self.hidden)
+            {
                 if let Err(e) = poll_step(
                     self,
                     x11::deadline,
                     |viewer, end| viewer.witness(end, false),
                     Viewer::update,
-                ) && !matches!(
-                    e.code.as_str(),
-                    "session_busy" | "late_frame" | "view_credit_exhausted"
-                ) {
-                    return Err(e);
+                ) && !busy(&e)
+                {
+                    // A desktop window ends with the session that it showed.
+                    let ended = self.desktop() && self.frame.is_some() && over(self.peer, &e);
+                    return if ended { Ok(()) } else { Err(e) };
                 }
-                self.poll = Instant::now() + POLL;
+                let still = self.still > 12 && self.control.is_none() && self.asked.is_none();
+                let slow = self.desktop() && (still || self.hidden);
+                self.poll = Instant::now() + if slow { STILL } else { POLL };
             } else if drained {
                 // Keep a slow expose probe within the idle time before the next capture.
                 if std::mem::take(&mut self.try_early) && self.invalidated.is_none() {
@@ -1183,6 +1395,336 @@ impl Viewer {
         }));
         cleanup
     }
+}
+
+/// One view of the session, with its credit given back.
+fn view(
+    socket: &Path,
+    peer: ipc::PeerPin,
+    session: &str,
+    budget: &RequestBudget,
+) -> Result<(Frame, Vec<u8>)> {
+    let capture = Operation::ViewCapture {
+        session: session.into(),
+    };
+    let mut view = ipc::call_pinned_with_budget(socket, capture, Some(peer), budget)?;
+    let (frame, credit) = (view.frame.take(), view.credit.take());
+    credit
+        .ok_or_else(|| Fault::refuse("missing_credit"))?
+        .release()?;
+    Ok((
+        frame.ok_or_else(|| Fault::refuse("missing_frame"))?,
+        view.bytes,
+    ))
+}
+/// Whether another request keeps the session from answering now.
+fn busy(e: &Fault) -> bool {
+    matches!(
+        e.code.as_str(),
+        "session_busy" | "late_frame" | "view_credit_exhausted"
+    )
+}
+/// Whether a failed read means that the session is over.
+fn over(peer: ipc::PeerPin, e: &Fault) -> bool {
+    e.code == "retired_session" || x11::start(peer.pid).ok() != Some(peer.start)
+}
+/// Whether `fd` has something to read, or has closed, within `ms` milliseconds.
+fn readable(fd: impl AsFd, ms: u64) -> bool {
+    let wait = Timespec::try_from(Duration::from_millis(ms)).ok();
+    poll(&mut [PollFd::new(&fd, PollFlags::IN)], wait.as_ref()).is_ok_and(|ready| ready > 0)
+}
+
+/// A window's end of the channel to the process that keeps the human's turn.
+struct Hold {
+    channel: BufReader<UnixStream>,
+    keeper: Option<Child>,
+    /// Where the session's window was when the turn began.
+    geometry: u64,
+    /// The turn is over, or never came.
+    ended: bool,
+}
+/// Name under which a later window finds the turn that a lost one left with the human.
+fn turn(session: &str) -> std::io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(format!("standpoint-control-{session}"))
+}
+fn same_user(stream: &UnixStream) -> bool {
+    rustix::net::sockopt::socket_peercred(stream)
+        .is_ok_and(|peer| peer.uid == rustix::process::getuid())
+}
+impl Hold {
+    fn new(stream: UnixStream, keeper: Option<Child>) -> Self {
+        Self {
+            channel: BufReader::new(stream),
+            keeper,
+            geometry: 0,
+            ended: false,
+        }
+    }
+    /// Start a keeper that tries to take control until `TAKE` after `since`.
+    fn ask(since: u64) -> Result<Self> {
+        let (ours, theirs) = UnixStream::pair()?;
+        let end = since + TAKE.as_nanos() as u64;
+        let keeper = Command::new("/proc/self/exe")
+            .arg0("standpoint-viewer")
+            .args(env::args_os().skip(1))
+            .args(["--hold", &end.to_string()])
+            .stdin(OwnedFd::from(theirs))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self::new(ours, Some(keeper)))
+    }
+    fn join(session: &str) -> Option<Self> {
+        let stream = UnixStream::connect_addr(&turn(session).ok()?).ok()?;
+        same_user(&stream).then(|| Self::new(stream, None))
+    }
+    fn receive(&mut self) -> Result<()> {
+        let mut line = String::new();
+        self.ended = self.channel.read_line(&mut line).unwrap_or(0) == 0;
+        if self.ended {
+            if let Some(keeper) = &mut self.keeper {
+                let _ = keeper.wait();
+            }
+            return Err(Fault::refuse("custody_lost"));
+        }
+        let reply: std::result::Result<u64, String> = serde_json::from_str(&line)?;
+        self.geometry = reply.map_err(|code| Fault::refuse(&code))?;
+        Ok(())
+    }
+    /// Deliver one input, or let go of every held key and button.
+    fn call(&mut self, input: Option<Input>) -> Result<()> {
+        let line = json!(input).to_string() + "\n";
+        // A keeper that is gone shows in the answer.
+        let _ = self.channel.get_mut().write_all(line.as_bytes());
+        self.receive()?;
+        if matches!(input, Some(Input::Return)) {
+            let _ = self.receive();
+        }
+        Ok(())
+    }
+}
+
+impl Seat {
+    fn new(display: &str, authority: &str) -> Result<Self> {
+        let authority = PathBuf::from(authority);
+        require(authority.is_absolute(), "invalid_authority")?;
+        Ok(Self {
+            number: local_display(display)?,
+            authority,
+        })
+    }
+    fn connect(&self) -> Result<X> {
+        let cookie = x11::cookie(&self.authority, self.number)?;
+        x11::connect(self.number, &cookie, None)
+    }
+    /// Read this display's keyboard layout, or replace it, with the compiler of its X server.
+    fn keyboard(&self, layout: Option<&[u8]>) -> Result<Vec<u8>> {
+        let display = format!(":{}", self.number);
+        let mut child = Command::new("xkbcomp")
+            .env("XAUTHORITY", &self.authority)
+            .args(match layout {
+                Some(_) => ["-w0", "-", &display],
+                None => ["-xkb", &display, "-"],
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(layout.unwrap_or_default())?;
+        drop(stdin);
+        let output = child.wait_with_output()?;
+        require(output.status.success(), "keyboard_layout_unavailable")?;
+        Ok(output.stdout)
+    }
+}
+
+/// The human's turn. It outlives the window and ends with a return or with the session.
+struct Kept {
+    control: Control,
+    /// The release of every key and button that the session holds down.
+    held: Vec<serde_json::Value>,
+    /// The session's X connection and seat, and the human's seat.
+    keyboard: Option<(X, Seat, Seat)>,
+    /// The session's own layout, while it borrows the human's.
+    own: Option<Vec<u8>>,
+}
+impl Kept {
+    /// A key or button counts as held, or as released, only once the session has said so.
+    fn deliver(&mut self, mut input: serde_json::Value) -> Result<()> {
+        let down = input["down"] == true;
+        let held = self
+            .held
+            .iter()
+            .position(|held| ["code", "button"].iter().all(|id| held[id] == input[id]));
+        if input["down"].is_boolean() && held.is_some() == down {
+            return Ok(());
+        }
+        if let (Some(code), Some((x, session, human))) = (input["code"].as_u64(), &self.keyboard) {
+            let symbols = || -> Result<_> {
+                Ok(json!(
+                    x.get_keyboard_mapping(code as u8, 1)?.reply()?.keysyms
+                ))
+            };
+            // Native custody ends on a key whose symbols differ from those that the human pressed.
+            if down && symbols()? != input["symbols"] {
+                let layout = human.keyboard(None)?;
+                if self.own.is_none() {
+                    self.own = Some(session.keyboard(None)?);
+                }
+                session.keyboard(Some(&layout))?;
+                require(symbols()? == input["symbols"], "unsupported_key")?;
+            }
+            input["symbols"] = symbols()?;
+        }
+        self.control.input(serde_json::from_value(input.clone())?)?;
+        // A held button goes up where the pointer last was.
+        for held in self.held.iter_mut().filter(|held| held["x"].is_u64()) {
+            if input["x"].is_u64() {
+                (held["x"], held["y"]) = (input["x"].clone(), input["y"].clone());
+            }
+        }
+        if let Some(held) = held {
+            self.held.remove(held);
+        } else if down {
+            input["down"] = false.into();
+            self.held.push(input);
+        }
+        Ok(())
+    }
+    fn restore_layout(&mut self) -> Result<()> {
+        if let (Some((_, session, _)), Some(own)) = (&self.keyboard, &self.own) {
+            session.keyboard(Some(own))?;
+            self.own = None;
+        }
+        Ok(())
+    }
+    /// Deliver one input. A return, or none, first lets go of everything.
+    fn input(&mut self, input: serde_json::Value) -> Result<()> {
+        let returning = input["kind"] == "return";
+        if returning || input.is_null() {
+            while let Some(held) = self.held.first() {
+                self.deliver(held.clone())?;
+            }
+        }
+        if returning {
+            // The AI types with the session's own layout as soon as control is back.
+            self.restore_layout()?;
+        }
+        if input.is_null() {
+            return Ok(());
+        }
+        self.deliver(input)
+    }
+}
+/// Take control before `end` for the window at the other end of stdin, and keep it until a return.
+/// The resident fences a session for good when its control stream closes, so no window owns it.
+fn run_keeper(
+    socket: PathBuf,
+    session: String,
+    end: u64,
+    keyboard: Option<(X, Seat, Seat)>,
+) -> Result<()> {
+    let _ = rustix::process::setsid();
+    let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let mut window = Some(BufReader::new(UnixStream::from(stdin)));
+    let peer = ipc::pin_peer(&socket)?;
+    let (control, geometry) = loop {
+        let budget = RequestBudget::current(Kind::Ordinary);
+        match view(&socket, peer, &session, &budget).and_then(|(frame, _)| {
+            require(mono_ns() < end, "take_expired")?;
+            Ok((
+                Control::take_pinned(&socket, &frame, peer)?,
+                frame.geometry_epoch,
+            ))
+        }) {
+            Ok(taken) => break taken,
+            // An AI action in flight finishes first.
+            Err(e)
+                if (busy(&e) || matches!(e.code.as_str(), "stale_view" | "held_input"))
+                    && mono_ns() < end
+                    && !readable(window.as_ref().unwrap().get_ref(), 20) => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let epoch = control.epoch;
+    let mut kept = Kept {
+        control,
+        held: Vec::new(),
+        keyboard,
+        own: None,
+    };
+    let answer = |window: &mut BufReader<UnixStream>, reply: std::result::Result<u64, &str>| {
+        writeln!(window.get_mut(), "{}", json!(reply)).is_ok()
+    };
+    if mono_ns() > end || !answer(window.as_mut().unwrap(), Ok(geometry)) {
+        return kept.input(json!(Input::Return));
+    }
+    let mut listener = None;
+    loop {
+        if window.is_none() && listener.is_none() {
+            listener = Some(UnixListener::bind_addr(&turn(&session)?)?);
+        }
+        let ready = match (&window, &listener) {
+            (Some(window), _) => readable(window.get_ref(), 1000),
+            (None, listener) => readable(listener.as_ref().unwrap(), 1000),
+        };
+        x11::deadline(Instant::now() + OBSERVE);
+        let mut input = None;
+        if let Some(current) = window.as_mut().filter(|_| ready) {
+            let mut line = String::new();
+            let _ = current.read_line(&mut line);
+            input = serde_json::from_str(&line).ok();
+            if input.is_none() {
+                window = None;
+            }
+        } else if ready {
+            let mut next = BufReader::new(listener.take().unwrap().accept()?.0);
+            if same_user(next.get_ref()) && answer(&mut next, Ok(geometry)) {
+                window = Some(next);
+            }
+            continue;
+        }
+        if window.is_none() {
+            // Without its window the human holds nothing down.
+            input = Some(serde_json::Value::Null);
+        }
+        let returning = input
+            .as_ref()
+            .is_some_and(|input| input["kind"] == "return");
+        let result = input.map_or(Ok(()), |input| kept.input(input));
+        let held = (ready && result.is_ok()) || {
+            let status = Operation::ViewStatus {
+                session: session.clone(),
+            };
+            match ipc::call_pinned(&socket, status, Some(peer)) {
+                Ok(ipc::Received { result, .. }) => {
+                    result["holder"] == "human" && result["control_epoch"] == epoch
+                }
+                Err(e) => !over(peer, &e),
+            }
+        };
+        if held
+            && ready
+            && let Some(window) = &mut window
+        {
+            let reply = result.as_ref().map(|()| geometry);
+            answer(window, reply.map_err(|e| e.code.as_str()));
+        }
+        if !held || (returning && result.is_ok()) {
+            return kept.restore_layout();
+        }
+    }
+}
+
+/// Whether Standpoint reserved this X display for a session or a private seat. The AI's own input
+/// reaches such a display, so a window with the take button never opens there.
+fn reserved(display: u16) -> Result<bool> {
+    let name = format!("@standpoint-display-{display}");
+    let sockets = std::fs::read("/proc/net/unix")?;
+    Ok(String::from_utf8_lossy(&sockets)
+        .lines()
+        .any(|line| line.ends_with(&name)))
 }
 
 const FORM_WIDTH: u16 = 720;
@@ -1431,7 +1973,7 @@ fn run_endpoints(x: X, socket: PathBuf, stop: &AtomicBool) -> Result<()> {
     let pin = ipc::pin_peer(&socket)?;
     let host = ipc::identify(&socket, Some(pin))?;
     x11::deadline(Instant::now() + OBSERVE);
-    let surface = Surface::new(&x, FORM_WIDTH, FORM_HEIGHT, None)?;
+    let surface = Surface::new(&x, FORM_WIDTH, FORM_HEIGHT, &Place::Endpoints)?;
     x.change_window_attributes(
         surface.xid,
         &ChangeWindowAttributesAux::new().event_mask(
@@ -1535,7 +2077,8 @@ fn run() -> Result<()> {
             matches!(
                 k.as_str(),
                 "--socket" | "--session" | "--display" | "--xauthority"
-            ) || (k == "--origin" && !endpoints),
+            ) || (!endpoints
+                && matches!(k.as_str(), "--origin" | "--window" | "--target" | "--hold")),
             "invalid_option",
         )?;
         require(
@@ -1554,31 +2097,40 @@ fn run() -> Result<()> {
             && (opts.contains_key("--session") != endpoints),
         "missing_option",
     )?;
-    let origin = opts.get("--origin").map_or(Ok((0, 0)), |v| origin(v))?;
-    let n = local_display(&opts["--display"])?;
-    let auth = PathBuf::from(&opts["--xauthority"]);
-    require(auth.is_absolute(), "invalid_authority")?;
+    let place = match opts.get("--window") {
+        Some(focus) => Place::Desktop {
+            title: format!("Standpoint {:.6}", opts["--session"]),
+            quiet: focus == "quiet",
+        },
+        None => Place::Fixed(opts.get("--origin").map_or(Ok((0, 0)), |v| origin(v))?),
+    };
+    let seat = Seat::new(&opts["--display"], &opts["--xauthority"])?;
+    let socket = PathBuf::from(&opts["--socket"]);
     x11::deadline(Instant::now() + Duration::from_secs(12));
-    let cookie = x11::cookie(&auth, n)?;
-    let x = x11::connect(n, &cookie, None)?;
+    if let Some(end) = opts.get("--hold") {
+        let keyboard = opts.get("--target").and_then(|v| v.split_once(','));
+        let keyboard = keyboard
+            .map(|(display, authority)| Seat::new(display, authority))
+            .transpose()?
+            .map(|session| Ok::<_, Fault>((session.connect()?, session, seat)))
+            .transpose()?;
+        let end = end.parse().map_err(|_| Fault::refuse("invalid_option"))?;
+        return run_keeper(socket, opts["--session"].clone(), end, keyboard);
+    }
+    require(
+        matches!(place, Place::Fixed(_)) || !reserved(seat.number)?,
+        "standpoint_display",
+    )?;
+    let x = seat.connect()?;
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGTERM, stop.clone())?;
     signal_hook::flag::register(SIGINT, stop.clone())?;
     detectable_repeat(&x)?;
     Receipts::open(std::io::stdout());
-    let socket = PathBuf::from(&opts["--socket"]);
     let result = if endpoints {
         run_endpoints(x, socket, &stop)
     } else {
-        run_viewer(
-            x,
-            socket,
-            opts["--session"].clone(),
-            origin,
-            n,
-            cookie,
-            stop,
-        )
+        run_viewer(x, socket, opts["--session"].clone(), place, seat, stop)
     };
     let (dropped, delivered) = Receipts::close(Duration::from_secs(1));
     if dropped > 0 || !delivered {
@@ -1591,9 +2143,8 @@ fn run_viewer(
     x: X,
     socket: PathBuf,
     session: String,
-    origin: (i16, i16),
-    display: u16,
-    cookie: Vec<u8>,
+    place: Place,
+    seat: Seat,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut viewer = Viewer {
@@ -1603,6 +2154,7 @@ fn run_viewer(
         invalidated: None,
         paints: 0,
         coalesced: 0,
+        still: 0,
         steals: 0,
         pending: None,
         shown: Shown::new(),
@@ -1620,22 +2172,25 @@ fn run_viewer(
         trace: env::var_os("STANDPOINT_VIEWER_TRACE").is_some(),
         peer: ipc::pin_peer(&socket)?,
         socket,
+        // A window opened over a human's turn continues it.
+        asked: Hold::join(&session),
+        control: None,
+        drained: mono_ns(),
         session,
-        origin,
+        seat,
         x,
         observer: None,
-        display,
-        cookie,
         surface: None,
         frame: None,
-        control: None,
+        pixels: Vec::new(),
         prior_focus: None,
-        held_keys: BTreeSet::new(),
-        pressed_button: None,
-        viewport_buttons: BTreeSet::new(),
-        viewport_pointer: None,
-        status: "Passive".into(),
+        pressed: false,
+        presented: None,
+        at: (0, 0),
+        hidden: matches!(place, Place::Desktop { .. }),
+        ready: false,
         poll: Instant::now(),
+        place,
     };
     let result = viewer.run();
     let cleanup = viewer

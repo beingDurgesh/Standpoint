@@ -621,28 +621,15 @@ def program_interaction(action):
 
 
 def program_reply(reply, action):
-    # P1 click terminals acknowledge delivery but lack an effect member.
-    terminal = reply["terminal"]
-    if action["kind"] == "click" and terminal["status"] == "settled" and "effect" not in terminal:
-        return dict(reply, terminal=dict(terminal, effect={}))
-    # The common exchange validator predates the native raster terminal. Keep
+    # P1 click terminals acknowledge delivery but lack an effect member. The common exchange
+    # validator also predates the terminal of an arrived input whose effect is unproved. Keep
     # the original terminal for settlement, including the distinction from a proved effect.
-    from standpoint.observation import RASTER_ACTIONS
-    if (window_receipt(terminal, action) or action["kind"] in RASTER_ACTIONS and terminal["status"] == "unproved"
-            and terminal.get("reason") in {"region_change_unproved", "download_unproved"}):
-        return dict(reply, terminal=dict(terminal, status="settled"))
+    terminal = reply["terminal"]
+    if (action["kind"] == "click" and terminal["status"] == "settled" and "effect" not in terminal
+            or terminal["status"] == "unproved" and isinstance(terminal.get("ack"), dict)
+            and isinstance(terminal.get("reason"), str)):
+        return dict(reply, terminal=dict(terminal, status="settled", effect=terminal.get("effect") or {}))
     return reply
-
-
-def window_receipt(terminal, action):
-    """Whether a delivered key or raster action names the window that the resident joined after it."""
-    from standpoint.observation import RASTER_ACTIONS
-
-    before, after = terminal.get("before"), (terminal.get("effect") or {}).get("after")
-    return (terminal["status"] == "unproved" and (action["kind"] == "key" or action["kind"] in RASTER_ACTIONS)
-            and isinstance(before, dict) and isinstance(after, dict)
-            and terminal.get("reason") == ("region_change_unproved" if after.get("xid") == before.get("xid")
-                                           else WINDOW_CHANGED))
 
 
 def startup_successor(terminal):
@@ -977,13 +964,14 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     verified_save = expected_save if save_identity is None else ()
     watch = None
     try:
-        port = SimpleNamespace(proposal=program_proposal) if raster or interaction and command is None else client
         if save_identity is not None:
             name = document.path.name
         files = save_as.documents.watch(name, original=save_identity) if name is not None else nullcontext()
         with files as watch:
-            terminal = cu.exchange_proposal(port, body, trace, persist, expected_digest=expected,
-                                            compare_journal=False)
+            port = SimpleNamespace(proposal=program_proposal, verify_peer=lambda: client.verify_peer())
+            cu.exchange_proposal(port, body, trace, persist, expected_digest=expected, compare_journal=False)
+            native_reply = original_reply or trace["reply"]
+            terminal = native_reply["terminal"]
             if command in {"open", "save", "cancel"} and terminal["status"] == "settled":
                 try:
                     proof = save_as.settle(command, observed, terminal, edit, watch)
@@ -994,8 +982,8 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
                 try:
                     saved, _ = _wait_for_save(lambda: watch.verify(expected_save), save_as.readback.session,
                                               meta["control_epoch"] + 1)
-                except SaveAsUnproved as error:
-                    terminal["reason"] = str(error)
+                except (SaveAsUnproved, OSError, ValueError) as error:
+                    terminal["reason"] = str(error) if isinstance(error, SaveAsUnproved) else "save_as_readback_unproved"
                 else:
                     # GIO can replace the existing inode atomically. The checked
                     # write is the only point where the bound handle may rotate.
@@ -1006,14 +994,12 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     except cu.UnsettledAction as error:
         error.trace = trace
         raise
-    delivered = terminal["dispatch_count"] == 1 and (interaction or clipboard is not None and
-                                                      terminal["status"] == "unproved")
-    epoch = meta["control_epoch"] + int(terminal["status"] == "settled" or delivered)
+    epoch = meta["control_epoch"] + int(terminal["dispatch_count"] == 1)
     if command in {"open", "save", "cancel"} and terminal.get("program_document_effect"):
         epoch = terminal["effect"]["after"]["control_epoch"]
     elif (successor := startup_successor(terminal)) is not None:
         epoch = successor["control_epoch"]
-    return Settlement(epoch, native_reply=original_reply or trace["reply"], native_body=body,
+    return Settlement(epoch, native_reply=native_reply, native_body=body,
                       issued_editable=edit, expected_save=verified_save, program_controls=controls,
                       program_target=target)
 

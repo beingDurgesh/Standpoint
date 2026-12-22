@@ -76,6 +76,7 @@ class _Delivery(dict):
 
 
 def delivery_evidence(terminal, *, joined=False, attempted=True):
+    """The word of the wire: nothing written, the last release acknowledged, or neither."""
     terminal = terminal or {}
     status = terminal.get("status")
     count = terminal.get("dispatch_count")
@@ -85,7 +86,7 @@ def delivery_evidence(terminal, *, joined=False, attempted=True):
         count = None
     if not attempted or status in ("refused", "settled") and count == 0:
         result = {"status": "not_sent", "dispatch_count": 0}
-    elif joined and status in {"settled", "unproved"} and count == 1:
+    elif joined and count == 1:
         result = _Delivery(status="delivered", dispatch_count=1)
         # The Program adapter attaches this only after checking the native modal
         # receipt and independently recapturing the new drawable and document.
