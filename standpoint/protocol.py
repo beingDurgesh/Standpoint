@@ -12,14 +12,36 @@ import re
 from unicodedata import normalize
 
 
+# A message says what is accepted in more words than the expected of its data.
+_PLAIN = {
+    "live observation context": "the top-level context string of a new standpoint_observe reply",
+    "action offered by this observation": "a kind that capabilities.actions of this observation lists",
+    "coordinate inside the frame": "integer from 0 and below the frame's width for x or height for y",
+    "region inside the frame": "a region whose x + w and y + h fit the frame's width and height",
+    "region within the coordinate limit": "x + w and y + h of at most 65535",
+    "region where the change is expected": "object with x, y, w and h around the place that should change",
+    "Use type_visible with an observed exact-text-multiline receiver for literal tabs":
+        "text without tabs; type_visible takes them in an exact-text-multiline receiver",
+    "key name or shortcut matching the proposal schema":
+        "a key like Return, Tab, Left or ctrl+a; key_visible takes more keys and a region",
+    "projection from the issuing view": "cursor alone, without include, ocr_languages, container or page",
+    'include ["text"] alone': 'include ["text"] without it',
+    'include ["text"]': 'include ["text"] with it',
+    "nested or flat session binding": "context alone, or the flat session fields without context",
+    "opaque context with a minimal action": "context and action, without decision or session fields",
+    "current observation ID": "the same ID as observation_id",
+    "omit reserved field": "no value, because the field is reserved",
+}
+
+
 class InvalidRequest(ValueError):
     def __init__(self, code: int, path="", reason="invalid", expected="valid arguments", next_action="correct_field",
-                 *, retry_after_ms=None):
+                 *, accepts=None, **detail):
         super().__init__(code)
         self.code = code
+        self.accepts, self.also = accepts or _PLAIN.get(expected, expected), ()
         self.data = dict(path=path or "/", reason=reason, expected=expected, next_action=next_action)
-        if retry_after_ms is not None:
-            self.data["retry_after_ms"] = retry_after_ms
+        self.data.update((key, value) for key, value in detail.items() if value is not None)
 
 
 class _Contracts:
@@ -80,6 +102,7 @@ _RISK_ALIASES = {
     "enviar": "send", "publicar": "publish", "destructivo": "destructive",
 }
 _PRINCIPAL = ("caller", "agent_instance")
+_SESSION_FIELDS = _DEFS["Session"]["properties"].keys()
 
 # BEGIN GENERATED RUN INPUT SCHEMA
 RUN_INPUT = json.loads(r'''{
@@ -105,7 +128,9 @@ RUN_INPUT = json.loads(r'''{
         "Predicate":{"oneOf":[{"description":"Digest must have been issued for this box in the bound observation.","type":"object","additionalProperties":false,"required":["kind","box","sha256"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"},"sha256":{"$ref":"#/$defs/Digest"}}},{"type":"object","additionalProperties":false,"required":["kind","target","property","equals"],"properties":{"kind":{"const":"node"},"target":{"$ref":"#/$defs/Locator"},"property":{"$ref":"#/$defs/Token"},"equals":{"type":["string","boolean"]}}},{"type":"object","additionalProperties":false,"required":["kind","target","exact"],"properties":{"kind":{"const":"text"},"target":{"$ref":"#/$defs/Locator"},"exact":{"type":"string"}}}]},
         "Digest":{"type":"string","pattern":"^[0-9a-f]{64}(?![\\s\\S])"},
         "WaitUntil":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"description":"Require an event after the watermark and a live non-event predicate.","type":"object","additionalProperties":false,"required":["kind","source","type","scope","state"],"properties":{"kind":{"const":"event"},"source":{"$ref":"#/$defs/Token"},"type":{"$ref":"#/$defs/Token"},"scope":{"$ref":"#/$defs/Token"},"state":{"$ref":"#/$defs/Predicate"}}}]},
-        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"$ref":"#/$defs/WaitUntil"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},
+        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}}}}},
+        "PageWait":{"description":"Browser wait steps only. The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around the issued control, else the page. It survives redraws. Stops: wait_unmet, ambiguous_target, container_lost, rotated_document. After wait_unmet, observe and send the same wait again, with the same container ID even when that control left the view. It keeps its first baseline until input is sent.","oneOf":[{"description":"One new visible match by exact accessible role and name. Native admission limits the name to 180 bytes as compact UTF-8 JSON. A match that was there when the wait began never counts.","type":"object","additionalProperties":false,"required":["kind","container","role","name"],"properties":{"kind":{"const":"appears"},"container":{"$ref":"#/$defs/IssuedControl"},"role":{"type":"string","pattern":"^[A-Za-z0-9]{1,32}(?![\\s\\S])"},"name":{"type":"string","maxLength":120,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The container's text differs from the start of the wait and then stays the same for for_ms, at most the step's timeout_ms.","type":"object","additionalProperties":false,"required":["kind","container","for_ms"],"properties":{"kind":{"const":"text_stable"},"container":{"$ref":"#/$defs/IssuedControl"},"for_ms":{"$ref":"#/$defs/StepTimeout"}}}]},
+        "IssuedControl":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
         "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
         "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
         "Prefix":{"type":"integer","minimum":0,"maximum":16},
@@ -163,12 +188,12 @@ def validate_run(params):
     if not isinstance(params, dict):
         raise InvalidRequest(-32602, "/arguments", "type", "object")
     if "skill" in params and "steps" in params:
-        raise InvalidRequest(-32602, "/skill", "skill_with_steps", "steps")
+        raise InvalidRequest(-32602, "/skill", "skill_with_steps", "steps", accepts="steps without skill")
     for field in ("skill", "chain", "settlement", "max_in_flight"):
         if field in params:
             raise InvalidRequest(-32602, f"/{field}", "unsupported", "omit reserved field")
     definitions = RUN_INPUT["$defs"]
-    validate(params.get("mode"), {"enum": ["execute", "rejoin"]}, "/mode")
+    validate(params, {"type": "object", "required": ["mode"], "properties": {"mode": {"enum": ["execute", "rejoin"]}}})
     schema = definitions[params["mode"].capitalize()]
     # Native admission validates step variants, UTF-8 limits and contextual predicates.
     properties = {name: definitions[spec["$ref"].split("/")[-1]] if "$ref" in spec else spec
@@ -186,13 +211,196 @@ def _expected(schema):
         return " | ".join(schema["enum"])
     if "oneOf" in schema:
         return " | ".join(dict.fromkeys(_expected(branch) for branch in schema["oneOf"]))
-    return schema["type"]
+    return "JSON null" if schema["type"] == "null" else schema["type"]
+
+
+def _accepts(schema):
+    """Say every bound of a schema value, so that a corrected one is right at once."""
+    if "oneOf" in schema:
+        for name in ("kind", "mode"):
+            groups = [_branch_literals(branch, name) for branch in schema["oneOf"]]
+            values = dict.fromkeys(str(value) for group in groups for value in group)
+            if all(groups) and len(values) > 1:
+                return f"object with {name} " + " | ".join(values)
+        return " or ".join(dict.fromkeys(map(_accepts, schema["oneOf"])))
+    kind = schema.get("type")
+    if _literal_values(schema) or kind in ("null", "boolean"):
+        return _expected(schema)
+    if kind in ("integer", "number"):
+        low, high = schema.get("minimum"), schema.get("maximum")
+        return f"{kind} from {low} to {high}" if high is not None else f"{kind} of at least {low}"
+    if kind == "object":
+        return "object with " + (", ".join(schema.get("required", ())) or "no required field")
+    if kind == "array":
+        return f"array of {schema.get('minItems', 0)} to {schema.get('maxItems')} " + (
+            "different values" if schema.get("uniqueItems") else "values")
+    size = f" of {schema.get('minLength', 0)} to {schema['maxLength']} characters" if "maxLength" in schema else ""
+    pattern = schema.get("pattern", "").replace(r"(?![\s\S])", "$")
+    return f"string{size}" + (f" matching {pattern}" if 0 < len(pattern) <= 60 else "")
+
+
+_JSON_TYPES = {type(None): "null", bool: "boolean", int: "number", float: "number", str: "string",
+               list: "array", dict: "object"}
+
+
+def _types(schema):
+    if "oneOf" in schema:
+        return {name for branch in schema["oneOf"] for name in _types(branch)}
+    literals = {_JSON_TYPES[type(value)] for value in _literal_values(schema)}
+    return literals or {"number" if schema["type"] == "integer" else schema["type"]}
+
+
+def _received(value, schema):
+    """Name a wrong JSON type. Only a quoted JSON literal is repeated from the request."""
+    name = _JSON_TYPES.get(type(value))
+    if name in _types(schema):
+        return None
+    return f'string "{value}"' if value in ("null", "true", "false") else name
+
+
+def _field_names(schema):
+    nodes = schema.values() if isinstance(schema, dict) else schema if isinstance(schema, list) else ()
+    own = schema.get("properties", ()) if isinstance(schema, dict) else ()
+    return frozenset(own).union(*map(_field_names, nodes))
+
+
+# Field names that the schemas own. A refusal can name them, and only counts any other name.
+_VOCABULARY = _field_names([_CONTRACTS.documents, RUN_INPUT])
+_MESSAGE_LIMIT = 300
+
+
+def _describe(value, accepts):
+    """Say what arrived by type and size. Only a number sent where a number belongs is repeated."""
+    match value:
+        case bool():
+            return str(value).lower()
+        case int() | float():
+            numeric = accepts.startswith(("integer", "number")) and abs(value) < 10 ** 6
+            return f"number {value}" if numeric else "number"
+        case str():
+            return f"string of {len(value)} characters"
+        case list():
+            return f"array of {len(value)} items"
+        case dict():
+            return f"object of {len(value)} fields"
+    return "null"
+
+
+def _send_instead(form, arguments):
+    """Say the corrected call by its schema words and numbers, and point at the caller's own strings."""
+    tool, call = form["tool"], form["arguments"]
+    if tool == "standpoint_session_list":
+        return f"call {tool} to find the live session, then observe it"
+    if "action" not in call:
+        return (f"call {tool} with this session's binding, control_epoch {call['control_epoch']} and authority_epoch "
+                f"{call['authority_epoch']}, then use the top-level context of its reply")
+    decision = arguments.get("decision")
+    sent = (decision if isinstance(decision, dict) else arguments).get("action")
+    sent = {name: value for name, value in sent.items() if name in _VOCABULARY} if isinstance(sent, dict) else {}
+    words = []
+    for key, value in sorted(call["action"].items(), key=lambda item: item[0] != "kind"):
+        if key == "kind" or not isinstance(value, str):
+            words.append(f"{key} {json.dumps(value, separators=(',', ':'))}")
+        elif value == " ":
+            words.append(f'{key} " "')
+        else:
+            origin = next((name for name in (key, *sent) if name != "kind" and sent.get(name) == value), key)
+            words.append(f"the same {key}" if origin == key else f"your {origin} as {key}")
+    context = "the same" if arguments.get("context") == call["context"] else "that observe reply's top-level"
+    return f"send {tool} with only request_id, dry_run, {context} context and action: " + ", ".join(words)
+
+
+def _sentence(subject, text, accepts, step):
+    """Keep every message inside the limit: shorten what is accepted, then leave it out, and last shorten the step."""
+    room = _MESSAGE_LIMIT - len(text) - len(step) - len("; .")
+    if len(accepts) > room:
+        accepts = accepts[:max(0, room - 1)].rpartition(" ")[0]
+        text, accepts = (text, accepts + "…") if accepts else (f"{subject} is refused", "")
+    sentence = f"{text}{accepts}; {step}"
+    if len(sentence) >= _MESSAGE_LIMIT:
+        sentence = sentence[:_MESSAGE_LIMIT - 2]
+        sentence = (sentence.rpartition(" ")[0] or sentence) + "…"
+    return sentence + "."
+
+
+def refusal_message(error, params, tools=None):
+    """Build one sentence from a refusal's data: the field, what arrived, what is accepted and the next step."""
+    data, params = error.data, params if isinstance(params, dict) else {}
+    arguments = params["arguments"] if isinstance(params.get("arguments"), dict) else {}
+
+    def find(path):
+        value, *parts = arguments if path[1:].split("/")[0] in arguments else params, *filter(None, path.split("/"))
+        for part in parts:
+            try:
+                value = value[int(part) if isinstance(value, list) else part]
+            except (KeyError, IndexError, TypeError, ValueError):
+                return None, False
+        return value, True
+
+    def name(path):
+        return re.sub(r"\.(\d+)", r"[\1]", path.strip("/").replace("/", ".")) or "the call"
+
+    path, reason, accepts = data["path"], data["reason"], error.accepts
+    if path == "/context" and accepts.startswith("string"):
+        accepts = _PLAIN["live observation context"]
+    value, present = (arguments, True) if path == "/" else find(path)
+    received = data.get("received", "")
+    # A bare type name says less than the value's own size.
+    arrived = received if " " in received else _describe(value, accepts) if present else ""
+    step = "correct it and send the call again"
+    if reason == "required":
+        text, step = f"{name(path)} is missing; it takes ", "add it and send the call again"
+    elif reason == "unexpected_property":
+        extra = value.keys() - set(accepts.split(" | ")) if isinstance(value, dict) else set()
+        known = sorted(extra & (_VOCABULARY | _field_names(tools)))
+        unknown = [f"{len(extra) - len(known)} unknown to it"] if len(extra) > len(known) else []
+        text = f"{name(path)} does not take {', '.join(known[:6] + unknown)}; it takes only "
+        step = "remove the rest and send the call again"
+    elif reason == "mixed_forms":
+        text, step = f"{name(path)} does not go with the other fields; accepted is ", "send one form"
+    else:
+        text = f"{name(path)} got {arrived}, but accepted is " if arrived else f"{name(path)} is refused; accepted is "
+    if "send_instead" in data:
+        step = _send_instead(data["send_instead"], arguments)
+    elif data["next_action"] == "observe_again":
+        step = "call standpoint_observe and use the context and IDs of its reply"
+    elif path[1:] in _SESSION_FIELDS:
+        step = "copy all six session fields from the context or next_context object of the last result, and send the call again"
+    if "retry_after_ms" in data:
+        step = f"wait {data['retry_after_ms']} ms, then {step}"
+    for other in error.also if "also" in data else ():
+        takes = " takes only" if other.data["reason"] == "unexpected_property" else ":"
+        more = f"; also {name(other.data['path'])}{takes} {other.accepts}"
+        if len(f"{text}{accepts}{more}; {step}.") <= _MESSAGE_LIMIT:
+            accepts += more
+    return _sentence(name(path), text, accepts, step)
+
+
+def _branch_literals(branch, field):
+    """The literals that every form of a branch accepts in a field, or none if a form leaves it open."""
+    if "oneOf" in branch and "properties" not in branch:
+        groups = [_branch_literals(form, field) for form in branch["oneOf"]]
+        return list(dict.fromkeys(value for group in groups for value in group)) if all(groups) else []
+    return _literal_values(branch.get("properties", {}).get(field, {}))
 
 
 def _violation(value, schema, path):
-    """Report a schema-owned path and constraints without quoting submitted values."""
+    """Yield schema-owned paths and constraints without quoting submitted values."""
     if "oneOf" in schema:
         branches = schema["oneOf"]
+        modes = [_branch_literals(branch, "mode") for branch in branches]
+        names = [mode for group in modes for mode in group]
+        if isinstance(value, dict) and all(modes) and len(set(names)) == len(names):
+            # A browser profile's mode selects one form: report that form's errors, not its neighbour's.
+            mode = value.get("mode")
+            match = next((branch for branch, group in zip(branches, modes) if mode in group), None)
+            if match is None:
+                absent = "mode" not in value
+                yield InvalidRequest(-32602, path + "/mode", "required" if absent else "invalid", " | ".join(names),
+                                     received=None if absent else _received(mode, {"enum": names}))
+            else:
+                yield from _violation(value, match, path)
+            return
         # A kind discriminator may name each branch by const or by enum; the literals must be disjoint strings.
         groups = [_literal_values(branch.get("properties", {}).get("kind", {})) for branch in branches]
         kinds = [kind for group in groups for kind in group]
@@ -202,20 +410,27 @@ def _violation(value, schema, path):
             match = next((branch for branch, group in zip(branches, groups)
                           if isinstance(kind, str) and kind in group), None)
             if match is None:
-                return InvalidRequest(-32602, path + "/kind", "required" if "kind" not in value else "invalid",
-                                      " | ".join(kinds))
-            error = _violation(value, match, path)
-            if error is not None and path and error.data["path"] == path and any(len(group) > 1 for group in groups):
+                absent = "kind" not in value
+                yield InvalidRequest(-32602, path + "/kind", "required" if absent else "invalid", " | ".join(kinds),
+                                     received=None if absent else _received(kind, {"enum": kinds}))
+                return
+            errors = list(_violation(value, match, path))
+            if errors and path and errors[0].data["path"] == path and any(len(group) > 1 for group in groups):
                 # An enum-named branch is one projection of a wider object: report the object, not the branch.
-                return InvalidRequest(-32602, path, "invalid", _expected(schema))
-            return error
-        errors = [_violation(value, branch, path) for branch in branches]
-        matches = errors.count(None)
+                errors = [InvalidRequest(-32602, path, "invalid", _expected(schema))]
+            yield from errors
+            return
+        alternatives = [list(_violation(value, branch, path)) for branch in branches]
+        matches = alternatives.count([])
         if matches == 1:
-            return None
-        if not matches and any(error.data["path"].startswith(path + "/") for error in errors):
-            return max(errors, key=lambda error: error.data["path"].count("/"))
-        return InvalidRequest(-32602, path, "invalid", _expected(schema))
+            return
+        if not matches and any(errors[0].data["path"].startswith(path + "/") for errors in alternatives):
+            # Among equally deep forms, describe the one that needs the fewest corrections.
+            yield from max(alternatives, key=lambda errors: (errors[0].data["path"].count("/"), -len(errors)))
+        else:
+            yield InvalidRequest(-32602, path, "invalid", _expected(schema), accepts=_accepts(schema),
+                                 received=_received(value, schema))
+        return
     if "const" in schema:
         valid = value == schema["const"]
     elif "enum" in schema:
@@ -224,18 +439,20 @@ def _violation(value, schema, path):
         match schema["type"]:
             case "object":
                 if not isinstance(value, dict):
-                    return InvalidRequest(-32602, path, "type", "object")
+                    yield InvalidRequest(-32602, path, "type", "object", received=_received(value, schema))
+                    return
                 properties = schema.get("properties", {})
                 for key in schema.get("required", ()):
                     if key not in value:
                         action = "complete_point" if key in {"x", "y"} else "correct_field"
-                        return InvalidRequest(-32602, f"{path}/{key}", "required", _expected(properties[key]), action)
+                        yield InvalidRequest(-32602, f"{path}/{key}", "required", _expected(properties[key]), action,
+                                             accepts=_accepts(properties[key]))
                 if not schema.get("additionalProperties", True) and value.keys() - properties.keys():
-                    return InvalidRequest(-32602, path, "unexpected_property", " | ".join(properties) or "empty object")
+                    yield InvalidRequest(-32602, path, "unexpected_property", " | ".join(properties) or "empty object")
                 for key, spec in properties.items():
-                    if key in value and (error := _violation(value[key], spec, f"{path}/{key}")):
-                        return error
-                return None
+                    if key in value:
+                        yield from _violation(value[key], spec, f"{path}/{key}")
+                return
             case "array":
                 valid = (isinstance(value, list) and schema.get("minItems", 0) <= len(value)
                          <= schema.get("maxItems", math.inf))
@@ -243,8 +460,12 @@ def _violation(value, schema, path):
                     prefix = schema.get("prefixItems", ())
                     for index, item in enumerate(value):
                         spec = prefix[index] if index < len(prefix) else schema.get("items")
-                        if spec is not None and (error := _violation(item, spec, f"{path}/{index}")):
-                            return error
+                        if spec is not None:
+                            for error in _violation(item, spec, f"{path}/{index}"):
+                                valid = False
+                                yield error
+                    if not valid:
+                        return
                     valid = not schema.get("uniqueItems") or all(
                         item not in value[:index] for index, item in enumerate(value))
             case "string":
@@ -252,10 +473,20 @@ def _violation(value, schema, path):
                     try:
                         value.encode("utf-8")
                     except UnicodeError:
-                        return InvalidRequest(-32602, path, "invalid_utf8", "UTF-8 string")
+                        yield InvalidRequest(-32602, path, "invalid_utf8", "UTF-8 string")
+                        return
                 valid = (isinstance(value, str) and schema.get("minLength", 0) <= len(value)
                          <= schema.get("maxLength", math.inf)
                          and ("pattern" not in schema or re.search(schema["pattern"], value) is not None))
+                if not valid and isinstance(value, str) and path.endswith("/action/keysym"):
+                    yield (InvalidRequest(-32602, path, "pattern", "key name or shortcut matching the proposal schema",
+                                          pattern=schema["pattern"]) if value else
+                           InvalidRequest(-32602, path, "min_length", "nonempty key name"))
+                    return
+                if not valid and isinstance(value, str) and path.endswith("/profile/name"):
+                    yield InvalidRequest(-32602, path, "pattern", "1 to 64 ASCII letters, digits, dots, underscores "
+                                         "or hyphens, starting with a letter or digit", pattern=schema["pattern"])
+                    return
             case "integer":
                 # Preserve the integer-token requirement of the native wire.
                 valid = type(value) is int and schema.get("minimum", -math.inf) <= value <= schema.get("maximum", math.inf)
@@ -268,13 +499,19 @@ def _violation(value, schema, path):
             case kind:
                 raise ValueError(f"unsupported input schema type {kind}")
     if not valid:
-        return InvalidRequest(-32602, path, "invalid", _expected(schema))
-    return None
+        yield InvalidRequest(-32602, path, "invalid", _expected(schema), accepts=_accepts(schema),
+                             received=_received(value, schema))
 
 
 def validate(value, schema, path=""):
-    if error := _violation(value, schema, path):
-        raise error
+    # The schemas bound every array and object, so they also bound this list.
+    if errors := list(_violation(value, schema, path)):
+        first, *rest = errors
+        if rest:
+            first.also = rest
+            first.data["also"] = [{key: item for key, item in error.data.items() if key != "next_action"}
+                                  for error in rest]
+        raise first
 
 
 def program_ax_state(witness):
@@ -334,18 +571,32 @@ def _literal_values(schema):
     return schema["enum"] if "enum" in schema else [schema["const"]] if "const" in schema else []
 
 
-def _flatten_alternatives(branches):
-    for branch in branches:
-        nested = branch.get("oneOf")
-        if (nested and branch.keys() == {"properties", "oneOf"}
-                and all("required" in child and
-                        all(key in child["required"] and child.get("properties", {}).get(key) == value
-                            for key, value in branch["properties"].items()) for child in nested)
-                and all("properties" in child and child.get("additionalProperties") is False for child in nested)
-                and all(_distinct_objects(left, right) for i, left in enumerate(nested) for right in nested[i + 1:])):
-            yield from nested
-        else:
-            yield branch
+def _kind_forms(schema, kind):
+    """Yield the closed object forms that a kind selects, through nested alternatives."""
+    for form in schema.get("oneOf", (schema,)):
+        if "oneOf" in form:
+            yield from _kind_forms(form, kind)
+        elif kind in _literal_values(form["properties"]["kind"]):
+            yield form
+
+
+def _null_slots(value, forms):
+    """Read an absent member or the word "null" as JSON null where the schema leaves no other meaning."""
+    # A submitted value selects among the forms of one kind, a point or a mark.
+    forms = [form for form in forms
+             if not any(spec.get("type") == "null" and value.get(key) not in (None, "null")
+                        for key, spec in form["properties"].items())] or forms
+    if not forms:
+        return value
+    slots = {}
+    for form in forms:
+        for key, spec in form["properties"].items():
+            slots.setdefault(key, set()).add(spec.get("type"))
+    result = {key: item for key, item in value.items() if item is not None or key in slots}
+    for key, types in slots.items():
+        if "null" in types and (key not in value or value[key] == "null" and "string" not in types):
+            result[key] = None
+    return result
 
 
 def _merge_kinds(branches):
@@ -376,10 +627,6 @@ def _distinct_objects(left, right):
         return True
     for field in required_left & required_right:
         a, b = props_left[field], props_right[field]
-        first_type, second_type = a.get("type"), b.get("type")
-        if (first_type == "null" and isinstance(second_type, str) and second_type != "null"
-                or second_type == "null" and isinstance(first_type, str) and first_type != "null"):
-            return True
         values, other = _literal_values(a), _literal_values(b)
         if values and other and all(value not in other for value in values):
             return True
@@ -434,7 +681,7 @@ def _compact_schema(schema):
     if result == {"type": "null"}:
         return {"const": None}
     if "oneOf" in result:
-        branches = _merge_kinds(_flatten_alternatives(result["oneOf"]))
+        branches = _merge_kinds(result["oneOf"])
         result = _share_object_fields(result | {"oneOf": branches}, branches)
     if "properties" in result:
         result["properties"] = {key: _compact_schema(value) for key, value in result["properties"].items()}
@@ -540,24 +787,36 @@ class _Operation:
             ]}
         if self.minimal is None:
             return legacy
-        modern = self.minimal_schema
-        properties = legacy["properties"] | modern["properties"]
-        action = properties["action"]
+        # The wire also accepts legacy_schema.
+        action = self.minimal_schema["properties"]["action"]
         # Normalize required-field order so the MCP compactor can merge equivalent action shapes.
-        properties["action"] = action | {"oneOf": [
-            branch | {"required": sorted(branch["required"])}
-            for branch in _flatten_alternatives(action["oneOf"])
-        ]}
-        common = set(legacy["required"]) & set(modern["required"])
-        # Use the shorter name constraint for each closed form.
-        legacy_names = {"not": {"enum": sorted(modern["properties"].keys() - legacy["properties"].keys())}}
-        modern_names = {"enum": sorted(modern["properties"])}
-        forms = [
-            {"required": [key for key in form["required"] if key not in common], "propertyNames": names}
-            for form, names in ((legacy, legacy_names), (modern, modern_names))
-        ]
-        required = [key for key in legacy["required"] if key in common]
-        return legacy | {"properties": properties, "required": required, "oneOf": forms}
+        forms = [form | {"required": sorted(form["required"])}
+                 for branch in action["oneOf"] for form in branch.get("oneOf", (branch,))]
+        return self.minimal_schema | {"properties": self.minimal_schema["properties"] | {"action": {"oneOf": forms}}}
+
+    def compact(self, params):
+        """Whether a proposal reads as context and action. Only a decision selects the other form."""
+        return (self.minimal is not None and isinstance(params, dict)
+                and ("decision" not in params or not {"action", "context"}.isdisjoint(params)))
+
+    def plain(self, args):
+        """Give a decision's empty members, and a region in the place of the compact form, one spelling."""
+        schema = self.args["properties"].get("decision")
+        if schema is None or not isinstance(args, dict) or not isinstance(args.get("decision"), dict):
+            return args
+        decision = _null_slots(args["decision"], [schema])
+        for key in ("action", "expectation"):
+            if isinstance(value := decision.get(key), dict):
+                decision[key] = _null_slots(value, list(_kind_forms(schema["properties"][key], value.get("kind"))))
+        action, expected = decision.get("action"), decision.get("expectation")
+        if (self.minimal is not None and isinstance(action, dict) and "region" in action
+                and any("region" in form["properties"]
+                        for form in _kind_forms(self.minimal_schema["properties"]["action"], action.get("kind")))):
+            located = {"kind": "changed_region", "region": action["region"]}
+            if expected in (located, {"kind": "state_change", "region": None}):
+                decision["expectation"] = located
+                decision["action"] = {key: value for key, value in action.items() if key != "region"}
+        return args | {"decision": decision}
 
 
 def _operations(profile):
@@ -606,19 +865,11 @@ def clipboard_action(action):
 
 
 def _minimal_decision(observation, action):
-    kind = action["kind"]
-    slots = dict.fromkeys(("x", "y", "keysym", "text", "ms", "element_id", "mark_id"))
-    expectation = {"kind": "state_change", "region": None}
-    if kind == "guest_click":
-        slots.update(x=action["x"], y=action["y"])
-        expectation = {"kind": "changed_region", "region": action["region"]}
-    elif kind == "click":
-        slots["element_id"] = action["target"]
-    elif kind not in CLIPBOARD_ACTIONS:
-        field = {"type": "text", "key": "keysym"}[kind]
-        slots[field] = action[field]
-    return dict(schema="cu.action/v1", observation=observation, action=dict(kind=kind, **slots),
-                expectation=expectation, confidence=1, need_reasoning=None)
+    slots = dict.fromkeys(("x", "y", "keysym", "text", "ms", "element_id", "mark_id")) | action
+    region = slots.pop("region", None)
+    slots.update(element_id=slots.pop("target", slots["mark_id"]), mark_id=None)
+    return dict(schema="cu.action/v1", observation=observation, action=slots, confidence=1, need_reasoning=None,
+                expectation={"kind": "changed_region" if region else "state_change", "region": region})
 
 
 class OperationRegistry:
@@ -654,6 +905,7 @@ class OperationRegistry:
         op = _canonical_op(envelope["op"])
         if not isinstance(verb, str) or _canonical_op(verb) != op or op not in self._operations:
             raise InvalidRequest(-32601)
+        envelope = envelope | {"args": self._operations[op].plain(envelope["args"])}
         return self._normalize(op, envelope, identity)
 
     def mcp_operation(self, tool):
@@ -662,6 +914,21 @@ class OperationRegistry:
         if tool not in self._tools:
             raise InvalidRequest(-32601)
         return self._tools[tool]
+
+    def compact_action(self, params):
+        """Spell a proposal as one compact action, or return None if a value has no single place in it."""
+        if not isinstance(params.get("decision"), dict):
+            return action if isinstance(action := params.get("action"), dict) else None
+        decision = self._operations[_PROPOSE].plain(params)["decision"]
+        if "action" in params or not isinstance(decision.get("action"), dict):
+            return None
+        action = {key: value for key, value in decision["action"].items() if value is not None}
+        expected = decision.get("expectation")
+        for key, value in (("target" if action.get("kind") == "click" else "mark_id", action.pop("element_id", None)),
+                           ("region", expected.get("region") if isinstance(expected, dict) else None)):
+            if value is not None and action.setdefault(key, value) != value:
+                return None
+        return action
 
     def from_mcp(self, tool, params, identity, *, resolve_context=None):
         op = self.mcp_operation(tool)
@@ -677,16 +944,16 @@ class OperationRegistry:
                 binding = resolve_context(context_arg, None, identity)
                 context_arg = {key: binding[key] for key in spec.context["properties"] if key in binding}
             params = {key: value for key, value in params.items() if key != "context"} | context_arg
-        if spec.minimal is not None and isinstance(params, dict) and {"action", "context"} & params.keys():
-            if (params.keys() - {"request_id", "dry_run", "context", "action"}) & spec.legacy_schema["properties"].keys():
+        if spec.compact(params):
+            if params.keys() & (spec.legacy_schema["properties"].keys() - spec.minimal_schema["properties"].keys()):
                 raise InvalidRequest(-32602, "/context", "mixed_forms", "opaque context with a minimal action")
             validate(params, spec.minimal_schema)
             if resolve_context is None:
                 raise InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
             flat = resolve_context(params["context"], params["action"], identity)
-            params = {key: params[key] for key in ("request_id", "dry_run")} | flat | {
-                "decision": _minimal_decision(flat["observation_id"], params["action"])
-            }
+            params = {key: value for key, value in params.items() if key not in {"context", "action"}} | flat | {
+                "decision": _minimal_decision(flat["observation_id"], params["action"])}
+        params = spec.plain(params)
         validate(params, spec.legacy_schema)
         context = {key: params[key] for key in spec.context["properties"].keys() & params.keys()}
         arg_names = spec.args["properties"].keys() | (spec.mcp_properties or {}).keys()
@@ -699,9 +966,8 @@ class OperationRegistry:
         spec = self._operations[op]
         context, args = envelope["context"], envelope["args"]
         if not mcp:
-            validate(envelope["request_id"], spec.request_id, "/request_id")
-            validate(context, spec.context, "/context")
-            validate(args, spec.args, "/args")
+            validate(envelope, {"type": "object", "properties": {
+                "request_id": spec.request_id, "context": spec.context, "args": spec.args}})
         principal = {key: getattr(identity, key, None) for key in _PRINCIPAL}
         if (principal["caller"] not in ("agent", "operator")
                 or not isinstance(principal["agent_instance"], str) or not principal["agent_instance"]
@@ -710,7 +976,7 @@ class OperationRegistry:
         _validate_arguments(context, args, mcp=mcp)
         if (decision := args.get("decision")) and decision["action"]["kind"] == "type_visible":
             action = decision["action"]
-            path = "/decision/action/text" if mcp else "/args/decision/action/text"
+            path = "/action/text" if mcp else "/args/decision/action/text"
             args = dict(args, decision=dict(decision, action=dict(action, text=visual_text(action["text"], path))))
         if "risk_ceiling" in args:
             risk = args["risk_ceiling"]

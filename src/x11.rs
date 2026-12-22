@@ -5,7 +5,11 @@ use crate::{
     run_reactor::{AppLiveness, HoverQualifier, Stamp, StepWindow},
 };
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::{net::sockopt::socket_peercred, process::getuid};
+use rustix::{
+    io::Errno,
+    net::sockopt::socket_peercred,
+    process::{PidfdFlags, Signal, getuid, pidfd_open, pidfd_send_signal},
+};
 use serde::Serialize;
 use std::{
     fs,
@@ -14,7 +18,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use std::{io, os::fd::AsFd};
+use std::{
+    io,
+    os::fd::{AsFd, OwnedFd},
+};
 use x11rb::{
     connection::{Connection, RequestConnection, SequenceNumber},
     cookie::{Cookie, VoidCookie},
@@ -489,16 +496,31 @@ pub(crate) fn live(x: &X, w: &Witness, program: bool) -> Result<()> {
 pub(crate) fn drawable(
     x: &X,
     id: u32,
+    owner: (u32, u64, PathBuf),
+    class: bool,
+    program: bool,
+) -> Result<Witness> {
+    window_witness(x, id, owner, class, program, true)
+}
+/// Witness a Program root child that may still be unmapped. It proves identity
+/// only. Capture and input require `drawable`.
+pub(crate) fn structural(x: &X, id: u32, owner: (u32, u64, PathBuf)) -> Result<Witness> {
+    window_witness(x, id, owner, false, true, false)
+}
+fn window_witness(
+    x: &X,
+    id: u32,
     (pid, since, executable): (u32, u64, PathBuf),
     class: bool,
     program: bool,
+    mapped: bool,
 ) -> Result<Witness> {
     let a = x
         .get_window_attributes(id)?
         .reply()
         .map_err(|e| target_error(id, e))?;
     require(
-        a.map_state == MapState::VIEWABLE
+        (!mapped || a.map_state == MapState::VIEWABLE)
             && a.class == WindowClass::INPUT_OUTPUT
             && (!program || !a.override_redirect),
         "window_not_viewable",
@@ -572,14 +594,15 @@ pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
     Ok(parent)
 }
 fn window_type_normal(x: &X, id: u32) -> Result<Option<bool>> {
+    window_type(x, id, b"_NET_WM_WINDOW_TYPE_NORMAL")
+}
+/// Whether a typed window declares `name`, or None if it is untyped.
+fn window_type(x: &X, id: u32, name: &[u8]) -> Result<Option<bool>> {
     let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
     if kind == 0 {
         return Ok(None);
     }
-    let normal = x
-        .intern_atom(false, b"_NET_WM_WINDOW_TYPE_NORMAL")?
-        .reply()?
-        .atom;
+    let named = x.intern_atom(false, name)?.reply()?.atom;
     let v = x
         .get_property(false, id, kind, AtomEnum::ATOM, 0, 16)?
         .reply()
@@ -591,13 +614,53 @@ fn window_type_normal(x: &X, id: u32) -> Result<Option<bool>> {
         v.type_ == u32::from(AtomEnum::ATOM)
             && v.bytes_after == 0
             && v.value32()
-                .is_some_and(|mut kinds| kinds.any(|k| k == normal)),
+                .is_some_and(|mut kinds| kinds.any(|k| k == named)),
     ))
 }
 
 /// A primary top-level has no concrete transient parent and is untyped or typed normal.
 pub(crate) fn primary(x: &X, id: u32) -> Result<bool> {
     Ok(transient(x, id)?.is_none() && window_type_normal(x, id)?.unwrap_or(true))
+}
+/// Whether a live window is mapped along with its ancestors.
+pub(crate) fn viewable(x: &X, id: u32) -> Result<bool> {
+    let attributes = sibling_reply(id, x.get_window_attributes(id)?.reply())?;
+    Ok(attributes.is_some_and(|a| a.map_state == MapState::VIEWABLE))
+}
+/// A window typed as a dialog. An untyped window is never one.
+pub(crate) fn dialog(x: &X, id: u32) -> Result<bool> {
+    Ok(window_type(x, id, b"_NET_WM_WINDOW_TYPE_DIALOG")? == Some(true))
+}
+/// Follow a typed dialog's concrete WM_TRANSIENT_FOR links to the primary behind it, which
+/// may be unmapped. `link` proves that a window belongs to the program. The path starts at
+/// the dialog and ends at its primary. A dialog without a parent is its own startup anchor.
+pub(crate) fn startup_chain(
+    x: &X,
+    mut id: u32,
+    mut link: impl FnMut(u32) -> Result<Option<Witness>>,
+) -> Result<Vec<Witness>> {
+    let mut path: Vec<Witness> = vec![];
+    loop {
+        let window = link(id)?.ok_or_else(|| Fault::refuse("foreign_transient"))?;
+        path.push(window);
+        let Some(parent) = transient(x, id)? else {
+            let root = if path.len() == 1 {
+                dialog(x, id)?
+            } else {
+                primary(x, id)?
+            };
+            require(root, "foreign_transient")?;
+            return Ok(path);
+        };
+        require(
+            dialog(x, id)?
+                && path.len() < 8
+                && parent != root(x)
+                && path.iter().all(|window| window.xid != parent),
+            "foreign_transient",
+        )?;
+        id = parent;
+    }
 }
 /// The window title: UTF-8 `_NET_WM_NAME`, else `WM_NAME`, bounded to 1 KiB.
 pub(crate) fn title(x: &X, id: u32) -> Result<String> {
@@ -1345,6 +1408,13 @@ impl Hit {
 }
 
 const MAX_PENDING_X_EVENTS: usize = 128;
+/// How long a page may take to start an HTML drag after the last motion.
+const DRAG_START: Duration = Duration::from_millis(250);
+/// Chrome repeats a resting drag position after about 350 ms. It drops only
+/// once the page has answered with an operation it accepts.
+const DRAG_ACCEPT: Duration = Duration::from_millis(600);
+/// Work time kept to return to the source and release after an expired hold.
+const DRAG_RELEASE: Duration = Duration::from_millis(100);
 const HOVER_DWELL: Duration = Duration::from_millis(450);
 const HOVER_DAMAGE_TEARDOWN: Duration = Duration::from_millis(100);
 
@@ -3372,6 +3442,138 @@ fn button(x: &X, detail: u8, held: impl FnOnce() -> Result<()>) -> Result<()> {
     result.and(inject(x, BUTTON_RELEASE_EVENT, detail, (0, 0)))
 }
 
+/// The private X server behind a connection that may still hold a button down.
+pub(crate) struct ButtonServer(OwnedFd);
+
+impl ButtonServer {
+    fn pin(x: &X) -> Result<Self> {
+        let peer = socket_peercred(&x.stream().0).map_err(Fault::runtime)?;
+        let pid = peer.pid.as_raw_pid() as u32;
+        let birth = start(pid)?;
+        let server = pidfd_open(peer.pid, PidfdFlags::empty()).map_err(Fault::runtime)?;
+        require(
+            peer.uid == getuid() && start(pid)? == birth,
+            "display_peer_mismatch",
+        )?;
+        // A reply after the pin proves that the peer kept its PID until then.
+        x.get_input_focus()?.reply()?;
+        Ok(Self(server))
+    }
+
+    /// Kill the server and prove its exit. No button outlives its server.
+    pub(crate) fn stop(&self, until: Instant) -> Result<()> {
+        match pidfd_send_signal(&self.0, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(error) => return Err(Fault::cleanup(error)),
+        }
+        let mut exit = [PollFd::new(&self.0, PollFlags::IN)];
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match poll(&mut exit, Some(&left.try_into().map_err(Fault::cleanup)?)) {
+                Ok(0) => return Err(Fault::cleanup("display exit unproved")),
+                Ok(_) if exit[0].revents().contains(PollFlags::IN) => return Ok(()),
+                Ok(_) => return Err(Fault::cleanup("display exit unreadable")),
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(Fault::cleanup(error)),
+            }
+        }
+    }
+}
+
+/// An HTML drag runs in Chrome's own X11 loop, which a server grab stops.
+struct BrowserDrag<'a> {
+    w: &'a Witness,
+    selection: Atom,
+    owner: Window,
+}
+
+impl<'a> BrowserDrag<'a> {
+    fn watch(x: &X, w: &'a Witness) -> Result<Self> {
+        let selection = x.intern_atom(false, b"XdndSelection")?.reply()?.atom;
+        let owner = x.get_selection_owner(selection)?.reply()?.owner;
+        Ok(Self {
+            w,
+            selection,
+            owner,
+        })
+    }
+
+    /// Rest at `end` without the grab until the page can answer the drag it
+    /// started, or until it has started none. Then retake the grab and recheck.
+    fn rest(&self, x: &X, end: (i16, i16)) -> Result<()> {
+        ServerGrab(Some(x)).release()?;
+        let rested = (|| {
+            let mut until = Instant::now() + DRAG_START;
+            let mut started = false;
+            while Instant::now() < until {
+                crate::authority::require_child_room(DRAG_RELEASE)?;
+                if !started {
+                    let owner = x.get_selection_owner(self.selection)?.reply()?.owner;
+                    started = owner != 0
+                        && owner != self.owner
+                        && client_pid(x, owner)? == Some(self.w.pid);
+                    if started {
+                        until = Instant::now() + DRAG_ACCEPT;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })();
+        (|| -> Result<()> {
+            x.grab_server()?.check()?;
+            Ok(())
+        })()
+        .inspect_err(|_| disconnect(x))?;
+        rested.and_then(|()| self.recheck(x, end))
+    }
+
+    /// Any foreign window over the browser refuses the drop, even one that only
+    /// takes input. The browser's own drag image may cover it, but no other popup.
+    fn recheck(&self, x: &X, end: (i16, i16)) -> Result<()> {
+        live_identity(x, self.w)?;
+        browser_surface(x, self.w)?;
+        let owned = |id| require(client_pid(x, id)? == Some(self.w.pid), "foreign_receiver");
+        owned(focus(x, self.w.xid)?)?;
+        let atom = |name| Ok::<_, Fault>(x.intern_atom(false, name)?.reply()?.atom);
+        let kind = atom(b"_NET_WM_WINDOW_TYPE")?;
+        let image = atom(b"_NET_WM_WINDOW_TYPE_DND")?;
+        overlaps(x, self.w, true, |id, _| {
+            owned(id)?;
+            let property = x
+                .get_property(false, id, kind, AtomEnum::ATOM, 0, 1)?
+                .reply()?;
+            require(
+                property.bytes_after == 0 && property.value32().is_some_and(|v| v.eq([image])),
+                "unproved_browser_popup",
+            )?;
+            Ok(true)
+        })?;
+        // The drag image hides the browser from a hit test that starts at the root.
+        let mut id = self.w.xid;
+        for depth in 0.. {
+            require(depth < 32, "foreign_receiver")?;
+            id = x
+                .translate_coordinates(root(x), id, end.0, end.1)?
+                .reply()?
+                .child;
+            if id == 0 {
+                break;
+            }
+            owned(id)?;
+        }
+        let pointer = x.query_pointer(root(x))?.reply()?;
+        require(
+            pointer.same_screen
+                && (pointer.root_x, pointer.root_y) == end
+                && pointer.mask == KeyButMask::BUTTON1
+                && x.query_keymap()?.reply()?.keys == [0; 32],
+            "input_state_changed",
+        )?;
+        crate::authority::authority_live()
+    }
+}
+
 pub(crate) struct PointerInput {
     start: (i16, i16),
     path: Vec<(i16, i16)>,
@@ -3442,7 +3644,24 @@ impl PointerInput {
         1 + self.path.len() + self.clicks.len() * 2
     }
 
-    pub(crate) fn deliver(&self, x: &X) -> Result<()> {
+    /// `browser` is the owned Browser window of a drag, never another gesture,
+    /// with the slot that keeps its server while the button may be down.
+    pub(crate) fn deliver(
+        &self,
+        x: &X,
+        browser: Option<(&Witness, &mut Option<ButtonServer>)>,
+    ) -> Result<()> {
+        if let Some((w, held)) = browser {
+            // Stop X work at the work cutoff. The reserve after it belongs to `held`.
+            let previous = END.get();
+            END.set(previous.map(crate::authority::before_work_end));
+            let result = self.drag_browser(x, w, held);
+            if held.is_some() {
+                disconnect(x);
+            }
+            END.set(previous);
+            return result;
+        }
         inject(x, MOTION_NOTIFY_EVENT, 0, self.start)?;
         let start = Instant::now();
         for (index, &detail) in self.clicks.iter().enumerate() {
@@ -3467,6 +3686,35 @@ impl PointerInput {
             u16::from(x.query_pointer(root(x))?.reply()?.mask) == 0,
             "pointer_release_unproved",
         )
+    }
+
+    /// `held` is set before the press and cleared only by a proved release.
+    fn drag_browser(&self, x: &X, w: &Witness, held: &mut Option<ButtonServer>) -> Result<()> {
+        let [button] = self.clicks[..] else {
+            return Err(Fault::refuse("unsupported_button"));
+        };
+        inject(x, MOTION_NOTIFY_EVENT, 0, self.start)?;
+        let drag = BrowserDrag::watch(x, w)?;
+        *held = Some(ButtonServer::pin(x)?);
+        let end = *self.path.last().unwrap_or(&self.start);
+        let dragged = inject(x, BUTTON_PRESS_EVENT, button, (0, 0))
+            .and_then(|()| {
+                self.path
+                    .iter()
+                    .try_for_each(|&point| inject(x, MOTION_NOTIFY_EVENT, 0, point))
+            })
+            .and_then(|()| drag.rest(x, end));
+        if dragged.is_err() {
+            // Release over the source, not over an unproved receiver.
+            inject(x, MOTION_NOTIFY_EVENT, 0, self.start)?;
+        }
+        inject(x, BUTTON_RELEASE_EVENT, button, (0, 0))?;
+        require(
+            u16::from(x.query_pointer(root(x))?.reply()?.mask) == 0,
+            "pointer_release_unproved",
+        )?;
+        *held = None;
+        dragged
     }
 }
 
@@ -4754,6 +5002,58 @@ pub(crate) fn covers([left, top, right, bottom]: SurfaceRect, [x, y]: [i64; 2]) 
     (left..right).contains(&x) && (top..bottom).contains(&y)
 }
 
+/// A popup with a foreign child is an obstacle.
+fn cover_fault(e: Fault) -> Fault {
+    if e.code == "foreign_drawable" {
+        Fault::refuse("drawable_obscured")
+    } else {
+        e
+    }
+}
+
+/// The popups of a Program over its window `w`, under a server grab. `owned` proves the process
+/// of the client that XRes names, for each popup and its children. `other` judges any other cover.
+/// While a client holds an input grab, a popup is a menu or a list and still refuses.
+pub(crate) fn program_popups(
+    x: &X,
+    w: &Witness,
+    owned: impl Fn(u32) -> bool,
+    mut other: impl FnMut(u32) -> Result<bool>,
+) -> Result<Vec<SurfaceRect>> {
+    let mut popups = Vec::new();
+    intersections(x, w, |id, rect| {
+        let attributes = x
+            .get_window_attributes(id)?
+            .reply()
+            .map_err(|e| target_error(id, e))?;
+        if !attributes.override_redirect || !client_pid(x, id)?.is_some_and(&owned) {
+            return other(id);
+        }
+        owned_pixels(x, id, &owned).map_err(cover_fault)?;
+        popups.push(rect);
+        Ok(popups.len() <= 16)
+    })?;
+    if !popups.is_empty() {
+        // A grab on an unmapped window never activates, so no client sees an event. The server
+        // answers AlreadyGrabbed first if another client holds the device.
+        let (probe, mode) = (x.generate_id().map_err(Fault::runtime)?, GrabMode::ASYNC);
+        let (events, now) = (EventMask::NO_EVENT, x11rb::CURRENT_TIME);
+        let (class, aux) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+        x.create_window(0, probe, root(x), 0, 0, 1, 1, 0, class, 0, &aux)?
+            .check()?;
+        let keyboard = x.grab_keyboard(false, probe, now, mode, mode)?.reply()?;
+        let pointer = x
+            .grab_pointer(false, probe, events, mode, mode, 0u32, 0u32, now)?
+            .reply()?;
+        x.destroy_window(probe)?.check()?;
+        require(
+            [keyboard.status, pointer.status] == [GrabStatus::NOT_VIEWABLE; 2],
+            "drawable_obscured",
+        )?;
+    }
+    Ok(popups)
+}
+
 /// Validate the browser rectangle under a server grab. Resource ownership comes from
 /// XRes, including for popups and their viewable children.
 pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
@@ -4782,23 +5082,11 @@ pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
         if !attrs.override_redirect || !same_client(id)? {
             return Ok(false);
         }
-        checked_pixels(x, id, same_client).map_err(|e| {
-            if e.code == "foreign_drawable" {
-                Fault::refuse("drawable_obscured")
-            } else {
-                e
-            }
-        })?;
+        checked_pixels(x, id, same_client).map_err(cover_fault)?;
         popups.push(rect);
         Ok(true)
     })?;
-    checked_pixels(x, w.xid, same_client).map_err(|e| {
-        if e.code == "foreign_drawable" {
-            Fault::refuse("drawable_obscured")
-        } else {
-            e
-        }
-    })?;
+    checked_pixels(x, w.xid, same_client).map_err(cover_fault)?;
     require(start(w.pid)? == w.start_time, "stale_process")?;
     focus(x, w.xid)?;
     Ok(popups)
@@ -4925,21 +5213,36 @@ pub(crate) fn capture_browser(
 ) -> Result<(Vec<u8>, u8, u64, u64)> {
     grabbed(x, || {
         *popups = browser_surface(x, w)?;
-        let screen = &x.setup().roots[0];
-        capture_rectangle(
-            x,
-            w,
-            screen.root,
-            (w.x, w.y),
-            (w.width, w.height),
-            (screen.root_depth, screen.root_visual),
-        )
+        captured_screen(x, w)
     })
+}
+
+/// The screen where `w` is, with the popups above it.
+pub(crate) fn captured_screen(x: &X, w: &Witness) -> Result<(Vec<u8>, u8, u64, u64)> {
+    let screen = &x.setup().roots[0];
+    capture_rectangle(
+        x,
+        w,
+        screen.root,
+        (w.x, w.y),
+        (w.width, w.height),
+        (screen.root_depth, screen.root_visual),
+    )
 }
 
 fn intersections(
     x: &X,
     w: &Witness,
+    allowed: impl FnMut(u32, SurfaceRect) -> Result<bool>,
+) -> Result<()> {
+    overlaps(x, w, false, allowed)
+}
+
+/// `input_only` also visits windows that take input without painting.
+fn overlaps(
+    x: &X,
+    w: &Witness,
+    input_only: bool,
     mut allowed: impl FnMut(u32, SurfaceRect) -> Result<bool>,
 ) -> Result<()> {
     let screen = &x.setup().roots[0];
@@ -4969,7 +5272,9 @@ fn intersections(
             let Some(a) = sibling_reply(above, x.get_window_attributes(above)?.reply())? else {
                 continue;
             };
-            if a.map_state != MapState::VIEWABLE || a.class == WindowClass::INPUT_ONLY {
+            if a.map_state != MapState::VIEWABLE
+                || (a.class == WindowClass::INPUT_ONLY && !input_only)
+            {
                 continue;
             }
             let Some(g) = sibling_reply(above, x.get_geometry(above)?.reply())? else {

@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.0.39 — 2026-12-22
+
+### What you will notice
+
+- Click controls after scrolling a page.
+- Use the same short request form for every action.
+- Read why a request was refused and what to send next.
+- Open programs such as Tk without the previous accessibility wait.
+- Keep working when a click opens or closes a window in the same program.
+- Keep the session when a program's own tooltip appears.
+- Read the text of a page section on request.
+- Wait for a new control to appear or for changing text to settle.
+
+### Browser
+
+- **HIT1** Click listed controls after horizontal or vertical scrolling and keep the session when a covered target or a page that moved before the press yields `stale_browser_target` with no input sent. Scrolled clicks could previously return `INPUT_UNCERTAIN` (timing not measured, Product `8a341d9`, Lab `c9498c1`) [CITED].
+- **FQ10** Drag items on owned Chrome pages that use HTML drag and drop, with the destination checked again before release. Where drags previously cancelled just after starting, an unproved release now retires the private display and reports `INPUT_UNCERTAIN` or `cleanup_unproved` (timing not measured, Product `6a7bb75`, Lab `15c6eb5`) [CITED].
+- **C05C** Aim `type_visible` at the focused Browser field. A disjoint or edge-touching region could previously type into that field and now returns `REFUSED` / `focused_field_outside_region` with `dispatch_count=0` (timing not measured, Product `abcb526`, Lab `f36119d`) [CITED].
+- **PROF1** Reopen a named persistent Browser profile to keep sign-ins, list it through MCP or the CLI, and delete it by name through the CLI. A rotating test sign-in was lost with a private clone and survived ten close/open cycles in a persistent profile (timing not measured, Product `25ddc9c`, Lab `b345498`) [CITED]. [Persistent profiles](docs/RUNBOOK.md#keep-sign-ins-in-a-persistent-profile)
+- **ATT1** Observe again after a Browser proof wait cuts a read, provided the same page can still be proved. The next observe previously returned `REFUSED` / `attachment_lost` (timing not measured, Product `ec97875`, Lab `3b14883`) [CITED].
+- **TEXT1** Request `include: ["text"]` with an issued container ID to read its rendered text in pages, including the length and digest. Lab verified the new read with 100 KB of exact text, `text_changed` for changed content, and `sensitive_text` for sensitive content (timing not measured, Product `5753942`, Lab `a4c4b6d`) [CITED]. [Read page text](docs/RUNBOOK.md#read-the-text-of-a-page)
+
+### Programs
+
+- **FQ6** Open a Program onto its owned startup dialog, such as Calc's CSV Text Import, and dismiss it to continue in the proved primary window. Opens that previously ended with `WINDOW_UNPROVED` can now bind the dialog, and dismissal can settle as `program-startup-dialog-closed` (timing not measured, Product `4104efe`, Lab `9862f77`) [CITED].
+- **FQ11** Keep using a Program when a delivered input opens or closes one of its windows and the successor window can be proved. Previously this could end in `INPUT_UNCERTAIN`, and a qualified successor now returns `UNPROVED` / `program_window_changed` and a later control epoch (timing not measured, Product `98fe9e6`, Lab `dabaa25`) [CITED].
+- **FQ12** Open Programs with several proved main windows and select among them. An unfocused tie could previously return `ambiguous_window`, and open now selects owned focus or the lowest XID among eligible primaries (timing not measured, Product `7b6a11c`, Lab `124171a`) [CITED].
+- **AXW1** Once a Program is proved unregistered with AT-SPI at startup, later observations and proposals read the registry once per call and can pick up late registration. The unit recorded a 1.5 s wait per later observe before the change and about 0.06 s per observe after it, with median Tk proposal time going from about 4.05 s to about 1.12 s (Product `aaefe5a`, Lab `1620adf`) [CITED].
+- **AXW2** Get the first view of an unbridged Program immediately after the initial accessibility read, skipping the previous 5.0 s registration wait (Product `30311a5`, Lab `93151d8`) [CITED]. In the release comparison on one x86_64 machine, median Tk window open went from 5.75 s to 0.75 s between `5753942` and `80d66ec`, and none of the other measured Tk, Chrome or GTK actions slowed [CITED].
+- **TIP1** Keep using the session while a Program's own tooltip is visible and check its bounds in `program_popups` before sending input. An owned tooltip could previously leave a delivered action at `INPUT_UNCERTAIN` and block later observations (timing not measured, Product `80d66ec`, Lab `b63fcc3`) [CITED].
+
+### Runs
+
+- **WAIT1** Use `appears` or `text_stable` to wait inside an issued Browser container and read the `matched` receipt when the condition is met, including after redraws. Wait steps previously checked frozen controls, and an unmet page wait can now retain its baseline for the next Run with zero input dispatches (timing not measured, Product `75ce6c7`, Lab `d721c1e`) [CITED]. [Run page waits](docs/RUNBOOK.md#run-a-bounded-plan)
+- **C11** Read `result.path` and `result.expected` to correct a refused Run step, and reuse the still-live context with a fresh `run_id` when `next_action` offers it. These refusals previously gave a bare reason (timing not measured, Product `a75c8ad`, Lab `d7334e2`) [CITED].
+- **E32** Keep using a session past the previous limits of 32 proposals and 4,096 Run journal files as settled proposal history rotates and completed, reported Run records are retired. Old proposal IDs still resolve and stay spent, and Lab fixtures cover 200 clicks in each of a Program and a Browser plus 5,000 Runs (timing not measured, Product `fc2b8cd`, Lab `92a5b97`) [CITED].
+
+### Replies
+
+- **FQ7** Read all validation violations in one response, with the received and expected types and a correction when the bound live view offers it. Previously the response reported only the first violation (timing not measured, Product `d5fe5da`, Lab `57a60c4`) [CITED].
+- **FQ8** Follow `read_result_observation` when the original `UNPROVED` proposal reply carries a usable successor, and follow `observe` on a replay. Previously the first reply to publish the view could claim the shortcut even on replay (timing not measured, Product `31dd1e8`, Lab `a67c3bf`) [CITED].
+- **FQ9** With a successor requested, use the fresh view and context from an eligible `not_sent` proposal refusal with `dispatch_count=0`. Such refusals previously left the token spent without a replacement view (timing not measured, Product `20e26e5`, Lab `9da8303`) [CITED].
+- **FORM1** Read one proposal form in `tools/list` and use the complete `send_instead` call on eligible refusals. The advertised tool lists went from 8,996 to 7,909 tokens in Profile D and from 2,183 to 1,553 tokens in Profile P, using o200k_base (timing not measured, Product `dc1069f`, Lab `768875c`) [CITED].
+- **MSG1** Read the refused field, received type and size, accepted input and next step in the JSON-RPC error's `message`, previously a bare “Request refused” and now capped at 300 characters [CITED]. Mixed observe requests previously could lose the entire view when text was unavailable, and now return the other sections with the reason in `text.reason` (timing not measured, Product `6c0be67`, Lab `9eb5803`) [CITED].
+
+### For agents that already use 0.0.38
+
+`tools/list` shows only `context` and `action` as the proposal form. The expanded `standpoint_propose` form remains accepted with the same identity, freshness and authority checks. Follow a returned `send_instead.tool` and `send_instead.arguments` when the suggested call matches your intent. For JSON-RPC refusals, read `message` for the explanation and `data` for structured details. An observe that asks for text alongside other sections may carry those sections and a `text.reason` in the same reply. [MCP request and reply examples](docs/RUNBOOK.md#browser-and-program-sessions)
+
+### Known issues
+
+- A Browser button with hover or focus paint can receive the click and return `UNPROVED`. A Run stops there.
+- A Run on a page containing a frame is refused with `stale_browser_target`.
+- At 80% Browser zoom, observation can fail with `UNCERTAIN_OUTCOME` / `invalid_viewport`. At 150%, clicks can be refused before input is sent [CITED].
+- Some GTK and Qt dialogs, menus and drags leave the session at `INPUT_UNCERTAIN` after the input arrived.
+
+Fixes are in progress. AI testers have yet to replay the linked issues on this version, and those issues remain open. [Issue tracker](https://github.com/oguirado/Standpoint/issues?q=is%3Aissue+is%3Aopen)
+
+### Release evidence
+
+The Product range is `8ef8d96..8a341d9` and `lab.lock` pins Lab HEAD `c9498c1b7d2409631c9521ad312b83db9a9b18ce` [MEASURED]. The pin satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
+Between v0.0.38 and `5753942`, none of the measured actions slowed [CITED]. One pass through the internal web suite at `80d66ec` solved 84 of 95 tasks [CITED]. Passes differ by several tasks.
+
 ## 0.0.38 — 2026-12-22
 
 The delta starts at REL37 Product integration `52fe238d99efe2347549201635660d9d9a4060ff` and Lab receipt `d3d4fcf11b149fcbf4f0eafbcbae0b8d06a1b503` [MEASURED]. For issue #84, `lab.lock` advances from `7d4272136b1bbc48014d7096161c6229fd7d84c4` to Lab integration HEAD `d12523e364c2d9657e75ca8c680826418924d448` [MEASURED]. The pin satisfies the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)

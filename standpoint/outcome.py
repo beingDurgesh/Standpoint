@@ -7,11 +7,12 @@ from standpoint import measurement
 from standpoint.session import json_bytes
 
 
-def native_fault(error):
+def native_fault(error, steps=None):
     code = getattr(error, "code", None)
     if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
         return None, {}
-    return code, wire.native_fault_fields(code, getattr(error, "rc", None), getattr(error, "detail", None))
+    return code, wire.native_fault_fields(code, getattr(error, "rc", None), getattr(error, "detail", None),
+                                          steps)
 
 
 def fixture_identity(profiles, task, files):

@@ -473,9 +473,30 @@ pub enum Predicate {
         scope: String,
         state: Box<Predicate>,
     },
+    /// One new accessible match in the container that holds an issued control.
+    /// A match that was there when the wait began never counts.
+    Appears {
+        container: Locator,
+        role: String,
+        name: String,
+    },
+    /// The container's text differs from the start of the wait and then stays
+    /// the same for this long.
+    TextStable {
+        container: Locator,
+        for_ms: u32,
+    },
 }
 
 impl Predicate {
+    /// The issued control that names the container of a page wait.
+    pub(crate) fn container(&self) -> Option<&Locator> {
+        match self {
+            Self::Appears { container, .. } | Self::TextStable { container, .. } => Some(container),
+            _ => None,
+        }
+    }
+
     fn check(
         &self,
         frame: &Observation<'_>,
@@ -513,8 +534,65 @@ impl Predicate {
                 )?;
                 state.check(frame, index, timeout, false)
             }
+            // `allow_event` is false for a precondition and inside an event.
+            Self::Appears { .. } | Self::TextStable { .. } if !allow_event => {
+                Err(Fault::refuse("wait_step_required"))
+            }
+            Self::Appears { .. } | Self::TextStable { .. } if frame.route != Route::Cdp => {
+                Err(Fault::refuse("unsupported_predicate"))
+            }
+            Self::Appears {
+                container,
+                role,
+                name,
+            } => {
+                Self::check_container(container)?;
+                // The receipt repeats both, so they must fit beside its digests.
+                let bounded = |text: &str, limit: usize| {
+                    !text.trim().is_empty()
+                        && text.chars().count() <= limit
+                        && !text.chars().any(char::is_control)
+                };
+                require(
+                    bounded(role, 32) && role.bytes().all(|b| b.is_ascii_alphanumeric()),
+                    "invalid_role",
+                )?;
+                require(
+                    bounded(name, 120) && serde_json::to_vec(name)?.len() <= 180,
+                    "invalid_name",
+                )
+            }
+            Self::TextStable { container, for_ms } => {
+                Self::check_container(container)?;
+                require((1..=timeout).contains(for_ms), "invalid_stability")
+            }
         }
     }
+
+    fn check_container(container: &Locator) -> Result<()> {
+        match container {
+            Locator::Id { id } => require(valid_id(id), "invalid_identifier"),
+            _ => Err(Fault::refuse("unsupported_target")),
+        }
+    }
+}
+
+/// What a page wait matched. The box is null when the match is outside the view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Matched {
+    Appears {
+        role: String,
+        name: String,
+        #[serde(deserialize_with = "nullable")]
+        r#box: Option<Rect>,
+    },
+    /// SHA-256 and code points of the container's rendered text (`innerText`).
+    TextStable {
+        sha256: String,
+        chars: u32,
+        stable_ms: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -618,6 +696,12 @@ impl Step {
             predicate.check(frame, index, self.timeout_ms, false)?;
         }
         if let Some(predicate) = &self.wait_until {
+            // A page wait has a start of its own. An input step or a single
+            // sample does not.
+            require(
+                predicate.container().is_none() || matches!(self.action, Action::Wait {}),
+                "wait_step_required",
+            )?;
             predicate.check(frame, index, self.timeout_ms, true)?;
         }
         if self.is_read() {
@@ -641,35 +725,57 @@ impl Step {
                 Locator::Id { .. } | Locator::Relation { .. },
                 route @ (Route::Atspi | Route::Cdp),
             ) => route,
-            _ => return Err(Fault::refuse("unsupported_target")),
+            _ => {
+                return Err(Fault::wire(
+                    "unsupported_target",
+                    &format!("/steps/{index}/target"),
+                    match frame.route {
+                        Route::Atspi | Route::Cdp => "id | relation | point | match",
+                        Route::Visual => "point | match",
+                        Route::Serial => "session",
+                    },
+                ));
+            }
         };
-        require(
-            matches!(
-                (route, &self.action, expect),
-                (
-                    Route::Visual,
-                    Action::ClickAt {}
-                        | Action::RightClick {}
-                        | Action::Scroll { .. }
-                        | Action::Type { .. }
-                        | Action::Key { .. },
-                    Expect::Region { .. }
-                ) | (
-                    Route::Atspi | Route::Cdp,
-                    Action::Click {} | Action::Key { .. },
-                    Expect::State {}
-                ) | (
-                    Route::Cdp,
-                    Action::Click {} | Action::Key { .. },
-                    Expect::Document {}
-                ) | (
-                    Route::Atspi | Route::Cdp | Route::Serial,
-                    Action::Type { .. },
-                    Expect::Value {}
-                ) | (Route::Serial, Action::Key { .. }, Expect::State {})
-            ),
-            "unsupported_expectation",
-        )?;
+        // Name the field to correct with the kinds this target admits there.
+        // contracts/wire.py recomputes both from the submitted plan.
+        let unsupported = |field: &str, kinds: &str| {
+            let path = format!("/steps/{index}/{field}/kind");
+            Fault::wire("unsupported_expectation", &path, kinds)
+        };
+        let proofs = match (route, &self.action) {
+            (
+                Route::Visual,
+                Action::ClickAt {}
+                | Action::RightClick {}
+                | Action::Scroll { .. }
+                | Action::Type { .. }
+                | Action::Key { .. },
+            ) => "region",
+            (Route::Atspi | Route::Cdp | Route::Serial, Action::Type { .. }) => "value",
+            (Route::Cdp, Action::Click {} | Action::Key { .. }) => "state | document",
+            (Route::Atspi, Action::Click {} | Action::Key { .. })
+            | (Route::Serial, Action::Key { .. }) => "state",
+            _ => {
+                return Err(unsupported(
+                    "action",
+                    match route {
+                        Route::Visual => "click_at | right_click | scroll | type | key",
+                        Route::Atspi | Route::Cdp => "click | type | key",
+                        Route::Serial => "type | key",
+                    },
+                ));
+            }
+        };
+        let proof = match expect {
+            Expect::State {} => "state",
+            Expect::Region { .. } => "region",
+            Expect::Value {} => "value",
+            Expect::Document {} => "document",
+        };
+        if !proofs.split(" | ").any(|kind| kind == proof) {
+            return Err(unsupported("expect", proofs));
+        }
         frame
             .capabilities
             .min_room_ms
@@ -963,6 +1069,12 @@ pub struct Receipt {
     pub custody: Custody,
     pub elapsed_ms: u32,
     pub evidence_policy: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub matched: Option<Matched>,
 }
 
 impl Receipt {
@@ -985,6 +1097,17 @@ impl Receipt {
             "invalid_receipt",
         )?;
         use StepStatus::*;
+        require(
+            self.matched.as_ref().is_none_or(|found| {
+                self.status == Passed
+                    && self.wait_outcome.as_deref() == Some("verified")
+                    && match found {
+                        Matched::Appears { .. } => true,
+                        Matched::TextStable { sha256, .. } => digest_form(sha256, 64),
+                    }
+            }),
+            "invalid_receipt",
+        )?;
         if matches!(self.status, Settled | Passed) {
             let [old_epoch, epoch] = self.epoch;
             let [old_sequence, sequence] = self.sequence;

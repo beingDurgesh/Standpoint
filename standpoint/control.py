@@ -31,7 +31,7 @@ from standpoint.observation import (
     ObservationEvidence, SCHEMA as OBSERVATION_SCHEMA, observation_expiry, observation_lifetime,
     observation_remaining_ns, public_observation, public_target,
 )
-from standpoint.protocol import InvalidRequest, OperationRegistry, REPLY, REQUEST, WAIT_VERIFY, remedy
+from standpoint.protocol import InvalidRequest, OperationRegistry, REPLY, REQUEST, RUN, WAIT_VERIFY, remedy, validate
 from standpoint.session import (
     FIXTURE_FILE_LIMIT, FIXTURE_MEMBER_LIMIT, FIXTURE_TOTAL_LIMIT, _input_file, _unique_fields, digest,
     json_bytes, private_directory, program_screen, program_seed_name, require,
@@ -207,7 +207,15 @@ def _past_result(result):
     return {key: value for key, value in result.items() if key not in {"next_context", "observation"}}
 
 
+def _unsent_refusal(code, result):
+    return (code not in {"SETTLED", "CANCELLED", "INPUT_UNCERTAIN"}
+            and (result.get("delivery") or {}).get("status") == "not_sent")
+
+
 def _without_view(reply):
+    if _unsent_refusal(reply["code"], reply["result"]):
+        # The refusal reads as it did before its optional view.
+        return reply | {"result": _past_result(reply["result"])}
     result = dict(reply["result"], next_action="observe")
     result.pop("observation", None)
     return reply | {"result": result}
@@ -455,6 +463,7 @@ class ActionContext:
     guest_extent: tuple[int, int] | None
     expires_ns: int | None
     spent: bool = False
+    offers: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -517,6 +526,74 @@ class Dispatcher:
                 if region[axis] + region[side] > limit:
                     raise InvalidRequest(-32602, "/action/region", "out_of_bounds", "region inside the frame")
 
+    def correct(self, tool, data, arguments, identity, *, tried=None):
+        """Add the complete call that can follow a refused proposal or run. Nothing is claimed, spent or sent."""
+        op, call = self.registry._tools.get(tool), None
+        if op not in {PROPOSE, RUN} or self._facade_live is None:
+            return data
+        with self._contexts_lock:
+            view = self._refused_view(arguments, identity)
+            if op == PROPOSE and view and (action := self.registry.compact_action(arguments)):
+                facts, actions = self._corrections(view, data, action)
+                data = data | facts
+                fields = self.registry._operations[op].minimal_schema["properties"]
+                sent = {key: value for key, value in arguments.items() if key in fields} | {"context": view.token}
+                call = next((call for action in actions if action != tried
+                             and self._offers(tool, view, call := sent | {"action": action}, identity)), None)
+            if call:
+                # The corrected call says more than the other violations and the key grammar.
+                data = {key: value for key, value in data.items() if key not in {"also", "pattern"}} | {
+                    "next_action": "correct_field"}
+            elif (data["next_action"] == "observe_again" or data["path"] == "/context"
+                  or op == PROPOSE and (view is None or {"action", "decision"}.isdisjoint(arguments))):
+                op, binding = self._renewal(arguments, self._named_binding(arguments, identity), identity)
+                call = binding if binding is None else {"request_id": uuid4().hex, "dry_run": False} | binding
+        if call is None:
+            return data
+        return data | {"send_instead": {"tool": op.replace(".", "_"), "arguments": call}}
+
+    def _refused_view(self, arguments, identity):
+        """Find the live view that a refused request binds, by opaque context or else by its flat fields."""
+        token, decision = arguments.get("context"), arguments.get("decision")
+        opaque = isinstance(token, str)
+        # Every binding field that was sent must name the same view. JSON true is not epoch 1.
+        context = next((entry for entry in self._contexts.values() if entry.identity == identity
+                        and (not opaque or token in (entry.token, entry.binding["observation_id"]))
+                        and all(type(arguments.get(key)) is type(value) and arguments.get(key) == value
+                                for key, value in entry.binding.items() if not opaque or key in arguments)), None)
+        if context is None or (isinstance(decision, dict) and "observation" in decision
+                               and decision["observation"] != context.binding["observation_id"]):
+            return None
+        return context if self._view_live(context) else None
+
+    def _view_live(self, context):
+        return self._facade_live(context, False) is True
+
+    def _offers(self, tool, view, call, identity):
+        try:
+            self.registry.from_mcp(tool, call, identity, resolve_context=lambda *_: view.binding)
+            return self._check_action(view, call["action"]) is None
+        except InvalidRequest:
+            return False
+
+    def _corrections(self, context, data, action):
+        return {}, [action]
+
+    def _named_binding(self, arguments, identity):
+        """The session binding that a refused request names, by an issued context or by its fields."""
+        token = arguments.get("context")
+        if isinstance(token, str) and token.isascii() and isinstance(identity, LaneIdentity):
+            return self.requests.context_binding(self._context_scope, token, identity) or arguments
+        return token if isinstance(token, dict) else arguments
+
+    def _renewal(self, arguments, named, identity):
+        fields = {key: named[key] for key in SESSION_CONTEXT & named.keys()}
+        try:
+            validate(fields, self.registry._operations[OBSERVE].context)
+        except InvalidRequest:
+            fields = None
+        return OBSERVE, fields
+
     def clear_action_contexts(self):
         with self._contexts_lock:
             self._contexts.clear()
@@ -536,7 +613,8 @@ class Dispatcher:
             expires_ns = reply.pop(_OBSERVATION_EXPIRY)
         else:
             expires_ns = None
-        if self._facade_live is None or not (reply["ok"] or reply["code"] in {"UNPROVED", "CLEANUP_UNPROVED"}):
+        if self._facade_live is None or not (reply["ok"] or reply["code"] in {"UNPROVED", "CLEANUP_UNPROVED"}
+                                             or "observation" in reply["result"]):
             return reply
         op, result = request["op"], reply["result"]
         session_id = request["context"].get("session_id") or request["args"].get("session_id")
@@ -575,7 +653,8 @@ class Dispatcher:
             targets = frozenset(target["id"] for target in result["targets"] if "click" in target["actions"])
             capabilities = result["capabilities"]
             extent = (result["frame"]["width"], result["frame"]["height"]) if "guest_click" in capabilities["actions"] else None
-            context = ActionContext(token_urlsafe(32), identity, binding, targets, extent, expires_ns)
+            context = ActionContext(token_urlsafe(32), identity, binding, targets, extent, expires_ns,
+                                    offers=capabilities["actions"])
             if publish and (capabilities["input"] or extent is not None) and self._facade_live(context, False) is True:
                 remaining = observation_remaining_ns(expires_ns)
                 if remaining <= 0:
@@ -1791,6 +1870,8 @@ def project_reply_remedy(reply):
         if (isinstance(action, str) and action and
                 (code == "NO_LEASE" or (code == "HOLD" and (reason, action) == ("session_busy", "retry_original")))):
             return reply | recovery | {"next_action": action}
+    if code == "UNPROVED" and (readback := remedy(reply["result"].get("next_action"))) is not None:
+        return reply | readback
     if "next_action" in reply:
         recovery = recovery | {"next_action": reply["next_action"]}
     return reply | recovery

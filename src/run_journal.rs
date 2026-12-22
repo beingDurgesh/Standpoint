@@ -1,22 +1,33 @@
 //! Durable run claims. Only the original admission owns a writer. A reader
 //! never obtains a plan, a grant, or a way to resume an interrupted dispatch.
-use super::{Ledger, MAX_ENTRIES, MAX_JOURNAL_BYTES, Stage, sealed, unseal, valid_id};
+use super::{
+    Ledger, MAX_ENTRIES, MAX_JOURNAL_BYTES, Stage, read_private, sealed, unseal, valid_id,
+};
 use crate::{
     Fault, Result, authority,
     frame::{digest, ns},
     native::digest_form,
     require,
     run_protocol::{
-        self, Admission, Expect, MAX_RECEIPT_BYTES, MAX_REPLY_BYTES, MAX_STEPS, Observation, Plan,
-        Predicate, Receipt, Reply, ReplySchema, Request, Return, RunStatus, Step, StepStatus,
-        Timing,
+        self, Admission, Custody, Expect, MAX_RECEIPT_BYTES, MAX_REPLY_BYTES, MAX_STEPS,
+        Observation, Plan, Predicate, Receipt, Reply, ReplySchema, Request, Return, RunStatus,
+        Step, StepStatus, Timing,
     },
     run_reactor::{InputCheck, record_input_checks},
 };
-use rustix::fs::{FallocateFlags, RenameFlags, fallocate, renameat_with};
+use rustix::fs::{
+    AtFlags, FallocateFlags, Mode, OFlags, RenameFlags, fallocate, openat, renameat_with, statat,
+    unlinkat,
+};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
-use std::{io::Write, os::unix::fs::FileExt, time::Instant};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs::File,
+    io::Write,
+    os::unix::fs::{FileExt, MetadataExt},
+    time::Instant,
+};
 
 /// All three components come from the authenticated resident, never the request.
 #[derive(Clone, Copy)]
@@ -272,6 +283,7 @@ impl Record {
             custody: serde_json::from_value("fenced".into())?,
             elapsed_ms: 0,
             evidence_policy: self.evidence_policy.clone(),
+            matched: None,
         })
     }
 
@@ -596,7 +608,166 @@ impl Segment {
     }
 }
 
+// One append-only file remembers every identity whose own record may be gone.
+// It reuses the run journal's sealed, chained frames, one per batch.
+const SPENT: &str = "spent.ids";
+const SPENT_BATCH: usize = 32;
+const SPENT_BLOCK: usize = 2048;
+const SPENT_BLOCKS: usize = 8192;
+/// The newest reported runs keep their records even when the directory is full.
+const REPORTED_RUNS: usize = 256;
+
+pub(super) fn spent_id(digest: &str) -> Result<u128> {
+    digest
+        .get(..32)
+        .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| Fault::refuse("corrupt_journal"))
+}
+
+/// Identities that can never be admitted again: the proposals of every closed
+/// history segment and every retired run.
+#[derive(Default)]
+pub(super) struct Spent {
+    ids: Option<HashSet<u128>>,
+    blocks: usize,
+    tip: String,
+    /// Finished runs this process has already answered for, oldest first. A
+    /// record that nobody has read since a restart is not in here.
+    reported: VecDeque<String>,
+}
+
+impl Spent {
+    fn load(&mut self, dir: &File) -> Result<&mut HashSet<u128>> {
+        if self.ids.is_none() {
+            let (mut ids, mut blocks, mut tip) = (HashSet::new(), 0, String::new());
+            let bytes = read_private(dir, SPENT, SPENT_BLOCKS * SPENT_BLOCK)?
+                .map_or_else(Vec::new, |(_, bytes)| bytes);
+            for block in bytes.chunks(SPENT_BLOCK) {
+                let Some((payload, seal)) = packet(block) else {
+                    // Nothing was removed on the strength of an append that
+                    // never finished. Any other damage could hide an identity.
+                    require(
+                        bytes.len().div_ceil(SPENT_BLOCK) == blocks + 1
+                            && (block.len() < SPENT_BLOCK || block.iter().all(|&b| b == 0)),
+                        "corrupt_journal",
+                    )?;
+                    break;
+                };
+                for id in decode_frame::<Vec<String>>(payload, blocks, &tip)? {
+                    ids.insert(spent_id(&id)?);
+                }
+                tip = seal.to_owned();
+                blocks += 1;
+            }
+            (self.blocks, self.tip) = (blocks, tip);
+            self.ids = Some(ids);
+        }
+        self.ids
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("corrupt_journal"))
+    }
+
+    pub(super) fn contains(&mut self, dir: &File, id: u128) -> Result<bool> {
+        Ok(self.load(dir)?.contains(&id))
+    }
+
+    /// Durable on return. Only then may the caller remove what it replaces.
+    pub(super) fn record(&mut self, ledger: &Ledger, ids: &[u128]) -> Result<()> {
+        let known = self.load(&ledger.dir)?;
+        let fresh: Vec<u128> = ids
+            .iter()
+            .copied()
+            .filter(|id| !known.contains(id))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        require(self.blocks < SPENT_BLOCKS, "journal_capacity")?;
+        let body: Vec<String> = fresh.iter().map(|id| format!("{id:032x}")).collect();
+        let (mut bytes, tip) = frame(self.blocks, &self.tip, body)?;
+        require(bytes.len() <= SPENT_BLOCK, "journal_capacity")?;
+        bytes.resize(SPENT_BLOCK, 0);
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if self.blocks == 0 {
+            flags |= OFlags::CREATE;
+        }
+        let file = File::from(openat(&ledger.dir, SPENT, flags, Mode::RUSR | Mode::WUSR)?);
+        let (m, offset) = (file.metadata()?, (self.blocks * SPENT_BLOCK) as u64);
+        require(
+            m.is_file()
+                && m.uid() == rustix::process::getuid().as_raw()
+                && m.mode() & 0o777 == 0o600
+                && m.nlink() == 1
+                && m.len() >= offset,
+            "invalid_journal",
+        )?;
+        file.write_all_at(&bytes, offset)?;
+        file.set_len(offset + SPENT_BLOCK as u64)?;
+        ledger.sync(&file)?;
+        if self.blocks == 0 {
+            ledger.sync(&ledger.dir)?;
+        }
+        self.load(&ledger.dir)?.extend(fresh);
+        self.blocks += 1;
+        self.tip = tip;
+        Ok(())
+    }
+
+    fn report(&mut self, name: &str) {
+        if !self.reported.iter().any(|known| known == name) {
+            self.reported.push_back(name.to_owned());
+        }
+    }
+}
+
+/// Possible delivery without a known count keeps its record and its fence.
+fn finished(reply: &Reply) -> bool {
+    reply.status != RunStatus::Pending
+        && reply.receipts.iter().all(|r| {
+            r.status != StepStatus::InputUncertain
+                && r.dispatch_count.is_some()
+                && r.custody != Custody::Fenced
+        })
+}
+
 impl Ledger {
+    /// Retire one batch of the oldest finished and reported runs. Their
+    /// identities stay spent. False when no run may give up its record.
+    pub(super) fn retire_runs(&self) -> Result<bool> {
+        let mut spent = self.spent()?;
+        let (mut batch, mut ids, mut held) = (Vec::new(), Vec::new(), Vec::new());
+        while batch.len() < SPENT_BATCH && spent.reported.len() > REPORTED_RUNS {
+            let Some(name) = spent.reported.pop_front() else {
+                break;
+            };
+            let key = name.trim_start_matches("run-").trim_end_matches(".json");
+            // A reservation outlives its run only while the writer exists or
+            // after it could no longer account for a dispatch.
+            let reservation = format!(".stage-{key}");
+            match statat(&self.dir, reservation.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => {
+                    ids.push(spent_id(key)?);
+                    batch.push(name);
+                }
+                _ => held.push(name),
+            }
+        }
+        spent.reported.extend(held);
+        if let Err(error) = spent.record(self, &ids) {
+            for name in batch.into_iter().rev() {
+                spent.reported.push_front(name);
+            }
+            return Err(error);
+        }
+        for name in &batch {
+            match unlinkat(&self.dir, name.as_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(error) => return Err(Fault::runtime(error)),
+            }
+        }
+        Ok(!batch.is_empty())
+    }
+
     /// Resolve scope and canonical intent in one transaction. Only ENOENT is
     /// absence. A damaged or unreadable record can never grant a new execution.
     pub fn admit_run(
@@ -644,12 +815,16 @@ impl Ledger {
                     key.wait.get_or_insert(step.wait_until.is_some());
                 }
             }
-            return Ok(RunAdmission::Rejoin(record.reply(
-                active.contains(&name),
-                start,
-                queue_ms,
-            )?));
+            let reply = record.reply(active.contains(&name), start, queue_ms)?;
+            if finished(&reply) {
+                self.spent()?.report(&name);
+            }
+            return Ok(RunAdmission::Rejoin(reply));
         }
+        require(
+            !self.spent()?.contains(&self.dir, spent_id(&key)?)?,
+            "run_retired",
+        )?;
         require(!active.contains(&name), "run_fenced")?;
         // The reservation is never replay evidence. Its name prevents a
         // fresh claim if the authoritative file has been lost.
@@ -678,7 +853,7 @@ impl Ledger {
         // intent uses that same slot and is smaller than its receipt.
         let reserve = header.len() + count * (MAX_RECEIPT_BYTES + 1);
         require(reserve <= MAX_JOURNAL_BYTES, "journal_capacity")?;
-        self.reserve_files(2)?;
+        self.reserve(2)?;
         let mut current = Stage::new(self, reserve)?;
         let segment = Segment::prepare(&current, &record)?;
         // Both formats leave the reservation temporary until Run::drop checks the journal.
@@ -1157,6 +1332,7 @@ pub(crate) mod overlap {
                 custody: Custody::Fenced,
                 elapsed_ms: 0,
                 evidence_policy: self.header.evidence_policy.clone(),
+                matched: None,
             }
         }
 

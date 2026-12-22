@@ -442,6 +442,7 @@ class _ProgramSession:
 
 
 _KEYS = {"tab", "return", "escape"}
+WINDOW_CHANGED = "program_window_changed"  # Delivered input left another window of the Program active.
 _CALCULATOR_BUTTONS = frozenset("0 1 2 3 4 5 6 7 8 9 + − × ÷ = . ( )".split())
 
 
@@ -627,10 +628,30 @@ def program_reply(reply, action):
     # The common exchange validator predates the native raster terminal. Keep
     # the original terminal for settlement, including the distinction from a proved effect.
     from standpoint.observation import RASTER_ACTIONS
-    if (action["kind"] in RASTER_ACTIONS and terminal["status"] == "unproved"
+    if (window_receipt(terminal, action) or action["kind"] in RASTER_ACTIONS and terminal["status"] == "unproved"
             and terminal.get("reason") in {"region_change_unproved", "download_unproved"}):
         return dict(reply, terminal=dict(terminal, status="settled"))
     return reply
+
+
+def window_receipt(terminal, action):
+    """Whether a delivered key or raster action names the window that the resident joined after it."""
+    from standpoint.observation import RASTER_ACTIONS
+
+    before, after = terminal.get("before"), (terminal.get("effect") or {}).get("after")
+    return (terminal["status"] == "unproved" and (action["kind"] == "key" or action["kind"] in RASTER_ACTIONS)
+            and isinstance(before, dict) and isinstance(after, dict)
+            and terminal.get("reason") == ("region_change_unproved" if after.get("xid") == before.get("xid")
+                                           else WINDOW_CHANGED))
+
+
+def startup_successor(terminal):
+    """The frame of the primary that a settled confirmation put in place of its startup dialog."""
+    effect = terminal.get("effect")
+    if (terminal.get("status") == "settled" and isinstance(effect, dict)
+            and effect.get("kind") == "program-startup-dialog-closed" and isinstance(effect.get("after"), dict)):
+        return effect["after"]
+    return None
 
 
 def _interaction_witness(observed, action, readback):
@@ -956,7 +977,7 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     verified_save = expected_save if save_identity is None else ()
     watch = None
     try:
-        port = SimpleNamespace(proposal=program_proposal) if action["kind"] == "click" or raster else client
+        port = SimpleNamespace(proposal=program_proposal) if raster or interaction and command is None else client
         if save_identity is not None:
             name = document.path.name
         files = save_as.documents.watch(name, original=save_identity) if name is not None else nullcontext()
@@ -990,6 +1011,8 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     epoch = meta["control_epoch"] + int(terminal["status"] == "settled" or delivered)
     if command in {"open", "save", "cancel"} and terminal.get("program_document_effect"):
         epoch = terminal["effect"]["after"]["control_epoch"]
+    elif (successor := startup_successor(terminal)) is not None:
+        epoch = successor["control_epoch"]
     return Settlement(epoch, native_reply=original_reply or trace["reply"], native_body=body,
                       issued_editable=edit, expected_save=verified_save, program_controls=controls,
                       program_target=target)

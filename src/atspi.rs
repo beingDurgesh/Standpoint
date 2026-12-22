@@ -867,6 +867,8 @@ pub(crate) struct ProgramReader {
     connection: Option<ProgramConnection>,
     bus_id: Option<String>,
     wake: Option<ControlWatch>,
+    /// When each process was first read absent, or `None` once it has registered.
+    absent: HashMap<(u32, u64), Option<Instant>>,
     runtime: Runtime,
     #[cfg(test)]
     startup_budget: Duration,
@@ -883,6 +885,7 @@ impl ProgramReader {
             connection: None,
             bus_id: None,
             wake: None,
+            absent: HashMap::new(),
             runtime,
             #[cfg(test)]
             startup_budget: PROGRAM_STARTUP_BUDGET,
@@ -951,9 +954,18 @@ impl ProgramReader {
         let connection = &mut self.connection;
         let bus_id = &mut self.bus_id;
         let wake = &mut self.wake;
+        let absent = &mut self.absent;
+        let process = (w.pid, w.start_time);
         let observing = matches!(mode, ProgramRead::Observe { .. });
         let started = Instant::now();
         let end = started + budget;
+        // A process already absent for the whole startup allowance is read once per
+        // call. The registry reports a late registration to that read.
+        let known_absent = absent
+            .get(&process)
+            .copied()
+            .flatten()
+            .is_some_and(|since| started - since >= PROGRAM_STARTUP_BUDGET);
         let (watch, initial) = match (mode, wake.take()) {
             (ProgramRead::Observe { .. }, Some(ControlWatch::Armed(watch))) => (Some(watch), true),
             (ProgramRead::Observe { .. }, Some(ControlWatch::Published(watch)))
@@ -964,6 +976,8 @@ impl ProgramReader {
         };
         let mut watch = watch.filter(|watch| watch.drawable == *w && watch.expires > started);
         let mut pending = None;
+        // A process that registered before can do it again.
+        let mut can_register = absent.get(&process) == Some(&None);
         let result = bounded_for(&self.runtime, budget, async {
             // Reauthenticate the retained transport and rediscover the receiver on every probe.
             let (bus, id) = service.probe_connection(connection).await?;
@@ -989,6 +1003,12 @@ impl ProgramReader {
                     Ok(app) => break app,
                     Err(error) if observing && error.code == APP_UNREGISTERED => {
                         pending = Some((error, None));
+                        // Without a bridge only this call stops waiting. The next one reads again.
+                        can_register = can_register || maps_accessibility_bridge(w.pid);
+                        if known_absent || !can_register {
+                            return Err(Fault::refuse(AX_DEADLINE));
+                        }
+                        absent.entry(process).or_insert(Some(started));
                         sleep(PROGRAM_POLL_INTERVAL).await;
                         check_program_registry(&bus, &registry, service).await?;
                     }
@@ -996,6 +1016,8 @@ impl ProgramReader {
                 }
             };
             identity(&bus, &id, &app, w.pid).await?;
+            // A lost registration can come back, so it keeps the bounded wait.
+            absent.insert(process, None);
             pending = None;
             loop {
                 let mut window = match program_window(&bus, &app, w, title, modal, end).await {
@@ -1201,6 +1223,16 @@ async fn check_program_application(
     identity(bus, id, app, w.pid).await?;
     require(x11::start(w.pid)? == w.start_time, "stale_process")?;
     check_program_registry(bus, registry, service).await
+}
+
+/// GTK 3, LibreOffice, Electron and Java register through the ATK bridge, GTK 4 through
+/// itself and up to seconds after its window. Qt 5 registers before its first window or
+/// never. Unreadable maps prove nothing, so they keep the wait.
+fn maps_accessibility_bridge(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/maps")).map_or(true, |maps| {
+        let maps = String::from_utf8_lossy(&maps);
+        maps.contains("/libatk-bridge-2.0.so") || maps.contains("/libgtk-4.so")
+    })
 }
 
 async fn editor_application(bus: &Connection, registry: &str, pid: u32) -> Result<String> {

@@ -189,6 +189,27 @@
         "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}}
       }
     },
+    "ObservationTextPage": {
+      "description": "One page of a Browser container's rendered text. Joined in order, the pages are the text that sha256 and chars describe.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "observation_id", "frame_id", "text", "page", "pages", "chars", "sha256", "limitations"],
+      "properties": {
+        "schema": {"const": "standpoint.observation.text-page/v1"},
+        "observation_id": {"$ref": "#/$defs/Id"},
+        "frame_id": {"$ref": "#/$defs/Id"},
+        "text": {"type": "string"},
+        "page": {"type": "integer", "minimum": 1},
+        "pages": {"type": "integer", "minimum": 1},
+        "chars": {"type": "integer", "minimum": 0, "description": "Unicode code points of the whole text."},
+        "sha256": {"$ref": "#/$defs/Digest", "description": "Of the whole text in UTF-8, as in a text_stable match."},
+        "limitations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["frame_text_omitted", "shadow_text_omitted", "transparent_text_included"]}
+        }
+      }
+    },
     "Propose": {
       "type": "object",
       "additionalProperties": false,
@@ -529,6 +550,7 @@
         "session_id": {"type": "string", "minLength": 1},
         "observation_id": {"type": "string", "minLength": 1},
         "context": {"$ref": "#/$defs/Session"},
+        "text": {"$ref": "observation-v1.schema.json#/$defs/PageText"},
         "receiver": {"$ref": "#/$defs/ReceiverState"},
         "surface": {
           "type": "object", "additionalProperties": false, "required": ["kind", "mode", "window_id"],
@@ -696,7 +718,14 @@
         {
           "$ref": "#/$defs/StderrDetail",
           "required": ["exit_status", "next_action"],
-          "properties": {"stage": {"const": "program_open"}, "exit_status": {"type": ["integer", "null"]}}
+          "properties": {
+            "stage": {"const": "program_open"}, "exit_status": {"type": ["integer", "null"]},
+            "candidate_stage": {"enum": ["discovery", "selection", "readiness"]},
+            "candidate_reason": {"enum": ["no_candidate", "window_not_viewable", "outside_group_or_no_owner",
+                                          "invalid_transient", "foreign_transient", "ambiguous_window",
+                                          "candidate_lost", "focus_unproved"]}
+          },
+          "dependentRequired": {"candidate_stage": ["candidate_reason"], "candidate_reason": ["candidate_stage"]}
         },
         {
           "allOf": [{"$ref": "#/$defs/ExecutableDetail"}, {"$ref": "#/$defs/StderrDetail"}],
@@ -769,7 +798,7 @@
         "retry_after_ms": {"type": "integer", "minimum": 0},
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
         "next_context": {"$ref": "#/$defs/Session"},
-        "observation": {"$ref": "observation-v1.schema.json#/$defs/NestedObservation"},
+        "observation": true,
         "windows": {"type": "array", "items": {"type": "object"}}
       },
       "if": {"anyOf": [
@@ -809,6 +838,10 @@
         "next_cursor": {"$ref": "#/$defs/ObservationCursor"},
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
+        "send_instead": {
+          "type": "object", "additionalProperties": false, "required": ["tool", "arguments"],
+          "properties": {"tool": {"$ref": "#/$defs/Id"}, "arguments": {"type": "object"}}
+        },
         "timing": {"$ref": "timing-v1.schema.json"},
         "dispatch_breakdown": {
           "description": "Optional MCP dispatch timing in milliseconds. Components partition the displayed v1 dispatch stage. Hover uses exclusive native time. Native residual with unknown placement is unattributed.",
@@ -873,6 +906,17 @@
           }}
         },
         {
+          "if": {"properties": {"result": {
+            "required": ["schema"],
+            "properties": {"schema": {"const": "standpoint.observation.text-page/v1"}}
+          }}},
+          "then": {"properties": {
+            "ok": {"const": true},
+            "op": {"const": "standpoint.observe"},
+            "result": {"$ref": "#/$defs/ObservationTextPage"}
+          }}
+        },
+        {
           "if": {"properties": {"ok": {"const": true}, "op": {"enum": ["standpoint.session.open", "standpoint.observe"]}}},
           "then": {"properties": {"result": {"$ref": "#/$defs/AccessibilityResult"}}}
         },
@@ -919,12 +963,23 @@
           }}}}}
         },
         {
+          "description": "A refused proposal carries a view only after confirmed zero delivery.",
+          "if": {"properties": {"code": {"not": {"enum": ["OK", "SETTLED", "UNPROVED"]}}}},
+          "then": {"properties": {"result": {"dependentSchemas": {"observation": {
+            "required": ["next_context", "delivery"],
+            "properties": {
+              "next_context": {"$ref": "#/$defs/Session"},
+              "delivery": {"$ref": "#/$defs/FailureDelivery", "properties": {"status": {"const": "not_sent"}}}
+            }
+          }}}}}
+        },
+        {
           "description": "Other successful replies carry no nested view. Failures scope theirs through FailureResult.",
           "if": {"properties": {"ok": {"const": true}, "code": {"not": {"const": "HOLD"}}}},
           "then": {
             "if": {"anyOf": [
               {"properties": {"op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
-              {"properties": {"op": {"const": "standpoint.propose"}, "code": {"const": "SETTLED"}}}
+              {"properties": {"op": {"const": "standpoint.propose"}, "code": {"enum": ["SETTLED", "REFUSED"]}}}
             ]},
             "else": {"properties": {"result": {"propertyNames": {"not": {"const": "observation"}}}}}
           }
@@ -994,7 +1049,8 @@
           {
             "if": {"properties": {
               "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
-              "code": {"const": "UNPROVED"}
+              "code": {"enum": ["UNPROVED", "REFUSED", "UNSUPPORTED_CAPABILITY", "STALE_FRAME", "STALE_WINDOW",
+                                "INVALID_GUEST_GESTURE", "VM_IDENTITY_UNPROVED"]}
             }},
             "else": {"properties": {"result": {"propertyNames": {"not": {"const": "observation"}}}}}
           },
@@ -1006,7 +1062,10 @@
                 "code": {"const": "UNPROVED"}
               }}
             ]},
-            "else": {"properties": {"result": {"propertyNames": {"not": {"const": "next_context"}}}}}
+            "else": {"properties": {"result": {
+              "if": {"required": ["observation"]},
+              "else": {"propertyNames": {"not": {"const": "next_context"}}}
+            }}}
           },
           {
             "if": {"properties": {

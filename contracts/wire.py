@@ -21,6 +21,13 @@ _WIRE_EXPECTED = {
     "invalid_request": ("valid Run JSON",),
     "invalid_message": ("valid JSON message", "complete JSON message", "valid JSON syntax (expected value or delimiter)"),
 }
+_STEP_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|action/kind|expect/kind)")
+# Each Run target kind selects the actions that src/run_protocol.rs::Step::check admits with it.
+_STEP_ACTIONS = {
+    "session": "type | key",
+    **dict.fromkeys(("id", "relation"), "click | type | key"),
+    **dict.fromkeys(("point", "match"), "click_at | right_click | scroll | type | key"),
+}
 
 
 def os_cause(value):
@@ -40,8 +47,30 @@ def _fault_fields(pairs):
     return fields
 
 
-def native_fault_fields(code, rc, encoded):
-    """Read the bounded diagnostics carried in the native scalar detail."""
+def _step_expected(steps, path):
+    """Name the refusal and corrections that the submitted plan itself supports at a step path."""
+    match = _STEP_PATH.fullmatch(path) if isinstance(path, str) else None
+    try:
+        step = steps[int(match[1])]
+        target, action, proof = (step[field]["kind"] for field in ("target", "action", "expect"))
+        actions = _STEP_ACTIONS[target]
+    except (IndexError, KeyError, TypeError):
+        return None, ()
+    if match[2] == "target":
+        return "unsupported_target", ({"id | relation | point | match", "point | match"} if target == "session" else
+                                      {"session"} if target in ("point", "match") else {"session", "point | match"})
+    admitted = action in actions.split(" | ")
+    if match[2] == "action/kind":
+        return "unsupported_expectation", () if admitted else {actions}
+    proofs = ({"region"} if target in ("point", "match") else {"value"} if action == "type" else
+              {"state"} if target == "session" else {"state", "state | document"})
+    return "unsupported_expectation", {kinds for kinds in proofs if admitted and proof not in kinds.split(" | ")}
+
+
+def native_fault_fields(code, rc, encoded, steps=None):
+    """Read the bounded diagnostics carried in the native scalar detail.
+
+    A step path counts only for the fresh plan in ``steps``, when that plan has the fault."""
     if type(rc) is not int or not isinstance(encoded, str) or len(encoded) > 256:
         return {}
     try:
@@ -51,8 +80,12 @@ def native_fault_fields(code, rc, encoded):
     if (rc, code) in {(1, "runtime"), (3, "cleanup_unproved")} and (cause := os_cause(fields)) is not None:
         return {"cause": cause}
     if (rc == 2 and isinstance(fields, dict) and fields.keys() == {"path", "expected"}
-            and fields["path"] == "/" and fields["expected"] in _WIRE_EXPECTED.get(code, ())):
-        return fields
+            and isinstance(fields["expected"], str)):
+        if fields["path"] == "/":
+            return fields if fields["expected"] in _WIRE_EXPECTED.get(code, ()) else {}
+        reason, expected = _step_expected(steps, fields["path"])
+        if code == reason and fields["expected"] in expected:
+            return fields
     return {}
 
 

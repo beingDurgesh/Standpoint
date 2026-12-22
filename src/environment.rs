@@ -6,9 +6,9 @@ use crate::{
         open_cleanup_grace, open_deadline, retry_poll, with_open_cleanup_grace,
     },
     budget::{Kind, RequestBudget},
-    cdp::ProfilePort,
+    cdp::{BACKGROUND_TIMERS, ProfilePort},
     frame::digest,
-    profile::{self, Candidate},
+    profile::{self, Candidate, Persistent},
     require, token,
     x11::{self, Witness, X},
 };
@@ -479,6 +479,8 @@ struct AuditedLauncher {
     owner: InstalledPath,
     mode: LauncherMode,
     window_class: Option<&'static str>,
+    /// The exact WM_CLASS of a startup dialog and the unmapped primary behind it.
+    startup_class: Option<&'static str>,
 }
 
 const AUDITED_LAUNCHERS: &[AuditedLauncher] = &[
@@ -492,6 +494,7 @@ const AUDITED_LAUNCHERS: &[AuditedLauncher] = &[
         owner: InstalledPath("/usr/libexec", "gnome-terminal-server"),
         mode: LauncherMode::PrivateBus("org.gnome.Terminal"),
         window_class: None,
+        startup_class: None,
     },
     AuditedLauncher {
         names: &["libreoffice", "soffice"],
@@ -506,6 +509,7 @@ const AUDITED_LAUNCHERS: &[AuditedLauncher] = &[
             args: &["--nologo"],
         },
         window_class: Some("libreoffice"),
+        startup_class: Some("soffice\0Soffice\0"),
     },
 ];
 
@@ -1587,23 +1591,160 @@ fn focus_program_window(x: &X, xid: u32, fresh: bool) -> Result<()> {
     Ok(())
 }
 
+/// Recheck a selected window inside the caller's server grab. `window_unproved` means that
+/// the candidate was lost, so the bounded poll may select again.
 fn ready_program_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, String)> {
+    x11::primary(x, main.xid)
+        .and_then(|primary| require(primary, "window_unproved"))
+        .and_then(|()| ready_window(x, main, fresh))
+        .map_err(lost_candidate)
+}
+
+fn ready_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, String)> {
     // Ownership, viewability and focus hold on one live window; geometry and class may change.
-    x11::grabbed(x, || {
-        let owner = (main.pid, main.start_time, main.executable.clone());
-        let ready = x11::drawable(x, main.xid, owner, false, true)?;
-        require(x11::primary(x, ready.xid)?, "window_unproved")?;
-        focus_program_window(x, ready.xid, fresh)?;
-        let title = x11::title(x, ready.xid)?;
-        Ok((ready, title))
-    })
-    .map_err(|error| {
-        if racing(&error) || error.code == "invalid_transient" {
-            Fault::refuse("window_unproved")
-        } else {
-            error
+    let owner = (main.pid, main.start_time, main.executable.clone());
+    let ready = x11::drawable(x, main.xid, owner, false, true)?;
+    focus_program_window(x, ready.xid, fresh)?;
+    let title = x11::title(x, ready.xid)?;
+    Ok((ready, title))
+}
+
+fn lost_candidate(error: Fault) -> Fault {
+    if racing(&error)
+        || matches!(
+            error.code.as_str(),
+            "invalid_transient" | "foreign_transient" | "stale_process"
+        )
+    {
+        Fault::refuse("window_unproved")
+    } else {
+        error
+    }
+}
+
+/// Focus must rest on this program's windows, and exactly on a dialog that stands in for
+/// its primary.
+fn proved_program_focus(x: &X, root: u32, dialog: Option<u32>, group: Pid) -> Result<()> {
+    let owned = |pid| member(pid, group);
+    let proved = match dialog {
+        Some(dialog) => x11::owned_focus(x, root, owned)
+            .map(|path| path.first().is_some_and(|entry| entry.0 == dialog)),
+        None => {
+            let focus = x.get_input_focus()?.reply()?.focus;
+            Ok(focus > 1 && focus != x11::root(x) && x11::client_pid(x, focus)?.is_some_and(owned))
         }
-    })
+    };
+    match proved {
+        Ok(true) => Ok(()),
+        Err(e)
+            if !matches!(
+                e.code.as_str(),
+                "focus_mismatch" | "foreign_focus" | "foreign_transient"
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Err(Fault::refuse(FOCUS_UNPROVED.1)),
+    }
+}
+
+/// The primary behind the dialog that a Program shows first. It may stay unmapped until
+/// the dialog closes, and a dialog without a parent is its own primary.
+#[derive(Clone)]
+pub(crate) struct Startup {
+    pub(crate) root: Witness,
+    /// The class component an audited primary takes once its document is ready.
+    pub(crate) class: Option<&'static str>,
+}
+
+/// One selected window inside its readiness attempt.
+pub(crate) struct Opening {
+    pub(crate) drawable: Witness,
+    pub(crate) startup: Option<Startup>,
+    pub(crate) title: String,
+}
+
+/// What an attempt binds: the display, the app group and its first process.
+pub(crate) struct OpeningSeat<'a> {
+    pub(crate) x: &'a X,
+    pub(crate) display: &'a Display,
+    pub(crate) group: Pid,
+    pub(crate) process: (u32, u64),
+}
+
+/// Bind one attempt. The callee takes display custody, grabs the server once, runs `ready`
+/// and enrolls its watches before it releases either.
+pub(crate) type Enroll<'a> =
+    &'a mut dyn FnMut(&OpeningSeat<'_>, &mut dyn FnMut() -> Result<Opening>) -> Result<Opening>;
+
+/// The stage and rule that refused the last Program candidate.
+type CandidateRule = (&'static str, &'static str);
+const CANDIDATE_LOST: CandidateRule = ("readiness", "candidate_lost");
+const FOCUS_UNPROVED: CandidateRule = ("readiness", "focus_unproved");
+const AMBIGUOUS_CANDIDATES: CandidateRule = ("selection", "ambiguous_window");
+
+/// Why a discovery scan selected nothing, from the least to the most specific rule.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rejection {
+    NoCandidate,
+    OutsideGroup,
+    NotViewable,
+    ForeignTransient,
+    InvalidTransient,
+}
+
+impl Rejection {
+    fn rule(self) -> CandidateRule {
+        (
+            "discovery",
+            match self {
+                Self::NoCandidate => "no_candidate",
+                Self::OutsideGroup => "outside_group_or_no_owner",
+                Self::NotViewable => "window_not_viewable",
+                Self::ForeignTransient => "foreign_transient",
+                Self::InvalidTransient => "invalid_transient",
+            },
+        )
+    }
+
+    fn of(error: &Fault) -> Option<Self> {
+        Some(match error.code.as_str() {
+            "window_not_viewable" => Self::NotViewable,
+            "foreign_transient" => Self::ForeignTransient,
+            "invalid_transient" => Self::InvalidTransient,
+            _ if racing(error) || error.code == "stale_process" => Self::NoCandidate,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct OpenTrace {
+    /// The launched application's child, once it exists.
+    application: Option<usize>,
+    candidate: Option<CandidateRule>,
+}
+
+impl OpenTrace {
+    /// Add the candidate diagnostic to an ordinary refusal or to one cut off by its deadline.
+    fn attach(&self, mut error: Fault) -> Fault {
+        let expired = crate::authority::open_deadline().is_some_and(|end| Instant::now() >= end);
+        if let Some((stage, reason)) = self.candidate
+            && error.rc != 3
+            && (expired
+                || matches!(
+                    error.code.as_str(),
+                    "window_unproved" | "ambiguous_window" | "deadline"
+                ))
+            && let Ok(mut detail) = serde_json::from_str::<Value>(&error.detail)
+            && detail.is_object()
+        {
+            detail["candidate_stage"] = json!(stage);
+            detail["candidate_reason"] = json!(reason);
+            error.detail = detail.to_string();
+        }
+        error
+    }
 }
 
 /// Walk candidate clients; a client `claim` recognises has its subtree skipped.
@@ -1743,6 +1884,8 @@ struct BrowserClosePhases {
 /// A Program's WM_DELETE_WINDOW allowance before its group drains.
 const PROGRAM_NOTIFY_GRACE: Duration = Duration::from_secs(1);
 const BROWSER_HELPER_TERM_GRACE: Duration = Duration::from_millis(100);
+/// A persistent profile outlives the session, so its browser gets longer to write it.
+const PERSISTENT_EXIT_GRACE: Duration = Duration::from_secs(5);
 /// An instance escapee's TERM allowance before KILL.
 const ESCAPEE_TERM_GRACE: Duration = Duration::from_secs(1);
 
@@ -3378,6 +3521,10 @@ struct Program {
     released: Option<Value>,
 }
 
+/// A dialog must stand alone this long before it is bound, so that a primary mapped just
+/// behind it is still preferred.
+const STARTUP_DIALOG_DWELL: Duration = Duration::from_millis(500);
+
 impl Program {
     fn new(display: Option<Display>, baseline: BTreeSet<(i32, u64)>) -> Self {
         Self {
@@ -4378,7 +4525,10 @@ pub struct Owned {
     profile_tmp: Option<(PathBuf, fs::File)>,
     external_tmp_cleanup_error: Option<Fault>,
     socket_dir: Option<(PathBuf, fs::File)>,
+    /// The user-data root when it is not the staging directory itself.
     fixture_root: Option<(PathBuf, fs::File)>,
+    /// That root is a persistent profile outside the staging tree, kept through teardown.
+    persistent: bool,
     staging_removed: bool,
     notified: bool,
     close_phases: BrowserClosePhases,
@@ -4411,6 +4561,7 @@ impl Owned {
             external_tmp_cleanup_error: None,
             socket_dir: None,
             fixture_root: None,
+            persistent: false,
             staging_removed: false,
             notified: false,
             close_phases: BrowserClosePhases::default(),
@@ -4479,8 +4630,9 @@ impl Owned {
     fn check_root(&self) -> Result<()> {
         self.check_staging()?;
         match &self.fixture_root {
-            Some((path, root)) => check_private_directory(path, root),
-            None => Ok(()),
+            // Teardown never touches a persistent root by path, only through its handle.
+            Some((path, root)) if !self.persistent => check_private_directory(path, root),
+            _ => Ok(()),
         }
     }
 
@@ -4762,6 +4914,31 @@ impl Owned {
 
     /// Launch a program on a new or joined private display. Membership and groups are
     /// recorded before their fallible checks, so rollback releases them.
+    pub(crate) fn open_program_enrolled(
+        &mut self,
+        seat: Seat,
+        launch: &Launch,
+        seeds: Option<&SeedRef>,
+        expected: Option<&FileIdentity>,
+        enroll: Enroll<'_>,
+    ) -> Result<(X, Witness, Display, Pid, Value)> {
+        let mut trace = OpenTrace::default();
+        self.open_program_inner(seat, launch, seeds, expected, enroll, &mut trace)
+            .map_err(|error| {
+                let Some(i) = trace.application else {
+                    return error;
+                };
+                let error = with_launch_stderr(error, "program_open", self.children.get(i));
+                if expected.is_some() {
+                    trace.attach(error)
+                } else {
+                    error
+                }
+            })
+    }
+
+    /// Open without an authority binding to enroll.
+    #[cfg(test)]
     pub(crate) fn open_program(
         &mut self,
         seat: Seat,
@@ -4769,12 +4946,9 @@ impl Owned {
         seeds: Option<&SeedRef>,
         expected: Option<&FileIdentity>,
     ) -> Result<(X, Witness, Display, Pid, Value)> {
-        let mut application = None;
-        self.open_program_inner(seat, launch, seeds, expected, &mut application)
-            .map_err(|error| match application {
-                Some(i) => with_launch_stderr(error, "program_open", self.children.get(i)),
-                None => error,
-            })
+        self.open_program_enrolled(seat, launch, seeds, expected, &mut |seat, ready| {
+            x11::grabbed(seat.x, ready)
+        })
     }
 
     fn open_program_inner(
@@ -4783,7 +4957,8 @@ impl Owned {
         launch: &Launch,
         seeds: Option<&SeedRef>,
         expected: Option<&FileIdentity>,
-        application: &mut Option<usize>,
+        enroll: Enroll<'_>,
+        trace: &mut OpenTrace,
     ) -> Result<(X, Witness, Display, Pid, Value)> {
         let deadline = startup_deadline(Kind::Ordinary);
         let binary = match (launch, expected) {
@@ -4938,7 +5113,7 @@ impl Owned {
             }
         };
         in_time(deadline, "deadline")?;
-        *application = Some(self.children.len());
+        trace.application = Some(self.children.len());
         let (pid, start) = self.launch_application(&mut cmd)?;
         let group = self.children.last().unwrap().pgid;
         info["app"] = self.last_group();
@@ -4996,34 +5171,78 @@ impl Owned {
             }
             application.exited()
         };
+        trace.candidate = Some(Rejection::NoCandidate.rule());
         if Instant::now() >= until {
             require(!launcher_exited()?, "launcher_exited")?;
             return Err(Fault::refuse("window_unproved"));
         }
-        let main = loop {
+        let spec = binary
+            .as_ref()
+            .and_then(|binary| binary.launcher.as_ref())
+            .and_then(|launcher| launcher.spec);
+        // Prove one link of a startup dialog's chain. A None is no window of this program.
+        let link = |id: u32| -> Result<Option<Witness>> {
+            let Some(binary) = &binary else {
+                return Ok(None);
+            };
+            let Some(owner) = x11::client_pid(&x, id)?
+                .filter(|&owner| member(owner, group) && x11::descends_from(owner, (pid, start)))
+            else {
+                return Ok(None);
+            };
+            let (birth, executable) = x11::process_identity(owner)?;
+            if executable != binary.owner.image.path
+                || binary.launcher.is_some()
+                    && launch_ancestry(owner, birth, (pid, start), group).is_none()
+            {
+                return Ok(None);
+            }
+            binary
+                .owner
+                .image
+                .witness(owner, birth, "unsupported_handoff")?;
+            let window = x11::structural(&x, id, (owner, birth, executable))?;
+            let class = spec.and_then(|spec| spec.startup_class);
+            Ok(class
+                .is_none_or(|class| window.class == class)
+                .then_some(window))
+        };
+        // The bounded poll covers readiness: a candidate lost after selection is replaced
+        // or reported, never bound.
+        let mut waiting: Option<(u32, Instant)> = None;
+        let (main, ready) = loop {
             if binary.is_some() {
                 require(!launcher_exited()?, "launcher_exited")?;
             }
             let mut found = vec![];
+            let mut dialogs = vec![];
+            let mut rejected = Rejection::NoCandidate;
             clients(&x, |id| {
                 // XRes names the owner, which must be in the app group around its witness.
                 let owner = (|| {
                     let Some(window_pid) = x11::client_pid(&x, id)?.filter(|&p| member(p, group))
                     else {
+                        if x11::viewable(&x, id)? {
+                            rejected = rejected.max(Rejection::OutsideGroup);
+                        }
                         return Ok(None);
                     };
                     let w = x11::witness_with(&x, id, window_pid, x11::start(window_pid)?, false)?;
                     if !member(window_pid, group)
                         || binary.is_some() && !x11::descends_from(window_pid, (pid, start))
-                        || !x11::primary(&x, id)?
                     {
                         return Ok(Some(None));
                     }
+                    if !x11::primary(&x, id)? {
+                        if binary.is_some() && x11::dialog(&x, id)? {
+                            dialogs.push(id);
+                        }
+                        return Ok(Some(None));
+                    }
                     if let Some(binary) = &binary {
-                        if let Some(launcher) = &binary.launcher
+                        if binary.launcher.is_some()
                             && (w.executable != binary.owner.image.path
-                                || launcher
-                                    .spec
+                                || spec
                                     .and_then(|spec| spec.window_class)
                                     .is_some_and(|class| w.class.split('\0').next() != Some(class))
                                 || launch_ancestry(w.pid, w.start_time, (pid, start), group)
@@ -5045,20 +5264,66 @@ impl Owned {
                 })();
                 match owner {
                     Ok(owned) => Ok(owned.map(|w| found.extend(w)).is_some()),
-                    Err(e) if racing(&e) || e.code == "stale_process" => Ok(false),
+                    Err(e) if racing(&e) || e.code == "stale_process" => {
+                        rejected = rejected.max(Rejection::of(&e).unwrap_or(rejected));
+                        Ok(false)
+                    }
+                    Err(e) if binary.is_some() && e.code == "invalid_transient" => {
+                        rejected = Rejection::InvalidTransient;
+                        Ok(true)
+                    }
                     Err(e) => Err(e),
                 }
             })?;
+            // Only without a viewable primary does a startup dialog stand in for it.
+            let mut startups = vec![];
+            if found.is_empty() {
+                for id in dialogs {
+                    let path = x11::startup_chain(&x, id, |at| match link(at) {
+                        Err(e) if at != id && racing(&e) => Ok(None),
+                        proved => proved,
+                    });
+                    match path {
+                        Ok(path) => startups.push(path),
+                        Err(e) => {
+                            let rule = Rejection::of(&e).ok_or(e)?;
+                            rejected = rejected.max(rule);
+                        }
+                    }
+                }
+                // The front of each chain is the window that blocks the rest.
+                found = startups
+                    .iter()
+                    .map(|path| &path[0])
+                    .filter(|front| {
+                        !startups
+                            .iter()
+                            .any(|path| path[1..].iter().any(|behind| behind.xid == front.xid))
+                    })
+                    .cloned()
+                    .collect();
+            }
             let focus = if binary.is_none() || found.len() > 1 {
                 let focus = x.get_input_focus()?.reply()?.focus;
-                (focus > 1 && focus != x11::root(&x))
-                    .then(|| x11::top(&x, focus).ok())
-                    .flatten()
+                (focus > 1
+                    && focus != x11::root(&x)
+                    && (binary.is_none()
+                        || x11::client_pid(&x, focus)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|owner| member(owner, group))))
+                .then(|| x11::top(&x, focus).ok())
+                .flatten()
             } else {
                 None
             };
-            let primary = if binary.is_some() && found.len() > 1 {
-                // Prefer an already-focused launch window, then use XID order on a neutral display.
+            let empty = found.is_empty();
+            if empty {
+                waiting = None;
+            }
+            // Without an owned focus, equal primaries of a pinned launch follow XID order and
+            // stay selectable. Startup dialogs have no such order, so a tie between them refuses.
+            let preferred = if binary.is_some() && startups.is_empty() {
                 found
                     .iter()
                     .min_by_key(|w| (Some(w.xid) != focus, w.xid))
@@ -5066,8 +5331,100 @@ impl Owned {
             } else {
                 focus
             };
-            match select_main(found, primary) {
-                Ok(Some(w)) if Instant::now() < until => break w,
+            let selected = select_main(found, preferred);
+            // A lost candidate stays the diagnosis, and a scan without windows adds none.
+            if selected.is_err() {
+                trace.candidate = Some(AMBIGUOUS_CANDIDATES);
+            } else if empty
+                && trace.candidate != Some(CANDIDATE_LOST)
+                && (rejected != Rejection::NoCandidate
+                    || trace.candidate == Some(AMBIGUOUS_CANDIDATES))
+            {
+                trace.candidate = Some(rejected.rule());
+            }
+            let selected = selected.map(|selected| {
+                let window = selected?;
+                let startup = startups
+                    .iter()
+                    .find(|path| path[0].xid == window.xid)
+                    .map(|path| Startup {
+                        root: path[path.len() - 1].clone(),
+                        class: spec.and_then(|spec| spec.window_class),
+                    });
+                if startup.is_none() {
+                    waiting = None;
+                } else if waiting.is_none_or(|(id, _)| id != window.xid) {
+                    waiting = Some((window.xid, Instant::now()));
+                }
+                waiting
+                    .is_none_or(|(_, since)| since.elapsed() >= STARTUP_DIALOG_DWELL)
+                    .then_some((window, startup))
+            });
+            match selected {
+                Ok(Some((window, startup))) if Instant::now() < until => {
+                    #[cfg(test)]
+                    PROGRAM_SELECTED.with_borrow_mut(|observer| {
+                        if let Some(observer) = observer {
+                            observer(&x, window.xid);
+                        }
+                    });
+                    let Some(binary) = &binary else {
+                        break (window, None);
+                    };
+                    let mut ready = || {
+                        let mut startup = startup.clone();
+                        let (drawable, title) = if let Some(startup) = &mut startup {
+                            let root = x11::startup_chain(&x, window.xid, link)?
+                                .pop()
+                                .filter(|root| root.xid == startup.root.xid)
+                                .ok_or_else(|| Fault::refuse("window_unproved"))?;
+                            startup.root = root;
+                            ready_window(&x, &window, fresh)?
+                        } else {
+                            ready_program_window(&x, &window, fresh)?
+                        };
+                        if fresh {
+                            let dialog = startup.as_ref().map(|_| drawable.xid);
+                            let root = startup.as_ref().map_or(drawable.xid, |s| s.root.xid);
+                            proved_program_focus(&x, root, dialog, group)?;
+                        }
+                        Ok(Opening {
+                            drawable,
+                            startup,
+                            title,
+                        })
+                    };
+                    let seat = OpeningSeat {
+                        x: &x,
+                        display: &d,
+                        group,
+                        process: (pid, start),
+                    };
+                    let opening = enroll(&seat, &mut ready).map_err(lost_candidate);
+                    require(!launcher_exited()?, "launcher_exited")?;
+                    binary
+                        .launch_image()
+                        .image
+                        .witness(pid, start, "unsupported_handoff")?;
+                    match opening {
+                        Ok(opening) => {
+                            trace.candidate = None;
+                            break (opening.drawable, Some(opening.title));
+                        }
+                        Err(e) if e.code == "window_unproved" => {
+                            trace.candidate = Some(CANDIDATE_LOST);
+                            waiting = None;
+                        }
+                        Err(e) if e.code == FOCUS_UNPROVED.1 => {
+                            trace.candidate = Some(FOCUS_UNPROVED);
+                            return Err(Fault::refuse("window_unproved"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if !retry_poll(until) {
+                        return Err(Fault::refuse("window_unproved"));
+                    }
+                }
                 last if !retry_poll(until) => {
                     last?;
                     require(!launcher_exited()?, "launcher_exited")?;
@@ -5103,15 +5460,8 @@ impl Owned {
         } else {
             main
         };
-        let (main, title) = if let Some(binary) = binary {
-            let ready = ready_program_window(&x, &main, fresh);
-            require(!self.children.last().unwrap().exited()?, "launcher_exited")?;
-            binary
-                .launch_image()
-                .image
-                .witness(pid, start, "unsupported_handoff")?;
+        let (main, title) = if let (Some(binary), Some(title)) = (&binary, ready) {
             require(member(main.pid, group), "window_unproved")?;
-            let (main, title) = ready?;
             if let Launch::Argv { argv } = launch {
                 binary.check(&argv[0])?;
             }
@@ -5548,6 +5898,10 @@ impl Owned {
                 // Chrome builds a cache when no verified source exists.
                 let _ = seed_fontconfig_cache(&home, &self.directory, deadline);
             }
+            if !p.is_fresh() {
+                // Fresh launches get this with the rest of their background policy.
+                cmd.arg(BACKGROUND_TIMERS);
+            }
             if self.owned_browser {
                 cmd.args([
                     "--ozone-platform=x11",
@@ -5730,24 +6084,68 @@ impl Owned {
         };
         p.check_browser_image(identity)?;
         let lease = p.lease_until(startup.deadline)?;
-        let (x, w, info) = self
-            .open_profile_until(
-                &mut p,
-                Some(lease),
-                None,
-                true,
-                observer,
-                Some((url, Some(screen))),
-                startup,
-            )
-            .map_err(|e| {
-                if self.profile_launch_attempted {
-                    with_launch_stderr(e, "browser_launch", self.profile_group())
-                } else {
-                    browser_open_stage(e, "browser_launch", None)
-                }
-            })?;
+        let (x, w, info) =
+            self.launch_owned_browser(&mut p, lease, observer, (url, screen), startup)?;
         Ok((x, w, p, info, clone))
+    }
+
+    /// Open Chrome on a leased persistent profile. The profile stays outside the staging tree,
+    /// so teardown removes everything but the profile. It never gets the account's keyring.
+    pub(crate) fn open_persistent_browser(
+        &mut self,
+        profile: Persistent,
+        url: &str,
+        screen: &str,
+        identity: &FileIdentity,
+        observer: &mut Option<ProfilePort>,
+    ) -> Result<(X, Witness, Candidate, Value)> {
+        let startup = ProfileStartup::current(Kind::OwnedOpen);
+        in_time(startup.deadline, "deadline")?;
+        self.owned_browser = true;
+        self.secrets.reason = Some("disabled_by_policy");
+        self.profile_cloned = true;
+        self.persistent = true;
+        let Persistent {
+            candidate: mut p,
+            root,
+            ..
+        } = profile;
+        let lease = root.try_clone().map_err(startup_io)?;
+        self.check_staging()
+            .and_then(|()| check_private_directory(&p.root, &root))
+            .and_then(|()| profile::track_staging(&self.dir))
+            .map_err(|e| browser_open_stage(e, "profile_prepare", None))?;
+        self.fixture_root = Some((p.root.clone(), root));
+        p.check_browser_image(identity)?;
+        let (x, w, info) =
+            self.launch_owned_browser(&mut p, lease, observer, (url, screen), startup)?;
+        Ok((x, w, p, info))
+    }
+
+    fn launch_owned_browser(
+        &mut self,
+        p: &mut Candidate,
+        lease: fs::File,
+        observer: &mut Option<ProfilePort>,
+        (url, screen): (&str, &str),
+        startup: ProfileStartup,
+    ) -> Result<(X, Witness, Value)> {
+        self.open_profile_until(
+            p,
+            Some(lease),
+            None,
+            true,
+            observer,
+            Some((url, Some(screen))),
+            startup,
+        )
+        .map_err(|e| {
+            if self.profile_launch_attempted {
+                with_launch_stderr(e, "browser_launch", self.profile_group())
+            } else {
+                browser_open_stage(e, "browser_launch", None)
+            }
+        })
     }
 
     /// After owned_ready checked the exact browser switches on the CDP pipe.
@@ -6098,10 +6496,7 @@ impl Owned {
                 let birth = x11::start(pid)?;
                 let mut found = None;
                 if self.profile_cloned && self.profile_markers.is_none() {
-                    self.profile_markers = Some(profile::NativeMarkers::witnessed(
-                        self.singleton_root(),
-                        holder,
-                    )?);
+                    self.profile_markers = Some(self.witness_markers(holder)?);
                 }
                 self.owner = Some((owner, birth));
                 let clients = profile_clients(x, pid, birth)?;
@@ -6126,10 +6521,7 @@ impl Owned {
                     require(!group.exited()?, "launcher_exited")?;
                     in_time(until, "window_profile_unproved")?;
                     if self.profile_cloned {
-                        self.profile_markers = Some(profile::NativeMarkers::witnessed(
-                            self.singleton_root(),
-                            holder,
-                        )?);
+                        self.profile_markers = Some(self.witness_markers(holder)?);
                     }
                     in_time(until, "window_profile_unproved")?;
                     p.seal(seal);
@@ -6142,6 +6534,14 @@ impl Owned {
             } else {
                 retry_poll(until);
             }
+        }
+    }
+
+    fn witness_markers(&self, holder: profile::NativeOwner) -> Result<profile::NativeMarkers> {
+        if self.persistent {
+            profile::NativeMarkers::witnessed_persistent(self.singleton_root(), holder)
+        } else {
+            profile::NativeMarkers::witnessed(self.singleton_root(), holder)
         }
     }
 
@@ -6229,7 +6629,10 @@ impl Owned {
                 self.close()
             };
         };
-        let notification = if !self.profile_cloned || self.check_profile_roots().is_ok() {
+        // The closing pipe asks a persistent browser to end with all its windows.
+        let notification = if self.persistent {
+            Ok(false)
+        } else if !self.profile_cloned || self.check_profile_roots().is_ok() {
             let started = Instant::now();
             let notification = with_open_cleanup_grace(|| notify(self, profile));
             if self.owned_browser
@@ -6300,7 +6703,35 @@ impl Owned {
         Ok(receipt)
     }
 
+    /// Chrome ends by itself once its CDP pipe closes, and writes its state first. TERM ends it
+    /// at once and can lose the last cookies, so a persistent profile gets this wait before it.
+    fn await_persistent_exit(&mut self) {
+        let Some((profile, group)) =
+            self.profile.as_ref().zip(self.profile_group()).filter(|_| {
+                self.persistent && self.close_phases.profile_idle_after_notify.is_none()
+            })
+        else {
+            return;
+        };
+        let started = Instant::now();
+        let until = open_cleanup_grace(started + PERSISTENT_EXIT_GRACE);
+        // The network helper that holds the cookies can outlive the browser, so wait for both.
+        while !group.live_members().is_ok_and(|live| live.is_empty()) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let idle = profile.native_idle().is_ok();
+        self.notified = idle;
+        self.close_phases.profile_idle_after_notify =
+            Some(ClosePhase::waited(started, idle, "idle"));
+    }
+
     fn prove_clone_idle(&self) -> Result<()> {
+        if self.persistent {
+            return self
+                .fixture_root
+                .as_ref()
+                .map_or(Ok(()), |(_, root)| Persistent::retire(root));
+        }
         let profile = self.profile.as_ref();
         if let Some(profile) = profile {
             let root = self
@@ -6330,6 +6761,7 @@ impl Owned {
 
     fn close_owned(&mut self) -> Result<Value> {
         let mut first = None;
+        self.await_persistent_exit();
         if let Some((pid, birth)) = self.owner.take()
             && pid.as_raw_pid() > 1
             && let Some(group) = self.profile_group()
@@ -6447,6 +6879,10 @@ impl Owned {
                     self.staging_removed = true;
                     self.profile_child = None;
                     self.profile_lease.take();
+                    if self.persistent {
+                        // The profile stays. Its lease ends with the last handle on it.
+                        self.fixture_root = None;
+                    }
                 }
             }
             if cleanup_proved(remove_optional_directory(&self.profile_tmp), &mut first) {
@@ -6458,8 +6894,10 @@ impl Owned {
         }
         remove_optional_directory(&self.socket_dir)?;
         if self.owned_browser && self.profile_cloned && self.staging_removed {
-            self.close_phases.profile_cleanup =
-                Some(ClosePhase::finished(cleanup_started, "removed"));
+            self.close_phases.profile_cleanup = Some(ClosePhase::finished(
+                cleanup_started,
+                if self.persistent { "kept" } else { "removed" },
+            ));
         }
         let forced = self
             .close_phases
@@ -7138,7 +7576,7 @@ pub(crate) mod tests {
 
         let argv = argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
         Operation::OpenProgram(Box::new(ProgramOpen {
-            run: "mu18".into(),
+            run: format!("mu18-{}", &token().unwrap()[..8]),
             placement: Placement::New {
                 display: format!(":{display}"),
                 screen: "640x480x24".into(),
@@ -7175,20 +7613,42 @@ pub(crate) mod tests {
             GTE_PROGRAM_WINDOW.set(Some(Duration::from_millis(900)));
             let result = service.request(mu18_open(display, &["/bin/sleep", "30"]));
             assert!(foreign.get().is_some());
+            let refused = result.err().expect("foreign windows bound");
+            assert_eq!(refused.code, "window_unproved");
             assert_eq!(
-                result.err().expect("foreign windows bound").code,
-                "window_unproved"
+                mu18_candidate(&refused),
+                ("discovery".into(), "outside_group_or_no_owner".into())
             );
         });
+
+        // The hard cutoff keeps the last rule. A launcher or cleanup fault never carries one.
+        let trace = OpenTrace {
+            application: None,
+            candidate: Some(CANDIDATE_LOST),
+        };
+        let stage = |error| trace.attach(with_launch_stderr(error, "program_open", None));
+        let rule = |error: &Fault| {
+            let detail: Value = serde_json::from_str(&error.detail).unwrap();
+            detail.get("candidate_reason").cloned()
+        };
+        let cutoff = stage(Fault::refuse("deadline"));
+        assert_eq!(cutoff.code, "deadline");
+        assert_eq!(rule(&cutoff), Some(json!("candidate_lost")));
+        assert_eq!(rule(&stage(Fault::refuse("launcher_exited"))), None);
+        assert_eq!(rule(&stage(Fault::cleanup("held"))), None);
     }
 
-    #[test]
-    fn mu18_pinned_open_selects_overlapping_owned_windows() {
-        use crate::authority::{Operation, Service};
+    fn mu18_candidate(refused: &Fault) -> (String, String) {
+        let detail: Value = serde_json::from_str(&refused.detail).unwrap();
+        assert_eq!(detail["stage"], "program_open", "{detail}");
+        assert_eq!(detail["reason"], json!(refused.code), "{detail}");
+        let text = |key: &str| detail[key].as_str().unwrap_or_default().to_owned();
+        (text("candidate_stage"), text("candidate_reason"))
+    }
 
-        // Map both clients atomically so the first open scan sees the overlap.
-        let fixture = r#"
+    const MU18_WINDOWS: &str = r#"
 from ctypes import CDLL, c_ulong, c_void_p
+import sys
 from time import sleep
 
 x = CDLL('libX11.so.6')
@@ -7199,18 +7659,215 @@ display = c_void_p(x.XOpenDisplay(None))
 assert display.value
 root = c_ulong(x.XDefaultRootWindow(display))
 x.XGrabServer(display)
-for at, name in [(10, b'primary'), (45, b'sibling')]:
+windows = {}
+for at, name in [(45, 'sibling'), (10, 'primary')]:
     win = c_ulong(x.XCreateSimpleWindow(display, root, at, at, 120, 120, 0, 0, 0x224466))
-    x.XStoreName(display, win, name)
-    x.XMapWindow(display, win)
+    x.XStoreName(display, win, name.encode())
+    windows[name] = win
+if sys.argv[1].startswith('dialog'):
+    x.XInternAtom.restype = c_ulong
+    kind, dialog = [x.XInternAtom(display, b'_NET_WM_WINDOW_TYPE' + name, 0) for name in (b'', b'_DIALOG')]
+    for name in ['primary', 'sibling'][:1 + sys.argv[1].endswith('s')]:
+        x.XChangeProperty(display, windows[name], c_ulong(kind), c_ulong(4), 32, 0, (c_ulong * 1)(dialog), 1)
+for name in sys.argv[2].split(','):
+    x.XMapWindow(display, windows[name])
+if sys.argv[1] == 'focused':
+    x.XSetInputFocus(display, windows['primary'], 2, c_ulong(0))
 x.XUngrabServer(display)
 x.XSync(display, 0)
 sleep(30)
 "#;
+
+    fn mu18_windows(display: u16, focus: &str, mapped: &str) -> crate::authority::Operation {
+        mu18_open(
+            display,
+            &["/usr/bin/python3", "-IBc", MU18_WINDOWS, focus, mapped],
+        )
+    }
+
+    /// Open one owned window while `act` interferes after each selection.
+    fn mu18_interrupted(
+        display: u16,
+        service: &mut crate::authority::Service,
+        (focus, window): (&str, Duration),
+        act: impl Fn(&X, u32, u32) + 'static,
+    ) -> (Result<Value>, Vec<u32>) {
+        use std::{cell::RefCell, rc::Rc};
+
+        x11::deadline(Instant::now() + FIXTURE_READY);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let seen = selected.clone();
+        PROGRAM_SELECTED.set(Some(Box::new(move |x, id| {
+            let owner = x11::client_pid(x, id).unwrap();
+            let other = x
+                .query_tree(x11::root(x))
+                .unwrap()
+                .reply()
+                .unwrap()
+                .children
+                .into_iter()
+                .find(|&other| other != id && x11::client_pid(x, other).unwrap() == owner)
+                .unwrap();
+            seen.borrow_mut().push(id);
+            act(x, id, other);
+        })));
+        GTE_PROGRAM_WINDOW.set(Some(window));
+        let opened = service.request(mu18_windows(display, focus, "primary"));
+        PROGRAM_SELECTED.set(None);
+        let selected = selected.borrow().clone();
+        (opened.map(|(opened, _)| opened), selected)
+    }
+
+    fn mu18_lost_candidates(display: u16, service: &mut crate::authority::Service) {
+        use crate::authority::Operation;
+
+        let ample = ("neutral", Duration::from_secs(4));
+        // The replacement binds in a later scan of the same poll.
+        let (opened, selected) = mu18_interrupted(display, service, ample, |x, id, other| {
+            let title = x11::title(x, id).unwrap();
+            if title == "primary" {
+                x.unmap_window(id).unwrap().check().unwrap();
+                x.map_window(other).unwrap().check().unwrap();
+            }
+        });
+        let opened = opened.unwrap();
+        assert_eq!(selected.len(), 2, "{opened}");
+        assert_ne!(selected[0], selected[1]);
+        assert_eq!(opened["binding"]["xid"], selected[1]);
+        assert_eq!(opened["title"], "sibling");
+        let session = opened["session"].as_str().unwrap().to_owned();
+        x11::deadline(Instant::now() + FIXTURE_READY);
+        service.request(Operation::Close { session }).unwrap();
+
+        // Loss without a replacement keeps its rule through the empty scans that follow.
+        let brief = ("neutral", Duration::from_millis(900));
+        let (refused, selected) = mu18_interrupted(display, service, brief, |x, id, _| {
+            x.destroy_window(id).unwrap().check().unwrap();
+        });
+        let refused = refused.expect_err("a lost candidate bound");
+        assert_eq!(refused.code, "window_unproved");
+        assert_eq!(
+            mu18_candidate(&refused),
+            ("readiness".into(), "candidate_lost".into())
+        );
+        assert_eq!(selected.len(), 1);
+
+        // Foreign focus and a dead launcher end the open at the first attempt.
+        let (refused, selected) = mu18_interrupted(display, service, ample, |x, _, _| {
+            let foreign = x11::tests::window(x, x11::root(x), 200, WindowClass::INPUT_OUTPUT);
+            x.set_input_focus(InputFocus::PARENT, foreign, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+        });
+        let refused = refused.expect_err("a foreign focus bound");
+        assert_eq!(refused.code, "window_unproved");
+        assert_eq!(
+            mu18_candidate(&refused),
+            ("readiness".into(), "focus_unproved".into())
+        );
+        assert_eq!(selected.len(), 1);
+        let (refused, selected) = mu18_interrupted(display, service, ample, |x, id, _| {
+            let owner = x11::client_pid(x, id).unwrap().unwrap();
+            let owner = Pid::from_raw(owner as i32).unwrap();
+            rustix::process::kill_process(owner, rustix::process::Signal::KILL).unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        let refused = refused.expect_err("a dead launcher bound");
+        assert_eq!(refused.code, "launcher_exited");
+        assert_eq!(mu18_candidate(&refused), (String::new(), String::new()));
+        assert_eq!(selected.len(), 1);
+    }
+
+    /// A selected startup dialog that stops being one binds later as an ordinary primary.
+    fn mu18_retyped_dialog(display: u16, service: &mut crate::authority::Service) {
+        use crate::authority::Operation;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        for kind in [Some(&b"_NET_WM_WINDOW_TYPE_NORMAL"[..]), None] {
+            let window = ("dialog", Duration::from_secs(4));
+            let (opened, selected) = mu18_interrupted(display, service, window, move |x, id, _| {
+                if !x11::dialog(x, id).unwrap() {
+                    return;
+                }
+                let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
+                let property = atom(b"_NET_WM_WINDOW_TYPE");
+                match kind {
+                    Some(kind) => x.change_property32(
+                        PropMode::REPLACE,
+                        id,
+                        property,
+                        AtomEnum::ATOM,
+                        &[atom(kind)],
+                    ),
+                    None => x.delete_property(id, property),
+                }
+                .unwrap()
+                .check()
+                .unwrap();
+                assert!(x11::primary(x, id).unwrap());
+            });
+            let opened = opened.unwrap();
+            assert_eq!(selected.len(), 2, "{opened}");
+            assert_eq!(selected[0], selected[1]);
+            assert_eq!(opened["binding"]["xid"], selected[0]);
+            assert_eq!(opened["title"], "primary");
+            let session = opened["session"].as_str().unwrap().to_owned();
+            x11::deadline(Instant::now() + FIXTURE_READY);
+            let status = Operation::ViewStatus {
+                session: session.clone(),
+            };
+            let windows = service.request(status).unwrap().0["program_windows"].take();
+            assert_eq!(windows["root"]["xid"], selected[0], "{windows}");
+            assert!(windows["startup_dialog"].is_null(), "{windows}");
+            service.request(Operation::Close { session }).unwrap();
+        }
+    }
+
+    #[test]
+    fn mu18_pinned_open_selects_overlapping_owned_windows() {
+        use crate::authority::{Operation, Service};
+
+        // Both windows map atomically, so the first open scan sees the overlap.
         mu18_service(|display, service| {
+            GTE_PROGRAM_WINDOW.set(Some(Duration::from_millis(900)));
+            let refused = service
+                .request(mu18_windows(display, "dialogs", "primary,sibling"))
+                .err()
+                .expect("an unfocused dialog tie bound");
+            assert_eq!(refused.code, "ambiguous_window");
+            assert_eq!(
+                mu18_candidate(&refused),
+                ("selection".into(), "ambiguous_window".into())
+            );
+            mu18_lost_candidates(display, service);
+            mu18_retyped_dialog(display, service);
+
+            // The sibling has the lower XID. It wins on a neutral display and stays first of two.
+            x11::deadline(Instant::now() + FIXTURE_READY);
             GTE_PROGRAM_WINDOW.set(Some(Duration::from_secs(2)));
             let (opened, _) = service
-                .request(mu18_open(display, &["/usr/bin/python3", "-IBc", fixture]))
+                .request(mu18_windows(display, "neutral", "primary,sibling"))
+                .unwrap();
+            assert_eq!(opened["title"], "sibling");
+            let session = opened["session"].as_str().unwrap().to_owned();
+            let status = Operation::ViewStatus {
+                session: session.clone(),
+            };
+            assert_eq!(
+                service.request(status).unwrap().0["program_windows"]["windows"],
+                json!([
+                    {"index":0,"title":"sibling","focused":true},
+                    {"index":1,"title":"primary","focused":false}
+                ])
+            );
+            service.request(Operation::Close { session }).unwrap();
+
+            // It also covers the focused winner.
+            x11::deadline(Instant::now() + FIXTURE_READY);
+            GTE_PROGRAM_WINDOW.set(Some(Duration::from_secs(2)));
+            let (opened, _) = service
+                .request(mu18_windows(display, "focused", "primary,sibling"))
                 .unwrap();
             let session = opened["session"].as_str().unwrap().to_owned();
             let primary = opened["binding"]["xid"].as_u64().unwrap() as u32;
@@ -8235,6 +8892,9 @@ type StartupDisplayBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(Instant, &
 type StartupProgramBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(u32, u32)>>>;
 
 #[cfg(test)]
+type ProgramSelectionObserver = std::cell::RefCell<Option<Box<dyn FnMut(&X, u32)>>>;
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_STARTUP_DISPLAY_SPAWN: StartupDisplayBarrier = const { std::cell::RefCell::new(None) };
     pub(crate) static AUDISS39_STARTUP_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -8243,6 +8903,7 @@ thread_local! {
     static GTE_GROUP_BIRTH_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GTE_CENSUS_READ_ERROR: std::cell::Cell<Option<(u32, Errno)>> = const { std::cell::Cell::new(None) };
     static GTE_PROGRAM_WINDOW: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static PROGRAM_SELECTED: ProgramSelectionObserver = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

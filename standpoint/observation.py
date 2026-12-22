@@ -14,6 +14,7 @@ from standpoint.session import digest, json_bytes, require
 
 SCHEMA = "standpoint.observation/v1"
 TARGET_PAGE_SCHEMA = "standpoint.observation.targets-page/v1"
+TEXT_PAGE_SCHEMA = "standpoint.observation.text-page/v1"
 PNG = "image/png"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # The native RGB extent is bounded independently. Allow encoder overhead at that limit.
@@ -160,7 +161,8 @@ def _read_program_witness(frame, meta):
         return None, None, reason, {"ax_readiness": "unavailable", "reason": reason}
     try:
         witness = json.loads(read())
-        require(witness["frame_id"] == meta["frame_id"], "foreign Program witness")
+        require(witness["frame_id"] == meta["frame_id"]
+                and all(_frame_box(box, meta) for box in witness.get("popups", ())), "foreign Program witness")
         ax = program_ax_state(witness)
         require(ax or "raster_input" not in witness, "missing Program raster readiness")
         if ax.get("ax_readiness") in ("pending", "unavailable"):
@@ -202,7 +204,7 @@ def _edit_witness(edit, reason, meta):
                 "invalid editable text")
         # Keep the existing editable snapshot independent of the click inventory.
         click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count",
-                        "click_inventory_changed", "ax_tree_cut", "ax_coverage"}
+                        "click_inventory_changed", "ax_tree_cut", "ax_coverage", "popups"}
         return {key: value for key, value in edit.items() if key not in click_fields}, None
     except (OSError, ValueError, KeyError, TypeError):
         return None, "ax_witness_unavailable"
@@ -592,6 +594,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     coverage = None
     cut_limitations = []
     click_omission_count = None
+    popups = ()
     focused_edit = False
     clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
     raster_actions = set(RASTER_ACTIONS) if raster and kind != "program" and (
@@ -606,6 +609,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             ax = {"ax_readiness": "unavailable", "reason": reason}
             semantic_witness = None
         elif witness is not None:
+            popups = witness.get("popups", ())
             cut_count, cut_limitations = _program_tree_cut(witness, meta)
             coverage = _program_coverage(witness, ax, cut_count)
             if clipboard and not modal and edit is not None and edit["focused"]:
@@ -863,6 +867,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         result["ax_click_targets_omitted"] = click_omission_count
     if coverage is not None:
         result["ax_coverage"] = coverage
+    if popups:
+        result["program_popups"] = [dict(zip("xywh", box, strict=True)) for box in popups]
     if compact:
         if image_reason:
             result["image_reason"] = image_reason

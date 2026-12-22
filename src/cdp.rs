@@ -384,6 +384,43 @@ fn transport_fault(code: &str, cause: &str) -> Fault {
     fault
 }
 
+// No node at a point is a complete answer to a hit test: the target moved away.
+fn rejected_code(hit: bool, error: &Value) -> &'static str {
+    if hit && error["code"] == -32000 && error["message"] == "No node found at given location" {
+        "stale_browser_target"
+    } else {
+        "foreign_or_failed_reply"
+    }
+}
+
+fn timed_out(fault: &Fault) -> bool {
+    fault.code == "child_deadline" || fault.code == "cdp_read_failed" && fault.detail == "timeout"
+}
+
+// Repeatable reads and page setup that every full document sample redoes.
+fn resumable(method: &str) -> bool {
+    matches!(
+        method,
+        "Accessibility.getFullAXTree"
+            | "Accessibility.getPartialAXTree"
+            | "Browser.getWindowForTarget"
+            | "DOM.getNodeForLocation"
+            | "DOM.resolveNode"
+            | "DOMSnapshot.captureSnapshot"
+            | "Emulation.setFocusEmulationEnabled"
+            | "Page.createIsolatedWorld"
+            | "Page.getFrameTree"
+            | "Page.getLayoutMetrics"
+            | "Page.getNavigationHistory"
+            | "Runtime.callFunctionOn"
+            | "Runtime.evaluate"
+            | "Runtime.releaseObjectGroup"
+            | "Target.getBrowserContexts"
+            | "Target.getTargetInfo"
+            | "Target.getTargets"
+    )
+}
+
 fn click_rpc(method: &str, params: &Value) -> &'static str {
     match method {
         "Input.dispatchMouseEvent" => match params["type"].as_str() {
@@ -610,6 +647,15 @@ impl ReadQuery<'_> {
         self.page_bound().then_some(page)
     }
 
+    // Callers name a point of the window. Chrome tests a point of the document.
+    fn scrolled(self, scroll: [f64; 2]) -> Self {
+        let [dx, dy] = scroll.map(|offset| offset.round() as i64);
+        match self {
+            Self::Hit([x, y]) => Self::Hit([x + dx, y + dy]),
+            query => query,
+        }
+    }
+
     fn command(self) -> (&'static str, Value) {
         match self {
             Self::Contexts => ("Target.getBrowserContexts", json!({})),
@@ -636,9 +682,14 @@ impl ReadQuery<'_> {
     }
 }
 
+// The attachment, document and dialog a read was sent under.
+type PageMark = (Option<String>, u64, u64);
+
 struct Port {
     transport: Transport,
     valid: bool,
+    // A read that ran out of time, by its first request ID.
+    cut: Option<(u64, PageMark)>,
     seq: u64,
     session: Option<String>,
     root_frame: Option<String>,
@@ -650,6 +701,7 @@ struct Port {
     download_triggered: bool,
     owned_world: Option<OwnedWorld>,
     world_revision: u64,
+    view: PageView,
     // The `(world_revision, context)` on which a positive paint barrier was
     // witnessed. Clearing the barrier does not prove the pixels painted.
     paint_barrier_world: Option<(u64, i64)>,
@@ -671,6 +723,25 @@ struct Port {
     trace: Option<Vec<Value>>,
     #[cfg(test)]
     projection_trace: Option<Vec<Value>>,
+}
+
+/// Where the page stood at its last reading, in CSS pixels.
+#[derive(Default)]
+struct PageView {
+    /// Read together with the boxes or the view that a hit test relies on.
+    scroll: [f64; 2],
+    /// Read with every document check.
+    live: [f64; 2],
+}
+
+impl PageView {
+    fn held(&self) -> bool {
+        (0..2).all(|i| (self.scroll[i] - self.live[i]).abs() < 0.5)
+    }
+}
+
+fn page_scroll(status: &Value) -> [f64; 2] {
+    [0, 1].map(|i| status["scroll"][i].as_f64().unwrap_or(0.0))
 }
 
 struct ClickDiagnostic {
@@ -1325,6 +1396,7 @@ impl Port {
         Self {
             transport,
             valid: true,
+            cut: None,
             seq: 0,
             session: None,
             root_frame: None,
@@ -1336,6 +1408,7 @@ impl Port {
             download_triggered: false,
             owned_world: None,
             world_revision: 0,
+            view: PageView::default(),
             paint_barrier_world: None,
             canvas_paint_world: None,
             interrupted: HashMap::new(),
@@ -1433,7 +1506,7 @@ impl Port {
     }
 
     fn read_query(&mut self, query: ReadQuery<'_>) -> Result<Value> {
-        let (method, params) = query.command();
+        let (method, params) = query.scrolled(self.view.scroll).command();
         self.rpc(method, params, query.page_bound())
     }
 
@@ -1561,7 +1634,12 @@ impl Port {
     ) -> Result<Value> {
         let before = self.seq;
         let reply = self.rpc(method, params, target);
-        *attempted |= self.seq != before;
+        let sent = self.seq != before;
+        *attempted |= sent;
+        if sent && self.cut.take().is_some() {
+            // Input without its reply stays uncertain.
+            self.valid = false;
+        }
         reply
     }
 
@@ -1585,7 +1663,7 @@ impl Port {
                     ("invalid_cdp_frame", "truncated") => "ack_truncated",
                     ("invalid_cdp_frame" | "unexpected_cdp_frame", _) => "ack_frame",
                     ("child_deadline", _) => "ack_deadline",
-                    ("foreign_or_failed_reply", "rejected") => "ack_rejected",
+                    (_, "rejected") => "ack_rejected",
                     ("foreign_or_failed_reply", _) => "ack_foreign",
                     ("attachment_lost" | "stale_target" | "rotated_document", _) => "ack_detached",
                     _ => "ack_fault",
@@ -1622,7 +1700,7 @@ impl Port {
     fn session_rpc(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         let trace_fault = self.trace_rpc(click_rpc(method, &params));
         (|| {
-            require(self.valid, "attachment_lost")?;
+            self.resync()?;
             self.transport.live()?;
             if method == "Page.handleJavaScriptDialog" {
                 self.dialog
@@ -1655,6 +1733,68 @@ impl Port {
             }
             trace_fault(fault, false)
         })
+    }
+
+    fn page_mark(&self) -> PageMark {
+        (self.session.clone(), self.generation, self.dialog_serial)
+    }
+
+    // Requests that were fully written owe only their replies. Keep the pipe,
+    // but drop the world so the next sample proves the whole document again.
+    fn cut_read(
+        &mut self,
+        fault: &Fault,
+        first: u64,
+        page: PageMark,
+        pending: impl Iterator<Item = (u64, Option<String>)>,
+    ) {
+        if self.owned
+            && timed_out(fault)
+            && matches!(self.transport, Transport::Pipe { .. })
+            && self.interrupted.len() < 240
+        {
+            self.interrupted.extend(pending);
+            self.cut = Some((first, page));
+            self.clear_owned_world();
+            self.valid = true;
+        }
+    }
+
+    // Discard exactly the replies of a cut read before sending anything else.
+    // The page it was sent under must still be the attached one.
+    fn resync(&mut self) -> Result<()> {
+        require(self.valid, "attachment_lost")?;
+        let Some((first, page)) = self.cut.clone() else {
+            return Ok(());
+        };
+        self.transport.live()?;
+        self.valid = false;
+        let drained = (|| {
+            let mut count = 0;
+            loop {
+                require(self.page_mark() == page, "rotated_document")?;
+                if self.interrupted.keys().all(|id| *id < first) {
+                    return Ok(());
+                }
+                require(count < 256, "cdp_event_limit")?;
+                let Message::Text(message) = self.transport.receive(self.owned)? else {
+                    return Err(Fault::refuse("unexpected_cdp_frame"));
+                };
+                let reply: Value = serde_json::from_str(&message)?;
+                let interrupted = self.consume_interrupted(&reply)?;
+                count += u32::from(!matches!(interrupted, Some(InterruptedReply::Gpu)));
+                if reply.get("id").is_none() {
+                    self.receive_event(field(&reply, "/method")?, &reply)?;
+                } else {
+                    require(interrupted.is_some(), "foreign_or_failed_reply")?;
+                }
+            }
+        })();
+        // A slow renderer can still answer a later attempt.
+        self.valid = drained.as_ref().map_or_else(timed_out, |()| true);
+        drained.map_err(|_| Fault::refuse("attachment_lost"))?;
+        self.cut = None;
+        Ok(())
     }
 
     fn dialog_event(&mut self, event: &str, res: &Value) -> Result<Option<JavaScriptDialog>> {
@@ -1919,7 +2059,7 @@ impl Port {
     // agents may answer in either order. Never leave an ordinary CDP error's
     // siblings behind for a subsequent RPC (including focus restoration).
     fn read_batch<const N: usize>(&mut self, reads: [ReadQuery<'_>; N]) -> Result<[Value; N]> {
-        require(self.valid, "attachment_lost")?;
+        self.resync()?;
         self.require_clear_dialog()?;
         self.transport.live()?;
         let session = self
@@ -1933,10 +2073,12 @@ impl Port {
             matches!(self.transport, Transport::Pipe { .. }),
             "owned_browser_required",
         )?;
+        let reads = reads.map(|read| read.scrolled(self.view.scroll));
         let probe = self.reserve_gpu_probe();
         let first = self.seq + 1;
         let records =
             std::array::from_fn::<_, N, _>(|i| reads[i].record(&session, first + i as u64));
+        let page = self.page_mark();
         self.valid = false;
         self.seq += N as u64;
         #[cfg(test)]
@@ -1957,6 +2099,8 @@ impl Port {
         self.drain_replies(
             &session,
             reads.map(ReadQuery::page_bound),
+            reads.map(|read| matches!(read, ReadQuery::Hit(_))),
+            Some(page),
             trace_fault,
             #[cfg(test)]
             trace_start,
@@ -1969,6 +2113,8 @@ impl Port {
         &mut self,
         session: &str,
         page_bound: [bool; N],
+        hits: [bool; N],
+        read: Option<PageMark>,
         trace_fault: impl Fn(Fault, bool) -> Fault,
         #[cfg(test)] trace_start: Option<usize>,
     ) -> Result<[Value; N]> {
@@ -1978,11 +2124,16 @@ impl Port {
         let mut failure = None;
         let mut count = 0;
         while count < 256 {
-            let Message::Text(message) = self
-                .transport
-                .receive(self.owned)
-                .map_err(|fault| trace_fault(fault, false))?
-            else {
+            let message = self.transport.receive(self.owned).map_err(|fault| {
+                if let Some(page) = read.clone() {
+                    let pending = (0..N)
+                        .filter(|&i| results[i].is_null())
+                        .map(|i| (first + i as u64, page_bound[i].then(|| session.to_owned())));
+                    self.cut_read(&fault, first, page, pending);
+                }
+                trace_fault(fault, false)
+            })?;
+            let Message::Text(message) = message else {
                 return Err(trace_fault(Fault::refuse("unexpected_cdp_frame"), false));
             };
             let mut reply: Value = serde_json::from_str(&message)?;
@@ -2033,8 +2184,9 @@ impl Port {
                 if expected.is_some() && lost_context(&reply["error"]) {
                     self.clear_owned_world();
                     failure = Some("rotated_document");
-                } else {
-                    failure.get_or_insert("foreign_or_failed_reply");
+                } else if matches!(failure, None | Some("stale_browser_target")) {
+                    // A real failure outranks a hit test that found nothing.
+                    failure = Some(rejected_code(hits[index], &reply["error"]));
                 }
                 results[index] = Value::Bool(false);
             }
@@ -2067,7 +2219,7 @@ impl Port {
         loader: Option<&str>,
         interval: Duration,
     ) -> Result<bool> {
-        require(self.valid, "attachment_lost")?;
+        self.resync()?;
         let end = end.min(self.transport.end());
         let tick = end.min(Instant::now() + interval);
         let result = crate::authority::timed("poll_wait", || {
@@ -2114,6 +2266,7 @@ impl Port {
 
     fn exchange(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
         let probe = self.reserve_gpu_probe();
+        let page = self.page_mark();
         self.seq += 1;
         #[cfg(test)]
         let trace_index = self.trace.as_mut().map(|trace| {
@@ -2162,7 +2315,13 @@ impl Port {
         let mut acknowledged = None;
         let mut count = 0;
         while count < 256 {
-            let s = match self.transport.receive(self.owned)? {
+            let message = self.transport.receive(self.owned).inspect_err(|fault| {
+                if resumable(method) && (session.is_none() || session == page.0.as_deref()) {
+                    let pending = (self.seq, session.map(str::to_owned));
+                    self.cut_read(fault, self.seq, page.clone(), std::iter::once(pending));
+                }
+            })?;
+            let s = match message {
                 Message::Text(s) => s,
                 Message::Ping(_) | Message::Pong(_) => {
                     count += 1;
@@ -2256,12 +2415,13 @@ impl Port {
                     && error["code"] == -32000
                     && error["message"]
                         == "Command line not returned because --enable-automation not set.";
+                let code = rejected_code(method == "DOM.getNodeForLocation", error);
                 return Err(if unexposed {
                     Fault::refuse("command_line_unavailable")
                 } else if self.click_trace {
-                    transport_fault("foreign_or_failed_reply", "rejected")
+                    transport_fault(code, "rejected")
                 } else {
-                    Fault::refuse("foreign_or_failed_reply")
+                    Fault::refuse(code)
                 });
             }
             require(valid_cdp_result(&res), "foreign_or_failed_reply")?;
@@ -2718,7 +2878,8 @@ const LIVE_VISIBILITY: &str = r#"({
     visible: document.visibilityState === "visible",
     epoch: globalThis[Symbol.for("standpoint.owned.visibility")](),
     context: globalThis[Symbol.for("standpoint.owned.visibility")].context,
-    url: location.href
+    url: location.href,
+    scroll: [scrollX, scrollY]
 })"#;
 
 fn navigation_history(
@@ -2977,6 +3138,13 @@ impl BrowserField {
 
     fn covers(&self, x: i64, y: i64) -> bool {
         x11::covers(self.bounds(), [x, y])
+    }
+
+    /// A shared edge has no area, so it does not count.
+    fn overlaps(&self, (x, y, w, h): (u16, u16, u16, u16)) -> bool {
+        let [left, top, right, bottom] = self.bounds();
+        let [x, y, w, h] = [x, y, w, h].map(i64::from);
+        left < x + w && right > x && top < y + h && bottom > y
     }
 
     /// Stable identity across a page re-render: control kind, role, accessible
@@ -3490,7 +3658,10 @@ impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
 
     fn prepare(self, deadline: Instant) -> Result<Self::Prepared> {
         let port = self.port;
-        require(port.valid, "attachment_lost")?;
+        // The wait for a cut read's replies is part of this edit's time.
+        let end = deadline.min(port.transport.end());
+        port.transport.deadline(end);
+        port.resync()?;
         port.require_clear_dialog()?;
         require(
             port.owned && matches!(port.transport, Transport::Pipe { .. }),
@@ -3500,8 +3671,6 @@ impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
             .session
             .clone()
             .ok_or_else(|| Fault::refuse("stale_target"))?;
-        let end = deadline.min(port.transport.end());
-        port.transport.deadline(end);
         port.transport.live()?;
         let mut id = port.seq;
         require(id.checked_add(N as u64).is_some(), "event_overflow")?;
@@ -3582,6 +3751,8 @@ impl<'a, const N: usize> InputTransport<Result<()>> for EditTransport<'a, N> {
         port.drain_replies(
             &ready.session,
             [true; N],
+            [false; N],
+            None,
             port.trace_rpc("other"),
             #[cfg(test)]
             trace_start,
@@ -4644,6 +4815,7 @@ pub(crate) struct ProfilePort {
     deferred_h1: Option<h1::Cleanup>,
     deferred_c1: Option<String>,
     scope: Option<FieldScope>,
+    wait: Option<page_wait::Baseline>,
     download_anchors: Option<(u64, u64)>,
 }
 
@@ -4711,7 +4883,10 @@ impl AppLiveness for ProfilePort {
         self.bounded(window.deadline(), |this| {
             let reply = this.port.evaluate_in(context, LIVE_VISIBILITY);
             window.check()?;
-            let reply = reply?;
+            let mut reply = reply?;
+            if let Some(status) = reply["result"]["value"].as_object_mut() {
+                status.remove("scroll");
+            }
             require(
                 this.port.world_revision == revision
                     && this.port.owned_world.as_ref().is_some_and(|w| {
@@ -4727,6 +4902,9 @@ impl AppLiveness for ProfilePort {
         })
     }
 }
+
+/// Keeps the timers of a hidden tab at full rate in every private profile.
+pub(crate) const BACKGROUND_TIMERS: &str = "--disable-background-timer-throttling";
 
 fn software_renderer_args(
     cmd: &Command,
@@ -4878,11 +5056,8 @@ impl ProfilePort {
                 || format!("{PREFIX}CalculateNativeWinOcclusion"),
                 |value| format!("{PREFIX}{value},CalculateNativeWinOcclusion"),
             );
-            cmd.args([
-                "--disable-renderer-backgrounding",
-                "--disable-background-timer-throttling",
-            ])
-            .arg(features);
+            cmd.args(["--disable-renderer-backgrounding", BACKGROUND_TIMERS])
+                .arg(features);
         }
         let end = Instant::now();
         let mut profile = Self::new(
@@ -4927,6 +5102,7 @@ impl ProfilePort {
             deferred_h1: None,
             deferred_c1: None,
             scope: None,
+            wait: None,
             download_anchors: None,
         }
     }
@@ -5405,6 +5581,10 @@ impl ProfilePort {
 
     pub(crate) fn clear_download_triggered(&mut self) {
         self.port.download_triggered = false;
+    }
+
+    pub(crate) fn read_cut(&self) -> bool {
+        self.port.cut.is_some()
     }
 
     pub(crate) fn download_triggered(&self) -> bool {
@@ -5934,8 +6114,15 @@ impl ProfilePort {
                 json!({"enabled":true}),
             )
             .map(|_| ())
-            .inspect_err(|_| {
-                if self.port.session == session && self.port.dialog.is_none() {
+            .inspect_err(|error| {
+                if self.port.session != session || self.port.dialog.is_some() {
+                    return;
+                }
+                if self.port.valid && (self.port.cut.is_some() || error.code == "child_deadline") {
+                    // Only a full document sample, which ends by enabling focus
+                    // again, can now admit input.
+                    self.clear_owned_world();
+                } else {
                     self.invalidate();
                 }
             })
@@ -5989,7 +6176,10 @@ impl ProfilePort {
             "foreign_target",
         )?;
         let visibility = status["epoch"].as_u64().ok_or_else(invalid_cdp_reply)?;
+        self.port.view.live = page_scroll(status);
         let [contexts, targets, window, frames, history] = if let Some(control) = hit {
+            // The same renderer turn proved the control at this window point.
+            self.port.view.scroll = self.port.view.live;
             let [contexts, targets, window, frames, history, point] = self.port.read_batch([
                 Contexts,
                 Targets,
@@ -6163,11 +6353,13 @@ impl ProfilePort {
                         document.addEventListener("visibilitychange", () => { epoch += 1; }, true);
                         Object.defineProperty(globalThis, key, {value: Object.assign(() => epoch, {context: $context})});
                     }
-                    return {visible: document.visibilityState === "visible", epoch: globalThis[key]()};
+                    return {visible: document.visibilityState === "visible", epoch: globalThis[key](),
+                        scroll: [scrollX, scrollY]};
                 })()"#.replace("$context", &world.to_string()),
         )?;
         let status = &status["result"]["value"];
         require(status["visible"] == true, "foreign_target")?;
+        self.port.view.live = page_scroll(status);
         let visibility = status["epoch"].as_u64().ok_or_else(invalid_cdp_reply)?;
         // Structured input also needs page focus when Chrome's omnibox holds it.
         *suspended = None;
@@ -6602,6 +6794,8 @@ impl ProfilePort {
 
     fn owned_viewport(&mut self, doc: &OwnedDocument, w: &x11::Witness) -> Result<Viewport> {
         let metrics = self.port.read_query(ReadQuery::Metrics)?;
+        self.port.view.scroll =
+            ["pageX", "pageY"].map(|k| metrics["cssVisualViewport"][k].as_f64().unwrap_or(0.0));
         let reply = self
             .port
             .evaluate_in(doc.world, "[window.innerWidth, window.innerHeight]")?;
@@ -6705,6 +6899,9 @@ impl ProfilePort {
             "foreign_frame",
         )?;
         let view = self.owned_viewport(doc, w)?;
+        // The snapshot holds the boxes and the scroll of one moment.
+        self.port.view.scroll = ["scrollOffsetX", "scrollOffsetY"]
+            .map(|k| dom["documents"][0][k].as_f64().unwrap_or(0.0));
         let window = json!({"id":frame_id,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
         let mut fields = HashMap::new();
         let mut has_download = false;
@@ -6856,9 +7053,13 @@ impl ProfilePort {
         use ReadQuery::*;
         let issued = &scope.field;
         let backend = issued.node.backend;
-        let [ax, metrics, hit] = self
+        let read = self
             .port
-            .read_batch([Ax(backend), Metrics, Hit(issued.point)])?;
+            .read_batch([Ax(backend), Metrics, Hit(issued.point)]);
+        if self.port.valid && matches!(&read, Err(e) if e.code == "stale_browser_target") {
+            return Ok(None);
+        }
+        let [ax, metrics, hit] = read?;
         require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
         require(hit["backendNodeId"] == backend, "stale_browser_target")?;
         let [x, y] = issued.point;
@@ -7381,6 +7582,18 @@ impl ProfilePort {
                 watch.click = event;
                 watch.clicked = true;
             }, {capture:true, signal});
+            // The page can still move after the last read. Whatever slid under
+            // the point must not take the one press that follows this call.
+            let foreign;
+            for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"])
+                addEventListener(type, event => {
+                    if (!event.isTrusted) return;
+                    if (type === "pointerdown") foreign = foreign === undefined &&
+                        event.clientX === x && event.clientY === y && !event.composedPath().includes(this);
+                    if (!foreign) return;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                }, {capture:true, signal});
             globalThis[key] = watch;
             setTimeout(() => {
                 abort.abort();
@@ -7845,10 +8058,6 @@ impl ProfilePort {
     ) -> Result<()> {
         // A renderer hit on an out-of-process iframe can report its owner element
         // in the root frame. Reject embedding elements as well as a child-frame hit.
-        if let Some([x, y]) = point {
-            let hit = self.port.read_query(ReadQuery::Hit([x, y]))?;
-            require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
-        }
         let statement = format!(
             r#"((point) => {{
                 const embeds = node => !!node && /^(iframe|frame|object|embed|fencedframe)$/.test(node.localName);
@@ -7862,12 +8071,20 @@ impl ProfilePort {
                     if (!inner || inner === hit) break;
                     hit = inner;
                 }}
-                return !!hit && !embeds(hit);
+                return !!hit && !embeds(hit) && {{scroll: [scrollX, scrollY]}};
             }})({})"#,
             json!(point),
         );
         let result = self.port.evaluate_in(doc.world, &statement)?;
-        require(result["result"]["value"] == true, "foreign_frame")
+        let status = &result["result"]["value"];
+        require(*status == true || status.is_object(), "foreign_frame")?;
+        if let Some(point) = point {
+            // The page may have scrolled since its projection.
+            self.port.view.scroll = page_scroll(status);
+            let hit = self.port.read_query(ReadQuery::Hit(point))?;
+            require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
+        }
+        Ok(())
     }
 
     fn refuse_raster_download(
@@ -8083,6 +8300,9 @@ impl ProfilePort {
                 let field = first;
                 match gesture {
                     Gesture::VisualText(text) => {
+                        // Focus alone receives the text. Refuse here, because a
+                        // filtered candidate would fall through as no field at all.
+                        require(field.overlaps(region), "focused_field_outside_region")?;
                         if text.contains('\t') {
                             require(
                                 field.node.kind == BrowserControl::Field,
@@ -8826,6 +9046,12 @@ impl ProfilePort {
         };
         if !joined {
             surface.check_document(self, doc)?;
+            // The hit named an element of the document. It is still under the
+            // window point only while the page stays where it was read.
+            require(
+                !matches!(input, BrowserInput::Click { .. }) || self.port.view.held(),
+                "stale_browser_target",
+            )?;
         }
         let pixels = delivery.window.is_some();
         let parked;
@@ -11386,6 +11612,781 @@ pub(crate) mod h1 {
     }
 }
 
+/// Reads of an issued container, for a Run `wait` and for its whole text. Page
+/// events wake a wait. Neither sends input, and a match that was there at the
+/// start of a wait never counts.
+pub(crate) mod page_wait {
+    use super::*;
+    use crate::run_protocol::{Matched, Rect};
+
+    const GROUP: &str = "standpoint-owned-wait";
+    /// The longest silence before the caller's window is checked again.
+    const SLICE: Duration = Duration::from_millis(250);
+    /// A match, a second match and their absence must outlive one redraw.
+    const CONFIRM: Duration = Duration::from_millis(100);
+    /// How long a redraw may keep the container out of the document.
+    const LOST_MS: f64 = 1000.0;
+    /// A style rule can reveal a match without any page event.
+    const UNPROMPTED: Duration = Duration::from_secs(1);
+    const MATCHES: usize = 256;
+    const TEXT: u64 = 4 << 20;
+
+    /// The container of an issued control: the nearest pane around it.
+    const CONTAINER: &str = r#"
+        const PANE = "main,dialog,aside,nav," + ["main", "log", "feed", "dialog", "alertdialog",
+            "tabpanel", "complementary", "navigation"].map(role => `[role=${role}]`).join();
+        const up = node => node.parentElement ?? node.getRootNode().host ?? null;
+        const pane = node => {
+            if (node.matches(PANE)) return true;
+            const flow = getComputedStyle(node).overflowY;
+            return (flow === "auto" || flow === "scroll") &&
+                (node.scrollHeight > node.clientHeight || node.clientHeight * 3 >= innerHeight);
+        };
+        const around = node => {
+            while (node && node !== document.body && !pane(node)) node = up(node);
+            return node ?? document.body;
+        };
+        const anchored = anchor !== null && anchor.isConnected && anchor.ownerDocument === document;"#;
+
+    /// The rendered text of the container in one turn of the page, so it is
+    /// never a mix of two versions. Controls keep their values to themselves.
+    /// Only editing hosts and masked elements can put a secret in the text, so
+    /// their attributes come along. `limits` names what the text lacks and
+    /// transparent text that it has.
+    const TEXT_OF: &str = r#"
+        const root = anchor === null ? document.body : anchored ? around(up(anchor)) : null;
+        if (!root) return null;
+        const text = root.innerText.toWellFormed();
+        if (text.length > limit) return {text: null};
+        const limits = new Set(), hosts = [];
+        for (const node of [root, ...root.querySelectorAll("*")]) {
+            if (node.matches("iframe,frame")) limits.add("frame_text_omitted");
+            if (node.shadowRoot) limits.add("shadow_text_omitted");
+            const style = getComputedStyle(node), masked = style.webkitTextSecurity !== "none";
+            const host = masked || node.hasAttribute("contenteditable");
+            if (!host && style.opacity !== "0" || !node.innerText?.trim()) continue;
+            if (!node.checkVisibility({visibilityProperty: true})) continue;
+            if (!host) limits.add("transparent_text_included");
+            else hosts.push({clear: !masked && node.checkVisibility({opacityProperty: true}), attributes:
+                Object.fromEntries([...node.attributes].map(a => [a.name, a.value.toLowerCase()]))});
+        }
+        return {text, hosts, limits: [...limits].sort()};"#;
+
+    /// The isolated world keeps the container and its first text across Runs.
+    /// Its observers stop with the wait's own deadline.
+    const BEGIN: &str = r#"
+        const slot = Symbol.for("standpoint.owned.wait");
+        const old = globalThis[slot], kept = previous !== null && old?.token === previous;
+        // Without a point, the caller named the container of the wait it continues.
+        let root = x === null ? kept && old.locate() : anchored ? up(anchor) : document.elementFromPoint(x, y);
+        if (root === false || x === null && root === null) return null;
+        if (x !== null) root = around(root);
+        if (!root) return null;
+        old?.stop();
+        const resumed = kept && old.locate() === root;
+        const state = resumed ? old : {revision: 0, base: null, text: null, since: 0, lost: null};
+        const label = node => [node.localName, node.id, node.getAttribute("role"),
+                               node.getAttribute("aria-label")].join("\n");
+        state.pin = node => {
+            state.root = node;
+            state.id = node.id;
+            state.label = label(node);
+            state.path = [];
+            for (let at = node; at !== document.body && at.parentElement; at = at.parentElement) {
+                const name = label(at), peers = [...at.parentElement.children].filter(n => label(n) === name);
+                state.path.push({parent: at.parentElement, name, at: peers.indexOf(at), of: peers.length});
+            }
+        };
+        // A redraw can replace the container. Accept only the element that
+        // took its place: the same ID or the same position among its peers.
+        state.locate = () => {
+            if (state.root.isConnected) return state.root;
+            let node = state.id ? document.getElementById(state.id) : null;
+            if (node === null || label(node) !== state.label) {
+                let i = state.path.findIndex(step => step.parent.isConnected);
+                if (i < 0) return null;
+                for (node = state.path[i].parent; i >= 0; i--) {
+                    const step = state.path[i];
+                    const peers = [...node.children].filter(n => label(n) === step.name);
+                    if (peers.length !== step.of) return null;
+                    node = peers[step.at];
+                }
+            }
+            state.pin(node);
+            return node;
+        };
+        state.sample = () => {
+            clearTimeout(state.due);
+            state.due = 0;
+            const now = performance.now(), root = state.locate();
+            if (root === null) {
+                state.lost ??= now;
+                return;
+            }
+            state.lost = null;
+            if (!text) return;
+            const seen = root.innerText;
+            state.sampled = performance.now();
+            state.cost = state.sampled - now;
+            if (seen !== state.text) {
+                state.text = seen;
+                state.since = state.sampled;
+            }
+        };
+        state.held = () => state.lost === null && state.text !== state.base ? performance.now() - state.since : 0;
+        const changed = records => {
+            const root = state.root;
+            if (records && root.isConnected) {
+                const near = records.filter(r => root.contains(r.target) || r.target.contains(root));
+                if (!near.length) return;
+                if (near.some(r => r.type === "childList" && r.target !== root && r.target.contains(root)))
+                    state.pin(root);
+            }
+            state.revision++;
+            if (!text) {
+                state.sample();
+                state.wake?.();
+                return;
+            }
+            if (state.due) return;
+            // Keep the reads of a long text below a tenth of the page's time.
+            const rest = state.sampled + 10 * state.cost - performance.now();
+            if (rest > 0) state.due = setTimeout(state.sample, rest);
+            else state.sample();
+        };
+        // Resolve on the next relevant event (`seen` is a revision), when the
+        // text has been still for `hold`, or after `ms`.
+        state.poll = (seen, ms, hold) => new Promise(resolve => {
+            const report = () => {
+                clearTimeout(state.timer);
+                state.wake = null;
+                if (!text || state.due || performance.now() - state.sampled > 10 * state.cost) state.sample();
+                resolve({revision: state.revision, held: state.held(), length: state.text?.length ?? 0,
+                         lost: state.lost === null ? 0 : Math.max(1, performance.now() - state.lost)});
+            };
+            if (!text && seen !== null && seen !== state.revision) return report();
+            if (!text && seen !== null) state.wake = report;
+            const held = text ? state.held() : 0;
+            state.timer = setTimeout(report, held > 0 ? Math.max(0, Math.min(ms, hold - held)) : ms);
+        });
+        state.read = hold => {
+            state.sample();
+            const held = state.held();
+            return held >= hold ? {text: state.text, held} : null;
+        };
+        // What stands before a match in the container, without the names of
+        // controls. A redrawn button keeps it, and a later answer has its own.
+        state.describe = nodes => nodes.map(node => {
+            const rect = node.getBoundingClientRect(), root = state.root;
+            const shown = rect.width > 0 && rect.height > 0 && node.checkVisibility({
+                opacityProperty: true, visibilityProperty: true, checkOpacity: true, checkVisibilityCSS: true});
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            walker.currentNode = node;
+            let before = "";
+            for (let i = 0; i < 2000 && before.length < 200 && walker.previousNode(); i++) {
+                const parent = walker.currentNode.parentElement;
+                if (parent?.closest("button,[role=button],a,select,textarea,script,style")) continue;
+                before = (walker.currentNode.data + before).replace(/\s+/g, " ");
+            }
+            return {shown, before: before.trim().slice(-160), box: [rect.x, rect.y, rect.width, rect.height]};
+        });
+        const watch = new AbortController();
+        const observer = new MutationObserver(changed);
+        state.stop = () => {
+            watch.abort();
+            observer.disconnect();
+            clearTimeout(state.life);
+            clearTimeout(state.due);
+            state.due = 0;
+            state.wake?.();
+        };
+        state.token = token;
+        if (!resumed) state.pin(root);
+        const every = {subtree: true, childList: true, characterData: true, attributes: true};
+        for (const scope of new Set([document, root.getRootNode()])) observer.observe(scope, every);
+        for (const name of ["transitionend", "animationend"])
+            document.addEventListener(name, () => changed(null), {capture: true, signal: watch.signal});
+        state.life = setTimeout(state.stop, life);
+        state.sampled = state.cost = 0;
+        state.sample();
+        // Nothing watched the text between two Runs. Only time seen counts.
+        state.since = performance.now();
+        if (!resumed) state.base = state.text;
+        globalThis[slot] = state;
+        return {resumed, anchored};"#;
+    const STATE: &str = r#"globalThis[Symbol.for("standpoint.owned.wait")]"#;
+
+    /// The issued control that names a container. It is fixed when the Run starts.
+    pub(crate) struct Anchor {
+        id: String,
+        /// None when no control of the current observation has this ID. It can
+        /// still name the container of the wait that this one continues.
+        control: Option<Issued>,
+    }
+
+    struct Issued {
+        backend: i64,
+        point: [i64; 2],
+        role: String,
+        name: String,
+    }
+
+    impl Anchor {
+        pub(crate) fn new(id: &str, field: Option<&BrowserField>) -> Self {
+            Self {
+                id: id.to_owned(),
+                control: field.map(|field| Issued {
+                    backend: field.backend(),
+                    point: field.point,
+                    role: field.row["role"].as_str().unwrap_or("").to_owned(),
+                    name: field.node.name.clone(),
+                }),
+            }
+        }
+    }
+
+    #[derive(Clone, PartialEq)]
+    pub(crate) enum Want {
+        Appears { role: String, name: String },
+        TextStable { hold: Duration },
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct Seen {
+        pub(super) backend: i64,
+        pub(super) before: String,
+    }
+
+    /// The baseline of an unmet wait. The same wait continues from it in the
+    /// next Run unless input or another document came between them.
+    pub(super) struct Baseline {
+        token: String,
+        /// The first and the latest issued ID that named this container.
+        ids: Vec<String>,
+        document: Document,
+        control: u64,
+        want: Want,
+        known: Vec<Seen>,
+    }
+
+    /// One Run step's progress. It proves nothing across steps.
+    pub(crate) struct Progress {
+        want: Want,
+        reported: Option<u64>,
+        probed: Option<(u64, Instant)>,
+        /// The slowest read of the matches so far.
+        pub(crate) cost: Duration,
+        candidate: Option<(Option<i64>, Instant)>,
+    }
+
+    /// Return the indexes in `current` that no baseline match accounts for.
+    /// A match is old when its node is, or when it replaced a baseline node
+    /// that is gone and follows the same text. Each old match counts once.
+    pub(super) fn unaccounted(known: &mut [Seen], current: &[Seen]) -> Vec<usize> {
+        let mut spent: Vec<bool> = known
+            .iter()
+            .map(|old| current.iter().any(|now| now.backend == old.backend))
+            .collect();
+        let mut new = Vec::new();
+        for (i, now) in current.iter().enumerate() {
+            if known.iter().any(|old| old.backend == now.backend) {
+                continue;
+            }
+            match (0..known.len()).find(|&k| !spent[k] && known[k].before == now.before) {
+                Some(k) => {
+                    spent[k] = true;
+                    known[k].backend = now.backend;
+                }
+                None => new.push(i),
+            }
+        }
+        new
+    }
+
+    #[test]
+    fn redrawn_matches_stay_old_and_one_later_match_is_new() {
+        let seen = |backend, before: &str| Seen {
+            backend,
+            before: before.into(),
+        };
+        let mut known = vec![seen(1, "first"), seen(2, "same"), seen(3, "same")];
+        // Every node is new. The text before each one accounts for it.
+        let redrawn = [seen(11, "first"), seen(12, "same"), seen(13, "same")];
+        assert!(unaccounted(&mut known, &redrawn).is_empty());
+        assert_eq!(known, redrawn);
+        // One more after equal text is new, and so is one after its own text.
+        let mut later = redrawn.to_vec();
+        later.push(seen(14, "same"));
+        assert_eq!(unaccounted(&mut known, &later), [3]);
+        later[3] = seen(14, "later");
+        assert_eq!(unaccounted(&mut known, &later), [3]);
+        // A match that left keeps its place for the redraw that returns it.
+        assert!(unaccounted(&mut known, &redrawn[1..]).is_empty());
+        assert!(unaccounted(&mut known, &[seen(21, "first")]).is_empty());
+        // A live node stays old when the text before it changes.
+        assert!(unaccounted(&mut known, &[seen(12, "edited")]).is_empty());
+    }
+
+    impl ProfilePort {
+        fn wait_value(
+            &mut self,
+            doc: &OwnedDocument,
+            expression: &str,
+            promise: bool,
+        ) -> Result<Value> {
+            self.owned_deadline();
+            let mut reply = self.port.call(
+                "Runtime.evaluate",
+                json!({"contextId":doc.world,"expression":expression,"returnByValue":true,
+                       "awaitPromise":promise}),
+            )?;
+            self.wait_document(doc)?;
+            require(
+                reply.get("exceptionDetails").is_none(),
+                "stale_browser_target",
+            )?;
+            Ok(reply["result"]["value"].take())
+        }
+
+        fn wait_document(&self, doc: &OwnedDocument) -> Result<()> {
+            require(
+                self.port.generation == doc.root.generation,
+                "rotated_document",
+            )
+        }
+
+        fn wait_matches(
+            &mut self,
+            doc: &OwnedDocument,
+            role: &str,
+            name: &str,
+        ) -> Result<Vec<i64>> {
+            self.owned_deadline();
+            let root = self.port.call(
+                "Runtime.evaluate",
+                json!({"contextId":doc.world,"expression":format!("{STATE}.root"),"objectGroup":GROUP}),
+            )?;
+            let tree = self.port.call(
+                "Accessibility.queryAXTree",
+                json!({"objectId":field(&root, "/result/objectId")?,"role":role,"accessibleName":name}),
+            )?;
+            self.wait_document(doc)?;
+            let mut nodes = Vec::new();
+            for node in list(&tree, "nodes")? {
+                if node["ignored"] == false
+                    && let Some(backend) = node["backendDOMNodeId"].as_i64()
+                    && !nodes.contains(&backend)
+                {
+                    nodes.push(backend);
+                }
+            }
+            require(nodes.len() <= MATCHES, "match_limit")?;
+            Ok(nodes)
+        }
+
+        /// Keep the matches that are rendered, with the text before each one.
+        fn wait_describe(
+            &mut self,
+            doc: &OwnedDocument,
+            nodes: &[i64],
+        ) -> Result<Vec<(Seen, Value)>> {
+            let mut objects = Vec::with_capacity(nodes.len());
+            let mut live = Vec::with_capacity(nodes.len());
+            for &backend in nodes {
+                self.owned_deadline();
+                match self.port.resolve_node(backend, doc.world, GROUP) {
+                    Ok(node) => {
+                        objects.push(json!({"objectId":field(&node, "/object/objectId")?}));
+                        live.push(backend);
+                    }
+                    // The page dropped the node after the query. The next event probes again.
+                    Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if live.is_empty() {
+                return Ok(Vec::new());
+            }
+            let reply = self.port.call(
+                "Runtime.callFunctionOn",
+                json!({"executionContextId":doc.world,"arguments":objects,"returnByValue":true,
+                       "functionDeclaration":format!("function (...nodes) {{ return {STATE}.describe(nodes); }}")}),
+            )?;
+            self.wait_document(doc)?;
+            let rows = reply["result"]["value"]
+                .as_array()
+                .filter(|rows| rows.len() == live.len())
+                .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+            Ok(live
+                .into_iter()
+                .zip(rows)
+                .filter(|(_, row)| row["shown"] == true)
+                .map(|(backend, row)| {
+                    let before = row["before"].as_str().unwrap_or("").to_owned();
+                    (Seen { backend, before }, row["box"].clone())
+                })
+                .collect())
+        }
+
+        fn wait_release<T>(&mut self, result: Result<T>) -> Result<T> {
+            let release = if self.port.valid && self.port.session.is_some() {
+                self.port.release_objects(GROUP).map(|_| ())
+            } else {
+                Ok(())
+            };
+            result.and_then(|value| release.map(|()| value))
+        }
+
+        /// Take the baseline, or continue the one that an unmet wait left.
+        pub(crate) fn begin_wait(
+            &mut self,
+            doc: &OwnedDocument,
+            anchor: &Anchor,
+            want: Want,
+            control: u64,
+            life: Duration,
+        ) -> Result<Progress> {
+            self.wait_document(doc)?;
+            let previous = self.wait.take().filter(|old| {
+                old.control == control && old.want == want && old.document == doc.root
+            });
+            require(
+                anchor.control.is_some()
+                    || previous
+                        .as_ref()
+                        .is_some_and(|old| old.ids.contains(&anchor.id)),
+                "invalid_anchor",
+            )?;
+            let result = self.wait_baseline(doc, anchor, &want, previous, control, life);
+            self.wait = Some(self.wait_release(result)?);
+            Ok(Progress {
+                want,
+                reported: None,
+                probed: None,
+                cost: Duration::ZERO,
+                candidate: None,
+            })
+        }
+
+        fn wait_baseline(
+            &mut self,
+            doc: &OwnedDocument,
+            anchor: &Anchor,
+            want: &Want,
+            previous: Option<Baseline>,
+            control: u64,
+            life: Duration,
+        ) -> Result<Baseline> {
+            let issued = anchor.control.as_ref();
+            let node = match issued
+                .map(|at| self.port.resolve_node(at.backend, doc.world, GROUP))
+                .transpose()
+            {
+                Ok(Some(node)) => json!({"objectId":field(&node, "/object/objectId")?}),
+                Ok(None) => json!({"value":null}),
+                Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => {
+                    json!({"value":null})
+                }
+                Err(e) => return Err(e),
+            };
+            let point = issued.map(|at| at.point);
+            let token = crate::token()?;
+            let reply = self.port.call(
+                "Runtime.callFunctionOn",
+                json!({"executionContextId":doc.world,"returnByValue":true,
+                    "functionDeclaration":format!(
+                        "function (anchor, x, y, previous, token, text, life) {{{CONTAINER}{BEGIN}}}"),
+                    "arguments":[node, {"value":point.map(|p| p[0])}, {"value":point.map(|p| p[1])},
+                        {"value":previous.as_ref().map(|old| &old.token)}, {"value":token},
+                        {"value":matches!(want, Want::TextStable { .. })},
+                        {"value":life.as_millis() as u64}]}),
+            )?;
+            self.wait_document(doc)?;
+            let begun = &reply["result"]["value"];
+            require(
+                reply.get("exceptionDetails").is_none(),
+                "stale_browser_target",
+            )?;
+            require(begun.is_object(), "container_lost")?;
+            // The page replaced the issued control. Its place names the same
+            // container only while an equal control is still inside.
+            if let Some(at) = issued.filter(|_| begun["anchored"] != true) {
+                require(
+                    !self.wait_matches(doc, &at.role, &at.name)?.is_empty(),
+                    "stale_browser_target",
+                )?;
+            }
+            let mut ids = vec![anchor.id.clone()];
+            let known = match (want, previous) {
+                (_, Some(old)) if begun["resumed"] == true => {
+                    if old.ids[0] != anchor.id {
+                        ids.insert(0, old.ids[0].clone());
+                    }
+                    old.known
+                }
+                (Want::Appears { role, name }, _) => {
+                    let nodes = self.wait_matches(doc, role, name)?;
+                    self.wait_describe(doc, &nodes)?
+                        .into_iter()
+                        .map(|(seen, _)| seen)
+                        .collect()
+                }
+                (Want::TextStable { .. }, _) => Vec::new(),
+            };
+            Ok(Baseline {
+                token,
+                ids,
+                document: doc.root.clone(),
+                control,
+                want: want.clone(),
+                known,
+            })
+        }
+
+        /// Wait for the next page event within `end`, then look once.
+        pub(crate) fn poll_wait(
+            &mut self,
+            doc: &OwnedDocument,
+            w: &x11::Witness,
+            at: &mut Progress,
+            end: Instant,
+        ) -> Result<Option<Matched>> {
+            let now = Instant::now();
+            let mut slice = SLICE.min(end.saturating_duration_since(now) / 4);
+            let mut seen = json!(at.reported);
+            let hold = match at.want {
+                Want::TextStable { hold } => hold,
+                Want::Appears { .. } => {
+                    // Rest between reads of a page that never stops changing,
+                    // and let a candidate outlive the redraw that showed it.
+                    let rest = at
+                        .probed
+                        .filter(|(revision, _)| Some(*revision) != at.reported)
+                        .map(|(_, when)| when + (3 * at.cost).max(Duration::from_millis(50)));
+                    let due = at.candidate.as_ref().map(|(_, since)| *since + CONFIRM);
+                    if at.probed.is_none() {
+                        // A match may have come between two Runs of one chain.
+                        slice = Duration::ZERO;
+                    } else if let Some(until) = rest.max(due) {
+                        slice = slice.min(until.saturating_duration_since(now));
+                        seen = Value::Null;
+                    }
+                    Duration::ZERO
+                }
+            };
+            let report = self.wait_value(
+                doc,
+                &format!(
+                    "{STATE}.poll({seen},{},{})",
+                    slice.as_millis(),
+                    hold.as_millis()
+                ),
+                true,
+            )?;
+            let lost = finite(&report["lost"])?;
+            require(lost < LOST_MS, "container_lost")?;
+            let revision = report["revision"].as_u64().ok_or_else(invalid_cdp_reply)?;
+            at.reported = Some(revision);
+            if lost > 0.0 {
+                return Ok(None);
+            }
+            let Want::Appears { role, name } = at.want.clone() else {
+                return self.wait_text(doc, hold, &report);
+            };
+            let start = Instant::now();
+            let settled = |since: Instant| start.duration_since(since) >= CONFIRM;
+            let due = match (&at.candidate, at.probed) {
+                (Some((_, since)), _) => settled(*since),
+                (None, Some((probed, when))) => {
+                    let idle = start.duration_since(when);
+                    idle >= UNPROMPTED || probed != revision && idle >= 3 * at.cost
+                }
+                (None, None) => true,
+            };
+            if !due {
+                return Ok(None);
+            }
+            let result = self.wait_new(doc, &role, &name);
+            let mut new = self.wait_release(result)?;
+            at.probed = Some((revision, start));
+            at.cost = at.cost.max(start.elapsed());
+            // One backend names the match. None stands for more than one.
+            let found = match new.as_slice() {
+                [] => {
+                    at.candidate = None;
+                    return Ok(None);
+                }
+                [(only, _)] => Some(only.backend),
+                _ => None,
+            };
+            match &at.candidate {
+                Some((prior, since)) if *prior == found && settled(*since) => {}
+                Some((prior, _)) if *prior == found => return Ok(None),
+                _ => {
+                    at.candidate = Some((found, start));
+                    return Ok(None);
+                }
+            }
+            require(found.is_some(), "ambiguous_target")?;
+            let (_, bounds) = new.remove(0);
+            let view = self.owned_viewport(doc, w)?;
+            let r#box = inward_box(finite_box(&bounds)?, view).and_then(|bounds| {
+                let [x, y, w, h] = bounds.map(|v| u32::try_from(v).ok());
+                Some(Rect {
+                    x: x?,
+                    y: y?,
+                    w: w?,
+                    h: h?,
+                })
+            });
+            Ok(Some(Matched::Appears { role, name, r#box }))
+        }
+
+        fn wait_new(
+            &mut self,
+            doc: &OwnedDocument,
+            role: &str,
+            name: &str,
+        ) -> Result<Vec<(Seen, Value)>> {
+            let nodes = self.wait_matches(doc, role, name)?;
+            let mut known = match &self.wait {
+                Some(baseline) => baseline.known.clone(),
+                None => return Err(Fault::refuse("stale_probe")),
+            };
+            let (old, fresh): (Vec<_>, Vec<_>) = nodes
+                .into_iter()
+                .partition(|node| known.iter().any(|seen| seen.backend == *node));
+            let mut rows = self.wait_describe(doc, &fresh)?;
+            let current: Vec<_> = known
+                .iter()
+                .filter(|seen| old.contains(&seen.backend))
+                .chain(rows.iter().map(|(seen, _)| seen))
+                .cloned()
+                .collect();
+            let kept = current.len() - rows.len();
+            let new = unaccounted(&mut known, &current);
+            if let Some(baseline) = &mut self.wait {
+                baseline.known = known;
+            }
+            let mut index = kept;
+            rows.retain(|_| {
+                index += 1;
+                new.contains(&(index - 1))
+            });
+            Ok(rows)
+        }
+
+        fn wait_text(
+            &mut self,
+            doc: &OwnedDocument,
+            hold: Duration,
+            report: &Value,
+        ) -> Result<Option<Matched>> {
+            let hold = hold.as_millis();
+            if finite(&report["held"])? < hold as f64 {
+                return Ok(None);
+            }
+            require(
+                report["length"].as_u64().is_some_and(|n| n <= TEXT),
+                "text_too_large",
+            )?;
+            let read = self.wait_value(doc, &format!("{STATE}.read({hold})"), false)?;
+            let Some(text) = read["text"].as_str() else {
+                return Ok(None);
+            };
+            Ok(Some(Matched::TextStable {
+                sha256: crate::frame::digest(text.as_bytes()),
+                chars: text.chars().count() as u32,
+                stable_ms: finite(&read["held"])? as u32,
+            }))
+        }
+
+        /// Read one page of the text around an issued control, or of the whole
+        /// document. Every page comes with the digest of the text it was cut from.
+        pub(crate) fn container_text(
+            &mut self,
+            doc: &OwnedDocument,
+            field: Option<&BrowserField>,
+            page: usize,
+        ) -> Result<Value> {
+            self.wait_document(doc)?;
+            let result = self.whole_text(doc, field);
+            let read = self.wait_release(result)?;
+            require(read.is_object(), "stale_browser_target")?;
+            let text = read["text"]
+                .as_str()
+                .ok_or_else(|| Fault::refuse("text_too_large"))?;
+            for host in list(&read, "hosts")? {
+                let attributes = serde_json::from_value(host["attributes"].clone())?;
+                require(
+                    host["clear"] == true && !sensitive(&attributes),
+                    "sensitive_text",
+                )?;
+            }
+            let room = crate::ipc::result_room() - TEXT_RESERVE;
+            let (mut rest, mut shown, mut pages) = (text, "", 0);
+            loop {
+                let (kept, short) = cut(rest, room);
+                pages += 1;
+                if pages == page {
+                    shown = kept;
+                }
+                if !short {
+                    break;
+                }
+                rest = &rest[kept.len()..];
+            }
+            Ok(
+                json!({"text":shown,"page":page,"pages":pages,"chars":text.chars().count(),
+                     "sha256":crate::frame::digest(text.as_bytes()),"limitations":read["limits"]}),
+            )
+        }
+
+        fn whole_text(
+            &mut self,
+            doc: &OwnedDocument,
+            field: Option<&BrowserField>,
+        ) -> Result<Value> {
+            let anchor = match field {
+                None => json!({"value":null}),
+                Some(field) => match self.port.resolve_node(field.backend(), doc.world, GROUP) {
+                    Ok(node) => json!({"objectId":super::field(&node, "/object/objectId")?}),
+                    // The page dropped the issued control after the view.
+                    Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => {
+                        return Err(Fault::refuse("stale_browser_target"));
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            let mut reply = self.port.call(
+                "Runtime.callFunctionOn",
+                json!({"executionContextId":doc.world,"returnByValue":true,
+                    "functionDeclaration":format!("function (anchor, limit) {{{CONTAINER}{TEXT_OF}}}"),
+                    "arguments":[anchor, {"value":TEXT}]}),
+            )?;
+            self.wait_document(doc)?;
+            require(
+                reply.get("exceptionDetails").is_none(),
+                "stale_browser_target",
+            )?;
+            Ok(reply["result"]["value"].take())
+        }
+
+        /// A wait that ended has no baseline to continue. An unmet one keeps it.
+        pub(crate) fn end_wait(&mut self, doc: &OwnedDocument) {
+            self.wait = None;
+            if self.port.valid && self.wait_document(doc).is_ok() {
+                self.owned_deadline();
+                let slot = STATE.trim_start_matches("globalThis");
+                let _ = self.port.evaluate_in(
+                    doc.world,
+                    &format!("{STATE}?.stop(); delete globalThis{slot}"),
+                );
+            }
+        }
+    }
+}
+
 /// Passive, single-use CDP observations for an owned staged raster click.
 /// AUTH supplies the checked X11 boundaries. No sampler error authorizes,
 /// suppresses or retries input, or contributes to the default proof.
@@ -12432,6 +13433,45 @@ mod tests {
             ));
         }
         nodes
+    }
+
+    // Only a hit test can miss, and in one batch a real failure outranks the miss.
+    #[test]
+    fn hit_miss_never_hides_a_failed_reply() {
+        const MISS: &str = "No node found at given location";
+        let batch = |replies: &[(u64, &str)]| {
+            let end = Instant::now() + Duration::from_secs(5);
+            let (stream, mut incoming) = UnixStream::pair().unwrap();
+            let (writer, _requests) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let mut port = Port::new(Transport::Pipe {
+                reader: BufReader::new(Timed { stream, end }),
+                writer: Timed {
+                    stream: writer,
+                    end,
+                },
+                record: Vec::new(),
+            });
+            port.session = Some("page".into());
+            for (id, message) in replies {
+                let reply =
+                    json!({"id":id,"sessionId":"page","error":{"code":-32000,"message":message}});
+                write!(incoming, "{reply}\0").unwrap();
+            }
+            let reads = [ReadQuery::Frames, ReadQuery::Hit([1, 1])];
+            let code = match replies {
+                [_] => port.read_query(reads[1]).unwrap_err().code,
+                _ => port.read_batch(reads).unwrap_err().code,
+            };
+            assert!(port.valid);
+            code
+        };
+        assert_eq!(batch(&[(1, MISS)]), "stale_browser_target");
+        assert_eq!(batch(&[(1, "other")]), "foreign_or_failed_reply");
+        for (frames, hit) in [("other", MISS), (MISS, MISS), (MISS, "other")] {
+            assert_eq!(batch(&[(1, frames), (2, hit)]), "foreign_or_failed_reply");
+            assert_eq!(batch(&[(2, hit), (1, frames)]), "foreign_or_failed_reply");
+        }
     }
 
     #[test]

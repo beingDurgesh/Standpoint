@@ -20,14 +20,14 @@ import tomllib
 
 from contracts import wire
 from standpoint.control import (
-    OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, OpaqueClaim, Outcome,
-    _hold, _opaque_proposal_refusal, _past_result, _reply as control_reply, _with_hold_detail, canonical,
+    MAX_LINE, OBSERVE, PROPOSE, SESSION_CLOSE, ActionContext, Dispatcher, InvalidRequest, LaneIdentity, OpaqueClaim,
+    Outcome, _hold, _opaque_proposal_refusal, _past_result, _reply as control_reply, _with_hold_detail, canonical,
     decode_message, project_reply_remedy, stdio_lines,
 )
 from standpoint.effects import delivery_evidence
 from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
 from standpoint.program import _dispatch_trace
-from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, validate
+from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, refusal_message, validate
 from standpoint.session import digest, json_bytes
 
 
@@ -99,8 +99,23 @@ def _request_id(value):
     return type(value), value
 
 
+# A client may show its model the message alone. Each one says what happened and what to send next.
+_REFUSALS = {
+    "queue_overflow": f"This call did not run because {_MAX_PENDING} calls are waiting; wait for a reply, then send it "
+                      "again.",
+    "cancelled": "This call was cancelled before it ran and sent no input; send it again if you still need it.",
+    "deadline": "timeout_ms ended before this call ran, so it sent no input; send it again with a larger timeout_ms, "
+                "up to 30000.",
+    "disconnected": "The connection closed before this call ran, so it sent no input; connect again and send it again.",
+    "unsupported_dispatcher": "This server cannot run tool calls over MCP; start it with `standpoint mcp`.",
+    -32600: f'Expected one JSON-RPC 2.0 request per line of at most {MAX_LINE} bytes, with jsonrpc "2.0", id, method '
+            "and params; send initialize first, then tools/list and tools/call.",
+    -32601: "Unknown method; use initialize, ping, tools/list or tools/call.",
+}
+
+
 def _transport_error(message_id, reason):
-    return _reply(message_id, error={"code": -32000, "message": "Request refused", "data": {"reason": reason}})
+    return _reply(message_id, error={"code": -32000, "message": _REFUSALS[reason], "data": {"reason": reason}})
 
 
 class _ProposalHandoff(Exception):
@@ -259,7 +274,7 @@ class _InputGate:
 
 def _frame(line):
     if line is None:
-        return None, None, _reply(None, error={"code": -32600, "message": "Request refused"})
+        return None, None, _reply(None, error={"code": -32600, "message": _REFUSALS[-32600]})
     try:
         message = decode_message(line)
     except (ValueError, RecursionError):
@@ -270,7 +285,7 @@ def _frame(line):
             raise ValueError("invalid RPC request")
         key = _request_id(message["id"]) if "id" in message else None
     except ValueError:
-        return None, None, _reply(None, error={"code": -32600, "message": "Request refused"})
+        return None, None, _reply(None, error={"code": -32600, "message": _REFUSALS[-32600]})
     return key, message, None
 
 
@@ -484,23 +499,13 @@ def _write_reply(sink, encoded):
     sink.flush()
 
 
-def _argument_error_data(data, arguments, dispatcher):
-    if (data["reason"], data["expected"], data["path"]) not in {
-        ("invalid", "string", "/action/keysym"), ("invalid", "string", "/decision/action/keysym"),
-    } or not isinstance(dispatcher, Dispatcher):
+def _argument_error_data(data, arguments, dispatcher, name=None, identity=None):
+    """Add the call that the request, or its own live view, proves."""
+    if not isinstance(dispatcher, Dispatcher):
         return data
-    compact = data["path"] == "/action/keysym"
-    action = arguments["action"] if compact else arguments["decision"]["action"]
-    if not isinstance(action["keysym"], str):
-        return data
-    spec = dispatcher.registry._operations[PROPOSE]
-    fields = spec.minimal["properties"] if compact else spec.args["properties"]["decision"]["properties"]
-    schema = next(branch["properties"]["keysym"] for branch in fields["action"]["oneOf"]
-                  if branch["properties"]["kind"].get("const") == action["kind"])
-    if len(action["keysym"]) < schema.get("minLength", 0):
-        return data | {"reason": "min_length", "expected": "nonempty key name"}
-    return data | {"reason": "pattern", "expected": "key name or shortcut matching the proposal schema",
-                   "pattern": schema["pattern"]}
+    if (data["path"], data["reason"]) == ("/context", "invalid_context"):
+        data = data | {"expected": "top-level context string of a new standpoint_observe reply"}
+    return dispatcher.correct(name, data, arguments, identity)
 
 
 class _McpSession:
@@ -517,10 +522,15 @@ class _McpSession:
             return self.dispatch(message_id, message, call)
         except InvalidRequest as error:
             code = error.code if type(error.code) is int else -32602
-            body = {"code": code, "message": "Request refused"}
             if code == -32602:
-                body["data"] = error.data
-            return _reply(message_id, error=body)
+                tools = getattr(self.control, "manifest", {}).get("tools")
+                text = refusal_message(error, message.get("params"), tools)
+                return _reply(message_id, error={"code": code, "message": text, "data": error.data})
+            text = _REFUSALS.get(code, "Internal error")
+            if (code, message["method"]) == (-32601, "tools/call"):
+                names = ", ".join(tool["name"] for tool in self.control.manifest["tools"])
+                text = f"Unknown tool name; use one of {names}."
+            return _reply(message_id, error={"code": code, "message": text})
         except Exception:
             return _reply(message_id, error={"code": -32603, "message": "Internal error"})
 
@@ -869,7 +879,7 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
         else:
             reply = dispatcher.dispatch_mcp(name, arguments, identity)
     except InvalidRequest as error:
-        error.data = _argument_error_data(error.data, arguments, dispatcher)
+        error.data = _argument_error_data(error.data, arguments, dispatcher, name, identity)
         raise
     finally:
         _dispatch_trace.reset(token)

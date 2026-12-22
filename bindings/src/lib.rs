@@ -922,6 +922,24 @@ impl Session {
             },
         )
     }
+    #[pyo3(signature=(frame, container=None, page=1))]
+    fn browser_text(
+        &self,
+        py: Python<'_>,
+        frame: String,
+        container: Option<String>,
+        page: usize,
+    ) -> PyResult<String> {
+        self.control(
+            py,
+            Operation::BrowserText {
+                session: self.id.clone(),
+                frame,
+                container,
+                page,
+            },
+        )
+    }
     fn browser_input(
         &self,
         py: Python<'_>,
@@ -1050,6 +1068,19 @@ fn browser_profile_metadata(
         .map_err(error)
 }
 
+/// Names and states of the profiles in Standpoint's own store.
+#[pyfunction]
+fn persistent_profiles(py: Python<'_>, store: PathBuf) -> PyResult<Vec<(String, &'static str)>> {
+    py.detach(|| standpoint_engine::profile::persistent_profiles(&store))
+        .map_err(error)
+}
+
+#[pyfunction]
+fn delete_persistent_profile(py: Python<'_>, store: PathBuf, name: String) -> PyResult<()> {
+    py.detach(|| standpoint_engine::profile::delete_persistent_profile(&store, &name))
+        .map_err(error)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HostError", m.py().get_type::<HostError>())?;
@@ -1069,6 +1100,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(browser_identity, m)?)?;
     m.add_function(wrap_pyfunction!(browser_profile_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(browser_seed_identity, m)?)?;
+    m.add_function(wrap_pyfunction!(persistent_profiles, m)?)?;
+    m.add_function(wrap_pyfunction!(delete_persistent_profile, m)?)?;
     grounding::register(m)?;
     Ok(())
 }

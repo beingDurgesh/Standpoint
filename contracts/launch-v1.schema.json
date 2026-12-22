@@ -102,6 +102,19 @@
         }
       ]
     },
+    "PersistentProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "name"],
+      "properties": {
+        "mode": {"const": "persistent"},
+        "name": {
+          "type": "string", "minLength": 1, "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(?![\\s\\S])",
+          "description": "Name of a profile that Standpoint keeps in its own private directory. The first open creates it. Later opens reuse its sign-ins, one live session at a time."
+        }
+      }
+    },
     "Browser": {
       "type": "object",
       "additionalProperties": false,
@@ -109,7 +122,7 @@
       "properties": {
         "kind": {"const": "browser"},
         "executable": {"$ref": "#/$defs/Executable"},
-        "profile": {"oneOf": [{"$ref": "#/$defs/FreshProfile"}, {"$ref": "#/$defs/CloneProfile"}]},
+        "profile": {"oneOf": [{"$ref": "#/$defs/FreshProfile"}, {"$ref": "#/$defs/CloneProfile"}, {"$ref": "#/$defs/PersistentProfile"}]},
         "url": {"type": "string", "minLength": 1, "maxLength": 8192, "pattern": "^[^\\u0000]+(?![\\s\\S])"}
       }
     },

@@ -10,6 +10,17 @@ Select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` w
 
 For Browser runs, use `result.run.cdp_steps` to match the observed target and expected proof. Activations and Enter use its `activation_min_room_ms`. Use the advertised initial budget for editable focus clicks. The reduced HV042 floor applies to qualified internal rechecks on the same focus probe. An acknowledged raster click can end `UNPROVED` with `region_change_unproved` when click-bound readback is missing. Before typing into a retained native datalist target, check the top-level `limitations` in `standpoint_observe` for `unproved_browser_popup:datalist-<id>`. Use individual proposals for Browser selects and same-document script-button change proof. Public Run reserves `skill`, `chain`, `settlement` and `max_in_flight`. [Route evidence](../MAP.md#bounded-runs-over-mcp)
 
+Match each target to its actions and proof. Issued IDs take `click`, `type` or `key` with `state`, `value` or `document`. A `point` or `match` takes `click_at`, `right_click`, `scroll`, `type` or `key` with `region`. Serial plans use `session`. For a form, click each field, type into the same ID, then submit once. In a Browser, observe again after a `point` step before using IDs. A plan that mismatches them returns `REFUSED` before input with `result.path`, such as `/steps/1/target`, and the admitted kinds in `result.expected`. If `next_action` offers the same context, correct that step and execute with a new `run_id` without observing again. Otherwise observe first. [Run proof routes](../MAP.md#bounded-runs-over-mcp)
+
+To wait for a Browser answer, send a `wait` step with one of these `wait_until` predicates. Name the pane with the issued ID of any control inside it.
+
+```json
+{"kind": "appears", "container": {"kind": "id", "id": "<issued ID>"}, "role": "button", "name": "Copy"}
+{"kind": "text_stable", "container": {"kind": "id", "id": "<issued ID>"}, "for_ms": 3000}
+```
+
+The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around that control, or the page. `appears` needs one new visible match. `text_stable` needs text that differs from the start of the wait and then stays the same. `result.receipts[].matched` gives the match and its box, or the digest, length and stable time of the text. A pause in a stream also satisfies `text_stable`, so prefer `appears` when the page adds a control at the end. For a wait longer than one step, observe after `wait_unmet` and send the same predicate again, with the same container ID even when that control left the view. The first baseline holds until input is sent, so an answer that arrives between two Runs still counts. Observe before starting: what is already there never matches. `ambiguous_target`, `container_lost` and `rotated_document` end the wait early.
+
 Read the ordered `result.receipts` and `result.verified_prefix`. An `UNPROVED` effect stops prefix advancement. The native clock is in `result.timing`. The enclosing reply carries MCP timing and can provide a verified session `context` for the next observe or close. Observe again before starting a new plan. [Run proof routes and evidence](../MAP.md#bounded-runs-over-mcp)
 
 After reply loss, `PENDING` or `RUN_REPLY_UNCERTAIN`, keep the owning session and connection open. Send only `schema`, `mode: "rejoin"` and the original `run_id`. Rejoin reads the committed prefix without repeating input. A changed plan under that ID yields `run_body_changed`. A missing or foreign binding yields `unknown_run`. Inspect the application after a stop and keep input fenced while delivery remains uncertain. [Run contract](../contracts/standpoint-run-v1.schema.json)
@@ -21,11 +32,15 @@ Chrome singleton sockets and relocated private endpoints use the MCP process's `
 1. **List.** Call `standpoint_launch_list` with `kind: "browser"` or `kind: "program"` to discover launch candidates. Browser discovery by name can enumerate account-profile metadata. Use an explicit authorized disposable profile root as the browser query when checking profiles, or open a known Chrome executable directly in fresh mode. Continue a cursor with the same query on the same connection. Call `standpoint_session_list` for current sessions and states.
 2. **Open.** Call `standpoint_session_open` with `launch`, `pace`, `risk_ceiling` and `ready_include: []` for a compact ready view. Use a fresh Chrome profile and `about:blank`, or a discovered editor as a Program `argv` for a disposable buffer. Wait for `AGENT`. Keep each session's view and binding together. The task-free route echoes `pace` and `risk_ceiling`. [Launch schema](../contracts/launch-v1.schema.json) · [Known limits](../MAP.md#findings)
 3. **Observe.** Start from the ready `result.observation` and its reply's top-level `context`. If open yielded no ready view, flatten `result.context` into `standpoint_observe` arguments. Select an offered action. Add `"structure"` or `"image"` to `include` when needed. With `browser_first_paint_pending`, observe again after paint before choosing a document target. A painted blank page can have an empty target list.
-4. **Propose.** Call `standpoint_propose` with a fresh `request_id`, the live opaque `context` and the offered `action`. This example types an ASCII marker into the focused editor. For an owned Chrome field click, use `kind: "click"` with the live ID in `target`. Confirm focus before typing. [Flat proposal reference](#flat-proposal-reference)
+4. **Propose.** Call `standpoint_propose` with a fresh `request_id`, the live opaque `context` and the offered `action`. This example types an ASCII marker into the focused editor. For an owned Chrome field click, use `kind: "click"` with the live ID in `target`. Confirm focus before typing. A visual action such as `click_at` also takes the `region` where you expect the change.
 
    ```json
    {"request_id":"insert-1","dry_run":false,"context":"<view-context>","action":{"kind":"type","text":"<generated-marker>"}}
    ```
+
+   The `message` of a refused call names the field, what arrived by type and size, what is accepted and the next step, in at most 300 characters. It never repeats submitted text. `data` has the same facts as fields.
+
+   A refused proposal or run can return `send_instead`, the complete next call as `tool` and `arguments`: your corrected call, or an observe when the context is not live. Check that it does what you want and send it unchanged.
 
    Omit `successor_include` for the default compact successor. Pass `"successor_include": ["targets"]` to lift the compact target cap or `"successor_include": []` to skip the view. Native discovery still has its own bounds. Compact views cap targets at 24, or 12 for Calculator and Program views offering `type`.
 
@@ -34,6 +49,8 @@ Chrome singleton sockets and relocated private endpoints use the MCP process's `
    ```json
    {"request_id":"verify-1","dry_run":false,"original_request_id":"insert-1"}
    ```
+
+   To verify by `proposal_id`, pass the original session binding fields and `observation_id` instead of `original_request_id`.
 
    Reuse a current successor `result.observation` with the top-level `context` of the reply that carries it. Open and proposal replies embed `NestedObservation`. Its raw session binding is in `result.context` on open or `result.next_context` after settlement. The standalone observation schema requires a `context` field in `standpoint_observe`'s `result`. [Observation schema](../contracts/observation-v1.schema.json#/$defs/NestedObservation)
 
@@ -45,7 +62,7 @@ To recover a visual mark crowded out of a compact view, call `standpoint_observe
 
 If the successor is absent, focus or the document changed, or a proposal returns `STALE_FRAME`, `invalid_context` or `mixed_forms`, call `standpoint_observe` with the latest verified session binding. Select the target again and use the fresh view's context in one proposal form. After a historical reply without current context or a `NO_LEASE` refusal, recover authority first. For `HOLD` with reason `session_busy` and next action `retry_original`, wait for `retry_after_ms` and retry the same proposal. On `INPUT_UNCERTAIN`, recover the original delivery before further input, then observe from current authority.
 
-`UNPROVED` calls for independent readback before choosing the next action. A successor view can be available even when the effect is unproved. MU38 Lab fixtures settled Browser canvas clicks and drags when prompt paint was tied to the press or swept path and the perimeter stayed stable. Timer, fade and outside paint controls stayed `UNPROVED`. The installed reproduction remains pending. [Canvas and hover evidence](../MAP.md#promises) · [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
+`UNPROVED` calls for independent readback before choosing the next action. Follow `result.next_action`: `read_result_observation` names a usable view in the same reply. Observe again for a late effect. MU38 Lab fixtures settled Browser canvas clicks and drags when prompt paint was tied to the press or swept path and the perimeter stayed stable. Timer, fade and outside paint controls stayed `UNPROVED`. The installed reproduction remains pending. [Canvas and hover evidence](../MAP.md#promises) · [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
 
 After `CLEANUP_UNPROVED`, repeat `standpoint_session_close` on the same connection with the same opaque context and a fresh `request_id`. Replaying the original ID retrieves its recorded outcome. When `error_detail.reason` is `program_residual`, `error_detail.next_action` names remaining custody and reports the disposition of the private display. After `CLOSED`, the original ID can still recover a retained reply and cleanup authority is retired.
 
@@ -63,30 +80,23 @@ Compact observations with CDP or AT-SPI targets return visual mark geometry with
 
 When a compact Browser or Program view returns `next_cursor`, call `standpoint_observe` with that value as `cursor`, the view's session binding fields and a fresh `request_id`. Choose `include` and `ocr_languages` on the initial observe. Each continuation returns the next `targets`, the issuing `observation_id` and `frame_id`, and the remaining row count in `targets_omitted`. The last page has a remaining count of zero [MEASURED]. The initial view carries AX coverage and counts visual mark omissions, including marks omitted from the first page. Page `limitations` and target `label_reason` report OCR limits independently. A replacement frame, custody change or expiry ends paging. On `STALE_FRAME`, start with a fresh observe. [Control schema](../contracts/control-v2.schema.json)
 
-### Flat proposal reference
+### Read the text of a page
 
-The server expands the opaque form into a `decision`, defaulting `confidence` to `1` and `need_reasoning` to `null`. To send the full form, flatten the view's raw session binding into the tool arguments and include `request_id`, `dry_run`, `observation_id` and `decision`. Use the current view's ID for both `observation_id` and `decision.observation`. A flat proposal also defaults to a compact successor when open used `ready_include`. For a Chrome field click, use `kind: "click"`, the current target as `element_id` and `text: null` in the decision action. [Decision schema](../contracts/decision-v1.schema.json) · [Program and Browser evidence](../MAP.md#promises)
+Observe the page, then send the same tool `include: ["text"]` with the view's session binding, a fresh `request_id` and, as `container`, the ID of any target inside the pane. The pane is the one that the [page waits](#run-a-bounded-plan) use, and `sha256` equals the digest of a `text_stable` match on the same text. Omit `container` to read the whole page.
+
+You can also ask for `text` next to other sections. The new view then carries page 1 of the whole page as `result.text`. If that text cannot be read at once, or you name a `container`, `result.text` has `status: "unavailable"`, the reason and how to ask for it, and the other sections are served as usual.
 
 ```json
-{
-  "schema": "cu.action/v1",
-  "observation": "<observation-id>",
-  "action": {
-    "kind": "type", "text": "<generated-marker>",
-    "x": null, "y": null, "keysym": null, "ms": null,
-    "element_id": null, "mark_id": null
-  },
-  "expectation": {"kind": "state_change", "region": null},
-  "confidence": 1.0,
-  "need_reasoning": null
-}
+{"include": ["text"], "container": "<issued ID>", "page": 2}
 ```
 
-To verify by `proposal_id`, use the original flat session binding and `observation_id` in `standpoint_wait_verify` with a fresh wait `request_id` and `dry_run: false`.
+The reply has the rendered text of one page, its `page` number, the number of `pages`, and the `chars` and `sha256` of the whole text. Joined in order, the pages are that text exactly. Page 1 starts a reading. Later pages can come in any order, so read the last ones for the newest answer in a long chat. Each page is checked against the text that page 1 had. If it changed, `text_changed` ends the reading and you start again at page 1. Reading keeps the current view and its offers. A container ID belongs to its view. After `STALE_FRAME`, observe again and go on with the same page number and the new ID.
+
+Field values, hidden elements and frames are not in the text. `limitations` names frames and shadow roots that were left out, and transparent text that was not. Masked text, a credential editor or an invisible one with content inside the pane refuses with `sensitive_text`. The text is an observation. It proves no effect of an earlier input.
 
 ### Insert exact text
 
-Read `capabilities.actions`, `capabilities.effects` and `limitations` on a fresh observation. Use `type_visible` with that observation's context and a region covering the focused editor. The text is normalized to NFC and accepts up to 1,024 UTF-8 bytes [CITED] after normalization. The semantic `type` proposal accepts ASCII and has its own receiver rules.
+Read `capabilities.actions`, `capabilities.effects` and `limitations` on a fresh observation. Use `type_visible` with that observation's context and a region covering the focused editor. In an owned Browser, a region that shares no area with the focused field returns `REFUSED` with `focused_field_outside_region` and `dispatch_count=0`. Click the intended field, observe again and resubmit. The text is normalized to NFC and accepts up to 1,024 UTF-8 bytes [CITED] after normalization. The semantic `type` proposal accepts ASCII and has its own receiver rules.
 
 | Focused receiver | Observation effect | Insertion |
 |---|---|---|
@@ -105,6 +115,35 @@ On Profile D, use a compact observation or request `"targets"` and check `capabi
 Focus and observe the destination in the same Chrome document or Program drawable. Submit `{"kind":"paste"}` with the new context. The receiver must still match at dispatch. Paste verifies the complete replacement value and caret, and returns its SHA-256 digest. Program releases its temporary X11 clipboard owner after transfer. A proved copy remains available if an acknowledged paste lacks readback. Password and other sensitive fields are excluded from the available receivers.
 
 The `key` actions `Ctrl+C` and `Ctrl+V` use the same clipboard operations in eligible Browser and Program sessions. Prepared serial VMs use `Ctrl+C` for line interrupt. Rejoin an interrupted proposal with `standpoint_wait_verify` to recover its receipt and dispatch count.
+
+### Keep sign-ins in a persistent profile
+
+`fresh` profiles and `private_clone` copies are deleted on close, so a token that a site renews during the session is lost with them. To keep it, open the Browser with a named profile:
+
+```json
+{"kind":"browser","executable":"google-chrome","url":"https://example.org/","profile":{"mode":"persistent","name":"chat-work"}}
+```
+
+The first open creates `$XDG_CONFIG_HOME/standpoint/browser-profiles/<name>` with mode 0700, using the MCP process's variable or `~/.config` when it is unset. Later opens reuse it and return the same `profile_id`. A name has 1 to 64 ASCII letters, digits, dots, underscores or hyphens and starts with a letter or digit. The mode takes no path, so another user data directory, such as the account's own Chrome profile, cannot be selected. [Launch schema](../contracts/launch-v1.schema.json) · [Ownership](../MAP.md#promises)
+
+A person signs in with their own hands. Standpoint has no sign-in step and never reads, copies out or logs the profile's stored data. Once the first session has created and closed the profile, the person can open it on their own desktop, sign in and close every window:
+
+```bash
+google-chrome --password-store=basic \
+  --user-data-dir="${XDG_CONFIG_HOME:-$HOME/.config}/standpoint/browser-profiles/chat-work"
+```
+
+Keep `--password-store=basic`. Sessions use that store, and cookies saved under the desktop keyring would be unreadable to them. It encrypts with a fixed key, so the directory's mode is what protects the profile. Exclude it from shared backups.
+
+Close with `standpoint_session_close`. Chrome gets five seconds to write its cookies and storage, and `close_phases.profile_cleanup` reports `kept`. If the MCP client is killed, its resident closes the browser the same way. If the resident is killed too, the next open waits for the orphaned browser, or ends it, before it starts. Chrome writes cookies in batches of up to 30 seconds, so a killed browser can lose the last ones.
+
+| `error_detail.reason` | Meaning |
+|---|---|
+| `persistent_profile_in_use` | Another session holds the profile. One session can use it at a time. |
+| `persistent_profile_locked` | Chrome's `SingletonLock` names a live Chrome that Standpoint did not start, another host or another PID namespace. The lock stays in place. |
+| `persistent_profile_unsafe` | The directory is a link, belongs to another account, is not mode 0700, or holds content without Standpoint's record. |
+
+`standpoint profile-list` names the kept profiles and reports each one as `available`, `in_use` or `unsafe`. Over MCP, `standpoint_launch_list` with `kind: "browser"` and `include_profiles: true` returns the same rows in `result.persistent.profiles`. `standpoint profile-delete <name>` deletes one profile and its sign-ins for good. It refuses a profile that is in use. There is no MCP tool for deletion.
 
 ## Hand over an existing selection
 
@@ -141,6 +180,8 @@ Live EOF lets queued discovery and status calls drain and signals disconnect to 
 
 On the owning connection, recover a pending `request_id` with `standpoint_wait_verify`. Pass that ID as `original_request_id` and give the wait a separate `request_id`. Read `result.next_action` and any `result.retry_after_ms` or `error_detail.retry_after_ms`. Exact replay uses the original `request_id`, opaque token, field spellings and arguments. A changed body can yield `REQUEST_ID_CONFLICT`. An in-flight duplicate requesting a ready or successor view can wait through the original deadline. A completed replay can return the retained view while its frame, holder, epoch and unspent grant remain current. When the reply reports `next_action=observe`, take a fresh observation. Keep input fenced while delivery is unknown. [Recovery evidence](../MAP.md#promises)
 
+A session has no fixed number of proposals or Runs. The resident journal closes a history segment after 32 settled proposals and keeps the terminals of the last 32 closed segments. When its directory reaches 4,096 files, the oldest finished and reported Runs give up their records, but the newest 256 stay. A used ID is never accepted again: a retired one returns `proposal_retired` or `run_retired`. The journal remembers up to 262,144 such IDs. `REFUSED` with `proposal_limit` and `dispatch_count: 0` means that the full segment could not be closed. Nothing was sent, and the session stays usable. [Journal](../src/action.rs)
+
 ## Refusals and stalled calls
 
 Read `error_detail.stage` and `error_detail.reason` for launch and action failures. Fix invalid queries or cursors on the owning connection. For executable or window identity failures, refresh discovery and select an eligible owned process. Profile refusals require an authorized source root and separate runtime storage. A failed initialization calls for the installed identity and doctor checks. [Install checks](AGENT_INSTALL.md#check-the-wheel-installation-identity)
@@ -154,7 +195,7 @@ The transport projects the top-level `next_action` and `retryable` pair for mapp
 <!-- BEGIN TOOL MAP REFUSALS -->
 `tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
 
-**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
+**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. The page waits appears and text_stable need a Browser and a wait step. They send no input and prove no earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
 
 | Reply or symptom | Retryable | Next action |
 |---|---|---|
@@ -189,6 +230,7 @@ The transport projects the top-level `next_action` and `retryable` pair for mapp
 | `CANCELLED` | yes | Inspect delivery and use a fresh observation once cancellation and custody are settled. |
 | `REFUSED` | no | Read the terminal reason and correct the cause before requesting new input. |
 | `UNPROVED` | no | Check independent application state and recover any missing effect proof. |
+| `read_result_observation` | no | Read result.observation, then act with this reply's context. The effect is unproved and can still appear later. |
 | `INPUT_UNCERTAIN` | no | Stop input and recover the original terminal before issuing another action. |
 | `UNCERTAIN_OUTCOME` | no | Recover the original result and inspect application state without replaying input. |
 | `RUN_REPLY_UNCERTAIN` | no | Call standpoint_run in rejoin mode with the original run_id on the owning connection. |

@@ -1275,8 +1275,8 @@ def parity_case(entry, rpc, inputs, report, data, installed_tool_map):
         from jsonschema import Draft202012Validator
 
         schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "standpoint_propose")
-        require(all("properties" not in form for form in schema["oneOf"]),
-                "propose variants repeat property definitions")
+        require("oneOf" not in schema and {"context", "action"} <= set(schema["required"]),
+                "propose discovery lists more than the context and action form")
         validator = Draft202012Validator(schema)
         modern = dict(request_id=token_hex(12), dry_run=False, context="a" * 43,
                       action=dict(kind="click", target="target"), timeout_ms=100, successor_include=[])

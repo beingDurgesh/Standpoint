@@ -46,6 +46,7 @@ _EFFECTS = {
     "program-control-value": ("state_changed", {"click"}),
     "program-control-state": ("state_changed", {"click"}),
     "program-modal-closed": ("state_changed", {"key"}),
+    "program-startup-dialog-closed": ("state_changed", {"click_at", "key_visible"}),
     "private-clipboard-copy": ("state_changed", {"copy"}),
     "private-clipboard-paste": ("edit_verified", {"paste"}),
     "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible",

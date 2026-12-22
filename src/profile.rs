@@ -807,7 +807,7 @@ pub(crate) fn drain_directory(dir: &File) -> Result<()> {
         .and_then(Path::file_name)
         .and_then(clone_run_id)
         .is_some_and(|run| CloneOwner::read(dir, run).is_ok());
-    drain_entries(dir, tracked)?;
+    drain_entries(dir, tracked.then_some(CLONE_OWNER))?;
     if tracked {
         fd::unlinkat(dir, CLONE_OWNER, AtFlags::empty())?;
     }
@@ -820,7 +820,8 @@ pub(crate) fn drain_directory(dir: &File) -> Result<()> {
     Ok(())
 }
 
-fn drain_entries(dir: &File, keep_owner: bool) -> Result<()> {
+/// Remove every entry but the top-level `keep`.
+fn drain_entries(dir: &File, keep: Option<&CStr>) -> Result<()> {
     // Legacy rollback can outlive the request that triggered it.
     let end = crate::authority::open_cleanup_end().or_else(crate::authority::open_deadline);
     let mut walk = vec![(Dir::read_from(dir)?, None)];
@@ -830,7 +831,7 @@ fn drain_entries(dir: &File, keep_owner: bool) -> Result<()> {
         }
         if let Some(entry) = parent.find(is_entry).transpose()? {
             let name = entry.file_name();
-            if keep_owner && entry_in_parent.is_none() && name == CLONE_OWNER {
+            if entry_in_parent.is_none() && Some(name) == keep {
                 continue;
             }
             let parent = parent.fd()?;
@@ -1111,7 +1112,7 @@ fn sweep_work(work: &File, scope: &(String, (u64, u64))) -> Result<()> {
                 stat_id(&lstat(work, name)?) == owner.directory,
                 "staging_replaced",
             )?;
-            drain_entries(&dir, true)?;
+            drain_entries(&dir, Some(CLONE_OWNER))?;
             fd::unlinkat(&dir, CLONE_OWNER, AtFlags::empty())?;
             if let Err(error) =
                 unlink_owned(work.as_fd(), name, owner.directory, AtFlags::REMOVEDIR)
@@ -1444,10 +1445,22 @@ impl NativeMarkers {
         Ok(Self(markers))
     }
 
-    pub(crate) fn witnessed(root: &File, owner: NativeOwner) -> Result<Self> {
+    fn held(root: &File, owner: NativeOwner) -> Result<Self> {
         let markers = Self::read(root)?;
         require(markers.0[0] == Some(owner.inode), "window_profile_unproved")?;
+        Ok(markers)
+    }
+
+    pub(crate) fn witnessed(root: &File, owner: NativeOwner) -> Result<Self> {
+        let markers = Self::held(root, owner)?;
         CloneOwner::witness_browser(root, owner.pid)?;
+        Ok(markers)
+    }
+
+    /// As `witnessed`, with the browser recorded in the persistent profile itself.
+    pub(crate) fn witnessed_persistent(root: &File, owner: NativeOwner) -> Result<Self> {
+        let markers = Self::held(root, owner)?;
+        PersistentOwner::witness_browser(root, owner)?;
         Ok(markers)
     }
 
@@ -1628,6 +1641,10 @@ impl Candidate {
         let mut candidate = Self::new(binary, root, &root.join("Default"), package)?;
         candidate.fresh = true;
         Ok(candidate)
+    }
+
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.fresh
     }
 
     pub fn recheck(&self) -> Result<()> {
@@ -2082,6 +2099,514 @@ impl Candidate {
         }
         Err(Fault::refuse("window_profile_unproved"))
     }
+}
+
+/// Persistent profiles live only at `<config home>/standpoint/browser-profiles/<name>`.
+const PERSISTENT_STORE: [&CStr; 2] = [c"standpoint", c"browser-profiles"];
+const PERSISTENT_OWNER: &CStr = c".standpoint-profile.json";
+const PERSISTENT_OWNER_UPDATE: &CStr = c".standpoint-profile.pending";
+const PERSISTENT_SCHEMA: &str = "standpoint.browser-profile/v1";
+const PERSISTENT_NAME_LIMIT: usize = 64;
+/// How long a lease waits for a listing that is only looking, or for a session that is just closing.
+const PERSISTENT_LEASE_WAIT: Duration = Duration::from_secs(1);
+/// A killed session's browser writes its state and ends once its CDP pipe closes, and its helpers
+/// follow it. TERM and KILL reach the browser alone, and only when it does not end.
+const ORPHAN_EXIT: [(Option<Signal>, Duration); 3] = [
+    (None, Duration::from_secs(5)),
+    (Some(Signal::TERM), Duration::from_secs(1)),
+    (Some(Signal::KILL), Duration::from_secs(1)),
+];
+
+fn unsafe_profile<E>(_: E) -> Fault {
+    Fault::refuse("persistent_profile_unsafe")
+}
+
+fn locked_profile<E>(_: E) -> Fault {
+    Fault::refuse("persistent_profile_locked")
+}
+
+/// A profile name is one plain path component that no option or hidden file can imitate.
+fn persistent_name(name: &OsStr) -> Result<CString> {
+    let bytes = name.as_bytes();
+    require(
+        bytes.len() <= PERSISTENT_NAME_LIMIT
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "persistent_profile_name",
+    )?;
+    CString::new(bytes).map_err(Fault::runtime)
+}
+
+/// Make `name` in `parent`, owner only, unless something is already there.
+fn ensure_directory(parent: &File, name: &CStr) -> Result<()> {
+    match fd::mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => Ok(()),
+        Err(e) => Err(startup_io(e)),
+    }
+}
+
+fn open_component(
+    parent: &File,
+    name: &CStr,
+    resolve: ResolveFlags,
+) -> Result<Option<(File, fs::Metadata)>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match fd::openat2(parent, name, flags, Mode::empty(), resolve) {
+        Ok(fd) => {
+            let dir = File::from(fd);
+            let meta = dir.metadata().map_err(startup_io)?;
+            Ok(Some((dir, meta)))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR | Errno::XDEV | Errno::ACCESS) => Err(unsafe_profile(())),
+        Err(e) => Err(startup_io(e)),
+    }
+}
+
+/// Open Standpoint's profile store. A path of any other shape is some other user-data directory.
+fn persistent_store(store: &Path, create: bool) -> Result<Option<File>> {
+    let mut home = store;
+    let plain = store.is_absolute()
+        && store
+            .components()
+            .skip(1)
+            .all(|part| matches!(part, Component::Normal(_)));
+    for name in PERSISTENT_STORE.iter().rev() {
+        require(
+            plain
+                && home
+                    .file_name()
+                    .is_some_and(|part| part.as_bytes() == name.to_bytes()),
+            "persistent_profile_outside",
+        )?;
+        home = home.parent().unwrap_or(home);
+    }
+    let mut parent = match open_directory(home, OFlags::RDONLY) {
+        Ok(home) => home,
+        Err(Errno::NOENT) if !create => return Ok(None),
+        Err(e) => return Err(path_fault(e, "persistent_profile_unsafe")),
+    };
+    for name in PERSISTENT_STORE {
+        if create {
+            ensure_directory(&parent, name)?;
+        }
+        // Either level may be a volume of its own, never a link.
+        let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+        let Some((dir, meta)) = open_component(&parent, name, resolve)? else {
+            return Ok(None);
+        };
+        require(
+            metadata_owner(meta.uid(), meta.mode())
+                && (name != PERSISTENT_STORE[1] || private_mode(&meta, 0o700)),
+            "persistent_profile_unsafe",
+        )?;
+        parent = dir;
+    }
+    Ok(Some(parent))
+}
+
+/// Standpoint's record inside a persistent profile. It marks the directory as Standpoint's own
+/// and names the browser that last ran there, never anything the browser stored.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistentOwner {
+    schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser: Option<PersistentBrowser>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistentBrowser {
+    boot: String,
+    pid_namespace: (u64, u64),
+    /// The `SingletonLock` this browser made. A file system can give a removed lock's inode to the
+    /// next one, so the link's target and change time tell them apart.
+    lock: (u64, u64),
+    lock_target: String,
+    lock_ctime: (i64, i64),
+    process: BrowserProcess,
+}
+
+/// A lock's inode, target and change time.
+type LockIdentity = ((u64, u64), String, (i64, i64));
+
+/// Identify the `SingletonLock` in `root`, if there is one.
+fn lock_identity(root: &File) -> Result<Option<LockIdentity>> {
+    let found = lstat(root, SINGLETONS[0])
+        .and_then(|m| Ok((m, fd::readlinkat(root, SINGLETONS[0], Vec::new())?)));
+    let (m, target) = match found {
+        Ok(found) => found,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(locked_profile(e)),
+    };
+    let target = target.into_string().map_err(locked_profile)?;
+    Ok(Some((
+        stat_id(&m),
+        target,
+        (m.st_ctime, m.st_ctime_nsec as i64),
+    )))
+}
+
+impl PersistentOwner {
+    /// The record under a held lease. An empty directory is a first use, interrupted or not.
+    fn adopt(root: &File) -> Result<Self> {
+        match fd::unlinkat(root, PERSISTENT_OWNER_UPDATE, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => (),
+            Err(e) => return Err(unsafe_profile(e)),
+        }
+        if let Some(owner) = Self::read(root)? {
+            return Ok(owner);
+        }
+        require(entries(root)?.next().is_none(), "persistent_profile_unsafe")?;
+        let owner = Self {
+            schema: PERSISTENT_SCHEMA.into(),
+            browser: None,
+        };
+        owner.write(root)?;
+        Ok(owner)
+    }
+
+    fn read(root: &File) -> Result<Option<Self>> {
+        let marker = match open_source(root, PERSISTENT_OWNER, OFlags::empty()) {
+            Ok(marker) => marker,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(unsafe_profile(e)),
+        };
+        let meta = marker.metadata().map_err(startup_io)?;
+        require(
+            meta.is_file()
+                && private_mode(&meta, 0o600)
+                && meta.nlink() == 1
+                && meta.len() <= OWNER_LIMIT,
+            "persistent_profile_unsafe",
+        )?;
+        let owner: Self =
+            serde_json::from_reader(marker.take(OWNER_LIMIT)).map_err(unsafe_profile)?;
+        require(
+            owner.schema == PERSISTENT_SCHEMA,
+            "persistent_profile_unsafe",
+        )?;
+        Ok(Some(owner))
+    }
+
+    fn write(&self, root: &File) -> Result<()> {
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR;
+        let marker =
+            File::from(fd::openat(root, PERSISTENT_OWNER_UPDATE, flags, mode).map_err(startup_io)?);
+        serde_json::to_writer(&marker, self).map_err(startup_io)?;
+        marker.sync_all().map_err(startup_io)?;
+        fd::renameat(root, PERSISTENT_OWNER_UPDATE, root, PERSISTENT_OWNER).map_err(startup_io)?;
+        root.sync_all().map_err(startup_io)
+    }
+
+    fn witness_browser(root: &File, holder: NativeOwner) -> Result<()> {
+        let mut owner = Self::adopt(root)?;
+        let (boot, pid_namespace) = process_scope()?;
+        let (lock, lock_target, lock_ctime) = lock_identity(root)?
+            .filter(|(inode, ..)| *inode == holder.inode)
+            .ok_or_else(|| Fault::refuse("window_profile_unproved"))?;
+        let browser = Some(PersistentBrowser {
+            boot,
+            pid_namespace,
+            lock,
+            lock_target,
+            lock_ctime,
+            process: BrowserProcess {
+                pid: holder.pid,
+                start_time: x11::start(holder.pid)?,
+                image: file_id(&fs::metadata(format!("/proc/{}/exe", holder.pid))?),
+            },
+        });
+        if owner.browser == browser {
+            return Ok(());
+        }
+        owner.browser = browser;
+        owner.write(root)
+    }
+
+    /// Prove that no browser runs on the leased profile, then clear the lock one left behind.
+    /// The recorded browser of a killed session is ended. Any other live browser keeps its lock.
+    fn settle(&self, root: &File) -> Result<()> {
+        if let Some(browser) = &self.browser {
+            browser.end(root)?;
+        }
+        let markers = NativeMarkers::read(root).map_err(locked_profile)?;
+        if markers.0[0].is_some() {
+            let ended = match &self.browser {
+                Some(browser) => browser.left_lock(root)?,
+                None => false,
+            };
+            require(
+                ended || foreign_holder_ended(root),
+                "persistent_profile_locked",
+            )?;
+        }
+        markers.release(root).map_err(locked_profile)
+    }
+}
+
+impl PersistentBrowser {
+    /// Prove the recorded process gone, once it had its chance to end by itself.
+    fn end(&self, root: &File) -> Result<()> {
+        let (boot, pid_namespace) = process_scope()?;
+        if self.boot != boot {
+            return Ok(());
+        }
+        if self.pid_namespace != pid_namespace {
+            // Its PID means nothing here, so only its own lock already gone proves the exit.
+            return require(!self.left_lock(root)?, "persistent_profile_locked");
+        }
+        let mut live = self.group();
+        for (signal, wait) in ORPHAN_EXIT {
+            if live.is_empty() {
+                break;
+            }
+            let browser = live.iter().find(|(pid, _)| *pid == self.process.pid);
+            if let Some((signal, (_, handle))) = signal.zip(browser) {
+                match pidfd_send_signal(handle, signal) {
+                    Ok(()) | Err(Errno::SRCH) => (),
+                    Err(e) => return Err(locked_profile(e)),
+                }
+            }
+            let end = Instant::now() + wait;
+            let end = crate::authority::open_deadline().map_or(end, |cutoff| end.min(cutoff));
+            live.retain(|(_, handle)| {
+                let left = end.saturating_duration_since(Instant::now());
+                !process_exited(handle, left.try_into().unwrap_or(IMMEDIATE))
+            });
+        }
+        require(live.is_empty(), "persistent_profile_locked")
+    }
+
+    /// Whether the lock in `root` is still the one this browser made.
+    fn left_lock(&self, root: &File) -> Result<bool> {
+        Ok(lock_identity(root)?.is_some_and(|(inode, target, ctime)| {
+            inode == self.lock && target == self.lock_target && ctime == self.lock_ctime
+        }))
+    }
+
+    /// Handles on the recorded browser and the helpers of its process group. Chrome's launcher
+    /// leads that group, and the kernel keeps the group's number while any member lives.
+    fn group(&self) -> Vec<(u32, OwnedFd)> {
+        let image = |pid: u32| {
+            fs::metadata(format!("/proc/{pid}/exe"))
+                .is_ok_and(|exe| file_id(&exe) == self.process.image)
+        };
+        let leader = self.process.pid;
+        let recycled = x11::start(leader).is_ok_and(|birth| birth != self.process.start_time);
+        if recycled {
+            return Vec::new();
+        }
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| {
+                let process = process_pid(pid)?;
+                let handle = pidfd_open(process, PidfdFlags::empty()).ok()?;
+                // A kernel thread's group reads as zero, which the safe wrapper cannot return.
+                // SAFETY: getpgid takes a numeric PID and no pointers.
+                let group = unsafe { nix::libc::getpgid(process.as_raw_pid()) };
+                ((pid == leader || u32::try_from(group) == Ok(leader))
+                    && image(pid)
+                    && !process_exited(&handle, IMMEDIATE))
+                .then_some((pid, handle))
+            })
+            .collect()
+    }
+}
+
+/// Whether the process a `SingletonLock` names is gone from this host. Chrome writes
+/// `<host>-<pid>`, so a lock of another host, a live Chrome or Chromium, or any process started
+/// on this directory cannot be called ended.
+fn foreign_holder_ended(root: &File) -> bool {
+    let holder = (|| {
+        let lock = fd::readlinkat(root, SINGLETONS[0], Vec::new()).ok()?;
+        let (host, pid) = lock.to_str().ok()?.rsplit_once('-')?;
+        let name = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+        (host == name.trim_end()).then_some(pid.parse::<u32>().ok().filter(|pid| *pid > 1)?)
+    })();
+    let Some(pid) = holder else {
+        return false;
+    };
+    match fs::metadata(format!("/proc/{pid}")) {
+        Err(e) => e.kind() == ErrorKind::NotFound,
+        // Another account cannot open this directory. The PID was used again.
+        Ok(process) if process.uid() != rustix::process::getuid().as_raw() => true,
+        Ok(_) => {
+            let other = fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+                !exe.file_name()
+                    .is_some_and(|name| name.as_bytes().starts_with(b"chrom"))
+            });
+            let elsewhere = clone_directory_path(root).is_some_and(|path| {
+                let path = path.as_os_str().as_bytes();
+                fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|args| !args.windows(path.len()).any(|part| part == path))
+            });
+            other && elsewhere
+        }
+    }
+}
+
+/// A persistent profile under its exclusive lease, held through the open directory.
+pub(crate) struct Persistent {
+    pub(crate) candidate: Candidate,
+    pub(crate) name: String,
+    pub(crate) root: File,
+}
+
+impl Persistent {
+    /// Lease the profile at `path`, made on its first use, with no browser left on it. Nothing
+    /// was launched yet, so a failed read or write is a refusal too.
+    pub(crate) fn open(path: &Path, work: &Path) -> Result<Self> {
+        Self::lease(path, work).map_err(|fault| match fault.rc {
+            2 => fault,
+            _ => Fault {
+                code: "persistent_profile_unavailable".into(),
+                rc: 2,
+                ..fault
+            },
+        })
+    }
+
+    fn lease(path: &Path, work: &Path) -> Result<Self> {
+        let launcher = Path::new(LAUNCHER);
+        let package = ChromePackage::resolve(launcher)?;
+        let (store, name) = persistent_parts(path)?;
+        require(
+            !store.starts_with(work) && !work.starts_with(store),
+            "persistent_profile_outside",
+        )?;
+        let parent = persistent_store(store, true)?.ok_or_else(|| unsafe_profile(()))?;
+        ensure_directory(&parent, &name)?;
+        let (root, mut owner) =
+            persistent_lease(&parent, &name)?.ok_or_else(|| unsafe_profile(()))?;
+        owner.settle(&root)?;
+        if owner.browser.take().is_some() {
+            owner.write(&root)?;
+        }
+        Self::initialize(&root)?;
+        let mut candidate = Candidate::new(launcher, path, &path.join("Default"), Some(package))?;
+        require(
+            directory_identity(path)? == file_id(&root.metadata().map_err(startup_io)?),
+            "profile_replaced",
+        )?;
+        candidate.prepare()?;
+        Ok(Self {
+            candidate,
+            name: name.to_string_lossy().into_owned(),
+            root,
+        })
+    }
+
+    /// Give Chrome the directory it needs on first use, or after a power loss emptied the file.
+    fn initialize(root: &File) -> Result<()> {
+        ensure_directory(root, c"Default")?;
+        let (default, _) =
+            open_component(root, c"Default", DESCEND)?.ok_or_else(|| unsafe_profile(()))?;
+        if initialized(&default, false).map_err(unsafe_profile)? {
+            return Ok(());
+        }
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR;
+        File::from(fd::openat(&default, c"Preferences", flags, mode).map_err(startup_io)?)
+            .write_all(b"{}")
+            .map_err(startup_io)
+    }
+
+    /// After teardown reaped the browser: clear what it left of its lock and forget it.
+    pub(crate) fn retire(root: &File) -> Result<()> {
+        if root.metadata().map_err(startup_io)?.nlink() == 0 {
+            // Someone removed the directory under the session.
+            return Ok(());
+        }
+        let mut owner = PersistentOwner::adopt(root)?;
+        owner.settle(root)?;
+        if owner.browser.take().is_some() {
+            // A stale record costs the next open one check. It does not hold this close.
+            let _ = owner.write(root);
+        }
+        Ok(())
+    }
+}
+
+fn persistent_parts(path: &Path) -> Result<(&Path, CString)> {
+    let outside = || Fault::refuse("persistent_profile_outside");
+    let name = persistent_name(path.file_name().ok_or_else(outside)?)?;
+    Ok((path.parent().ok_or_else(outside)?, name))
+}
+
+/// Hold a profile's exclusive lease and read its record. `None` means there is no such profile.
+fn persistent_lease(parent: &File, name: &CStr) -> Result<Option<(File, PersistentOwner)>> {
+    let Some((root, meta)) = open_component(parent, name, DESCEND)? else {
+        return Ok(None);
+    };
+    require(private_mode(&meta, 0o700), "persistent_profile_unsafe")?;
+    let until = Instant::now() + PERSISTENT_LEASE_WAIT;
+    while fd::flock(&root, fd::FlockOperation::NonBlockingLockExclusive).is_err() {
+        require(Instant::now() < until, "persistent_profile_in_use")?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    // A deletion can win the lease first and leave this handle on a removed directory.
+    require(
+        matches!(lstat(parent, name), Ok(m) if stat_id(&m) == file_id(&meta)),
+        "persistent_profile_in_use",
+    )?;
+    let owner = PersistentOwner::adopt(&root)?;
+    Ok(Some((root, owner)))
+}
+
+/// Name the profiles in Standpoint's store and whether a session holds each one.
+/// Only directory metadata and Standpoint's own record are read.
+pub fn persistent_profiles(store: &Path) -> Result<Vec<(String, &'static str)>> {
+    let Some(parent) = persistent_store(store, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for (i, entry) in entries(&parent)?.enumerate() {
+        require(i < ENTRY_LIMIT, "metadata_limit")?;
+        let entry = entry.map_err(startup_io)?;
+        let Ok(name) = persistent_name(OsStr::from_bytes(entry.file_name().to_bytes())) else {
+            continue;
+        };
+        let state = match open_component(&parent, &name, DESCEND) {
+            Ok(None) => continue,
+            Ok(Some((root, meta)))
+                if private_mode(&meta, 0o700)
+                    && matches!(PersistentOwner::read(&root), Ok(Some(_))) =>
+            {
+                match fd::flock(&root, fd::FlockOperation::NonBlockingLockShared) {
+                    Ok(()) => "available",
+                    Err(_) => "in_use",
+                }
+            }
+            _ => "unsafe",
+        };
+        rows.push((name.to_string_lossy().into_owned(), state));
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+/// Delete one profile by name, with the sign-ins it keeps, once no session holds it.
+pub fn delete_persistent_profile(store: &Path, name: &str) -> Result<()> {
+    let name = persistent_name(OsStr::new(name))?;
+    let missing = || Fault::refuse("persistent_profile_missing");
+    let parent = persistent_store(store, false)?.ok_or_else(missing)?;
+    let (root, owner) = persistent_lease(&parent, &name)?.ok_or_else(missing)?;
+    owner.settle(&root)?;
+    // The record goes last, so an interrupted deletion is still listed and can be repeated.
+    drain_entries(&root, Some(PERSISTENT_OWNER))?;
+    fd::unlinkat(&root, PERSISTENT_OWNER, AtFlags::empty()).map_err(startup_io)?;
+    let inode = file_id(&root.metadata().map_err(startup_io)?);
+    unlink_owned(parent.as_fd(), &name, inode, AtFlags::REMOVEDIR)
 }
 
 /// A profile leased and pinned by path for one copy.
@@ -2619,10 +3144,16 @@ pub(crate) fn fixture(root: &Path) -> Result<Candidate> {
     let stage = root
         .parent()
         .ok_or_else(|| Fault::refuse("staging_replaced"))?;
-    let staging = read_directory(stage)?;
-    CloneOwner::record(stage, &staging, &staging.metadata()?)?;
+    track_staging(stage)?;
     Ok(p)
 }
+
+/// Let a later resident sweep this staging tree if its own is killed.
+pub(crate) fn track_staging(stage: &Path) -> Result<()> {
+    let staging = read_directory(stage)?;
+    CloneOwner::record(stage, &staging, &staging.metadata()?)
+}
+
 pub(crate) fn select(app: &str, id: Option<&str>, root: Option<&Path>) -> Result<Candidate> {
     require(app == "chrome", "unknown_application")?;
     ChromePackage::resolve(Path::new(LAUNCHER))?;
@@ -2678,7 +3209,11 @@ pub struct Open {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use std::{cell::RefCell, ops::Deref, os::unix::fs::DirBuilderExt};
+    use std::{
+        cell::RefCell,
+        ops::Deref,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
 
     pub(super) struct OpenFault {
         pub(super) errno: Errno,
@@ -3043,6 +3578,245 @@ mod unit_tests {
         ] {
             assert_eq!(profile_label(label), valid, "{label:?}");
         }
+    }
+
+    #[test]
+    fn persistent_store_admits_only_its_own_private_directories() {
+        let scratch = Scratch::new("persistent-store");
+        let store = scratch.join("standpoint/browser-profiles");
+        let code = |result: Result<()>| result.unwrap_err().code;
+        let long = "a".repeat(PERSISTENT_NAME_LIMIT + 1);
+        for name in [
+            "", ".", "..", ".hidden", "-flag", "a/b", "../a", "/a", "a\0b", "\u{e1}", &long,
+        ] {
+            let refused = code(delete_persistent_profile(&store, name));
+            assert_eq!(refused, "persistent_profile_name", "{name:?}");
+        }
+        assert!(persistent_profiles(&store).unwrap().is_empty());
+        assert_eq!(
+            code(delete_persistent_profile(&store, "absent")),
+            "persistent_profile_missing"
+        );
+        assert!(!scratch.join("standpoint").exists());
+
+        for path in [
+            scratch.join("google-chrome"),
+            scratch.join("standpoint/profiles"),
+            scratch.join("other/../standpoint/browser-profiles"),
+            PathBuf::from("standpoint/browser-profiles"),
+        ] {
+            let refused = persistent_store(&path, true).unwrap_err().code;
+            assert_eq!(refused, "persistent_profile_outside", "{path:?}");
+        }
+        drop(persistent_store(&store, true).unwrap().unwrap());
+        assert!(private_mode(&store.metadata().unwrap(), 0o700));
+
+        let daily = scratch.join("daily");
+        private_dir(daily.join("Default")).unwrap();
+        std::os::unix::fs::symlink(&daily, store.join("link")).unwrap();
+        for (name, mode) in [
+            ("group", 0o770),
+            ("listable", 0o755),
+            ("foreign-content", 0o700),
+        ] {
+            private_dir(store.join(name)).unwrap();
+            private_write(store.join(name).join("Local State"), b"{}").unwrap();
+            fs::set_permissions(store.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let rows = persistent_profiles(&store).unwrap();
+        assert_eq!(rows.len(), 4);
+        for (name, state) in rows {
+            assert_eq!(state, "unsafe", "{name}");
+            assert_eq!(
+                code(delete_persistent_profile(&store, &name)),
+                "persistent_profile_unsafe",
+                "{name}"
+            );
+            assert!(fs::symlink_metadata(store.join(name)).is_ok());
+        }
+        assert!(daily.join("Default").exists());
+        // A directory of another account has the wrong owner whatever its mode.
+        if rustix::process::getuid().as_raw() != 0 {
+            let foreign = fs::metadata("/").unwrap();
+            assert!(!private_mode(&foreign, foreign.mode() & 0o7777));
+            assert!(!metadata_owner(foreign.uid(), foreign.mode()));
+        }
+
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o750)).unwrap();
+        let refused = persistent_profiles(&store).unwrap_err().code;
+        assert_eq!(refused, "persistent_profile_unsafe");
+    }
+
+    #[test]
+    fn persistent_lock_is_cleared_only_for_an_ended_browser() {
+        let scratch = Scratch::new("persistent-lock");
+        let store = scratch.join("standpoint/browser-profiles");
+        let parent = persistent_store(&store, true).unwrap().unwrap();
+        ensure_directory(&parent, c"name").unwrap();
+        let (root, mut owner) = persistent_lease(&parent, c"name").unwrap().unwrap();
+        assert_eq!(
+            persistent_lease(&parent, c"name").err().unwrap().code,
+            "persistent_profile_in_use"
+        );
+        let rows = persistent_profiles(&store).unwrap();
+        assert_eq!(rows, [("name".into(), "in_use")]);
+
+        let lock = store.join("name/SingletonLock");
+        let hold = |holder: String| {
+            let _ = fs::remove_file(&lock);
+            std::os::unix::fs::symlink(holder, &lock).unwrap();
+            identity(&lock).unwrap()
+        };
+        let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        let host = host.trim_end();
+        let live = std::process::id();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        // This test's own image is not Chrome, as when another program was given the PID.
+        for holder in [ended.id(), live] {
+            hold(format!("{host}-{holder}"));
+            owner.settle(&root).unwrap();
+            assert!(fs::symlink_metadata(&lock).is_err());
+        }
+        for holder in [
+            format!("other-{host}-{}", ended.id()),
+            format!("{host}-"),
+            "unnamed".into(),
+        ] {
+            hold(holder.clone());
+            let refused = owner.settle(&root).unwrap_err().code;
+            assert_eq!(refused, "persistent_profile_locked", "{holder}");
+            assert_eq!(fs::read_link(&lock).unwrap(), Path::new(&holder));
+        }
+
+        // The record outranks the name: it proves an exit across a reboot or a new host name,
+        // and it withholds one that this PID namespace cannot see.
+        let (boot, pid_namespace) = process_scope().unwrap();
+        let record = |boot: &str, pid_namespace, pid| {
+            let (lock, lock_target, lock_ctime) = lock_identity(&root).unwrap().unwrap();
+            Some(PersistentBrowser {
+                boot: boot.into(),
+                pid_namespace,
+                lock,
+                lock_target,
+                lock_ctime,
+                process: BrowserProcess {
+                    pid,
+                    start_time: x11::start(pid).unwrap(),
+                    image: file_id(&fs::metadata(format!("/proc/{pid}/exe")).unwrap()),
+                },
+            })
+        };
+        hold(format!("other-{host}-{live}"));
+        owner.browser = record("another boot", pid_namespace, live);
+        owner.settle(&root).unwrap();
+        assert!(fs::symlink_metadata(&lock).is_err());
+        hold(format!("{host}-{}", ended.id()));
+        owner.browser = record(&boot, (0, 0), live);
+        assert_eq!(
+            owner.settle(&root).unwrap_err().code,
+            "persistent_profile_locked"
+        );
+        assert!(fs::symlink_metadata(&lock).is_ok());
+        // Another lock on the recorded inode is not that browser's, so its own name decides.
+        owner.browser.as_mut().unwrap().lock_target = format!("{host}-{live}");
+        owner.settle(&root).unwrap();
+        assert!(fs::symlink_metadata(&lock).is_err());
+
+        // A recorded browser that is already ending is waited for, not signalled.
+        let mut browser = std::process::Command::new("sleep")
+            .arg("0.3")
+            .spawn()
+            .unwrap();
+        hold(format!("{host}-{}", browser.id()));
+        owner.browser = record(&boot, pid_namespace, browser.id());
+        owner.settle(&root).unwrap();
+        assert!(browser.wait().unwrap().success());
+        assert!(fs::symlink_metadata(&lock).is_err());
+
+        // ext4 gives the inode of a removed lock to the next one, so the record of a browser
+        // that is gone can name the inode of a live Chrome's lock.
+        let chrome = scratch.join("chrome");
+        // `cp` holds the only writable handle, so no child of a parallel test keeps it busy.
+        let mut copy = std::process::Command::new("cp");
+        assert!(copy.arg("/bin/sh").arg(&chrome).status().unwrap().success());
+        let start = || {
+            // It ends with its input, also when this test panics.
+            std::process::Command::new(&chrome)
+                .args(["-c", "read _"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut recorded = start();
+        let pid = recorded.id();
+        let inode = hold(format!("{host}-{pid}"));
+        let witness = |inode| PersistentOwner::witness_browser(&root, NativeOwner { pid, inode });
+        assert_eq!(
+            witness((inode.0, inode.1 + 1)).unwrap_err().code,
+            "window_profile_unproved"
+        );
+        witness(inode).unwrap();
+        fs::remove_file(&lock).unwrap();
+        recorded.kill().unwrap();
+        recorded.wait().unwrap();
+
+        let mut desktop = start();
+        let reused = hold(format!("{host}-{}", desktop.id()));
+        let current = lock_identity(&root).unwrap().unwrap();
+        owner = PersistentOwner::read(&root).unwrap().unwrap();
+        // Where the file system numbers each inode anew, the record supplies the reuse.
+        owner.browser.as_mut().unwrap().lock = reused;
+        owner.write(&root).unwrap();
+        let refused = |result: Result<()>, case: &str| {
+            let refused = result.unwrap_err().code;
+            assert_eq!(refused, "persistent_profile_locked", "{case}");
+            let kept = File::open(store.join("name")).unwrap();
+            assert_eq!(lock_identity(&kept).unwrap().as_ref(), Some(&current));
+        };
+        refused(owner.settle(&root), "stale record");
+        // Deletion reads the same record from the profile.
+        private_write(store.join("name/Local State"), b"{}").unwrap();
+        drop(root);
+        refused(delete_persistent_profile(&store, "name"), "deletion");
+        assert!(store.join("name/Local State").exists());
+        let (root, _) = persistent_lease(&parent, c"name").unwrap().unwrap();
+        // Any one difference makes it another lock, also for a record of another PID namespace.
+        for pid_namespace in [pid_namespace, (0, 0)] {
+            for part in ["inode", "target", "ctime"] {
+                let browser = owner.browser.as_mut().unwrap();
+                browser.pid_namespace = pid_namespace;
+                (browser.lock, browser.lock_target, browser.lock_ctime) = current.clone();
+                match part {
+                    "inode" => browser.lock.1 += 1,
+                    "target" => browser.lock_target.push('0'),
+                    _ => browser.lock_ctime.1 ^= 1,
+                }
+                refused(owner.settle(&root), part);
+            }
+        }
+        // The lock an earlier boot left is still the recorded browser's, whatever Chrome has
+        // its PID now.
+        let browser = owner.browser.as_mut().unwrap();
+        browser.boot = "another boot".into();
+        (browser.lock, browser.lock_target, browser.lock_ctime) = current.clone();
+        owner.settle(&root).unwrap();
+        assert!(fs::symlink_metadata(&lock).is_err());
+        assert!(desktop.try_wait().unwrap().is_none());
+        drop(desktop.stdin.take());
+        desktop.wait().unwrap();
+
+        owner.write(&root).unwrap();
+        assert!(
+            PersistentOwner::read(&root)
+                .unwrap()
+                .unwrap()
+                .browser
+                .is_some()
+        );
+        drop(root);
+        delete_persistent_profile(&store, "name").unwrap();
+        assert!(!store.join("name").exists());
     }
 
     #[test]

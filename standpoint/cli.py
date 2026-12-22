@@ -194,6 +194,10 @@ def _parser(*, host_errors=False):
         if name == "key":
             op.add_argument("--chord", required=True)
     commands.add_parser("tasks", help="report retirement of the frozen task catalogue")
+    commands.add_parser("profile-list", help="list the persistent browser profiles that Standpoint keeps")
+    deletion = commands.add_parser(
+        "profile-delete", help="delete one persistent browser profile and the sign-ins it keeps")
+    deletion.add_argument("name", help="name given to the profile when a session opened it")
     run = commands.add_parser(
         "run", help="retired task execution or an explicitly attached native replay",
         epilog="Native attachment form: standpoint run --task-file TASK_FILE --fixture-dir FIXTURE_DIR "
@@ -4066,6 +4070,28 @@ def _profile_request(args):
         return _host_request_error(2, "invalid_arguments", str(exc))
 
 
+def _persistent_request(args):
+    try:
+        from standpoint._native import HostError, delete_persistent_profile, persistent_profiles
+    except ImportError as exc:
+        return _host_request_error(1, "runtime", str(exc))
+    from standpoint.coordinator import _launch_recovery, persistent_store
+
+    try:
+        store = persistent_store()
+        if args.command == "profile-list":
+            reply = {"profiles": [{"name": name, "state": state} for name, state in persistent_profiles(store)]}
+        else:
+            delete_persistent_profile(store, args.name)
+            reply = {"name": args.name, "state": "deleted"}
+        print(json.dumps(reply))
+        return OK
+    except HostError as exc:
+        return _host_request_error(exc.rc, exc.code, _launch_recovery(exc.code) or exc.detail)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _host_request_error(REFUSED, "persistent_profile_unavailable", str(exc))
+
+
 def main(argv=None):
     intake = time.monotonic_ns()
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -4084,6 +4110,8 @@ def main(argv=None):
                 parser.error("the following arguments are required: " + ", ".join("--" + flag for flag in missing))
         from standpoint.session import host_request
         return host_request(args)
+    if args.command in {"profile-list", "profile-delete"}:
+        return _persistent_request(args)
     try:
         if getattr(args, "resident_lane", None) is not None:
             require(all(value is None for key, value in vars(args).items()

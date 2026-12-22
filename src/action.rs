@@ -12,14 +12,22 @@ use std::{
     io::Read,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 #[path = "run_journal.rs"]
 pub mod run_journal;
+use run_journal::Spent;
 
+/// Proposals in one history segment. A full, settled segment is closed and the
+/// next proposal opens its successor.
 const MAX_ENTRIES: usize = 32;
+/// Closed segments that still answer with their terminals. The identities of
+/// older ones stay spent.
+const CLOSED_SEGMENTS: u32 = 32;
 const MAX_JOURNAL_BYTES: usize = 512 * 1024;
+/// More than one bounded proposal and its bounded terminal.
+const ENTRY_ROOM: usize = 64 * 1024;
 const MAX_FILES: usize = 4096;
 
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -597,7 +605,74 @@ pub struct Entry {
     pub proposal: Proposal,
     pub digest: String,
     pub terminal: Option<Value>,
+    #[serde(default, skip_serializing_if = "first_segment")]
+    segment: u32,
+    #[serde(skip)]
+    closed: Option<Closed>,
 }
+impl Entry {
+    fn answer(&self, digest: &str) -> Result<Value> {
+        require(self.digest == digest, "proposal_body_changed")?;
+        Ok(self.terminal.clone().unwrap_or_else(
+            || json!({"status":"unknown","reason":"intent_without_terminal","dispatch_count":null}),
+        ))
+    }
+}
+fn first_segment(segment: &u32) -> bool {
+    *segment == 0
+}
+
+/// Read access to the segments behind a live history.
+#[derive(Clone)]
+struct Closed {
+    dir: Arc<File>,
+    spent: Arc<Mutex<Spent>>,
+}
+impl Closed {
+    fn lookup(&self, run: &str, live: u32, id: &str, digest: &str) -> Result<Option<Value>> {
+        let known = self
+            .spent
+            .lock()
+            .map_err(|_| Fault::refuse("run_fenced"))?
+            .contains(&self.dir, spent_proposal(run, id)?)?;
+        if !known {
+            return Ok(None);
+        }
+        for segment in (live.saturating_sub(CLOSED_SEGMENTS)..live).rev() {
+            let Some((_, bytes)) = read_private(
+                &self.dir,
+                &history_name(run, Some(segment)),
+                MAX_JOURNAL_BYTES,
+            )?
+            else {
+                break;
+            };
+            let history: History = unseal(&bytes)?;
+            require(
+                history.run == run && history.segment()? == segment,
+                "corrupt_journal",
+            )?;
+            if let Some(entry) = history.find(id) {
+                return entry.answer(digest).map(Some);
+            }
+        }
+        Err(Fault::refuse("proposal_retired"))
+    }
+}
+
+/// The live segment has the history's own name. A closed one adds its ordinal.
+fn history_name(run: &str, closed: Option<u32>) -> String {
+    let key = digest(run.as_bytes());
+    closed.map_or_else(
+        || format!("act-{key}.json"),
+        |segment| format!("act-{key}.{segment}.json"),
+    )
+}
+
+fn spent_proposal(run: &str, id: &str) -> Result<u128> {
+    run_journal::spent_id(&digest(&serde_json::to_vec(&("proposal", run, id))?))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
@@ -608,13 +683,33 @@ pub struct History {
 }
 impl History {
     pub fn lookup(&self, id: &str, digest: &str) -> Result<Option<Value>> {
-        let Some(e) = self.entries.iter().find(|e| e.proposal.proposal_id == id) else {
-            return Ok(None);
-        };
-        require(e.digest == digest, "proposal_body_changed")?;
-        Ok(Some(e.terminal.clone().unwrap_or_else(
-            || json!({"status":"unknown","reason":"intent_without_terminal","dispatch_count":null}),
-        )))
+        if let Some(entry) = self.find(id) {
+            return entry.answer(digest).map(Some);
+        }
+        match self.entries.first() {
+            Some(Entry {
+                closed: Some(closed),
+                segment,
+                ..
+            }) => closed.lookup(&self.run, *segment, id, digest),
+            _ => Ok(None),
+        }
+    }
+    fn find(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.proposal.proposal_id == id)
+    }
+    /// Every entry of one file belongs to the same segment.
+    fn segment(&self) -> Result<u32> {
+        let segment = self.entries.first().map_or(0, |e| e.segment);
+        require(
+            self.entries.iter().all(|e| e.segment == segment),
+            "corrupt_journal",
+        )?;
+        Ok(segment)
+    }
+    fn full(&self) -> Result<bool> {
+        Ok(self.entries.len() >= MAX_ENTRIES
+            || serde_json::to_vec(self)?.len() > MAX_JOURNAL_BYTES - ENTRY_ROOM)
     }
     pub(crate) fn settled(&self) -> Result<()> {
         require(
@@ -630,12 +725,25 @@ impl History {
         )
     }
     pub fn admit(&mut self, proposal: &Proposal, digest: &str) -> Result<()> {
-        require(self.entries.len() < MAX_ENTRIES, "proposal_limit")?;
+        // An open or uncertain entry keeps its fence, also in a full segment.
         self.settled()?;
+        let (mut segment, closed) = self
+            .entries
+            .first()
+            .map_or((0, None), |e| (e.segment, e.closed.clone()));
+        if self.full()? {
+            segment = segment
+                .checked_add(1)
+                .ok_or_else(|| Fault::refuse("proposal_limit"))?;
+            // Ledger::write closes the durable copy before this one replaces it.
+            self.entries.clear();
+        }
         self.entries.push(Entry {
             proposal: proposal.clone(),
             digest: digest.into(),
             terminal: None,
+            segment,
+            closed,
         });
         Ok(())
     }
@@ -650,11 +758,13 @@ thread_local! {
 
 /// Lock the work directory inode, including services started on alternate socket names.
 pub struct Ledger {
-    dir: File,
+    dir: Arc<File>,
     path: PathBuf,
     // flock excludes other residents, not concurrent jobs in this one. Hold
     // this guard only over file transactions, never over native input.
     in_flight: Mutex<HashSet<String>>,
+    // Always taken after in_flight, or alone by a history lookup.
+    spent: Arc<Mutex<Spent>>,
     #[cfg(test)]
     before_sync: fn(&File) -> std::io::Result<()>,
 }
@@ -667,20 +777,21 @@ impl Drop for Ledger {
 }
 impl Ledger {
     pub fn new(path: &Path) -> Result<Self> {
-        let dir = File::from(
+        let dir = Arc::new(File::from(
             rustix::fs::open(
                 path,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 FileMode::empty(),
             )
             .map_err(Fault::runtime)?,
-        );
+        ));
         flock(&dir, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Fault::refuse("work_directory_busy"))?;
         Ok(Self {
             dir,
             path: path.into(),
             in_flight: Mutex::default(),
+            spent: Arc::default(),
             #[cfg(test)]
             before_sync: |_| Ok(()),
         })
@@ -689,6 +800,9 @@ impl Ledger {
         self.in_flight
             .lock()
             .map_err(|_| Fault::refuse("run_fenced"))
+    }
+    fn spent(&self) -> Result<MutexGuard<'_, Spent>> {
+        self.spent.lock().map_err(|_| Fault::refuse("run_fenced"))
     }
     fn check_dir(&self) -> Result<()> {
         let m = self.dir.metadata()?;
@@ -704,7 +818,7 @@ impl Ledger {
     fn name(&self, run: &str) -> Result<String> {
         require(valid_id(run), "invalid_run")?;
         self.check_dir()?;
-        Ok(format!("act-{}.json", digest(run.as_bytes())))
+        Ok(history_name(run, None))
     }
     pub(crate) fn check_unused(&self, run: &str) -> Result<()> {
         self.require_absent(&self.name(run)?, "run_exists")
@@ -718,10 +832,17 @@ impl Ledger {
     }
     pub fn read(&self, run: &str) -> Result<History> {
         let name = self.name(run)?;
-        let history: History = self
+        let mut history: History = self
             .read_record(&name)?
             .ok_or_else(|| Fault::refuse("journal_unavailable"))?;
         require(history.run == run, "corrupt_journal")?;
+        history.segment()?;
+        if let Some(first) = history.entries.first_mut() {
+            first.closed = Some(Closed {
+                dir: self.dir.clone(),
+                spent: self.spent.clone(),
+            });
+        }
         Ok(history)
     }
     fn read_record<T: serde::de::DeserializeOwned + Serialize>(
@@ -735,32 +856,21 @@ impl Ledger {
     }
 
     fn read_file(&self, name: &str) -> Result<Option<(File, Vec<u8>)>> {
-        let file = match openat(
-            &self.dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            FileMode::empty(),
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(_) => return Err(Fault::refuse("journal_unavailable")),
-        };
-        let m = file.metadata()?;
-        require(
-            m.is_file()
-                && m.uid() == rustix::process::getuid().as_raw()
-                && m.mode() & 0o777 == 0o600
-                && m.nlink() == 1
-                && m.len() <= MAX_JOURNAL_BYTES as u64,
-            "invalid_journal",
-        )?;
-        let mut bytes = Vec::with_capacity(m.len() as usize);
-        (&file)
-            .take(MAX_JOURNAL_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        require(bytes.len() as u64 == m.len(), "corrupt_journal")?;
-        self.dir.sync_all()?;
-        Ok(Some((file, bytes)))
+        read_private(&self.dir, name, MAX_JOURNAL_BYTES)
+    }
+    /// Reserve directory entries. Under pressure the oldest finished runs that
+    /// have already been reported give up theirs.
+    fn reserve(&self, count: usize) -> Result<()> {
+        loop {
+            match self.reserve_files(count) {
+                Err(full) if full.code == "journal_capacity" => {
+                    if !self.retire_runs()? {
+                        return Err(full);
+                    }
+                }
+                other => return other,
+            }
+        }
     }
     fn reserve_files(&self, count: usize) -> Result<()> {
         let mut available = MAX_FILES;
@@ -785,19 +895,107 @@ impl Ledger {
         let _guard = self.transaction()?;
         let name = self.name(&h.run)?;
         require(h.entries.len() <= MAX_ENTRIES, "proposal_limit")?;
+        let segment = h.segment()?;
+        if let Some(intent) = h.entries.last().filter(|e| e.terminal.is_none()) {
+            let id = spent_proposal(&h.run, &intent.proposal.proposal_id)?;
+            require(!self.spent()?.contains(&self.dir, id)?, "proposal_retired")?;
+        }
         if create {
-            self.reserve_files(1)?;
+            require(segment == 0, "journal_unavailable")?;
+            self.reserve(1)?;
         } else {
             // A replacement may not silently mint a fresh, unreserved claim.
             statat(&self.dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| Fault::refuse("journal_unavailable"))?;
         }
         let bytes = sealed(h)?;
+        let opened = segment > 0 && h.entries.len() == 1 && self.close_segment(h, segment)?;
+        self.install(&name, &bytes, create)?;
+        if let Some(old) = segment.checked_sub(CLOSED_SEGMENTS + 1).filter(|_| opened) {
+            // Its identities are already spent, so a leftover is only disk space.
+            let _ = unlinkat(
+                &self.dir,
+                history_name(&h.run, Some(old)).as_str(),
+                AtFlags::empty(),
+            );
+        }
+        Ok(())
+    }
+    fn install(&self, name: &str, bytes: &[u8], create: bool) -> Result<()> {
         let mut stage = Stage::new(self, 0)?;
-        let result = stage.install(&name, &bytes, create);
+        let result = stage.install(name, bytes, create);
         stage.discard()?;
         result
     }
+    /// Keep the full durable segment under its own name and spend its
+    /// identities before `next` replaces it. A crash in between leaves the full
+    /// segment live, and the same steps run again. False if `next` is already
+    /// durable. The caller has sent nothing for the proposal that opens `next`,
+    /// so a segment that cannot be closed is a refusal, never an uncertainty.
+    fn close_segment(&self, next: &History, segment: u32) -> Result<bool> {
+        let (_, bytes) = self
+            .read_file(&history_name(&next.run, None))?
+            .ok_or_else(|| Fault::refuse("journal_unavailable"))?;
+        let full: History = unseal(&bytes)?;
+        require(
+            (&full.run, &full.host, &full.session) == (&next.run, &next.host, &next.session),
+            "corrupt_journal",
+        )?;
+        if full.segment()? == segment {
+            return Ok(false);
+        }
+        require(
+            full.segment()?.checked_add(1) == Some(segment) && !full.entries.is_empty(),
+            "corrupt_journal",
+        )?;
+        full.settled()?;
+        let ids = full
+            .entries
+            .iter()
+            .map(|e| spent_proposal(&full.run, &e.proposal.proposal_id))
+            .collect::<Result<Vec<_>>>()?;
+        // Two entries: the closed segment and, the first time, the spent file.
+        self.reserve(2)
+            .and_then(|()| self.install(&history_name(&full.run, Some(segment - 1)), &bytes, false))
+            .and_then(|()| self.spent()?.record(self, &ids))
+            .map_err(|cause| Fault {
+                rc: 2,
+                code: "proposal_limit".into(),
+                detail: if cause.rc == 2 {
+                    cause.code
+                } else {
+                    cause.detail
+                },
+            })?;
+        Ok(true)
+    }
+}
+
+fn read_private(dir: &File, name: &str, limit: usize) -> Result<Option<(File, Vec<u8>)>> {
+    let file = match openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        FileMode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(Fault::refuse("journal_unavailable")),
+    };
+    let m = file.metadata()?;
+    require(
+        m.is_file()
+            && m.uid() == rustix::process::getuid().as_raw()
+            && m.mode() & 0o777 == 0o600
+            && m.nlink() == 1
+            && m.len() <= limit as u64,
+        "invalid_journal",
+    )?;
+    let mut bytes = Vec::with_capacity(m.len() as usize);
+    (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    require(bytes.len() as u64 == m.len(), "corrupt_journal")?;
+    dir.sync_all()?;
+    Ok(Some((file, bytes)))
 }
 
 fn unseal<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {

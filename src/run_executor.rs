@@ -10,7 +10,10 @@ use crate::{
         run_journal::{JournalTiming, Run, RunAdmission, RunScope},
     },
     atspi::run_ax as ax,
-    cdp::RunField,
+    cdp::{
+        RunField,
+        page_wait::{Anchor, Progress, Want},
+    },
     run_protocol::{
         self, Action as Command, Admission, Custody, Expect, Locator, Observation, Plan, Predicate,
         PropertyValue, Receipt, Rect, Reply, Request, Route, Step, StepStatus,
@@ -696,6 +699,8 @@ fn reason(fault: &Fault) -> String {
 
 fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
     r.custody = Custody::Released;
+    // A read that stops after its match reports no match.
+    r.matched = None;
     r.reason = reason(fault);
     r.status = if uncertain {
         r.custody = Custody::Fenced;
@@ -856,7 +861,11 @@ impl GuiExecutor<'_, '_> {
         } else if step.is_read()
             && matches!(
                 step.wait_until.as_ref().map(predicate_state),
-                Some(Predicate::Region { .. })
+                Some(
+                    Predicate::Region { .. }
+                        | Predicate::Appears { .. }
+                        | Predicate::TextStable { .. }
+                )
             )
         {
             Ok(Ready::Region)
@@ -917,9 +926,10 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         });
         let visual = matches!(step.expect, Some(Expect::Region { .. }));
         let region_read = matches!(ready, Ok(Ready::Region));
+        let page_read = page_wait(step).is_some();
         let mut trace = StepTrace::new(
             index,
-            if visual || region_read {
+            if visual || region_read && !page_read {
                 Route::Visual
             } else {
                 self.route
@@ -2759,14 +2769,26 @@ impl Attempt<'_, '_> {
                     .wait_until
                     .as_ref()
                     .ok_or_else(|| Fault::refuse("invalid_read_step"))?;
-                let proof = wait(
-                    run.binding,
-                    state,
-                    None,
-                    self.owner,
-                    window,
-                    matches!(step.action, Command::Assert {}),
-                )?;
+                let proof = if let Some(id) = page_wait(step) {
+                    let Some(Subject::Container(anchor)) = self.subjects.get(&container_key(id))
+                    else {
+                        return Err(Fault::refuse("invalid_anchor"));
+                    };
+                    let found = wait_page(run.binding, state, anchor, window)?;
+                    let proof = json!({"predicate":frame::digest(&serde_json::to_vec(state)?),
+                        "matched":found});
+                    r.matched = Some(found);
+                    proof
+                } else {
+                    wait(
+                        run.binding,
+                        state,
+                        None,
+                        self.owner,
+                        window,
+                        matches!(step.action, Command::Assert {}),
+                    )?
+                };
                 r.wait_outcome = Some("verified".into());
                 proof
             }
@@ -3183,7 +3205,22 @@ fn precondition(
     w.check()
 }
 
+/// The issued ID of a page wait's container.
+fn page_wait(step: &Step) -> Option<&str> {
+    match step.wait_until.as_ref()?.container()? {
+        Locator::Id { id } => Some(id),
+        _ => None,
+    }
+}
+
+/// A plan can name one issued ID as a control and as a container. Issued IDs
+/// have no colon, so the two never collide.
+fn container_key(id: &str) -> String {
+    format!("container:{id}")
+}
+
 enum Subject {
+    Container(Anchor),
     Field {
         frame: String,
         id: String,
@@ -3210,6 +3247,19 @@ impl Subject {
                     target: Locator::Id { id },
                     ..
                 } => Self::from_binding(b, id).ok().map(|s| (id.clone(), s)),
+                Predicate::Appears {
+                    container: Locator::Id { id },
+                    ..
+                }
+                | Predicate::TextStable {
+                    container: Locator::Id { id },
+                    ..
+                } => {
+                    let frame = &current(b).ok()?.frame_id;
+                    let at = b.owned_browser.as_ref()?.publication.as_ref()?;
+                    let field = at.field(id).ok().filter(|_| at.frame == *frame);
+                    Some((container_key(id), Self::Container(Anchor::new(id, field))))
+                }
                 _ => None,
             })
             .collect()
@@ -3568,9 +3618,12 @@ fn sample(
             (property.as_str(), value)
         }
         Predicate::Text { exact, .. } => ("text", json!(exact)),
-        Predicate::Event { .. } => return Ok(false),
+        Predicate::Event { .. } | Predicate::Appears { .. } | Predicate::TextStable { .. } => {
+            return Ok(false);
+        }
     };
     let value = match selected.ok_or_else(|| Fault::refuse("unsupported_target"))? {
+        Subject::Container(_) => return Err(Fault::refuse("unsupported_target")),
         Subject::Control(t) => {
             use atspi_common::{State, StateSet};
             let scope = ax_scope(b)?;
@@ -3806,6 +3859,131 @@ fn wait(
             e
         }
     })
+}
+
+/// One wait on an issued container. The page's own events wake each probe.
+struct PageProbe<'a> {
+    b: &'a mut Binding,
+    document: crate::cdp::OwnedDocument,
+    progress: Progress,
+}
+
+impl PageProbe<'_> {
+    /// Custody, window and document as `sample` checks them for a field.
+    fn document(b: &mut Binding, w: &StepWindow<'_>) -> Result<crate::cdp::OwnedDocument> {
+        w.check()?;
+        check_document(b)?;
+        let at = b
+            .owned_browser
+            .as_ref()
+            .and_then(|browser| browser.publication.as_ref())
+            .ok_or_else(|| Fault::refuse("stale_frame"))?;
+        Ok(at.document.clone())
+    }
+
+    fn read(&mut self, w: &StepWindow<'_>) -> Result<Option<run_protocol::Matched>> {
+        w.check()?;
+        self.b.refresh()?;
+        current(self.b)?;
+        let browser = self
+            .b
+            .owned_browser
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        owned_cdp_deadline(&mut browser.port)?;
+        let found =
+            browser
+                .port
+                .poll_wait(&self.document, &self.b.w, &mut self.progress, w.deadline())?;
+        if found.is_some() {
+            Self::document(self.b, w)?;
+        }
+        Ok(found)
+    }
+}
+
+impl Source for PageProbe<'_> {
+    type Output = run_protocol::Matched;
+    fn arm(&mut self, w: &StepWindow<'_>) -> Result<()> {
+        w.check()
+    }
+    fn drain(&mut self, w: &StepWindow<'_>) -> Result<()> {
+        w.check()
+    }
+    fn fence(&mut self, w: &StepWindow<'_>) -> Result<()> {
+        w.check()
+    }
+    fn probe(&mut self, _: &Watermark, w: &StepWindow<'_>) -> Result<Probe<Self::Output>> {
+        // As in PredicateProbe, a read cut by the deadline would lose the attachment.
+        let room = w.deadline().saturating_duration_since(Instant::now());
+        if room <= (3 * self.progress.cost).max(Duration::from_millis(100)) {
+            return Ok(Probe::At(w.deadline()));
+        }
+        let found = self.read(w)?;
+        // The page already waited for its next event.
+        Ok(found.map_or_else(|| Probe::At(Instant::now()), Probe::Ready))
+    }
+}
+
+fn wait_page(
+    b: &mut Binding,
+    predicate: &Predicate,
+    anchor: &Anchor,
+    window: &mut StepWindow<'_>,
+) -> Result<run_protocol::Matched> {
+    let want = match predicate {
+        Predicate::Appears { role, name, .. } => Want::Appears {
+            role: role.clone(),
+            name: name.clone(),
+        },
+        Predicate::TextStable { for_ms, .. } => Want::TextStable {
+            hold: Duration::from_millis(u64::from(*for_ms)),
+        },
+        _ => return Err(Fault::refuse("invalid_read_step")),
+    };
+    b.refresh()?;
+    current(b)?;
+    let document = PageProbe::document(b, window)?;
+    let control = b.control;
+    let port = |b: &mut Binding| -> Result<()> {
+        let browser = b
+            .owned_browser
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        owned_cdp_deadline(&mut browser.port)
+    };
+    port(b)?;
+    let life = window.deadline().saturating_duration_since(Instant::now());
+    let browser = b.owned_browser.as_mut().expect("checked above");
+    let result = browser
+        .port
+        .begin_wait(&document, anchor, want, control, life)
+        .and_then(|progress| {
+            window.observe(&mut PageProbe {
+                b: &mut *b,
+                document: document.clone(),
+                progress,
+            })
+        });
+    let result = result.map_err(|e| match e.code.as_str() {
+        "deadline" | "child_deadline" => Fault::refuse("wait_unmet"),
+        // The renderer drops the isolated world with its document. The
+        // navigation event can arrive after the failed read.
+        "foreign_or_failed_reply" | "stale_target"
+            if port(b).is_ok() && check_document(b).is_err() =>
+        {
+            Fault::refuse("rotated_document")
+        }
+        _ => e,
+    });
+    // The next Run of a chain continues an unmet or interrupted wait.
+    if !matches!(&result, Err(e) if matches!(e.code.as_str(), "wait_unmet" | "cancelled" | "disconnected"))
+        && port(b).is_ok()
+        && let Some(browser) = b.owned_browser.as_mut()
+    {
+        browser.port.end_wait(&document);
+    }
+    result
 }
 
 fn capture(b: &Binding, area: Rect) -> Result<Vec<u8>> {

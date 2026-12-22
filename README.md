@@ -8,7 +8,7 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.38 adds more precise observation remedies, owned Browser editing keys, and proved Program input for Calc fill-down, Evince page navigation, xcalc keypad clicks and gedit Save As. Full installed qualification is pending. [Release notes](CHANGELOG.md#0038--2026-12-22)
+Version 0.0.39 supports clicks after scrolling, simpler action requests, faster opens for programs without an accessibility bridge, and Browser page text and waits. Full installed qualification is pending. [Release notes](CHANGELOG.md#0039--2026-12-22)
 
 | Surface | Evidence |
 |---|---|

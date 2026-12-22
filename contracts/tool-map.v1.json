@@ -155,7 +155,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/1", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._launch_list",
           "guards": ["transport principal", "scope and cursor match"],
-          "live_offers": ["Discover launchable Program, Browser or prepared VM candidates.", "Request Chrome profile metadata with an explicit root or include_profiles."],
+          "live_offers": ["Discover launchable Program, Browser or prepared VM candidates.", "Request Chrome profile metadata with an explicit root or include_profiles.", "Read the names and states of Standpoint's persistent Browser profiles with include_profiles."],
           "proof": [
             {
               "level": "read_only",
@@ -167,7 +167,7 @@
           "recovery": "Refresh discovery and restart pagination when scope changes.",
           "limits": ["The adapter selector remains in the schema and is refused by the current dispatcher."],
           "refusal_tests": ["foreign_cursor", "stale_cursor", "foreign_vm_record"],
-          "description": "Find launch candidates. Use an absolute query to select a Chrome profile root.",
+          "description": "Find launch candidates. Use an absolute query to select a Chrome profile root. include_profiles also names persistent profiles.",
           "input_sha256": "f8297b4899ee87a995fc7df524fac1619df0d3ff3c05880fc3d7d0843a2cdd88"
         }
       ]
@@ -184,7 +184,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm", "contracts/launch-v1.schema.json#/$defs/Receiver"],
           "handler": "standpoint.coordinator:SessionActor.open",
           "guards": ["transport principal", "approved launch or task", "owned binding or operator-linked receiver and lease publication"],
-          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned session and request a ready view with ready_include and optional ocr_languages.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
+          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned session and request a ready view with ready_include and optional ocr_languages.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
           "proof": [
             {
               "level": "custody_verified",
@@ -196,8 +196,8 @@
           "recovery": "Poll an admitted open by its original ID while pending. For a terminal capacity HOLD, close a session and submit a fresh ID. Retain the allocation when teardown is unproved.",
           "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
           "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
-          "description": "Open an owned session or adopt one operator-linked selection by receiver id.",
-          "input_sha256": "47216b0873733eb09934be7a7ba5ab46955463a9b4d0d2fc7a8bab9f7c53ca93",
+          "description": "Open an owned session or adopt one operator-linked selection by receiver id. A Browser profile with mode persistent keeps its sign-ins under name.",
+          "input_sha256": "6f9401303acbdc8682f9cd44c8f1b5e786924731ccc85336816dfaed22c403c9",
           "branches": {
             "launch": ["program", "browser", "vm", "receiver"]
           }
@@ -336,7 +336,7 @@
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
           "limits": ["Use one session binding form per request. Mixed nested and flat bindings are refused."],
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
-          "description": "Close the session.",
+          "description": "Close the session. Send its session fields, or a context string alone in their place.",
           "input_sha256": "3f3fbc539da1adbd936e116de150f3212a8c6894ee8c5c6250fdf47dc24a8122"
         },
         {
@@ -390,10 +390,10 @@
         {
           "profiles": ["D"],
           "template": "dynamic-owned",
-          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ObservationTargetsPage", "contracts/control-v2.schema.json#/$defs/ReceiverObservation"],
+          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ObservationTargetsPage", "contracts/control-v2.schema.json#/$defs/ObservationTextPage", "contracts/control-v2.schema.json#/$defs/ReceiverObservation"],
           "handler": "standpoint.coordinator:SessionActor.observe",
           "guards": ["transport principal", "owned session", "current frame and inventory"],
-          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
+          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Pass include [\"text\"] with a target ID as container to read the exact visible text of the Browser pane around it, page by page. The current view stays live. Next to other sections, text adds page 1 of the whole page to a fresh view.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
           "grant_spent": "A fresh capture retires the superseded frame. Paging retains the issuing frame.",
           "proof": [
             {
@@ -403,12 +403,12 @@
             }
           ],
           "remedies": ["-32602", "NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
-          "recovery": "Recapture after frame replacement or a lost image.",
-          "limits": ["ocr_languages accepts one to four distinct language IDs."],
+          "recovery": "Recapture after frame replacement or a lost image. After text_changed, read page 1 again.",
+          "limits": ["ocr_languages accepts one to four distinct language IDs.", "Browser text is an observation and proves no effect. It ends with text_changed when the text differs from the one page 1 had, with sensitive_text when the pane has masked text, a credential editor or an invisible one with content, and with text_too_large above 4 million characters."],
           "cost": "One MCP call per capture or page, with optional OCR. A fresh capture can include PNG.",
-          "refusal_tests": ["foreign_observation", "replaced_window", "stale_observation_cursor"],
-          "description": "Observe the session.",
-          "input_sha256": "93343ee709ed7104a8bbf4d26961c5aa785b44b806b2b0c57f34b33c9a4192a7"
+          "refusal_tests": ["foreign_observation", "replaced_window", "stale_observation_cursor", "changed_page_text"],
+          "description": "Observe the session. The reply's top-level context and its IDs serve the next call. In a Browser, text in include adds page 1 of the whole page's text to the new view. Send include [\"text\"] alone to read on in the current view, with page, or with container, a target ID of that view, for one pane. Send cursor, a view's next_cursor, without include, ocr_languages, container or page.",
+          "input_sha256": "f8d277123d1bf4a9d7b60482a3359d5eab4fab6ac9e203cffc5f09f9b81adc12"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -466,7 +466,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
-          "live_offers": ["Submit a compact action or a Decision for the current observation and request a successor view.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
+          "live_offers": ["Submit an action for the current observation and request a successor view.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
@@ -480,10 +480,9 @@
           "limits": ["Generic Browser launch may lack owned input.", "Program key_visible accepts letters, digits, arithmetic operators, Enter, navigation keys, F1–F12 and KP_* keypad keys. Optional Ctrl, Alt and Shift modifiers are written in that order. The private keymap determines the available physical keys and keypad state.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "foreign_clipboard_owner", "clipboard_source_unproved"],
-          "description": "Act on a fresh observation using its context.",
-          "input_sha256": "ed9d13bf23462368f5c7cb804485ef4e0f52fc5a95f8a3636a2ebf65edc6fd1a",
+          "description": "Act on a fresh observation. context is the top-level context string of its reply, and action is a kind that its capabilities.actions lists. type takes ASCII and key takes a few keys. type_visible and key_visible take the rest. A region is where the change should show.",
+          "input_sha256": "5a8079e468b2c04a2d6aaf028a67837aac66e3e46bbe45ec2bd0e16922abb553",
           "branches": {
-            "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"],
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"]
           }
         },
@@ -505,10 +504,9 @@
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
-          "description": "Submit one decision for the bound observation.",
-          "input_sha256": "f7cb54bdc8d10da2cf1b56f561ca8e966fb90b38dcd70121794985bea15fbfc4",
+          "description": "Act on a fresh observation. context is the top-level context string of its reply.",
+          "input_sha256": "293e429122ad61125130519f0161a977ba743a59e9f2027f8b81b54e5dd8f181",
           "branches": {
-            "decision.action": ["click", "key", "type"],
             "action": ["click", "key", "type"]
           }
         },
@@ -1218,7 +1216,7 @@
           "recovery": "Wait or rejoin the matching proposal without dispatching it again.",
           "limits": [],
           "refusal_tests": ["foreign_proposal", "retired_observation"],
-          "description": "Wait for verification.",
+          "description": "Wait for verification. Name the proposal by its request ID as original_request_id.",
           "input_sha256": "d4f5160322a3745dcd441d721620bcc793916923eea147814248464de724a0fc"
         },
         {
@@ -1317,12 +1315,12 @@
             }
           ],
           "remedies": ["-32602", "REFUSED", "RUN_REPLY_UNCERTAIN"],
-          "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with only schema, mode and the original run_id on the owning connection.",
-          "limits": ["Use the evidence policy and route limits in result.run.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
+          "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with only schema, mode and the original run_id on the owning connection. When a REFUSED reply has result.path, correct that step. Reuse its context with a new run_id only if next_action offers it.",
+          "limits": ["Use the evidence policy and route limits in result.run.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof.", "The page waits appears and text_stable need a Browser and a wait step. They send no input and prove no earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
           "cost": "One bounded native call for execute or rejoin.",
-          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation"],
-          "description": "Execute a bounded plan from a live observation or rejoin its committed prefix.",
-          "input_sha256": "411e3c67658f3ecb76da8fd7315d308374faaf68469614bae6cf1e2a19782f02"
+          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation", "wait_step_required"],
+          "description": "Execute a bounded plan from a live observation, whose top-level context string it spends, or rejoin its committed prefix. Batch form work: click each field's issued ID (expect state), type into the same ID (expect value), then end with one supported submit. Skip the click where the view already offers type. In a Browser, submit with a click on the submit or link ID, or Enter in a form field (expect document). Issued IDs take click, type or key. A point or match takes click_at, right_click, scroll, type or key, with expect region and the box that should change. In a Browser, observe again after a point step before using IDs. Target session is only for serial VMs. Copy evidence_policy from result.run. Give each step more than its route's min_room_ms, and Browser submits and Enter more than cdp_steps.activation_min_room_ms. Leave the same room for the last step in the run's timeout_ms. To wait for a Browser answer, use a wait step with wait_until appears (one new button or link by role and name) or text_stable (the text changed, then stayed the same for for_ms), and an issued control inside the watched pane as container. After wait_unmet, observe and send the same wait again with the same container ID. A refusal with result.path names the step to correct.",
+          "input_sha256": "c340edec82c788ebbaabed5b43bf9687010ecb5c624447d89c1597a83e0d5301"
         }
       ]
     },
@@ -1628,6 +1626,50 @@
             {
               "level": "read_only",
               "predicate": "List the frozen task catalogue.",
+              "evidence": "absent"
+            }
+          ]
+        }
+      ]
+    },
+    "standpoint.cli.profile-list": {
+      "mcp_name": null,
+      "aliases": [],
+      "purpose": "List the persistent Browser profiles that Standpoint keeps.",
+      "lane_profiles": ["CLI"],
+      "cli": ["profile-list"],
+      "variants": [
+        {
+          "profiles": ["CLI"],
+          "template": "cli-main",
+          "handler": "standpoint.cli:_persistent_request",
+          "live_offers": ["List the persistent Browser profiles that Standpoint keeps."],
+          "proof": [
+            {
+              "level": "read_only",
+              "predicate": "Read profile names and lease states from Standpoint's private store, never profile content.",
+              "evidence": "absent"
+            }
+          ]
+        }
+      ]
+    },
+    "standpoint.cli.profile-delete": {
+      "mcp_name": null,
+      "aliases": [],
+      "purpose": "Delete one persistent Browser profile by name.",
+      "lane_profiles": ["CLI"],
+      "cli": ["profile-delete"],
+      "variants": [
+        {
+          "profiles": ["CLI"],
+          "template": "cli-main",
+          "handler": "standpoint.cli:_persistent_request",
+          "live_offers": ["Delete one persistent Browser profile by name."],
+          "proof": [
+            {
+              "level": "custody_verified",
+              "predicate": "Hold the profile's exclusive lease, prove that no browser runs on it and remove its directory.",
               "evidence": "absent"
             }
           ]
@@ -2194,6 +2236,10 @@
     "UNPROVED": {
       "retryable": false,
       "next_action": "Check independent application state and recover any missing effect proof."
+    },
+    "read_result_observation": {
+      "retryable": false,
+      "next_action": "Read result.observation, then act with this reply's context. The effect is unproved and can still appear later."
     },
     "INPUT_UNCERTAIN": {
       "retryable": false,
