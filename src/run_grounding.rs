@@ -2416,7 +2416,9 @@ impl Grounding<'_> {
                     .contains(&action),
                 "unsupported_capability",
             )?;
-            let edit = field.editable() && !select && action != "key";
+            let edit_key = matches!(&step.action, RunAction::Key { keysym }
+                if field.edit_key(keysym));
+            let edit = field.editable() && !select && (action != "key" || edit_key);
             require(
                 !edit || !matches!(step.expect, Some(Expect::Document {})),
                 "unsupported_expectation",
@@ -2470,13 +2472,13 @@ impl Grounding<'_> {
         let Some(field) = row.browser_field().filter(|field| field.editable()) else {
             return Ok(None);
         };
-        let (kind, pad) = match guard.step.action {
+        let (kind, pad) = match &guard.step.action {
             RunAction::Click {} => ("focused_control", 8),
             RunAction::Type { .. } => ("field_value", 0),
+            RunAction::Key { keysym } if field.edit_key(keysym) => ("field_key", 0),
             _ => return Ok(None),
         };
-        let typing = matches!(guard.step.action, RunAction::Type { .. });
-        let next = edited_browser_row(after, &row.key, field, proof, typing)?;
+        let next = edited_browser_row(after, &row.key, field, proof, kind != "focused_control")?;
         let (f, pixels, _) = self.live()?;
         let frame = extent(f.width, f.height);
         let crop = Plane::new(frame, pixels)?.copy(padded(row.bounds()?, frame, pad))?;

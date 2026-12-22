@@ -371,11 +371,14 @@ def run_capability_fixture():
         "cdp_steps": {
             "unoffered": "unsupported_capability", "select": "unsupported_capability",
             "activation_min_room_ms": 9000,
-            "click": {"state": {"editable": "settles", "activation": "unproved"},
-                      "document": {"editable": "unsupported_expectation", "activation": "settles_on_navigation"}},
+            "click": {"state": {"editable": "settles", "activation": "unsupported_expectation",
+                                "handled_form_submit": "settles"},
+                      "document": {"editable": "unsupported_expectation", "activation": "unsupported_expectation",
+                                   "link_or_form": "settles_on_navigation"}},
             "type": {"value": {"editable": "settles"}},
-            "key": {"state": {"enter": "unproved", "other": "settles"},
-                    "document": {"enter": "settles_on_navigation", "other": "unsupported_expectation"}},
+            "key": {"state": {"enter": "unsupported_expectation", "other": "settles"},
+                    "document": {"enter": "unsupported_expectation", "other": "unsupported_expectation",
+                                 "form_enter": "settles_on_navigation"}},
         },
     }
 

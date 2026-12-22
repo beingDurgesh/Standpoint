@@ -4139,19 +4139,19 @@ impl Delivery<'_, '_> {
         };
         // A click on a non-editable target takes the activation path that
         // `standpoint_propose` uses. The edit path proves editable focus only.
-        let activation = matches!(input, BrowserInput::Click { .. })
-            && (self.b.owned_browser.as_ref())
-                .and_then(|browser| browser.publication.as_ref()?.field(id).ok())
-                .is_some_and(|field| !field.editable());
-        let select = self
+        let field = self
             .b
             .owned_browser
             .as_ref()
-            .and_then(|b| b.publication.as_ref()?.field(id).ok())
-            .is_some_and(|field| field.row.get("select").is_some());
+            .and_then(|b| b.publication.as_ref()?.field(id).ok());
+        let activation = matches!(input, BrowserInput::Click { .. })
+            && field.is_some_and(|field| !field.editable());
+        let select = field.is_some_and(|field| field.row.get("select").is_some());
+        let edit_key = matches!(&input, BrowserInput::Key { keysym, .. }
+            if field.is_some_and(|field| field.edit_key(keysym)));
         if activation
             || select
-            || matches!(input, BrowserInput::Key { .. })
+            || matches!(input, BrowserInput::Key { .. }) && !edit_key
             || matches!(step.expect, Some(Expect::Document {}))
         {
             return self.browser_transition(step, input);
@@ -4227,6 +4227,8 @@ impl Delivery<'_, '_> {
         }
         let expected = if click {
             "focused_control"
+        } else if edit_key {
+            "field_key"
         } else {
             "field_value"
         };
@@ -4582,7 +4584,7 @@ impl Delivery<'_, '_> {
                     property == "focused"
                         && (select
                             || (!field.editable()
-                                && field.navigates()
+                                && field.handles_submit()
                                 && field.row["role"] == "button"))
                 }
                 (
@@ -4617,10 +4619,12 @@ impl Delivery<'_, '_> {
         )?;
         let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
         let document = matches!(step.expect, Some(Expect::Document {}));
-        require(navigation || !document, "unsupported_expectation")?;
-        // An activation is sent once. Only a link or form activation can prove
-        // `document`. Only a witnessed handled submit can prove form state.
-        let unproved = navigation && !(document && field.navigates());
+        let supported = if document {
+            navigation && field.navigates()
+        } else {
+            !navigation || form
+        };
+        require(supported, "unsupported_expectation")?;
         let kind = if navigation {
             Input::Navigation
         } else {
@@ -4691,10 +4695,14 @@ impl Delivery<'_, '_> {
                 rect(area)?,
             )?;
             // A link or form readback is its hit-tested activation.
-            if readback.is_none() {
-                require(navigation, "unsupported_expectation")?;
-                require(!field.navigates(), "stale_browser_target")?;
-            }
+            require(
+                readback.is_some(),
+                if navigation {
+                    "stale_browser_target"
+                } else {
+                    "unsupported_expectation"
+                },
+            )?;
             readback
         };
         let cold = capture(b, area)?;
@@ -4757,7 +4765,6 @@ impl Delivery<'_, '_> {
             effect["visible_sha256"] = json!(proof.digest);
             return Ok((effect, Feedback::Stable(proof)));
         }
-        require(!unproved, "unjoined_effect")?;
         let readback = readback.ok_or_else(|| Fault::refuse("unjoined_effect"))?;
         if navigation {
             require(

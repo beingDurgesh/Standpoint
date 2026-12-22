@@ -127,6 +127,12 @@ impl ClickTarget {
 
 pub(crate) type EditSnapshot = std::result::Result<Editable, String>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FocusedDocument {
+    object: ObjectRefOwned,
+    pub(crate) bounds: Rect,
+}
+
 pub(crate) struct ProgramSnapshot {
     pub(crate) editable: EditSnapshot,
     pub(crate) targets: Vec<ClickTarget>,
@@ -160,6 +166,7 @@ pub(crate) struct TreeCut {
     reasons: BTreeSet<&'static str>,
     subtrees: Vec<CutSubtree>,
     focus_first: bool,
+    pub(crate) document: Option<FocusedDocument>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,7 +299,8 @@ impl ProgramSample {
     /// editable must hold across both reads. A control is published only when
     /// both reads proved it unchanged, and a cut in either read stays named.
     pub(crate) fn join(before: Self, mut after: Self, expects_editor: bool) -> Result<Self> {
-        let receiver_changed = before.receiver != after.receiver;
+        let receiver_changed = before.receiver != after.receiver
+            || before.snapshot.cut.document != after.snapshot.cut.document;
         if receiver_changed || before.snapshot.editable != after.snapshot.editable {
             let same_window = before.receiver.registry == after.receiver.registry
                 && before.receiver.app == after.receiver.app
@@ -1793,6 +1801,7 @@ struct WalkScope<'a> {
 /// What one bounded walk of a window read, before its cut is named.
 struct Walk {
     focused: Vec<String>,
+    documents: Vec<FocusedDocument>,
     candidates: Vec<(ObjectRefOwned, StateSet, Rect, u32)>,
     spreadsheet: Option<String>,
     targets: Vec<ClickTarget>,
@@ -1833,6 +1842,11 @@ impl Walk {
         for path in spine.focused {
             if !self.focused.contains(&path) {
                 self.focused.push(path);
+            }
+        }
+        for document in spine.documents {
+            if !self.documents.contains(&document) {
+                self.documents.push(document);
             }
         }
         for candidate in spine.candidates {
@@ -1876,6 +1890,7 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
     let mut deferred: Vec<Frontier> = Vec::new();
     let mut seen = HashSet::new();
     let mut focused = Vec::new();
+    let mut documents = Vec::new();
     let mut candidates = Vec::new();
     let mut spreadsheet = None;
     let mut targets = Vec::new();
@@ -1972,6 +1987,23 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         {
             if states.contains(State::Focused) {
                 focused.push(node_path.to_owned());
+                if role == Role::DocumentFrame as u32
+                    && !states.contains(State::Editable)
+                    && states.contains(State::Sensitive)
+                    && let Ok(bounds) =
+                        component_extents(bus, app, node_path, CoordType::Window).await
+                    && contains(viewport, bounds)
+                    && frames.as_ref().is_some_and(|frames| {
+                        frames
+                            .last()
+                            .is_none_or(|frame| contains(frame.bounds, bounds))
+                    })
+                {
+                    documents.push(FocusedDocument {
+                        object: node.clone(),
+                        bounds,
+                    });
+                }
             }
             if role == Role::DocumentSpreadsheet as u32 && spreadsheet.is_none() {
                 // The in-cell editor is a child of the document. Its virtual
@@ -1980,6 +2012,7 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
                 stack.clear();
                 deferred.clear();
                 focused.clear();
+                documents.clear();
                 candidates.clear();
                 targets.clear();
                 click_bytes = 2;
@@ -2177,6 +2210,7 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
     }
     Ok(Walk {
         focused,
+        documents,
         candidates,
         spreadsheet,
         targets,
@@ -2238,6 +2272,7 @@ async fn program_tree(
     }
     let Walk {
         mut focused,
+        mut documents,
         candidates,
         spreadsheet,
         targets,
@@ -2250,11 +2285,12 @@ async fn program_tree(
     for entry in cut.iter().take(PROGRAM_CUT_VIEWS) {
         subtrees.push(cut_view(&scope, entry).await);
     }
-    let cut = TreeCut {
+    let mut cut = TreeCut {
         count: cut.len(),
         reasons: cut.iter().map(|(_, reason)| *reason).collect(),
         subtrees,
         focus_first,
+        document: None,
     };
     // The focused editable owns typed input. Without one, a single editable stands.
     let focused_edits: Vec<_> = candidates
@@ -2270,6 +2306,9 @@ async fn program_tree(
         ([], []) => Ok(None),
         _ => Err("ax_ambiguous_editable"),
     };
+    if focused_edits.is_empty() && documents.len() == 1 {
+        cut.document = documents.pop();
+    }
     let editable = match (editable_window, chosen) {
         (Err(reason), _) | (_, Err(reason)) => Err(reason.into()),
         (_, Ok(None)) if !cut.is_empty() => Err(EDITABLE_OUTSIDE_WALK.into()),

@@ -21,6 +21,7 @@ IMAGE_LIMIT = 33 * 1024 * 1024
 DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
+CLICK_AT_FALLBACK = "click_at_fallback:"
 TEXT_RECEIVER_EFFECTS = {"single_line": "exact-text-single-line", "multiline": "exact-text-multiline"}
 CLIPBOARD_EFFECTS = {kind: f"private-clipboard-{kind}" for kind in sorted(CLIPBOARD_ACTIONS)}
 TEXT_RECEIVER_LIMITS = {"literal_tab_unsupported", "multiline_text_unsupported",
@@ -234,11 +235,12 @@ def _program_raster_actions(witness, ax, edit, *, editor):
     return actions
 
 
-def _program_click_targets(witness, meta, input_available, click_filter):
+def _program_click_targets(witness, meta, input_available, click_filter, refusals):
     if witness is None:
         return [], False, None
     try:
         targets = []
+        click_refusals = {}
         rows = witness.get("click_targets", [])
         omitted = witness.get("click_budget_omitted", False)
         require(isinstance(rows, list) and type(omitted) is bool, "invalid Program target inventory")
@@ -249,11 +251,16 @@ def _program_click_targets(witness, meta, input_available, click_filter):
             target = public_target(f"click-{meta['frame_id']}-{index}", role, name, bounds,
                                    enabled=True, focused=focused, editable=False, source="atspi",
                                    actions=["click"] if input_available else [])
-            if target["actions"] and click_filter is not None and not click_filter(target):
-                target["actions"] = []
+            if target["actions"] and click_filter is not None:
+                verdict = click_filter(target)
+                if isinstance(verdict, str) and verdict:
+                    click_refusals[target["id"]] = verdict
+                if not verdict or isinstance(verdict, str):
+                    target["actions"] = []
             targets.append(target)
         count = witness.get("click_budget_omitted_count")
         known_count = omitted and witness.get("ax_readiness") == "ready" and type(count) is int and count > 0
+        refusals.update(click_refusals)
         return targets, omitted, count if known_count else None
     except (ValueError, KeyError, TypeError):
         return [], False, None
@@ -573,7 +580,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
                        first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False,
-                       text_receiver=None, clipboard=False, target_pages=None):
+                        text_receiver=None, clipboard=False, target_pages=None, retained_click_refusals=None):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     clipboard = clipboard and (compact or "targets" in include)
     # Only the positive native witness on an owned, unmodal CDP document counts.
@@ -587,7 +594,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     click_omission_count = None
     focused_edit = False
     clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
-    raster_actions = set(RASTER_ACTIONS) if raster and compact and kind != "program" else set()
+    raster_actions = set(RASTER_ACTIONS) if raster and kind != "program" and (
+        compact or kind == "browser" and visual_lane and "targets" in include) else set()
     # Include shapes the reply. With visual_lane, the Program raster grant is offered on every
     # target-bearing form. A partial view without targets stays reviewer-side.
     program_raster = kind == "program" and raster and (compact or visual_lane and "targets" in include)
@@ -606,9 +614,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
                 focused_edit = edit is not None and edit["focused"]
                 text_receiver = witness.get("text_receiver")
+    click_refusals = {}
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
         clicks, click_budget_omitted, click_omission_count = _program_click_targets(
-            semantic_witness, meta, input_available, click_filter)
+            semantic_witness, meta, input_available, click_filter, click_refusals)
         if click_budget_omitted:
             limitations.append("ax_click_budget_omitted")
         if semantic_witness is not None and semantic_witness.get("click_inventory_changed") is True:
@@ -657,6 +666,18 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         raster_actions.clear()
         visual = []
         mark_limits = None
+    point_hints = {}
+    if "click_at" in raster_actions:
+        for target in targets:
+            if target["id"] not in click_refusals:
+                continue
+            box = target["box"]
+            midpoint = {"x": box["x"] + box["w"] // 2, "y": box["y"] + box["h"] // 2, "w": 1, "h": 1}
+            if not any(row is not target and row["source"] == "atspi" and _box_intersection(midpoint, row["box"])
+                       for row in targets):
+                point_hints[target["id"]] = f"{CLICK_AT_FALLBACK}{target['id']}:{midpoint['x']},{midpoint['y']}"
+    if retained_click_refusals is not None:
+        retained_click_refusals.update(click_refusals)
     compact_targets = targets
     if visual:
         visual_boxes = [mark["box"] for mark in visual]
@@ -711,13 +732,22 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 row["source"] == "visual" and not row["name"] for row in inventory
             ):
                 ocr_reasons.add("ocr_failed")
+    def click_limits(rows):
+        ids = {row["id"] for row in rows}
+        return {f"{click_refusals[target]}:{target}" for target in ids & click_refusals.keys()} | {
+            point_hints[target] for target in ids & point_hints.keys()
+        }
+
+    limitations.extend(sorted(click_limits(inventory)))
+    if not compact and "structure" in include and "targets" not in include:
+        limitations.extend(sorted(click_limits(targets)))
     if tail:
         def label_page(captured, rows, expires_ns):
             nonlocal ocr, reason
             if visual_pending or not any(row["source"] == "visual" for row in rows):
-                return set()
+                return click_limits(rows)
             if labels_on_request:
-                return {"mark_labels_on_request"}
+                return {"mark_labels_on_request"} | click_limits(rows)
             options = _ocr_options(captured, ocr_languages, expires_ns)
             with _dispatch_span("marks", enabled=kind == "program"):
                 if (ocr["status"] == "omitted" and "labels" in include
@@ -733,7 +763,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                     row["source"] == "visual" and not row["name"] for row in rows
                 ):
                     limitations.add("ocr_failed")
-                return limitations
+                return limitations | click_limits(rows)
 
         target_pages.append(CompactTargetPages(tail, limit, label_page))
     if mark_limits is not None:

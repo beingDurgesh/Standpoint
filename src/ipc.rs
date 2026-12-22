@@ -785,27 +785,24 @@ fn run_capabilities() -> Value {
     caps["max_reply_bytes"] = json!(run::MAX_REPLY_BYTES);
     caps["max_receipt_bytes"] = json!(run::MAX_RECEIPT_BYTES);
     caps["max_steps"] = json!(run::MAX_STEPS);
-    // Semantic CDP steps, keyed only by fields of the observed target. An
-    // action absent from its `actions` is `unoffered` and a target with
-    // `select` is `select`. Otherwise the class is `editable` or
-    // `activation` (`editable: false`), and for keys `enter` (Enter or
-    // Return) or `other`. `settles` sends once and settles on proof,
-    // `unproved` sends once and stops UNPROVED, and `settles_on_navigation`
-    // settles only on a proved link or form navigation. Any other value is
-    // the refusal before input. Activations and Enter need
-    // `activation_min_room_ms` instead of `min_room_ms.cdp`.
+    // Unoffered actions and direct select steps refuse before input.
+    // Activation and Enter use their default refusal unless a specific
+    // proof route qualifies. Settling requires the advertised proof.
     caps["cdp_steps"] = json!({
         "unoffered": "unsupported_capability",
         "select": "unsupported_capability",
         "activation_min_room_ms": RunInput::Navigation.room().as_millis() as u32,
         "click": {
-            "state": {"editable": "settles", "activation": "unproved"},
-            "document": {"editable": "unsupported_expectation", "activation": "settles_on_navigation"},
+            "state": {"editable": "settles", "activation": "unsupported_expectation",
+                      "handled_form_submit": "settles"},
+            "document": {"editable": "unsupported_expectation", "activation": "unsupported_expectation",
+                         "link_or_form": "settles_on_navigation"},
         },
         "type": {"value": {"editable": "settles"}},
         "key": {
-            "state": {"enter": "unproved", "other": "settles"},
-            "document": {"enter": "settles_on_navigation", "other": "unsupported_expectation"},
+            "state": {"enter": "unsupported_expectation", "other": "settles"},
+            "document": {"enter": "unsupported_expectation", "other": "unsupported_expectation",
+                         "form_enter": "settles_on_navigation"},
         },
     });
     caps
@@ -4343,6 +4340,19 @@ fn authenticate_with(
     Ok(s)
 }
 
+// The Lab overlay can supply tests that need access to the events module's internals.
+#[cfg(test)]
+#[allow(unused_macros)]
+macro_rules! ipc_event_tests {
+    () => {};
+}
+
+#[cfg(test)]
+#[allow(unused_macros)]
+macro_rules! ipc_budget_tests {
+    () => {};
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
@@ -4357,130 +4367,6 @@ mod budget_tests {
     thread_local! {
         pub(super) static QUEUE_WAITING: std::cell::Cell<Option<mpsc::Sender<()>>> =
             const { std::cell::Cell::new(None) };
-    }
-
-    #[test]
-    fn gtcx_malformed_ack_retains_parser_detail_and_fences_proposal() {
-        use std::os::unix::fs::DirBuilderExt;
-
-        #[derive(Clone, Copy)]
-        enum Response {
-            Malformed(&'static [u8]),
-            Refusal(&'static str),
-        }
-
-        let cases = [
-            (Response::Malformed(b"!"), "proposal_reply_uncertain", 1),
-            (
-                Response::Refusal("invalid_message: legacy"),
-                "proposal_reply_uncertain",
-                1,
-            ),
-            (Response::Refusal("cancelled"), "cancelled", 2),
-        ];
-        let dir = std::env::temp_dir().join(token().unwrap());
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let path = dir.join("socket");
-        let listener = UnixListener::bind(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let timeout = Duration::from_secs(2);
-        let expect_eof = move |mut client: UnixStream| {
-            client.set_read_timeout(Some(timeout)).unwrap();
-            assert_eq!(
-                client.read(&mut [0]).unwrap(),
-                0,
-                "unexpected request bytes"
-            );
-        };
-        let pin = pin_peer(&path).unwrap();
-        expect_eof(listener.accept().unwrap().0);
-
-        let worker = thread::spawn(move || {
-            let serve = |op, proposal_control, response| {
-                let mut ready = [PollFd::new(&listener, PollFlags::IN)];
-                assert_eq!(
-                    poll(&mut ready, Some(&timeout.try_into().unwrap())).unwrap(),
-                    1
-                );
-                let (mut client, _) = listener.accept().unwrap();
-                let end = Instant::now() + timeout;
-                let request: Request = header(&mut client, end).unwrap();
-                request.validate().unwrap();
-                assert_eq!(request.op, op);
-                assert_eq!(request.proposal_control, proposal_control);
-                match response {
-                    Response::Malformed(bytes) => {
-                        send_header(&mut client, bytes, &[], end).unwrap()
-                    }
-                    Response::Refusal(code) => {
-                        reply(
-                            &mut client,
-                            &request.request_id,
-                            Err(Fault::refuse(code)),
-                            end,
-                        )
-                        .unwrap();
-                    }
-                }
-                expect_eof(client);
-            };
-            serve("identity", false, Response::Malformed(b"["));
-            serve("identity", false, Response::Malformed(b"!"));
-            for (response, _, _) in cases {
-                serve("propose", false, response);
-                serve("propose", true, response);
-            }
-            listener
-        });
-        let first = identity(&path, None).unwrap_err();
-        let second = identity(&path, None).unwrap_err();
-        let proposal: Box<crate::action::Proposal> = serde_json::from_value(json!({
-            "run":"run","proposal_id":"id","host":"host","session":"session",
-            "frame":"frame","target":"frame","decision":{
-                "schema":"cu.action/v1","observation":"frame","confidence":1.0,"need_reasoning":null,
-                "action":{"kind":"type","text":"fixture","x":null,"y":null,"keysym":null,
-                          "ms":null,"element_id":null,"mark_id":null},
-                "expectation":{"kind":"state_change","region":null}
-            }
-        }))
-        .unwrap();
-        let outcomes = cases.map(|_| {
-            let direct = call(
-                &path,
-                Operation::Propose {
-                    proposal: proposal.clone(),
-                },
-            );
-            let controlled = ProposalCall::connect(&path, pin, proposal.clone()).unwrap();
-            (direct, controlled.execute(), controlled.execute())
-        });
-        let worker = worker.join();
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
-        assert_eq!(
-            worker.unwrap().accept().unwrap_err().kind(),
-            ErrorKind::WouldBlock
-        );
-        for fault in [&first, &second] {
-            assert_eq!((fault.code.as_str(), fault.rc), ("invalid_message", 2));
-            assert!(!fault.detail.is_empty());
-        }
-        assert_ne!(first.detail, second.detail);
-
-        for ((response, code, rc), (direct, controlled, repeated)) in
-            cases.into_iter().zip(outcomes)
-        {
-            for fault in [direct.err().unwrap(), controlled.unwrap_err()] {
-                assert_eq!((fault.code.as_str(), fault.rc), (code, rc));
-                match response {
-                    Response::Malformed(_) => assert!(fault.detail.contains(&second.detail)),
-                    Response::Refusal("cancelled") => assert_eq!(fault.detail, "cancelled"),
-                    Response::Refusal(legacy) => assert!(fault.detail.contains(legacy)),
-                }
-            }
-            assert_eq!(repeated.unwrap_err().code, "proposal_already_started");
-        }
     }
 
     #[test]
@@ -4533,28 +4419,6 @@ mod budget_tests {
         }
     }
 
-    #[test]
-    fn peer_credentials() {
-        let (a, _) = UnixStream::pair().unwrap();
-        let u = getuid().as_raw();
-        assert!(peer(&a, u).is_ok());
-        assert!(peer(&a, u.wrapping_add(1)).is_err())
-    }
-
-    #[test]
-    fn overlong_socket_is_refused_before_lookup_or_connect() {
-        let path = PathBuf::from(format!("/{}/s", "a".repeat(105)));
-        assert_eq!(path.as_os_str().len(), 108);
-        let fault = authenticate_with(&path, None, |_| panic!("unexpected connect")).unwrap_err();
-        assert_eq!((fault.rc, fault.code.as_str()), (2, "socket_path_too_long"));
-        assert!(fault.detail.contains("108"));
-        assert!(fault.detail.contains("107"));
-        assert_eq!(
-            authenticated(&path, None).unwrap_err().code,
-            "socket_path_too_long"
-        );
-    }
-
     fn calibrated_budget() -> Calibration {
         use crate::budget::{CpuCapacity, PROBE_VERSION, ProbeRound, SAMPLE_COUNT};
         let probe = ProbeRound {
@@ -4571,262 +4435,6 @@ mod budget_tests {
             effective_cpus: Some(2.0),
         };
         Calibration::from_load(Some(probe), Some(probe), cpu)
-    }
-
-    #[test]
-    fn hv013_parent_deadline_bounds_the_child_budget() {
-        // A spent allowance refuses before touching the socket.
-        let missing = std::env::temp_dir().join(token().unwrap());
-        let capture = || Operation::Capture {
-            session: "session".into(),
-        };
-        let spent = call_pinned_within(&missing, capture(), None, crate::action::mono_ns())
-            .err()
-            .unwrap();
-        assert_eq!(spent.code, "deadline");
-        let end = crate::action::mono_ns() + 300_000_000;
-        let report = |budget: &RequestBudget| {
-            serde_json::to_value(budget.report(None, None).unwrap()).unwrap()
-        };
-        let budget = parent_budget(Kind::Ordinary, end).unwrap();
-        let sent = report(&budget);
-        assert!(sent["operation_deadline_ns"].as_u64().unwrap() <= end);
-        assert!(sent["ipc_deadline_ns"].as_u64().unwrap() <= end);
-        assert!(budget.connect_deadline() <= budget.ipc_deadline());
-        let wire = budget.wire().unwrap();
-        assert!(
-            serde_json::to_value(&wire).unwrap()["ipc_ns"]
-                .as_u64()
-                .unwrap()
-                <= 300_000_000
-        );
-        // The resident admits the remainder, not a fresh local allowance.
-        let admitted = wire.admit(
-            Instant::now(),
-            crate::action::mono_ns(),
-            RequestBudget::current(Kind::Ordinary),
-        );
-        let admitted = report(&admitted);
-        assert!(admitted["operation_deadline_ns"].as_u64().unwrap() <= end);
-        assert!(admitted["ipc_deadline_ns"].as_u64().unwrap() <= end);
-        // An unreachable socket fails at its own bound, never after the parent.
-        let refused = call_pinned_within(&missing, capture(), None, end)
-            .err()
-            .unwrap();
-        assert_ne!(refused.code, "");
-        assert!(crate::action::mono_ns() <= end + 50_000_000);
-    }
-
-    #[test]
-    fn stalled_launch_queue_expires_before_dispatch() {
-        let dir = std::env::temp_dir().join(token().unwrap());
-        fs::create_dir(&dir).unwrap();
-        let state = Arc::new(StateCell::new(
-            Service::new(&dir).unwrap(),
-            Flights::default(),
-        ));
-        let held = state.lock().unwrap();
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let calibration = calibrated_budget();
-        let age = Duration::from_secs(114) + Duration::from_millis(850);
-        let began = Instant::now();
-        let began_ns = crate::action::mono_ns() + age.as_nanos() as u64;
-        let started_ns = began_ns - age.as_nanos() as u64;
-        let budget = RequestBudget::at(began - age, started_ns, calibration, Kind::OwnedOpen);
-        let id = token().unwrap();
-        // An invalid launch cannot reach decoding or allocation while the queue is stalled.
-        let mut request =
-            json!({"version":1,"request_id":id,"body_len":0,"op":"open_owned_browser","args":{}});
-        put_budget(&mut request, &budget).unwrap();
-        assert!(request["budget"].is_object());
-        let end = began + Duration::from_secs(2);
-        let worker = {
-            let state = state.clone();
-            thread::spawn(move || {
-                handle_at(server, state, Arc::default(), began, began_ns, calibration)
-            })
-        };
-        send(&mut client, &request, &[], end).unwrap();
-        let fault = receive(&mut client, &id, end, None).err().unwrap();
-        assert!(held.1.opening.is_empty());
-        drop(held);
-        worker.join().unwrap().unwrap();
-        drop(state);
-        fs::remove_dir(dir).unwrap();
-        assert_eq!((fault.rc, fault.code.as_str()), (2, "deadline"));
-        let budget: Value = serde_json::from_str(&fault.detail).unwrap();
-        assert_eq!(budget["exhausted_phase"], "queue");
-        assert_eq!(budget["started_ns"], started_ns);
-        assert_eq!(
-            budget["operation_deadline_ns"],
-            started_ns + 115_000_000_000
-        );
-        assert_eq!(budget["ipc_deadline_ns"], started_ns + 120_000_000_000);
-        assert_eq!(budget["calibration"]["status"], "calibrated");
-        assert_eq!(
-            budget["calibration"]["reference"]["sample_count"],
-            crate::budget::SAMPLE_COUNT
-        );
-        assert_eq!(budget["calibration"]["scale"], 1.0);
-    }
-
-    #[test]
-    fn resident_startup_dispatch_preserves_live_refusals() {
-        let work = std::env::temp_dir().join(token().unwrap());
-        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
-        let state = Arc::new(StateCell::new(
-            Service::new(&work).unwrap(),
-            Flights::default(),
-        ));
-        let placement = || crate::authority::Placement::New {
-            display: ":159".into(),
-            screen: "640x480x24".into(),
-        };
-        let program = Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
-            run: token().unwrap(),
-            placement: placement(),
-            launch: crate::environment::Launch::Argv {
-                argv: vec!["relative".into()],
-            },
-            seeds: None,
-            executable_identity: None,
-        }));
-        // Family admission refuses this request before an executable or X11 is needed.
-        let browser = Operation::OpenOwnedBrowser(Box::new(
-            serde_json::from_value(json!({
-                "run": token().unwrap(),
-                "placement": placement(),
-                "browser_family": "unsupported",
-                "executable_identity":{"path":"/unused","dev":0,"ino":0,"bytes":0,"ctime":[0,0]},
-                "profile_mode":"fresh",
-                "initial_url":"about:blank",
-                "requested_capabilities":["observe"],
-            }))
-            .unwrap(),
-        ));
-        let profile = Operation::ProfileOpen(Box::new(
-            serde_json::from_value(json!({
-                "app": "unsupported",
-                "mode": "launch",
-                "viewer": "none",
-                "route": "observe",
-                "display": ":159",
-            }))
-            .unwrap(),
-        ));
-        let legacy = [
-            (
-                Operation::Open {
-                    display: ":159".into(),
-                    seed: "x".repeat(4097),
-                },
-                "invalid_seed",
-            ),
-            (
-                Operation::OpenAct {
-                    run: "invalid/run".into(),
-                    display: ":159".into(),
-                    seed: String::new(),
-                    visual: true,
-                },
-                "invalid_run",
-            ),
-            (
-                Operation::OpenFixture {
-                    run: token().unwrap(),
-                    display: ":159".into(),
-                    url: "about:blank".into(),
-                    title: "HV012".into(),
-                },
-                "invalid_arguments",
-            ),
-        ];
-        for (op, kind, reserve, code) in [
-            (
-                profile,
-                Kind::Ordinary,
-                Duration::from_millis(2250),
-                "unknown_application",
-            ),
-            (
-                program,
-                Kind::Ordinary,
-                Duration::from_millis(2250),
-                "invalid_arguments",
-            ),
-            (
-                browser,
-                Kind::OwnedOpen,
-                Duration::from_millis(5250),
-                "unsupported_browser_family",
-            ),
-        ]
-        .into_iter()
-        .chain(legacy.map(|(op, code)| (op, Kind::Ordinary, Duration::from_millis(2250), code)))
-        {
-            for expired in [false, true] {
-                let (mut client, server) = UnixStream::pair().unwrap();
-                let id = token().unwrap();
-                let ingress = Instant::now();
-                let ingress_ns = crate::action::mono_ns();
-                // Expire construction only. Queue and reply must still have time.
-                let age = if expired {
-                    Duration::from_millis(10250) - reserve
-                } else {
-                    Duration::from_millis(200)
-                };
-                let calibration = calibrated_budget();
-                let sent = RequestBudget::at(
-                    ingress - age,
-                    ingress_ns - age.as_nanos() as u64,
-                    calibration,
-                    kind,
-                )
-                .limit(Duration::from_secs(10));
-                let mut request = envelope(&op, &id).unwrap();
-                let operation = request["op"].as_str().unwrap().to_owned();
-                put_budget(&mut request, &sent).unwrap();
-                let admitted = sent.wire().unwrap().admit(
-                    ingress,
-                    ingress_ns,
-                    RequestBudget::at(ingress, ingress_ns, calibration, kind),
-                );
-                let end = sent.ipc_deadline();
-                send(&mut client, &request, &[], end).unwrap();
-                handle_at(
-                    server,
-                    state.clone(),
-                    Arc::default(),
-                    ingress,
-                    ingress_ns,
-                    calibration,
-                )
-                .unwrap();
-                let fault = receive(&mut client, &id, end, None).err().unwrap();
-                if expired {
-                    assert_eq!(
-                        (fault.rc, fault.code.as_str()),
-                        (2, "deadline"),
-                        "{operation}"
-                    );
-                    let report: Value = serde_json::from_str(&fault.detail).unwrap();
-                    assert_eq!(report["exhausted_phase"], "operation");
-                    assert_eq!(report["started_ns"], ingress_ns - age.as_nanos() as u64);
-                } else {
-                    assert_eq!(
-                        (fault.rc, fault.code.as_str(), fault.detail.as_str()),
-                        (2, code, code)
-                    );
-                }
-                assert_eq!(
-                    crate::authority::AUDISS39_OPEN_CUTOFF.take(),
-                    Some(admitted.operation_deadline() - reserve),
-                    "{operation}",
-                );
-            }
-        }
-        assert!(fs::read_dir(&work).unwrap().next().is_none());
-        fs::remove_dir(&work).unwrap();
     }
 
     #[test]
@@ -5277,43 +4885,7 @@ mod budget_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn full_connect_queue_reuses_the_original_deadline() {
-        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-        let path = std::env::temp_dir().join(token().unwrap());
-        let listener = net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::NONBLOCK,
-            None,
-        )
-        .unwrap();
-        net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
-        net::listen(&listener, 0).unwrap();
-        let _held = connect_local(&path).unwrap();
-        let started = Instant::now();
-        let end = started + Duration::from_millis(75);
-        let fault = connect_until(&path, end).unwrap_err();
-        let elapsed = started.elapsed();
-        let _first = net::accept(&listener).unwrap();
-        assert_eq!(
-            net::accept(&listener).unwrap_err(),
-            rustix::io::Errno::AGAIN
-        );
-        fs::remove_file(path).unwrap();
-        assert_eq!(fault.code, "deadline");
-        assert!(
-            elapsed >= Duration::from_millis(75) && elapsed < Duration::from_secs(1),
-            "{elapsed:?}"
-        );
-    }
-}
-
-// The Lab overlay can supply tests that need access to the events module's internals.
-#[cfg(test)]
-#[allow(unused_macros)]
-macro_rules! ipc_event_tests {
-    () => {};
+    ipc_budget_tests!();
 }
 
 pub mod events {

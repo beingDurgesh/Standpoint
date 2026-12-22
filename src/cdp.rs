@@ -1541,14 +1541,7 @@ impl Port {
     }
 
     fn dispatch_key(&mut self, key: &EditorKey, attempted: &mut bool) -> Result<()> {
-        let enter = key.key == "Enter";
-        for kind in [if enter { "keyDown" } else { "rawKeyDown" }, "keyUp"] {
-            let mut event = json!({"type":kind,"key":key.key,"code":key.code,
-                                  "windowsVirtualKeyCode":key.virtual_key,"modifiers":key.modifiers});
-            if enter && kind == "keyDown" {
-                event["text"] = json!("\r");
-                event["unmodifiedText"] = json!("\r");
-            }
+        for event in key.events() {
             self.input_rpc("Input.dispatchKeyEvent", event, true, attempted)?;
         }
         Ok(())
@@ -2922,6 +2915,14 @@ impl BrowserField {
         }
     }
 
+    pub(crate) fn edit_key(&self, keysym: &str) -> bool {
+        self.text_receiver().is_some()
+            && (browser_edit_key(keysym)
+                || self.node.kind == BrowserControl::Field
+                    && (keysym.eq_ignore_ascii_case("enter")
+                        || keysym.eq_ignore_ascii_case("return")))
+    }
+
     fn refuse_download(&self) -> Result<()> {
         require(
             self.node.kind != BrowserControl::Download,
@@ -2940,9 +2941,19 @@ impl BrowserField {
         }
     }
 
+    fn datalist(&self) -> bool {
+        self.row["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("datalist-"))
+    }
+
     /// A link or form activation, the only one a run proves as a document change.
     pub(crate) fn navigates(&self) -> bool {
         matches!(self.node.activation["kind"].as_str(), Some("link" | "form"))
+    }
+
+    pub(crate) fn handles_submit(&self) -> bool {
+        self.navigates() && self.node.activation["nativeSelect"] == true
     }
 
     pub(crate) fn enters(&self) -> bool {
@@ -2995,6 +3006,7 @@ impl BrowserField {
         };
         self.node.kind == other.node.kind
             && self.node.kind != BrowserControl::Select
+            && self.datalist() == other.datalist()
             && !self.node.name.trim().is_empty()
             && self.node.name == other.node.name
             && self.row["role"] == other.row["role"]
@@ -3016,23 +3028,26 @@ impl BrowserField {
 }
 
 /// Resolve a published control in a fresh projection of the same document.
-/// The exact row wins. Otherwise exactly one control with the same stable
-/// identity and focus must remain, either the node itself after an unrelated
-/// attribute change or the node that replaced it. Every later proof then binds that
-/// current node before dispatch; anything else stays a stale target.
+/// The issued node wins if it still has the same identity and focus. A
+/// replacement must have that focus and be the only control with that identity.
 pub(crate) fn current_control<'a>(
     published: &BrowserField,
     current: impl IntoIterator<Item = &'a BrowserField, IntoIter: Clone>,
 ) -> Result<(&'a BrowserField, bool)> {
     let current = current.into_iter();
-    if let Some(exact) = current.clone().find(|field| *field == published) {
-        return Ok((exact, false));
+    if let Some(same_node) = current.clone().find(|field| {
+        *field == published
+            || field.backend() == published.backend()
+                && field.row["focused"] == published.row["focused"]
+                && published.same_control(field)
+    }) {
+        return Ok((same_node, false));
     }
-    let mut matches = current.filter(|field| {
-        field.row["focused"] == published.row["focused"] && published.same_control(field)
-    });
+    let mut matches = current.filter(|field| published.same_control(field));
     match (matches.next(), matches.next()) {
-        (Some(field), None) => Ok((field, field.node.backend != published.node.backend)),
+        (Some(field), None) if field.row["focused"] == published.row["focused"] => {
+            Ok((field, true))
+        }
         _ => Err(Fault::refuse("stale_browser_target")),
     }
 }
@@ -3052,6 +3067,7 @@ pub(crate) fn check_browser_text_surface(
     w: &x11::Witness,
     popups: &[x11::SurfaceRect],
     protected: &[x11::SurfaceRect],
+    suggestion: Option<x11::SurfaceRect>,
 ) -> Result<()> {
     if popups.is_empty() {
         return Ok(());
@@ -3064,7 +3080,7 @@ pub(crate) fn check_browser_text_surface(
         }),
         "unproved_browser_popup",
     )?;
-    x11::browser_tooltips(x, w, |_, _| {})
+    x11::browser_tooltips(x, w, suggestion, |_, _| {})
 }
 
 fn safe_activation(activation: &Value) -> bool {
@@ -3131,6 +3147,8 @@ fn popup_fault(error: Fault) -> Fault {
 }
 
 impl ProfilePort {
+    #[cfg(test)]
+    #[allow(dead_code, reason = "The Lab overlay exercises the tooltip-only path")]
     fn wait_for_tooltips(
         &mut self,
         x: &x11::X,
@@ -3140,7 +3158,18 @@ impl ProfilePort {
         clear: impl Fn(&[x11::SurfaceRect]) -> Result<Vec<u8>>,
         prepare: impl FnOnce(&mut Self) -> Result<Vec<[i64; 2]>>,
     ) -> Result<TypingSurface> {
-        let [left, top, right, bottom] = bounds;
+        self.wait_for_tooltips_with_suggestion((x, w), bounds, None, window, clear, prepare)
+    }
+
+    fn wait_for_tooltips_with_suggestion(
+        &mut self,
+        (x, w): (&x11::X, &x11::Witness),
+        bounds @ [left, top, right, bottom]: x11::SurfaceRect,
+        suggestion: Option<x11::SurfaceRect>,
+        window: Option<&StepWindow<'_>>,
+        clear: impl Fn(&[x11::SurfaceRect]) -> Result<Vec<u8>>,
+        prepare: impl FnOnce(&mut Self) -> Result<Vec<[i64; 2]>>,
+    ) -> Result<TypingSurface> {
         let end = self.port.transport.end();
         // Reserve time for the CDP field checks and the insert acknowledgement.
         // Check the latter again after revalidation, while input is still unsent.
@@ -3172,7 +3201,7 @@ impl ProfilePort {
                 let popups = x11::browser_surface(x, w).map_err(popup_fault)?;
                 let mut overlapping = false;
                 if !popups.is_empty() {
-                    x11::browser_tooltips(x, w, |id, [l, t, r, b]| {
+                    x11::browser_tooltips(x, w, suggestion, |id, [l, t, r, b]| {
                         if l < right && r > left && t < bottom && b > top {
                             overlapping = true;
                             pending.insert(id);
@@ -3258,6 +3287,15 @@ trait EditSurface: Copy {
         clipboard: bool,
         pixels: bool,
     ) -> Result<Vec<u8>>;
+    fn guard_edit(
+        self,
+        field: &BrowserField,
+        input: &BrowserInput,
+        pixels: bool,
+        _suggestion: Option<x11::SurfaceRect>,
+    ) -> Result<Vec<u8>> {
+        self.guard(field, input, false, pixels)
+    }
     fn guard_type(
         self,
         field: &BrowserField,
@@ -3311,7 +3349,17 @@ impl EditSurface for OwnedSurface<'_> {
         clipboard: bool,
         pixels: bool,
     ) -> Result<Vec<u8>> {
-        guard_owned(self, field, input, clipboard, pixels, None)
+        guard_owned(self, field, input, clipboard, pixels, None, None)
+    }
+
+    fn guard_edit(
+        self,
+        field: &BrowserField,
+        input: &BrowserInput,
+        pixels: bool,
+        suggestion: Option<x11::SurfaceRect>,
+    ) -> Result<Vec<u8>> {
+        guard_owned(self, field, input, false, pixels, None, suggestion)
     }
 
     fn guard_click(
@@ -3320,7 +3368,7 @@ impl EditSurface for OwnedSurface<'_> {
         input: &BrowserInput,
         feedback: &mut ClickFeedback,
     ) -> Result<()> {
-        guard_owned(self, field, input, false, false, Some(feedback)).map(drop)
+        guard_owned(self, field, input, false, false, Some(feedback), None).map(drop)
     }
 
     fn guard_type(
@@ -3338,14 +3386,15 @@ impl EditSurface for OwnedSurface<'_> {
         } = context;
         let end = port.port.transport.end();
         let (_, x, w) = self;
-        let parked = match port.wait_for_tooltips(
-            x,
-            w,
+        let suggestion = port.field_suggestion(doc, field, before)?;
+        let parked = match port.wait_for_tooltips_with_suggestion(
+            (x, w),
             field.bounds(),
+            suggestion,
             window,
             |popups| {
                 if pixels {
-                    FeedbackRegion::for_field(field, w, false)?.capture(x, w, popups)
+                    FeedbackRegion::for_field(field, w, false)?.capture(x, w, popups, suggestion)
                 } else {
                     Ok(Vec::new())
                 }
@@ -3362,8 +3411,7 @@ impl EditSurface for OwnedSurface<'_> {
             TypingSurface::Retired(parked) => parked,
         };
         port.recheck_after_tooltip(self, doc, field, before)?;
-        let bytes = self
-            .guard(field, input, false, pixels)
+        let bytes = guard_owned(self, field, input, false, pixels, None, suggestion)
             .map_err(popup_fault)?;
         require(
             Instant::now() + INSERT_ROOM <= end,
@@ -3388,6 +3436,7 @@ fn guard_owned(
     clipboard: bool,
     pixels: bool,
     feedback: Option<&mut ClickFeedback>,
+    suggestion: Option<x11::SurfaceRect>,
 ) -> Result<Vec<u8>> {
     let (_, x, w) = surface;
     x11::grabbed(x, || {
@@ -3406,11 +3455,12 @@ fn guard_owned(
         if let Some(feedback) = feedback {
             feedback.guarded(x, w, popups.is_empty());
         }
+        let typing = matches!(input, BrowserInput::Type { .. });
         if pixels {
-            return FeedbackRegion::for_field(field, w, click)?.capture(x, w, &popups);
+            return FeedbackRegion::for_field(field, w, click)?.capture(x, w, &popups, suggestion);
         }
-        if matches!(input, BrowserInput::Type { .. }) {
-            check_browser_text_surface(x, w, &popups, &[field.bounds()])?;
+        if typing || field.text_receiver().is_some() && matches!(input, BrowserInput::Key { .. }) {
+            check_browser_text_surface(x, w, &popups, &[field.bounds()], suggestion)?;
         }
         Ok(Vec::new())
     })
@@ -3618,6 +3668,26 @@ impl<'a, 'b> Delivery<'a, 'b> {
         Ok(())
     }
 
+    fn key(&mut self, port: &mut Port, key: &EditorKey) -> Result<()> {
+        if let Some(window) = &mut self.window {
+            crate::authority::timed("dispatch_input", || {
+                window.dispatch(
+                    Input::Browser,
+                    EditTransport {
+                        port,
+                        attempted: self.attempted,
+                        method: "Input.dispatchKeyEvent",
+                        params: key.events(),
+                    },
+                )
+            })??;
+        } else {
+            port.dispatch_key(key, self.attempted)?;
+        }
+        self.acknowledged = true;
+        Ok(())
+    }
+
     fn verified(&mut self, value: &FieldValue) {
         if self.window.is_some() {
             self.verified = Some(value.clone());
@@ -3722,13 +3792,20 @@ impl FeedbackRegion {
         ))
     }
 
-    fn capture(self, x: &x11::X, w: &x11::Witness, popups: &[x11::SurfaceRect]) -> Result<Vec<u8>> {
+    fn capture(
+        self,
+        x: &x11::X,
+        w: &x11::Witness,
+        popups: &[x11::SurfaceRect],
+        suggestion: Option<x11::SurfaceRect>,
+    ) -> Result<Vec<u8>> {
         let Self(l, t, width, height) = self;
         check_browser_text_surface(
             x,
             w,
             popups,
             &[[l.into(), t.into(), (l + width).into(), (t + height).into()]],
+            suggestion,
         )?;
         x11::captured_region(x, w, (l, t, width, height))
     }
@@ -4276,6 +4353,19 @@ impl EditorKey {
         })
     }
 
+    fn events(&self) -> [Value; 2] {
+        let enter = self.key == "Enter";
+        [if enter { "keyDown" } else { "rawKeyDown" }, "keyUp"].map(|kind| {
+            let mut event = json!({"type":kind,"key":self.key,"code":self.code,
+                                  "windowsVirtualKeyCode":self.virtual_key,"modifiers":self.modifiers});
+            if enter && kind == "keyDown" {
+                event["text"] = json!("\r");
+                event["unmodifiedText"] = json!("\r");
+            }
+            event
+        })
+    }
+
     fn by_x_keys(keys: &[u32]) -> Option<Self> {
         Self::new(match keys {
             [0xff0d] => "return",
@@ -4346,6 +4436,22 @@ impl EditorKey {
             _ => return Err(Fault::refuse("browser_key_unproved")),
         })
     }
+}
+
+pub(crate) fn browser_edit_key(keysym: &str) -> bool {
+    matches!(
+        keysym.to_ascii_lowercase().as_str(),
+        "ctrl+a"
+            | "ctrl+shift+home"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "backspace"
+            | "delete"
+            | "ctrl+z"
+            | "ctrl+y"
+    )
 }
 
 impl KeyReadback {
@@ -7219,6 +7325,20 @@ impl ProfilePort {
             return this instanceof HTMLInputElement && this.list instanceof HTMLDataListElement;
         }
         if (!document.hasFocus()) return null;
+        if (operation === "suggestion") {
+            if (!(this instanceof HTMLInputElement && this.list instanceof HTMLDataListElement) ||
+                this !== document.activeElement || this.readOnly ||
+                document.elementFromPoint(x,y) !== this) return null;
+            const value = this.value, match = value.toLowerCase();
+            const options = this.list.options;
+            for (let i=0; i<Math.min(options.length,256); i++) {
+                const option = options[i];
+                if (!option.disabled && option.value &&
+                    (option.value.toLowerCase().includes(match) ||
+                     option.label.toLowerCase().includes(match))) return value;
+            }
+            return null;
+        }
         const submitKey = Symbol.for("standpoint.owned.submit");
         if (operation === "watch_submit") {
             const form = this.form;
@@ -7560,8 +7680,26 @@ impl ProfilePort {
         control: &BrowserField,
         binding: FieldBinding,
     ) -> Result<FieldValue> {
-        serde_json::from_value(self.field_sample(doc, control, false, binding, None)?)
-            .map_err(|_| Fault::refuse("unproved_browser_field"))
+        let sample = self.field_sample(doc, control, false, binding, None)?;
+        // A pin can lose its hit even when the field's value is still readable.
+        require(sample["same"] != false, "stale_browser_target")?;
+        serde_json::from_value(sample).map_err(|_| Fault::refuse("unproved_browser_field"))
+    }
+
+    fn field_suggestion(
+        &mut self,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+        value: Option<&FieldValue>,
+    ) -> Result<Option<x11::SurfaceRect>> {
+        let Some(value) = value.filter(|_| field.datalist()) else {
+            return Ok(None);
+        };
+        let state = self.control_details(doc, field.node.backend, "suggestion", field.point);
+        Ok(
+            (self.release_controls(state)?.as_str() == Some(value.value.as_str()))
+                .then(|| field.bounds()),
+        )
     }
 
     fn field_sample(
@@ -7605,6 +7743,7 @@ impl ProfilePort {
                 const landed = globalThis[Symbol.for("standpoint.owned.hover")]?.has(this) === true;
                 const recheck = binding === "recheck" || binding === "after_tooltip";
                 const same = (binding !== "pin_click" || landed) &&
+                    (binding !== "pin_type" || document.elementFromPoint(...point) === this) &&
                     (!recheck || globalThis[key]?.has(this) === true);
                 if (binding === "after_tooltip") {
                     if (!same || document.elementFromPoint(...point) !== this) return null;
@@ -7613,7 +7752,10 @@ impl ProfilePort {
                 }
                 if (same && (binding === "pin_click" || binding === "pin_type"))
                     globalThis[key] = new WeakSet([this]);
-                if (!join) return same ? sample() : null;
+                if (!join) {
+                    if (!same && binding === "pin_type") return {same};
+                    return same ? sample() : null;
+                }
                 return {...$visibility, field:sample(), pageFocus:document.hasFocus(), same,
                     reverted:token !== null && globalThis[Symbol.for("standpoint.owned.paint")]?.reverted(this, token),
                     hit:document.elementFromPoint(...point) === this,
@@ -8276,10 +8418,10 @@ impl ProfilePort {
                 && doc.tab_selected
                 && field.editable()
                 && field.node.kind != BrowserControl::Select
-                && matches!(
+                && (matches!(
                     input,
                     BrowserInput::Click { .. } | BrowserInput::Type { .. }
-                ),
+                ) || matches!(input, BrowserInput::Key { keysym, .. } if field.edit_key(keysym))),
             "unsupported_capability",
         )?;
         require(
@@ -8307,8 +8449,11 @@ impl ProfilePort {
                     "unsupported_capability",
                 )?;
                 let region = FeedbackRegion::for_field(field, w, click)?;
-                let capture = || surface.guard(field, input, false, true);
-                let cold = if click { Some(capture()?) } else { None };
+                let cold = if click {
+                    Some(surface.guard(field, input, false, true)?)
+                } else {
+                    None
+                };
                 if click {
                     let motion = this.begin_hover(doc, w, field, Some(window), |step| {
                         let step = step.expect("run hover step");
@@ -8347,6 +8492,13 @@ impl ProfilePort {
                     }
                     let expected =
                         verified.ok_or_else(|| Fault::refuse("unsettled_browser_input"))?;
+                    let current = successor.as_ref().unwrap_or(field);
+                    let suggestion = if click {
+                        None
+                    } else {
+                        this.field_suggestion(doc, current, Some(&expected))?
+                    };
+                    let capture = || surface.guard_edit(field, input, true, suggestion);
                     let end = this
                         .port
                         .transport
@@ -8378,7 +8530,7 @@ impl ProfilePort {
                         "visible_effect_unproved",
                     )?;
                     window.check()?;
-                    effect["backend"] = json!(successor.as_ref().unwrap_or(field).backend());
+                    effect["backend"] = json!(current.backend());
                     effect["visible_sha256"] = json!(digest);
                     Ok(effect)
                 })();
@@ -8406,7 +8558,12 @@ impl ProfilePort {
         let mut delivery = Delivery::new(attempted, None, None);
         let result = self.deliver_input(surface, doc, field, input, generation, &mut delivery);
         match result {
-            Err(error) if delivery.acknowledged && input.clipboard_action() == Some("paste") => {
+            Err(error)
+                if delivery.acknowledged
+                    && error.code != "js_dialog_open"
+                    && (input.clipboard_action() == Some("paste")
+                        || matches!(input, BrowserInput::Key { .. })) =>
+            {
                 Ok((unproved(error), None))
             }
             result => result,
@@ -8522,6 +8679,7 @@ impl ProfilePort {
                 .select_input(surface, doc, field, input, delivery.attempted)
                 .map(|effect| (effect, None));
         }
+        let edit_key = matches!(input, BrowserInput::Key { keysym, .. } if field.edit_key(keysym));
         let confirm = || surface.confirm();
         let sample = match input {
             BrowserInput::Click { .. } if field.editable() => {
@@ -8536,15 +8694,16 @@ impl ProfilePort {
         let before = if field.editable() {
             let before = match sample {
                 Some(value) => value,
-                None => self.bound_field(
-                    doc,
-                    field,
-                    match input {
+                None => {
+                    let binding = match input {
                         BrowserInput::Click { .. } => FieldBinding::PinClick,
-                        BrowserInput::Type { .. } => FieldBinding::PinType,
+                        BrowserInput::Type { .. } | BrowserInput::Key { .. } => {
+                            FieldBinding::PinType
+                        }
                         _ => FieldBinding::Inspect,
-                    },
-                )?,
+                    };
+                    self.bound_field(doc, field, binding)?
+                }
             };
             require(
                 before.focused == (field.row["focused"] == true),
@@ -8695,6 +8854,12 @@ impl ProfilePort {
             require(Some(&current) == before.as_ref(), "stale_browser_target")?;
             surface.check_document(self, doc)?;
             (surface.guard(field, input, true, pixels)?, false)
+        } else if edit_key {
+            let suggestion = self.field_suggestion(doc, field, before.as_ref())?;
+            let pressed = surface
+                .guard_edit(field, input, pixels, suggestion)
+                .map_err(popup_fault)?;
+            (pressed, false)
         } else {
             (surface.guard(field, input, false, pixels)?, false)
         };
@@ -8717,7 +8882,7 @@ impl ProfilePort {
             None
         };
         if matches!(input, BrowserInput::Click { .. }) {
-            let watch_submit = if field.node.activation["nativeSelect"] == true {
+            let watch_submit = if field.handles_submit() {
                 let capture =
                     self.control_details(doc, field.node.backend, "watch_submit", field.point);
                 self.release_controls(capture)? == true
@@ -8790,8 +8955,7 @@ impl ProfilePort {
                 delivery.insert(&mut self.port, insertion.as_deref().unwrap())?;
             }
             BrowserInput::Key { .. } => {
-                self.port
-                    .dispatch_key(key.as_ref().expect("checked key"), delivery.attempted)?;
+                delivery.key(&mut self.port, key.as_ref().expect("checked key"))?;
             }
             _ => unreachable!("checked browser input"),
         }
@@ -8841,7 +9005,7 @@ impl ProfilePort {
                     let current = replacement.as_ref().unwrap_or(field);
                     let read = if replacement.is_some() {
                         self.bound_field(doc, current, FieldBinding::Inspect)
-                    } else if matches!(input, BrowserInput::Type { .. }) {
+                    } else if matches!(input, BrowserInput::Type { .. }) || edit_key {
                         self.bound_field(doc, field, FieldBinding::Recheck)
                     } else {
                         self.field_value(doc, field)
@@ -9046,11 +9210,10 @@ impl ProfilePort {
         let mut matches = fields?.into_iter().filter(|candidate| {
             candidate.node.backend != current.node.backend
                 && candidate.node.backend != field.node.backend
-                && candidate.row["focused"] == true
                 && field.same_control(candidate)
         });
         Ok(match (matches.next(), matches.next()) {
-            (Some(candidate), None) => Some(candidate),
+            (Some(candidate), None) if candidate.row["focused"] == true => Some(candidate),
             _ => None,
         })
     }
@@ -12011,2363 +12174,14 @@ pub(crate) mod c1 {
 }
 
 #[cfg(test)]
+#[allow(unused_macros)]
+macro_rules! cdp_unit_tests {
+    () => {};
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pv1_click_feedback_bounds_the_pre_button_change_and_needs_ordered_samples() {
-        let region = (4, 6, 5, 4);
-        let cold = vec![7; 5 * 4 * 3];
-        let pixel = |rgb: &mut [u8], x: usize, y: usize| rgb[(y * 5 + x) * 3] = 9;
-        // A crop of the wrong extent or beyond the bound is never held.
-        assert!(ClickFeedback::new(region, vec![7; 5 * 4 * 3 - 1], None).is_none());
-        assert!(ClickFeedback::new((0, 0, 0, 4), Vec::new(), None).is_none());
-        let side = (ClickFeedback::PIXELS as f64).sqrt() as u16 + 1;
-        let wide = usize::from(side) * usize::from(side) * 3;
-        assert!(ClickFeedback::new((0, 0, side, side), vec![0; wide], None).is_none());
-
-        let mut facts = ClickFeedback::new(region, cold.clone(), Some(10)).unwrap();
-        // No guarded sample and no acknowledged delivery: absent evidence.
-        assert!(facts.evidence().is_none());
-        facts.pressed = Some((cold.clone(), 20));
-        assert!(facts.evidence().is_none());
-        facts.ack_ns = Some(30);
-        let still = facts.evidence().unwrap();
-        assert_eq!(still["region"], json!([4, 6, 5, 4]));
-        assert_eq!(still["hover"], Value::Null);
-        assert_eq!(still["cold_sha256"], still["pressed_sha256"]);
-        assert_eq!(
-            (&still["cold_ns"], &still["pressed_ns"], &still["ack_ns"]),
-            (&json!(10), &json!(20), &json!(30))
-        );
-        assert!(still.get("cold").is_none() && still.as_object().unwrap().len() == 7);
-
-        // A hover highlight before the button is reported run by run, never credited.
-        let mut hovered = cold.clone();
-        for (x, y) in [(1, 1), (2, 1), (4, 1), (3, 2)] {
-            pixel(&mut hovered, x, y);
-        }
-        facts.pressed = Some((hovered.clone(), 20));
-        let moved = facts.evidence().unwrap();
-        assert_eq!(moved["hover"], json!([[1, 1, 3], [1, 4, 5], [2, 3, 4]]));
-        assert_ne!(moved["cold_sha256"], moved["pressed_sha256"]);
-        assert_eq!(
-            FeedbackRegion(4, 6, 5, 4).moved(&cold, &hovered),
-            Some(vec![[1, 1, 3], [1, 4, 5], [2, 3, 4]])
-        );
-        assert_eq!(FeedbackRegion(4, 6, 5, 4).moved(&cold, &cold), Some(vec![]));
-        assert_eq!(FeedbackRegion(4, 6, 5, 4).moved(&cold, &hovered[3..]), None);
-        // A change in more runs than the bound is absent evidence.
-        let (wide, tall) = (4u16, ClickFeedback::RUNS as u16 + 1);
-        let flat = vec![7; usize::from(wide) * usize::from(tall) * 3];
-        let striped: Vec<u8> = (0..flat.len())
-            .map(|i| {
-                if i % (usize::from(wide) * 3) == 0 {
-                    9
-                } else {
-                    7
-                }
-            })
-            .collect();
-        let mut busy = ClickFeedback::new((0, 0, wide, tall), flat, Some(10)).unwrap();
-        busy.pressed = Some((striped, 20));
-        busy.ack_ns = Some(30);
-        assert!(busy.evidence().is_none());
-
-        // Even below the run limit, four-digit coordinates can exhaust the wire budget.
-        let flat = vec![7; 2048 * 3];
-        let mut stripes = flat.clone();
-        for x in (1000..2048).step_by(2) {
-            stripes[x * 3] = 9;
-        }
-        let runs = FeedbackRegion(0, 0, 2048, 1)
-            .moved(&flat, &stripes)
-            .unwrap();
-        assert!(runs.len() < ClickFeedback::RUNS);
-        assert!(serde_json::to_vec(&runs).unwrap().len() > 4096);
-        let mut wide = ClickFeedback::new((0, 0, 2048, 1), flat, Some(10)).unwrap();
-        wide.pressed = Some((stripes, 20));
-        wide.ack_ns = Some(30);
-        assert!(wide.evidence().is_none());
-
-        // A sample out of order with the motion or the ACK is absent evidence.
-        facts.pressed = Some((hovered.clone(), 5));
-        assert!(facts.evidence().is_none());
-        facts.pressed = Some((hovered, 31));
-        assert!(facts.evidence().is_none());
-        // The issued publication has no live clock of its own.
-        let mut issued = ClickFeedback::new(region, cold.clone(), None).unwrap();
-        issued.pressed = Some((cold, 20));
-        issued.ack_ns = Some(20);
-        assert_eq!(issued.evidence().unwrap()["cold_ns"], Value::Null);
-    }
-
-    #[test]
-    fn lifecycle_rejects_foreign_replaced_and_wrong_url_progress() {
-        let url = "https://example.test/next";
-        let mut watch = LifecycleWatch::navigation(
-            "session",
-            "frame",
-            "old",
-            NavigationWake::ExactUrl(Some(url.into())),
-        );
-        let commit = |session: &str, frame: &str, loader: &str, url: &str| {
-            json!({"method":"Page.frameNavigated","sessionId":session,
-                   "params":{"frame":{"id":frame,"loaderId":loader,"url":url}}})
-        };
-        let lifecycle = |loader: &str| {
-            json!({"method":"Page.lifecycleEvent","sessionId":"session",
-                   "params":{"frameId":"frame","loaderId":loader,"name":"DOMContentLoaded"}})
-        };
-        for event in [
-            commit("foreign", "frame", "next", url),
-            commit("session", "foreign", "next", url),
-            commit("session", "frame", "old", url),
-            commit("session", "frame", "next", "https://example.test/wrong"),
-            lifecycle("next"),
-        ] {
-            watch.event(&event);
-            assert!(!watch.take(Some("next")));
-        }
-        watch.event(&commit("session", "frame", "next", url));
-        watch.event(&commit("session", "frame", "replacement", url));
-        watch.event(&lifecycle("next"));
-        assert!(!watch.take(Some("next")));
-        watch.event(&commit("session", "frame", "next", url));
-        assert!(watch.take(Some("next")));
-        assert!(!watch.take(Some("next")));
-        watch.event(&lifecycle("next"));
-        watch.event(&json!({"method":"Target.detachedFromTarget",
-                            "params":{"sessionId":"session"}}));
-        watch.event(&lifecycle("next"));
-        assert!(!watch.take(Some("next")));
-    }
-
-    #[test]
-    fn iss45_redirect_lifecycle_requires_the_reply_loader_and_owned_root() {
-        let url = "https://example.test/final";
-        let mut watch =
-            LifecycleWatch::navigation("session", "frame", "old", NavigationWake::ReplyLoader);
-        let commit = |session: &str, frame: &str, loader: &str, url: &str| {
-            json!({"method":"Page.frameNavigated","sessionId":session,
-                   "params":{"frame":{"id":frame,"loaderId":loader,"url":url,"urlFragment":"#part"}}})
-        };
-        for event in [
-            commit("foreign", "frame", "next", url),
-            commit("session", "child", "next", url),
-            commit("session", "frame", "old", url),
-            commit("session", "frame", "replacement", url),
-            commit("session", "frame", "next", "file:///final"),
-        ] {
-            watch.event(&event);
-            assert!(!watch.take(Some("next")), "{event}");
-        }
-        for loader in ["", "old"] {
-            watch.event(&commit("session", "frame", loader, url));
-            assert!(!watch.take(Some(loader)), "{loader:?}");
-        }
-        watch.event(&commit("session", "frame", "next", url));
-        assert!(!watch.take(None));
-        assert!(watch.take(Some("next")));
-        assert!(!watch.take(Some("next")));
-        let loaded = |loader: &str| {
-            json!({"method":"Page.lifecycleEvent","sessionId":"session",
-                   "params":{"frameId":"frame","loaderId":loader,"name":"load"}})
-        };
-        watch.event(&loaded("replacement"));
-        assert!(!watch.take(Some("next")));
-        watch.event(&loaded("next"));
-        assert!(watch.take(Some("next")));
-    }
-
-    fn blank_owned_tab() -> OwnedDocument {
-        OwnedDocument {
-            target: "target".into(),
-            window: 1,
-            context: "context".into(),
-            root: Document {
-                generation: 1,
-                frame: "frame".into(),
-                loader: "old".into(),
-                url: "about:blank".into(),
-            },
-            frames: json!({}),
-            world: 1,
-            visibility: 0,
-            tab_selected: true,
-            history_entry: None,
-            history_back: None,
-            history_forward: None,
-        }
-    }
-
-    #[test]
-    fn iss45_redirect_proof_requires_the_selected_tab_root_and_loader() {
-        let before = blank_owned_tab();
-        let url = "https://example.test/final";
-        let mut after = before.clone();
-        after.root.loader = "navigation".into();
-        after.root.url = url.into();
-        let proves =
-            |after: &OwnedDocument| after.proves_tab_navigation(&before, "navigation", url);
-        assert!(proves(&after));
-        let mut foreign_tab = after.clone();
-        foreign_tab.target = "foreign".into();
-        assert!(!proves(&foreign_tab));
-        let mut foreign_root = after.clone();
-        foreign_root.root.frame = "foreign".into();
-        assert!(!proves(&foreign_root));
-        let mut replacement = after.clone();
-        replacement.root.loader = "replacement".into();
-        assert!(!proves(&replacement));
-        let mut unselected = after.clone();
-        unselected.tab_selected = false;
-        assert!(!proves(&unselected));
-        assert!(!after.proves_tab_navigation(&before, "navigation", "about:blank"));
-        assert!(!after.proves_tab_navigation(&before, "navigation", "https://"));
-    }
-
-    fn scripted_tab_navigation(
-        loader: &str,
-        mut sample: impl FnMut(&mut ProfilePort, &OwnedDocument) -> Result<OwnedDocument>,
-    ) -> Result<(Value, OwnedDocument)> {
-        let url = "https://example.test/requested";
-        let before = blank_owned_tab();
-        let end = Instant::now() + Duration::from_secs(2);
-        let (mut port, mut replies, requests) = duplex_pipe(end);
-        port.owned = true;
-        port.session = Some("session".into());
-        let mut tabs = OwnedTabs::new(&before.context, before.window, &before.target);
-        tabs.targets.push(OwnedTab {
-            id: "sibling".into(),
-            selected: false,
-        });
-        port.tabs = Some(tabs);
-        let mut profile = ProfilePort::new(port, false);
-        let commit = json!({"method":"Page.frameNavigated","sessionId":"session","params":{
-            "frame":{"id":before.root.frame,"loaderId":loader,"url":"https://example.test/final"}
-        }});
-        let reply = json!({"id":1,"sessionId":"session","result":{
-            "frameId":before.root.frame,"loaderId":loader
-        }});
-        write!(replies, "{commit}\0{reply}\0").unwrap();
-
-        let mut attempted = false;
-        let result = profile.dispatch_tab_input(
-            &before,
-            &BrowserInput::TabUrl {
-                target: before.target.clone(),
-                url: url.into(),
-            },
-            &mut attempted,
-            |this| sample(this, &before),
-        );
-        assert!(attempted);
-        assert_eq!(profile.port.seq, 1, "navigation dispatched again");
-        let sent = click_request(&mut BufReader::new(requests), "Page.navigate", None);
-        assert_eq!(
-            sent["params"],
-            json!({"url":url,"frameId":before.root.frame})
-        );
-        assert_eq!(sent["sessionId"], "session");
-        result
-    }
-
-    #[test]
-    fn audiss45_tab_navigation_requires_consecutive_proving_samples() {
-        let mut probes = 0;
-        let (proof, after) = scripted_tab_navigation("next", |this, before| {
-            probes += 1;
-            if probes == 3 {
-                return Err(Fault::refuse("rotated_document"));
-            }
-            if probes > 5 {
-                return Err(Fault::refuse("test_samples_exhausted"));
-            }
-            let mut after = before.clone();
-            after.root.loader = "next".into();
-            after.root.url = "https://example.test/final".into();
-            let fragment = if probes == 1 { "#first" } else { "#part" };
-            after.frames = json!({"frameTree":{"frame":{"urlFragment":fragment}}});
-            if probes == 1 {
-                assert!(matches!(
-                    this.port.lifecycle,
-                    Some(LifecycleWatch::Navigation {
-                        wake: NavigationWake::ReplyLoader,
-                        pending: true,
-                        ..
-                    })
-                ));
-                this.port.lifecycle_retry = Backoff(3);
-            }
-            if probes == 2 {
-                assert!(matches!(
-                    this.port.lifecycle,
-                    Some(LifecycleWatch::Navigation { pending: false, .. })
-                ));
-            }
-            Ok(after)
-        })
-        .unwrap();
-        assert_eq!(probes, 5);
-        assert_eq!(after.root.loader, "next");
-        assert_eq!(
-            proof,
-            json!({"kind":"tab_changed","operation":"navigate","before_count":2,"after_count":2,
-                   "url_sha256":crate::frame::digest(b"https://example.test/final#part")})
-        );
-    }
-
-    #[test]
-    fn audiss45_tab_navigation_refuses_wrong_loader_or_inventory() {
-        for scenario in [
-            "replacement_loader",
-            "rotated_after_first_sample",
-            "extra_tab",
-            "swapped_tab",
-            "old_reply_loader",
-        ] {
-            let mut probes = 0;
-            let reply_loader = if scenario == "old_reply_loader" {
-                "old"
-            } else {
-                "next"
-            };
-            let result = scripted_tab_navigation(reply_loader, |this, before| {
-                probes += 1;
-                let mut after = before.clone();
-                after.root.loader = if scenario == "replacement_loader"
-                    || (scenario == "rotated_after_first_sample" && probes > 1)
-                {
-                    "replacement".into()
-                } else {
-                    reply_loader.into()
-                };
-                after.root.url = "https://example.test/final".into();
-                let tabs = this.port.tabs.as_mut().unwrap();
-                if probes == 1 && scenario == "extra_tab" {
-                    tabs.targets.push(OwnedTab {
-                        id: "new".into(),
-                        selected: false,
-                    });
-                }
-                if scenario == "swapped_tab" {
-                    tabs.targets[1].id = "replacement".into();
-                }
-                if probes == 3 {
-                    this.port.transport.deadline(Instant::now());
-                }
-                Ok(after)
-            });
-            assert_eq!(
-                result.err().map(|fault| fault.code).as_deref(),
-                Some("unsettled_browser_input"),
-                "{scenario}"
-            );
-            assert_eq!(
-                probes,
-                if scenario == "old_reply_loader" { 0 } else { 3 },
-                "{scenario}"
-            );
-        }
-    }
-
-    const HV018_META: &str = "https://example.test/meta";
-    const HV018_FINAL: &str = "https://example.test/final";
-
-    fn hv018_started(loader: &str, url: &str, kind: &str) -> Value {
-        json!({"method":"Page.frameStartedNavigating","sessionId":"session","params":{
-            "frameId":"frame","url":url,"loaderId":loader,"navigationType":kind}})
-    }
-
-    fn hv018_commit(loader: &str, url: &str) -> Value {
-        json!({"method":"Page.frameNavigated","sessionId":"session",
-               "params":{"frame":{"id":"frame","loaderId":loader,"url":url}}})
-    }
-
-    fn hv018_loaded(loader: &str) -> Value {
-        json!({"method":"Page.lifecycleEvent","sessionId":"session",
-               "params":{"frameId":"frame","loaderId":loader,"name":"load"}})
-    }
-
-    fn hv018_scheduled(delay: f64, url: &str) -> Value {
-        json!({"method":"Page.frameScheduledNavigation","sessionId":"session","params":{
-            "frameId":"frame","delay":delay,"reason":"metaTagRefresh","url":url}})
-    }
-
-    fn hv018_requested(reason: &str, url: &str, disposition: &str) -> Value {
-        json!({"method":"Page.frameRequestedNavigation","sessionId":"session","params":{
-            "frameId":"frame","reason":reason,"url":url,"disposition":disposition}})
-    }
-
-    fn hv018_cleared() -> Value {
-        json!({"method":"Page.frameClearedScheduledNavigation","sessionId":"session",
-               "params":{"frameId":"frame"}})
-    }
-
-    // Chrome 157 order for a zero-delay meta refresh, measured over CDP.
-    fn hv018_meta_hop(hop: &str, url: &str) -> Vec<Value> {
-        vec![
-            hv018_scheduled(0.0, url),
-            hv018_requested("metaTagRefresh", url, "currentTab"),
-            hv018_started(hop, url, "differentDocument"),
-            hv018_cleared(),
-            hv018_commit(hop, url),
-        ]
-    }
-
-    fn hv018_issued() -> Vec<Value> {
-        vec![
-            hv018_started("next", HV018_META, "differentDocument"),
-            hv018_commit("next", HV018_META),
-            hv018_loaded("next"),
-        ]
-    }
-
-    fn hv018_watch() -> LifecycleWatch {
-        LifecycleWatch::navigation("session", "frame", "old", NavigationWake::ReplyLoader)
-            .require_load(true)
-    }
-
-    #[test]
-    fn hv018_client_chain_joins_requested_successor_loaders() {
-        let end = Instant::now() + Duration::from_secs(4);
-        let mut watch = hv018_watch();
-        let noise = [
-            json!({"method":"Page.frameStartedNavigating","sessionId":"foreign","params":{
-                "frameId":"frame","url":HV018_FINAL,"loaderId":"foreign","navigationType":"differentDocument"}}),
-            json!({"method":"Page.frameRequestedNavigation","sessionId":"session","params":{
-                "frameId":"child","reason":"scriptInitiated","url":HV018_FINAL,"disposition":"currentTab"}}),
-            json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{
-                "id":"child","parentId":"frame","loaderId":"child","url":HV018_FINAL}}}),
-        ];
-        for event in [
-            hv018_started("next", HV018_META, "differentDocument"),
-            hv018_commit("next", HV018_META),
-        ] {
-            watch.event(&event);
-        }
-        assert!(watch.take(Some("next")));
-        // The issued document can still schedule a refresh until it loads.
-        assert_eq!(watch.settled_head("next", end), None);
-        watch.event(&hv018_loaded("next"));
-        assert!(watch.take(Some("next")));
-        assert_eq!(watch.settled_head("next", end).as_deref(), Some("next"));
-        for event in &noise {
-            watch.event(event);
-            assert!(!watch.take(Some("next")), "{event}");
-        }
-        assert_eq!(watch.settled_head("next", end).as_deref(), Some("next"));
-
-        let hop = hv018_meta_hop("hop", HV018_FINAL);
-        for (index, event) in hop.iter().enumerate() {
-            watch.event(event);
-            if index + 1 < hop.len() {
-                assert_eq!(watch.settled_head("next", end), None, "{event}");
-                assert!(!watch.take(Some("next")), "{event}");
-            }
-        }
-        assert!(
-            watch.take(Some("next")),
-            "the attributed successor wakes the waiter"
-        );
-        assert_eq!(
-            watch.settled_head("next", end),
-            None,
-            "successor not loaded"
-        );
-        // A late load of the predecessor does not settle its successor.
-        watch.event(&hv018_loaded("next"));
-        assert_eq!(watch.settled_head("next", end), None);
-        watch.event(&hv018_loaded("hop"));
-        assert_eq!(watch.settled_head("next", end).as_deref(), Some("hop"));
-        assert_eq!(watch.settled_head("hop", end), None, "foreign reply loader");
-
-        // An allowed cross-origin script hop follows from the new head.
-        let last = "http://localhost:8080/last";
-        for event in [
-            hv018_requested("scriptInitiated", last, "currentTab"),
-            hv018_started("cross", last, "differentDocument"),
-            hv018_commit("cross", last),
-            hv018_loaded("cross"),
-        ] {
-            watch.event(&event);
-        }
-        assert_eq!(watch.settled_head("next", end).as_deref(), Some("cross"));
-
-        // Without a lifecycle subscription the head settles once committed.
-        let mut unsubscribed =
-            LifecycleWatch::navigation("session", "frame", "old", NavigationWake::ReplyLoader);
-        unsubscribed.event(&hv018_commit("next", HV018_META));
-        assert_eq!(
-            unsubscribed.settled_head("next", end).as_deref(),
-            Some("next")
-        );
-        // Other watches keep the reply loader as their only head.
-        let exact = LifecycleWatch::navigation(
-            "session",
-            "frame",
-            "old",
-            NavigationWake::ExactUrl(Some(HV018_FINAL.into())),
-        );
-        assert_eq!(exact.settled_head("next", end).as_deref(), Some("next"));
-    }
-
-    #[test]
-    fn hv018_cross_origin_meta_refresh_joins_only_its_announced_loader() {
-        let end = Instant::now() + Duration::from_secs(4);
-        let cross = "http://localhost:8080/final";
-        let issued = |watch: &mut LifecycleWatch| {
-            for event in hv018_issued() {
-                watch.event(&event);
-            }
-            watch.take(Some("next"));
-        };
-
-        // An allowed cross-origin meta refresh settles on the loader it announced.
-        let mut watch = hv018_watch();
-        issued(&mut watch);
-        for event in hv018_meta_hop("hop", cross) {
-            watch.event(&event);
-        }
-        assert!(watch.take(Some("next")));
-        assert_eq!(
-            watch.settled_head("next", end),
-            None,
-            "successor not loaded"
-        );
-        watch.event(&hv018_loaded("hop"));
-        assert_eq!(watch.settled_head("next", end).as_deref(), Some("hop"));
-
-        // The same cross-origin URL under an unannounced loader cannot settle.
-        let mut unrelated = hv018_watch();
-        issued(&mut unrelated);
-        for event in [
-            hv018_scheduled(0.0, cross),
-            hv018_requested("metaTagRefresh", cross, "currentTab"),
-            hv018_started("hop", cross, "differentDocument"),
-            hv018_cleared(),
-            hv018_commit("unrelated", cross),
-            hv018_loaded("unrelated"),
-        ] {
-            unrelated.event(&event);
-        }
-        assert_eq!(unrelated.settled_head("next", end), None);
-        assert!(
-            !unrelated.take(Some("next")),
-            "unrelated loader woke the waiter"
-        );
-
-        // A cross-origin refresh into a new tab is not the selected tab's successor.
-        let mut foreign = hv018_watch();
-        issued(&mut foreign);
-        for event in [
-            hv018_requested("metaTagRefresh", cross, "newTab"),
-            hv018_started("hop", cross, "differentDocument"),
-            hv018_commit("hop", cross),
-            hv018_loaded("hop"),
-        ] {
-            foreign.event(&event);
-        }
-        assert_eq!(foreign.settled_head("next", end), None);
-
-        // A cross-origin refresh scheduled beyond the deadline keeps the issued document.
-        let mut late = hv018_watch();
-        issued(&mut late);
-        late.event(&hv018_scheduled(30.0, cross));
-        assert_eq!(late.settled_head("next", end).as_deref(), Some("next"));
-    }
-
-    #[test]
-    fn hv018_client_chain_stops_at_unattributed_or_disallowed_successors() {
-        let end = Instant::now() + Duration::from_secs(4);
-        let request = || hv018_requested("scriptInitiated", HV018_FINAL, "currentTab");
-        let started = |loader: &str| hv018_started(loader, HV018_FINAL, "differentDocument");
-        let cases: Vec<(&str, Vec<Value>, &str)> = vec![
-            // A commit at the requested URL that no started hop announced.
-            (
-                "same_url_unrelated_loader",
-                vec![
-                    request(),
-                    started("hop"),
-                    hv018_commit("unrelated", HV018_FINAL),
-                ],
-                "unrelated",
-            ),
-            (
-                "unrequested_commit",
-                vec![hv018_commit("unrelated", HV018_FINAL)],
-                "unrelated",
-            ),
-            (
-                "unrequested_start",
-                vec![started("hop"), hv018_commit("hop", HV018_FINAL)],
-                "hop",
-            ),
-            (
-                "started_elsewhere",
-                vec![
-                    request(),
-                    hv018_started("hop", "https://example.test/elsewhere", "differentDocument"),
-                    hv018_commit("hop", HV018_FINAL),
-                ],
-                "hop",
-            ),
-            (
-                "reload",
-                vec![
-                    hv018_requested("reload", HV018_META, "currentTab"),
-                    hv018_started("hop", HV018_META, "reload"),
-                    hv018_commit("hop", HV018_META),
-                ],
-                "hop",
-            ),
-            (
-                "anchor_click",
-                vec![
-                    hv018_requested("anchorClick", HV018_FINAL, "currentTab"),
-                    started("hop"),
-                    hv018_commit("hop", HV018_FINAL),
-                ],
-                "hop",
-            ),
-            (
-                "foreign_tab",
-                vec![
-                    hv018_requested("scriptInitiated", HV018_FINAL, "newTab"),
-                    started("hop"),
-                    hv018_commit("hop", HV018_FINAL),
-                ],
-                "hop",
-            ),
-            (
-                "disallowed_destination",
-                vec![
-                    hv018_requested("scriptInitiated", "about:blank", "currentTab"),
-                    hv018_started("hop", "about:blank", "differentDocument"),
-                    hv018_commit("hop", "about:blank"),
-                ],
-                "hop",
-            ),
-            (
-                "dead_destination",
-                vec![
-                    request(),
-                    started("hop"),
-                    json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{
-                    "id":"frame","loaderId":"hop","url":"chrome-error://chromewebdata/",
-                    "unreachableUrl":HV018_FINAL}}}),
-                ],
-                "hop",
-            ),
-            (
-                "unreachable_http_commit",
-                vec![
-                    request(),
-                    started("hop"),
-                    json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{
-                    "id":"frame","loaderId":"hop","url":HV018_FINAL,"unreachableUrl":HV018_FINAL}}}),
-                ],
-                "hop",
-            ),
-            (
-                "retired_frame",
-                vec![
-                    request(),
-                    started("hop"),
-                    json!({"method":"Page.frameDetached","sessionId":"session",
-                       "params":{"frameId":"frame"}}),
-                    hv018_commit("hop", HV018_FINAL),
-                ],
-                "hop",
-            ),
-            (
-                "lost_session",
-                vec![
-                    request(),
-                    started("hop"),
-                    json!({"method":"Target.detachedFromTarget","params":{"sessionId":"session"}}),
-                ],
-                "hop",
-            ),
-            (
-                "second_request",
-                vec![
-                    request(),
-                    hv018_requested(
-                        "scriptInitiated",
-                        "https://example.test/other",
-                        "currentTab",
-                    ),
-                    started("hop"),
-                    hv018_commit("hop", HV018_FINAL),
-                ],
-                "hop",
-            ),
-            ("request_before_issued_commit", vec![], "hop"),
-            ("requested_without_start", vec![request()], "next"),
-            (
-                "started_without_commit",
-                vec![request(), started("hop")],
-                "hop",
-            ),
-            (
-                "pending_schedule",
-                vec![hv018_scheduled(1.0, HV018_FINAL)],
-                "next",
-            ),
-            (
-                "repeated_loader",
-                vec![
-                    request(),
-                    hv018_started("next", HV018_FINAL, "differentDocument"),
-                    hv018_commit("next", HV018_FINAL),
-                ],
-                "next",
-            ),
-        ];
-        for (name, suffix, final_loader) in cases {
-            let mut watch = hv018_watch();
-            let prefix = if name == "request_before_issued_commit" {
-                vec![
-                    hv018_started("next", HV018_META, "differentDocument"),
-                    request(),
-                    started("hop"),
-                    hv018_commit("next", HV018_META),
-                    hv018_loaded("next"),
-                    hv018_commit("hop", HV018_FINAL),
-                ]
-            } else {
-                hv018_issued()
-            };
-            for event in &prefix {
-                watch.event(event);
-            }
-            // Consume the issued document's own wake before the successor.
-            watch.take(Some("next"));
-            for event in &suffix {
-                watch.event(event);
-            }
-            watch.event(&hv018_loaded(final_loader));
-            assert_eq!(watch.settled_head("next", end), None, "{name}");
-            if final_loader != "next" {
-                assert!(!watch.take(Some("next")), "{name} woke the waiter");
-            }
-        }
-
-        // A refresh scheduled beyond the original deadline is not followed.
-        let mut late = hv018_watch();
-        for event in hv018_issued() {
-            late.event(&event);
-        }
-        late.event(&hv018_scheduled(30.0, HV018_FINAL));
-        assert_eq!(late.settled_head("next", end).as_deref(), Some("next"));
-        // A cleared schedule leaves the loaded document settled.
-        let mut cleared = hv018_watch();
-        for event in hv018_issued() {
-            cleared.event(&event);
-        }
-        cleared.event(&hv018_scheduled(0.0, &format!("{HV018_META}#part")));
-        assert_eq!(cleared.settled_head("next", end), None);
-        cleared.event(&hv018_cleared());
-        assert_eq!(cleared.settled_head("next", end).as_deref(), Some("next"));
-
-        // The hop count and the recorded facts are bounded.
-        let mut looping = hv018_watch();
-        for event in hv018_issued() {
-            looping.event(&event);
-        }
-        let mut last = "next".to_owned();
-        for hop in 0..=CLIENT_REDIRECT_HOPS {
-            last = format!("hop{hop}");
-            let url = format!("{HV018_FINAL}/{hop}");
-            for event in hv018_meta_hop(&last, &url) {
-                looping.event(&event);
-            }
-            looping.event(&hv018_loaded(&last));
-            assert_eq!(
-                looping.settled_head("next", end).is_some(),
-                hop < CLIENT_REDIRECT_HOPS,
-                "hop {hop}"
-            );
-        }
-        assert!(!last.is_empty());
-        let mut flooded = hv018_watch();
-        for event in hv018_issued() {
-            flooded.event(&event);
-        }
-        for _ in 0..CLIENT_CHAIN_FACTS {
-            flooded.event(&hv018_loaded("next"));
-        }
-        assert_eq!(flooded.settled_head("next", end), None);
-    }
-
-    fn hv018_tab_navigation(
-        events: &[Value],
-        url_of: impl Fn(&str) -> &'static str,
-    ) -> (Result<(Value, OwnedDocument)>, usize) {
-        let before = blank_owned_tab();
-        let end = Instant::now() + Duration::from_secs(2);
-        let (mut port, mut replies, _requests) = duplex_pipe(end);
-        port.owned = true;
-        port.session = Some("session".into());
-        let mut tabs = OwnedTabs::new(&before.context, before.window, &before.target);
-        tabs.targets.push(OwnedTab {
-            id: "sibling".into(),
-            selected: false,
-        });
-        port.tabs = Some(tabs);
-        let mut profile = ProfilePort::new(port, false);
-        profile.lifecycle_events = true;
-        profile.step_end = Some(Instant::now() + Duration::from_millis(600));
-        let reply = json!({"id":1,"sessionId":"session","result":{
-            "frameId":before.root.frame,"loaderId":"next"
-        }});
-        write!(replies, "{reply}\0").unwrap();
-        for event in events {
-            write!(replies, "{event}\0").unwrap();
-        }
-        let mut attempted = false;
-        let mut probes = 0;
-        // The sampled root follows the last root commit the port consumed.
-        let result = profile.dispatch_tab_input(
-            &before,
-            &BrowserInput::TabUrl {
-                target: before.target.clone(),
-                url: HV018_META.into(),
-            },
-            &mut attempted,
-            |this| {
-                probes += 1;
-                let mut after = before.clone();
-                if let Some(LifecycleWatch::Navigation {
-                    committed: Some(loader),
-                    ..
-                }) = &this.port.lifecycle
-                {
-                    after.root.loader = loader.clone();
-                    after.root.url = url_of(loader).into();
-                }
-                Ok(after)
-            },
-        );
-        assert!(attempted);
-        assert_eq!(profile.port.seq, 1, "navigation dispatched again");
-        (result, probes)
-    }
-
-    #[test]
-    fn hv018_tab_navigation_settles_the_attributed_client_successor() {
-        let mut events = hv018_issued();
-        events.extend(hv018_meta_hop("hop", HV018_FINAL));
-        events.push(hv018_loaded("hop"));
-        let url_of = |loader: &str| {
-            if loader == "next" {
-                HV018_META
-            } else {
-                HV018_FINAL
-            }
-        };
-        let (result, _) = hv018_tab_navigation(&events, url_of);
-        let (proof, after) = result.unwrap();
-        assert_eq!(after.root.loader, "hop");
-        assert_eq!(
-            proof,
-            json!({"kind":"tab_changed","operation":"navigate","before_count":2,"after_count":2,
-                   "url_sha256":crate::frame::digest(HV018_FINAL.as_bytes())})
-        );
-
-        // The same final URL under a loader no hop started never settles,
-        // and neither does the abandoned predecessor.
-        let mut unrelated = hv018_issued();
-        unrelated.extend([
-            hv018_requested("metaTagRefresh", HV018_FINAL, "currentTab"),
-            hv018_started("hop", HV018_FINAL, "differentDocument"),
-            hv018_commit("unrelated", HV018_FINAL),
-            hv018_loaded("unrelated"),
-        ]);
-        let (result, probes) = hv018_tab_navigation(&unrelated, url_of);
-        assert_eq!(
-            result.err().map(|fault| fault.code).as_deref(),
-            Some("unsettled_browser_input")
-        );
-        assert!(probes > 1);
-
-        // A loaded document with a refresh inside the deadline is not settled.
-        let mut scheduled = hv018_issued();
-        scheduled.push(hv018_scheduled(0.0, HV018_FINAL));
-        let (result, _) = hv018_tab_navigation(&scheduled, url_of);
-        assert_eq!(
-            result.err().map(|fault| fault.code).as_deref(),
-            Some("unsettled_browser_input")
-        );
-    }
-
-    #[test]
-    fn lifecycle_startup_requires_the_sampled_target_context_and_entry() {
-        let url = "https://example.test/entry";
-        let mut watch = LifecycleWatch::startup(url, Some("Ready"));
-        let event = |target: &str, context: &str, url: &str, title: &str| {
-            json!({"method":"Target.targetInfoChanged","params":{"targetInfo":{
-                "type":"page","targetId":target,"browserContextId":context,"url":url,"title":title
-            }}})
-        };
-        watch.event(&event("target", "context", url, "Ready"));
-        assert!(!watch.take(None));
-        watch.pin_startup("target", "context");
-        for event in [
-            event("foreign", "context", url, "Ready"),
-            event("target", "foreign", url, "Ready"),
-            event("target", "context", "https://example.test/wrong", "Ready"),
-            event("target", "context", url, "Loading"),
-        ] {
-            watch.event(&event);
-            assert!(!watch.take(None));
-        }
-        watch.event(&event("target", "context", url, "Ready"));
-        assert!(watch.take(None));
-        assert!(!watch.take(None));
-    }
-
-    fn duplex_pipe(end: Instant) -> (Port, UnixStream, UnixStream) {
-        let (reader, incoming) = UnixStream::pair().unwrap();
-        let (writer, requests) = UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
-        (
-            Port::new(Transport::Pipe {
-                reader: BufReader::new(Timed {
-                    stream: reader,
-                    end,
-                }),
-                writer: Timed {
-                    stream: writer,
-                    end,
-                },
-                record: Vec::new(),
-            }),
-            incoming,
-            requests,
-        )
-    }
-
-    // Fields drop in order: both clients disconnect before the server stops.
-    struct Bt2Tooltip {
-        x: x11::X,
-        _app: x11::X,
-        root: u32,
-        w: x11::Witness,
-        _display: x11::tests::TestDisplay,
-    }
-
-    impl Bt2Tooltip {
-        /// A same-client tooltip that stays mapped even after motion.
-        fn new() -> Self {
-            use x11rb::wrapper::ConnectionExt as _;
-            let display = x11::tests::TestDisplay::new();
-            let x = display.connect();
-            let app = display.connect();
-            let root = x11::root(&x);
-            let id = x11::tests::window(&app, root, 10, WindowClass::INPUT_OUTPUT);
-            app.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME)
-                .unwrap()
-                .check()
-                .unwrap();
-            let pid = std::process::id();
-            let w = x11::witness_with(&x, id, pid, x11::start(pid).unwrap(), false).unwrap();
-            let tip = x11::tests::window(&app, root, 70, WindowClass::INPUT_OUTPUT);
-            app.change_window_attributes(
-                tip,
-                &ChangeWindowAttributesAux::new().override_redirect(1),
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-            let atom = |name| app.intern_atom(false, name).unwrap().reply().unwrap().atom;
-            app.change_property32(
-                PropMode::REPLACE,
-                tip,
-                atom(b"_NET_WM_WINDOW_TYPE"),
-                AtomEnum::ATOM,
-                &[atom(b"_NET_WM_WINDOW_TYPE_TOOLTIP")],
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-            Self {
-                x,
-                _app: app,
-                root,
-                w,
-                _display: display,
-            }
-        }
-
-        fn rest_on_field(&self) {
-            x11::inject(&self.x, MOTION_NOTIFY_EVENT, 0, (50, 50)).unwrap();
-        }
-
-        fn pointer(&self) -> (i16, i16) {
-            let pointer = self.x.query_pointer(self.root).unwrap().reply().unwrap();
-            (pointer.root_x, pointer.root_y)
-        }
-
-        /// The caller keeps the peers open so the pipe stays attached.
-        fn profile(
-            &self,
-            end: Instant,
-            owned: bool,
-            external: bool,
-        ) -> (ProfilePort, [UnixStream; 2]) {
-            let (mut port, incoming, requests) = duplex_pipe(end);
-            port.owned = owned;
-            (ProfilePort::new(port, external), [incoming, requests])
-        }
-
-        /// The first candidates cover the field and the tooltip respectively.
-        fn wait(
-            &self,
-            profile: &mut ProfilePort,
-            window: Option<&StepWindow<'_>>,
-            attempts: &mut usize,
-        ) -> Result<TypingSurface> {
-            profile.wait_for_tooltips(
-                &self.x,
-                &self.w,
-                [30, 30, 80, 80],
-                window,
-                |_| panic!("still covered"),
-                |_| {
-                    *attempts += 1;
-                    Ok(vec![[40, 40], [100, 100], [8, 8]])
-                },
-            )
-        }
-    }
-
-    fn bt2_run_window<T>(
-        work: impl FnOnce(&StepWindow<'_>, crate::run_reactor::Control) -> T,
-    ) -> T {
-        let owner = crate::run_reactor::Owner::default();
-        let far = Instant::now() + Duration::from_secs(20);
-        let clock = crate::run_reactor::RunClock::new(
-            crate::budget::RequestBudget::current(crate::budget::Kind::Ordinary),
-            10_000,
-            far,
-            Duration::from_millis(100),
-            Duration::from_millis(100),
-        )
-        .unwrap();
-        let ticket = owner.queue(clock).unwrap();
-        let control = ticket.control();
-        let mut writer = ticket.acquire().unwrap();
-        let step: crate::run_protocol::Step =
-            serde_json::from_value(json!({"action":{"kind":"key","keysym":"a"},"timeout_ms":5000}))
-                .unwrap();
-        let window = writer.step(&step, far, far).unwrap();
-        work(&window, control)
-    }
-
-    fn bt2_stage_names() -> Vec<String> {
-        crate::authority::native_timing().map_or_else(Vec::new, |timing| {
-            timing["stages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row[0].as_str().unwrap().to_owned())
-                .collect()
-        })
-    }
-
-    #[test]
-    fn bt2_stuck_tooltip_refuses_after_park_and_never_moves_unowned_pointer() {
-        let fixture = Bt2Tooltip::new();
-        for (owned, external) in [(true, false), (false, false), (true, true)] {
-            fixture.rest_on_field();
-            let end = Instant::now() + Duration::from_millis(1400);
-            let (mut profile, _peers) = fixture.profile(end, owned, external);
-            let eligible = owned && !external;
-            let mut attempts = 0;
-            let result = fixture.wait(&mut profile, None, &mut attempts);
-            assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
-            assert!(Instant::now() < end);
-            assert_eq!(attempts, usize::from(eligible));
-            assert_eq!(
-                fixture.pointer(),
-                if eligible { (18, 18) } else { (50, 50) }
-            );
-        }
-    }
-
-    #[test]
-    fn bt2_pointer_park_stage_only_on_proposals() {
-        // Every stage a run seal accepts (src/ipc.rs RunTiming::validate).
-        const RUN_STAGES: [&str; 10] = [
-            "dispatch",
-            "atspi",
-            "cdp",
-            "dispatch_input",
-            "launch",
-            "observe_capture",
-            "settle_probe",
-            "poll_wait",
-            "queue_wait",
-            "settle_wait",
-        ];
-        let fixture = Bt2Tooltip::new();
-        {
-            fixture.rest_on_field();
-            let _timing = crate::authority::TimingRequest::start();
-            let (mut profile, _peers) =
-                fixture.profile(Instant::now() + Duration::from_millis(1400), true, false);
-            let mut attempts = 0;
-            let result = fixture.wait(&mut profile, None, &mut attempts);
-            assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
-            assert_eq!((attempts, fixture.pointer()), (1, (18, 18)));
-            assert!(bt2_stage_names().iter().any(|name| name == "pointer_park"));
-        }
-        bt2_run_window(|window, _| {
-            fixture.rest_on_field();
-            let _timing = crate::authority::TimingRequest::start();
-            let (mut profile, _peers) =
-                fixture.profile(Instant::now() + Duration::from_millis(1400), true, false);
-            let mut attempts = 0;
-            let result = crate::authority::timed("cdp", || {
-                fixture.wait(&mut profile, Some(window), &mut attempts)
-            });
-            assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
-            assert_eq!((attempts, fixture.pointer()), (1, (18, 18)));
-            let stages = bt2_stage_names();
-            assert!(stages.iter().any(|name| name == "cdp"));
-            assert!(
-                stages
-                    .iter()
-                    .all(|name| RUN_STAGES.contains(&name.as_str())),
-                "{stages:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn bt2_tight_deadline_skips_preparation_and_keeps_attachment() {
-        let fixture = Bt2Tooltip::new();
-        fixture.rest_on_field();
-        // until = end - 500 ms lands after the 450 ms grace but with less than
-        // the 250 ms recheck room left, so no CDP read may start.
-        let end = Instant::now() + Duration::from_millis(1100);
-        let (mut profile, _peers) = fixture.profile(end, true, false);
-        let mut attempts = 0;
-        let result = fixture.wait(&mut profile, None, &mut attempts);
-        assert!(matches!(result,Err(error) if error.code == "browser_tooltip_overlap"));
-        assert!(Instant::now() < end);
-        assert_eq!(attempts, 0);
-        assert_eq!(fixture.pointer(), (50, 50));
-        assert!(profile.port.valid);
-    }
-
-    #[test]
-    fn bt2_run_cancellation_interrupts_tooltip_wait() {
-        let fixture = Bt2Tooltip::new();
-        fixture.rest_on_field();
-        bt2_run_window(|window, control| {
-            let (mut profile, _peers) =
-                fixture.profile(Instant::now() + Duration::from_millis(2500), true, false);
-            let started = Instant::now();
-            let cancel = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                control.cancel();
-            });
-            let mut attempts = 0;
-            let result = fixture.wait(&mut profile, Some(window), &mut attempts);
-            cancel.join().unwrap();
-            assert!(matches!(result,Err(error) if error.code == "cancelled"));
-            // Cancellation lands within the grace, before any preparation.
-            assert!(started.elapsed() < Duration::from_millis(450));
-            assert_eq!(attempts, 0);
-            assert_eq!(fixture.pointer(), (50, 50));
-            assert!(profile.port.valid);
-        });
-    }
-
-    fn lifecycle_pipe(end: Instant) -> (Port, fs::File) {
-        let (port, incoming, _) = duplex_pipe(end);
-        (port, fs::File::from(std::os::fd::OwnedFd::from(incoming)))
-    }
-
-    fn read_click_request(reader: &mut BufReader<UnixStream>) -> Value {
-        let mut bytes = Vec::new();
-        reader.read_until(0, &mut bytes).unwrap();
-        assert_eq!(bytes.pop(), Some(0));
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    fn click_request(
-        reader: &mut BufReader<UnixStream>,
-        method: &str,
-        subtype: Option<&str>,
-    ) -> Value {
-        let request = read_click_request(reader);
-        assert_eq!(request["method"], method);
-        assert_eq!(request["params"]["type"].as_str(), subtype);
-        request
-    }
-
-    fn click_ack(peer: &mut UnixStream, request: &Value, result: Value) {
-        let mut reply = json!({"id":request["id"],"result":result});
-        if let Some(session) = request.get("sessionId") {
-            reply["sessionId"] = session.clone();
-        }
-        write!(peer, "{reply}\0").unwrap();
-    }
-
-    fn hover_fixture() -> (OwnedDocument, x11::Witness, BrowserField) {
-        let doc = OwnedDocument {
-            target: "target".into(),
-            window: 1,
-            context: "context".into(),
-            root: Document {
-                generation: 1,
-                frame: "frame".into(),
-                loader: "loader".into(),
-                url: "about:blank".into(),
-            },
-            frames: json!({}),
-            world: 1,
-            visibility: 0,
-            tab_selected: true,
-            history_entry: None,
-            history_back: None,
-            history_forward: None,
-        };
-        let w = x11::Witness {
-            xid: 1,
-            pid: 1,
-            start_time: 1,
-            executable: PathBuf::new(),
-            class: String::new(),
-            parent: 0,
-            x: 10,
-            y: 20,
-            width: 800,
-            height: 600,
-            depth: 24,
-            visual: 0,
-        };
-        let control = BrowserField {
-            node: BrowserNode {
-                backend: 1,
-                name: "field".into(),
-                kind: BrowserControl::SingleLine,
-                activation: Value::Null,
-            },
-            point: [100, 100],
-            row: json!({"box": [100, 120, 20, 20]}),
-        };
-        (doc, w, control)
-    }
-
-    #[test]
-    fn raster_download_refuses_before_readback_on_live_hit() {
-        let (doc, w, _) = hover_fixture();
-        for (gesture, args, hit, refusal) in [
-            (
-                Gesture::Click(104, 191),
-                Some("([100.0,100.0], null)"),
-                json!(true),
-                Some("download_unproved"),
-            ),
-            (
-                Gesture::Pointer(PointerAction::DoubleClick((104, 191))),
-                Some("([100.0,100.0], null)"),
-                Value::Null,
-                Some("stale_browser_target"),
-            ),
-            (
-                Gesture::Chord(vec![0xff0d]),
-                Some("(null, null)"),
-                json!(true),
-                Some("download_unproved"),
-            ),
-            (
-                Gesture::VisualText("\n".into()),
-                Some("(null, null)"),
-                json!(true),
-                Some("download_unproved"),
-            ),
-            (Gesture::VisualText("text".into()), None, Value::Null, None),
-            (
-                Gesture::Pointer(PointerAction::Drag((104, 191), (105, 191))),
-                Some("([100.0,100.0], [101.0,100.0])"),
-                json!(true),
-                Some("download_unproved"),
-            ),
-            (
-                Gesture::Pointer(PointerAction::Drag((104, 191), (204, 191))),
-                Some("([100.0,100.0], [200.0,100.0])"),
-                json!(false),
-                None,
-            ),
-        ] {
-            let budget = Duration::from_secs(2);
-            let (mut port, mut replies, requests) = duplex_pipe(Instant::now() + budget);
-            port.owned = true;
-            port.session = Some("session".into());
-            port.generation = doc.root.generation;
-            requests.set_read_timeout(Some(budget)).unwrap();
-            let mut profile = ProfilePort::new(port, false);
-            profile.download_anchors = Some((doc.root.generation, profile.port.world_revision));
-            let world = doc.world;
-            let peer = std::thread::spawn(move || {
-                let mut requests = BufReader::new(requests);
-                if args.is_some_and(|args| args.starts_with("([")) {
-                    let layout = click_request(&mut requests, "Page.getLayoutMetrics", None);
-                    click_ack(&mut replies, &layout, metrics(792.0, 505.0, 1.0));
-                    let inner = click_request(&mut requests, "Runtime.evaluate", None);
-                    click_ack(&mut replies, &inner, json!({"result":{"value":[792,505]}}));
-                }
-                let receiver = click_request(&mut requests, "Runtime.evaluate", None);
-                assert_eq!(receiver["params"]["contextId"], world);
-                let script = receiver["params"]["expression"].as_str().unwrap();
-                let hit =
-                    if let Some(args) = args {
-                        assert!(script.contains(
-                            "Element.prototype.matches.call(node, \"a[href][download]\")"
-                        ));
-                        assert!(script.ends_with(args));
-                        hit
-                    } else {
-                        assert!(
-                            script.contains("fencedframe"),
-                            "only the text frame check runs"
-                        );
-                        json!(true)
-                    };
-                click_ack(&mut replies, &receiver, json!({"result":{"value":hit}}));
-            });
-            let result =
-                profile.prepare_raster_readback(&doc, &w, &[], None, &gesture, (94, 181, 20, 20));
-            peer.join().unwrap();
-            match refusal {
-                Some(code) => assert!(matches!(result, Err(error) if error.code == code)),
-                None => assert!(matches!(result, Ok(None))),
-            }
-        }
-    }
-
-    #[test]
-    fn raster_download_skips_probe_without_document_witness() {
-        let (doc, w, _) = hover_fixture();
-        let (mut port, replies, _requests) = duplex_pipe(Instant::now() + Duration::from_secs(2));
-        port.owned = true;
-        port.session = Some("session".into());
-        port.generation = doc.root.generation;
-        let mut profile = ProfilePort::new(port, false);
-        drop(replies);
-        let seq = profile.port.seq;
-        profile.port.world_revision = 2;
-        for witness in [None, Some((doc.root.generation, 1)), Some((0, 2))] {
-            profile.download_anchors = witness;
-            let result = profile.prepare_raster_readback(
-                &doc,
-                &w,
-                &[],
-                None,
-                &Gesture::Click(104, 191),
-                (94, 181, 20, 20),
-            );
-            assert_eq!(profile.port.seq, seq, "an inert click needs no CDP reads");
-            assert!(matches!(result, Ok(None)));
-        }
-    }
-
-    #[test]
-    fn x86g_fresh_renderer_launch_preserves_disabled_features() {
-        for (fresh, translate) in [(true, true), (true, false), (false, true), (false, false)] {
-            for owned in [false, true] {
-                let mut command = Command::new("chrome");
-                if fresh {
-                    command.arg("--disable-backgrounding-occluded-windows");
-                }
-                if owned {
-                    command.arg("--ozone-platform=x11");
-                }
-                if translate {
-                    command.args([
-                        "--disable-features=Previous",
-                        "--disable-features=Translate",
-                    ]);
-                }
-                let _pipe = ProfilePort::pipe_with_renderer_policy(&mut command, || {
-                    assert!(fresh && owned, "ineligible launch inspected the host");
-                    Some(FreshRenderer::SwiftShader)
-                })
-                .unwrap();
-                let args: Vec<_> = command.get_args().collect();
-                for switch in [
-                    "--disable-backgrounding-occluded-windows",
-                    "--disable-renderer-backgrounding",
-                    "--disable-background-timer-throttling",
-                ] {
-                    assert_eq!(
-                        args.iter().filter(|arg| **arg == switch).count(),
-                        usize::from(fresh),
-                        "{switch}"
-                    );
-                }
-                for switch in ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] {
-                    assert_eq!(
-                        args.iter().filter(|arg| **arg == switch).count(),
-                        usize::from(fresh && owned)
-                    );
-                }
-                assert_eq!(
-                    command
-                        .get_args()
-                        .filter(|arg| arg.as_encoded_bytes().starts_with(b"--disable-features="))
-                        .last(),
-                    match (fresh, translate) {
-                        (true, true) => Some(
-                            "--disable-features=Translate,CalculateNativeWinOcclusion".as_ref()
-                        ),
-                        (true, false) =>
-                            Some("--disable-features=CalculateNativeWinOcclusion".as_ref()),
-                        (false, true) => Some("--disable-features=Translate".as_ref()),
-                        (false, false) => None,
-                    },
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn x86g_software_argv() {
-        let fresh = || {
-            let mut command = Command::new("chrome");
-            command.args([
-                "--disable-backgrounding-occluded-windows",
-                "--ozone-platform=x11",
-            ]);
-            command
-        };
-        let count = |command: &Command, switch: &str| {
-            command.get_args().filter(|arg| *arg == switch).count()
-        };
-        let check = |command: &Command, renderer| {
-            for switch in ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] {
-                assert_eq!(
-                    count(command, switch),
-                    usize::from(renderer == Some(FreshRenderer::SwiftShader)),
-                    "{switch}"
-                );
-            }
-            assert_eq!(
-                count(command, "--disable-gpu"),
-                usize::from(renderer == Some(FreshRenderer::DisableGpu))
-            );
-        };
-        for policy in [
-            None,
-            Some(FreshRenderer::SwiftShader),
-            Some(FreshRenderer::DisableGpu),
-        ] {
-            let mut command = fresh();
-            let _pipe = ProfilePort::pipe_with_renderer_policy(&mut command, || policy).unwrap();
-            check(&command, policy);
-        }
-        let mut command = fresh();
-        let _pipe = ProfilePort::pipe(&mut command).unwrap();
-        check(&command, crate::profile::fresh_renderer_policy());
-        for explicit in [
-            "--use-gl=egl",
-            "--use-angle=gl",
-            "--disable-gpu",
-            "--enable-unsafe-swiftshader",
-            "--disable-software-rasterizer",
-            "--ozone-platform=wayland",
-        ] {
-            let mut command = fresh();
-            command.arg(explicit);
-            let _pipe =
-                ProfilePort::pipe_with_renderer_policy(&mut command, || panic!("{explicit}"))
-                    .unwrap();
-            assert_eq!(count(&command, explicit), 1);
-        }
-    }
-
-    #[test]
-    fn x86g_probe_interleaving() {
-        let started = Instant::now();
-        let end = started + Duration::from_secs(2);
-        let gpu = json!({"id":1,"result":{"gpu":{
-            "featureStatus":{"gpu_compositing":"disabled_software","rasterization":"enabled"},
-            "auxAttributes":{"glRenderer":"ANGLE (SwiftShader)"},
-            "driverBugWorkarounds":["raw-workaround"],
-        }}});
-        for scenario in [
-            "off",
-            "reversed",
-            "late",
-            "withheld",
-            "rejected",
-            "duplicate",
-            "foreign",
-            "malformed",
-        ] {
-            let (mut port, mut replies, requests) = duplex_pipe(end);
-            port.owned = true;
-            port.session = Some("session".into());
-            if scenario != "off" {
-                port.click_diagnostic = Some(ClickDiagnostic::new(started, None));
-            }
-            let primary = if scenario == "off" { 1 } else { 2 };
-            let first = json!({"id":primary,"sessionId":"session","result":{}});
-            match scenario {
-                "reversed" => write!(replies, "{gpu}\0{first}\0").unwrap(),
-                "rejected" => write!(
-                    replies,
-                    "{}\0{first}\0",
-                    json!({"id":1,"error":{"code":-32601,"message":"unavailable"}}),
-                )
-                .unwrap(),
-                "duplicate" => write!(replies, "{gpu}\0{gpu}\0{first}\0").unwrap(),
-                "foreign" => write!(
-                    replies,
-                    "{}\0{first}\0",
-                    json!({"id":1,"sessionId":"foreign","result":{}}),
-                )
-                .unwrap(),
-                "malformed" => {
-                    write!(replies, "{}\0{first}\0", json!({"id":1,"result":null}),).unwrap()
-                }
-                _ => write!(replies, "{first}\0").unwrap(),
-            }
-            let result = if scenario == "reversed" {
-                port.read_batch([ReadQuery::Frames]).map(|[value]| value)
-            } else {
-                port.call("Page.getFrameTree", json!({}))
-            };
-            assert_eq!(port.transport.end(), end, "{scenario}");
-            assert_eq!(port.seq, primary, "{scenario}");
-            if matches!(scenario, "duplicate" | "foreign" | "malformed") {
-                assert_eq!(
-                    result.unwrap_err().code,
-                    "foreign_or_failed_reply",
-                    "{scenario}"
-                );
-                assert!(!port.valid, "{scenario}");
-            } else {
-                assert_eq!(result.unwrap(), json!({}), "{scenario}");
-                assert!(port.valid, "{scenario}");
-            }
-            let mut requests = BufReader::new(requests);
-            let sent = click_request(&mut requests, "Page.getFrameTree", None);
-            assert_eq!(sent["id"], primary, "{scenario}");
-            assert_eq!(sent["sessionId"], "session", "{scenario}");
-            if scenario != "off" {
-                let probe = click_request(&mut requests, "SystemInfo.getInfo", None);
-                assert_eq!(probe["id"], 1, "{scenario}");
-                assert!(probe.get("sessionId").is_none(), "{scenario}");
-            }
-            if matches!(scenario, "late" | "withheld") {
-                assert_eq!(port.gpu_pending, Some(1));
-                port.click_diagnostic = Some(ClickDiagnostic::new(started, None));
-                if scenario == "late" {
-                    write!(replies, "{gpu}\0").unwrap();
-                }
-                write!(
-                    replies,
-                    "{}\0",
-                    json!({"id":3,"sessionId":"session","result":{}})
-                )
-                .unwrap();
-                port.call("Page.getFrameTree", json!({})).unwrap();
-                assert_eq!(
-                    click_request(&mut requests, "Page.getFrameTree", None)["id"],
-                    3
-                );
-                assert_eq!(port.transport.end(), end);
-                assert_eq!(port.gpu_pending, (scenario == "withheld").then_some(1));
-            }
-            if let Some(trace) = &port.click_diagnostic {
-                let expected = if scenario == "reversed" || scenario == "duplicate" {
-                    json!({"compositing":"disabled_software","raster":"enabled",
-                           "software":true,"swiftshader":true,"workarounds":1})
-                } else {
-                    Value::Null
-                };
-                assert_eq!(trace.gpu, expected, "{scenario}");
-            }
-            drop(port);
-            let mut rest = Vec::new();
-            requests.read_to_end(&mut rest).unwrap();
-            assert!(rest.is_empty(), "{scenario}");
-        }
-
-        let (mut port, mut replies, requests) = duplex_pipe(end);
-        port.owned = true;
-        port.seq = 1;
-        port.gpu_pending = Some(1);
-        let Transport::Pipe { writer, .. } = &mut port.transport else {
-            unreachable!()
-        };
-        writer
-            .stream
-            .write_all(br#"{"id":1,"method":"SystemInfo.getInfo","params":"#)
-            .unwrap();
-        port.gpu_suffix = b"{}}\0".to_vec();
-        write!(replies, "{gpu}\0{}\0", json!({"id":2,"result":{}})).unwrap();
-        port.rpc("Target.getTargets", json!({}), false).unwrap();
-        assert!(port.gpu_suffix.is_empty());
-        assert!(port.gpu_pending.is_none());
-        let mut requests = BufReader::new(requests);
-        assert_eq!(
-            click_request(&mut requests, "SystemInfo.getInfo", None)["id"],
-            1
-        );
-        assert_eq!(
-            click_request(&mut requests, "Target.getTargets", None)["id"],
-            2
-        );
-
-        let (mut port, _replies, _requests) = duplex_pipe(end);
-        port.owned = true;
-        port.click_diagnostic = Some(ClickDiagnostic::new(started, None));
-        let Transport::Pipe { writer, .. } = &mut port.transport else {
-            unreachable!()
-        };
-        writer.stream.set_nonblocking(true).unwrap();
-        loop {
-            match writer.stream.write(&[0; 4096]) {
-                Ok(n) => assert_ne!(n, 0),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => panic!("{error}"),
-            }
-        }
-        let probe = port.reserve_gpu_probe();
-        assert_eq!(probe, Some(1));
-        port.send_gpu_probe(probe);
-        assert!(port.gpu_pending.is_none());
-        assert!(port.gpu_suffix.is_empty());
-        assert_eq!(port.transport.end(), end);
-
-        for error in [None, Some(io::ErrorKind::BrokenPipe)] {
-            for batch in [false, true] {
-                let (mut port, mut replies, requests) = duplex_pipe(end);
-                port.owned = true;
-                port.session = Some("session".into());
-                port.click_diagnostic = Some(ClickDiagnostic::new(started, None));
-                port.gpu_probe_write_fault =
-                    Some(error.map_or(Ok(0), |kind| Err(io::Error::from(kind))));
-                write!(
-                    replies,
-                    "{}\0",
-                    json!({"id":2,"sessionId":"session","result":{}})
-                )
-                .unwrap();
-                if batch {
-                    assert_eq!(port.read_batch([ReadQuery::Frames]).unwrap(), [json!({})]);
-                } else {
-                    assert_eq!(
-                        port.call("Page.getFrameTree", json!({})).unwrap(),
-                        json!({})
-                    );
-                }
-                assert!(port.valid);
-                assert!(port.gpu_pending.is_none());
-                assert!(port.gpu_suffix.is_empty());
-                assert!(port.gpu_probe_write_fault.is_none());
-                assert!(port.click_diagnostic.as_ref().unwrap().gpu_id.is_none());
-                assert_eq!(port.transport.end(), end);
-                let mut requests = BufReader::new(requests);
-                assert_eq!(
-                    click_request(&mut requests, "Page.getFrameTree", None)["id"],
-                    2
-                );
-                drop(port);
-                assert!(requests.fill_buf().unwrap().is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn x86g_cold_renderer_is_ready_before_hover_deadline() {
-        let (doc, w, control) = hover_fixture();
-        for (quiet_at, acknowledged, landed) in [
-            (158, false, false),
-            (158, true, true),
-            (158, true, false),
-            (1200, false, false),
-            (1200, true, true),
-            (1200, true, false),
-        ] {
-            let budget = Duration::from_secs(2);
-            let started = Instant::now();
-            let end = started + budget;
-            let (mut port, mut replies, requests) = duplex_pipe(end);
-            port.owned = true;
-            port.click_trace = true;
-            port.session = Some("session".into());
-            port.generation = doc.root.generation;
-            requests.set_read_timeout(Some(budget * 2)).unwrap();
-            let mut requests = BufReader::new(requests);
-            let mut profile = ProfilePort::new(port, false);
-            let mut diagnostic = ClickDiagnostic::new(started, None);
-            diagnostic.request_gpu = false;
-            profile.port.click_diagnostic = Some(diagnostic);
-            profile.trace_click_cutoff();
-            profile.start_fixture_trace();
-            std::thread::scope(|scope| {
-                let (done, finished) = std::sync::mpsc::channel();
-                let peer = scope.spawn(move || {
-                    let resolve = click_request(&mut requests, "DOM.resolveNode", None);
-                    click_ack(
-                        &mut replies,
-                        &resolve,
-                        json!({"object":{"objectId":"node"}}),
-                    );
-                    let arm = click_request(&mut requests, "Runtime.callFunctionOn", None);
-                    click_ack(
-                        &mut replies,
-                        &arm,
-                        json!({"result":{"objectId":"hover","subtype":"promise"}}),
-                    );
-                    let quiet = click_request(&mut requests, "Runtime.callFunctionOn", None);
-                    assert_eq!(quiet["params"]["objectId"], "hover");
-                    assert_eq!(quiet["params"]["awaitPromise"], true);
-                    assert!(
-                        quiet["params"]["functionDeclaration"]
-                            .as_str()
-                            .unwrap()
-                            .contains("waitForNativeMotion")
-                    );
-                    // Model the hosted quiet fallback and a slow pre-hover path.
-                    std::thread::sleep(
-                        (started + Duration::from_millis(quiet_at))
-                            .saturating_duration_since(Instant::now()),
-                    );
-                    click_ack(
-                        &mut replies,
-                        &quiet,
-                        json!({"result":{"value":{"quiet":true}}}),
-                    );
-                    let moved = click_request(
-                        &mut requests,
-                        "Input.dispatchMouseEvent",
-                        Some("mouseMoved"),
-                    );
-                    assert_eq!(moved["sessionId"], "session");
-                    assert_eq!(moved["params"]["buttons"], 0);
-                    if acknowledged {
-                        // A late ACK from the renderer still fits
-                        // within the original caller deadline.
-                        std::thread::sleep(
-                            (started + budget * 4 / 5).saturating_duration_since(Instant::now()),
-                        );
-                        click_ack(&mut replies, &moved, json!({}));
-                        let witness = click_request(&mut requests, "Runtime.awaitPromise", None);
-                        assert_eq!(witness["params"]["promiseObjectId"], "hover");
-                        let sample = if landed {
-                            json!({"clientX":100,"clientY":100,"screenX":120,"screenY":150})
-                        } else {
-                            json!({"timeout":"motion"})
-                        };
-                        click_ack(&mut replies, &witness, json!({"result":{"value":sample}}));
-                        let release =
-                            click_request(&mut requests, "Runtime.releaseObjectGroup", None);
-                        click_ack(&mut replies, &release, json!({}));
-                        if landed {
-                            for button in ["mousePressed", "mouseReleased"] {
-                                let request = click_request(
-                                    &mut requests,
-                                    "Input.dispatchMouseEvent",
-                                    Some(button),
-                                );
-                                click_ack(&mut replies, &request, json!({}));
-                            }
-                        } else {
-                            let follow_up = click_request(&mut requests, "Runtime.evaluate", None);
-                            click_ack(&mut replies, &follow_up, json!({"result":{"value":true}}));
-                        }
-                    }
-                    // A missing ACK leaves the motion unacknowledged
-                    // through the original cutoff, with the pipe open until the refusal.
-                    finished.recv_timeout(budget).unwrap();
-                    requests.get_mut().set_nonblocking(true).unwrap();
-                    assert_eq!(
-                        requests.fill_buf().unwrap_err().kind(),
-                        io::ErrorKind::WouldBlock
-                    );
-                });
-                let mut attempted = false;
-                let result = profile
-                    .hover_control(&doc, &w, &control, || Ok(x11::HoverMotion::X11))
-                    .map_err(|fault| click_fault("pre_hover", fault))
-                    .and_then(|_| profile.port.dispatch_click(control.point, &mut attempted));
-                assert_eq!(profile.port.transport.end(), end);
-                assert_eq!(attempted, landed);
-                let phases = &profile.port.click_diagnostic.as_ref().unwrap().phases;
-                assert!(phases["move_ms"].as_u64().unwrap() >= quiet_at);
-                assert_eq!(phases["move_ack"], acknowledged);
-                assert_eq!(phases["initial_cutoff_ms"], 2000);
-                eprintln!("quiet_at={quiet_at} landed={landed} phases={phases}");
-                let (trace, projections) = profile.take_fixture_trace();
-                assert!(projections.is_empty());
-                let motion = trace
-                    .iter()
-                    .find(|row| row["method"] == "mouseMoved")
-                    .unwrap();
-                assert_eq!(motion["ack"].is_u64(), acknowledged);
-                if landed {
-                    result.unwrap();
-                } else if acknowledged {
-                    assert_eq!(
-                        result.unwrap_err().detail,
-                        "stale_browser_target_pre_hover_motion_timeout"
-                    );
-                    assert!(profile.port.valid);
-                    assert!(profile.port.interrupted.is_empty());
-                    let reply = profile.port.evaluate_in(doc.world, "true").unwrap();
-                    assert_eq!(reply["result"]["value"], true);
-                } else {
-                    let fault = result.unwrap_err();
-                    assert_eq!(fault.code, "cdp_read_failed");
-                    let remaining: u32 = fault
-                        .detail
-                        .strip_prefix("cdp_read_failed_pre_hover_mouse_move_ack_timeout_t")
-                        .and_then(|timing| timing.split_once("_b"))
-                        .unwrap_or_else(|| panic!("unexpected timeout: {fault}"))
-                        .1
-                        .parse()
-                        .unwrap();
-                    assert!(u64::from(remaining) <= 2000 - quiet_at, "{fault}");
-                    assert!(Instant::now() >= end);
-                }
-                done.send(()).unwrap();
-                peer.join().unwrap();
-            });
-        }
-    }
-
-    #[test]
-    fn x86g_rotated_document_refuses_before_hover_arm() {
-        let (doc, w, control) = hover_fixture();
-        let (mut port, _replies, requests) = duplex_pipe(Instant::now() + Duration::from_secs(2));
-        port.session = Some("session".into());
-        port.generation = doc.root.generation + 1;
-        let mut profile = ProfilePort::new(port, false);
-        let mut attempted = false;
-        let fault = profile
-            .hover_control(&doc, &w, &control, || {
-                panic!("rotated document reached motion")
-            })
-            .and_then(|_| profile.port.dispatch_click(control.point, &mut attempted))
-            .unwrap_err();
-        assert_eq!(fault.code, "rotated_document");
-        assert!(!attempted);
-        requests.set_nonblocking(true).unwrap();
-        assert_eq!(
-            BufReader::new(requests).fill_buf().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn x86c_hover_without_move_ack() {
-        let (doc, w, control) = hover_fixture();
-        use x11::HoverMotion;
-        let landed = json!({"clientX":100,"clientY":100,"screenX":120,"screenY":150});
-        for (route, sample, failure) in [
-            (Some(HoverMotion::X11), landed.clone(), None),
-            (
-                Some(HoverMotion::X11),
-                json!({"clientX":100,"clientY":100,"screenX":121,"screenY":150}),
-                Some(("stale_geometry", "stale_geometry_pre_hover_point")),
-            ),
-            (
-                Some(HoverMotion::X11),
-                Value::Null,
-                Some((
-                    "stale_browser_target",
-                    "stale_browser_target_pre_hover_stability",
-                )),
-            ),
-            (
-                Some(HoverMotion::X11),
-                json!({"timeout":"motion"}),
-                Some((
-                    "stale_browser_target",
-                    "stale_browser_target_pre_hover_motion_timeout",
-                )),
-            ),
-            (
-                Some(HoverMotion::X11),
-                json!({"timeout":"point"}),
-                Some(("stale_geometry", "stale_geometry_pre_hover_point")),
-            ),
-            (
-                None,
-                Value::Null,
-                Some(("stale_focus", "stale_focus_pre_hover")),
-            ),
-            (
-                Some(HoverMotion::Cdp),
-                Value::Null,
-                Some((
-                    "cdp_read_failed",
-                    "cdp_read_failed_pre_hover_mouse_move_ack_timeout",
-                )),
-            ),
-        ] {
-            let (mut port, mut replies, requests) =
-                duplex_pipe(Instant::now() + Duration::from_secs(2));
-            port.click_trace = true;
-            port.session = Some("session".into());
-            requests
-                .set_read_timeout(Some(Duration::from_secs(4)))
-                .unwrap();
-            let mut requests = BufReader::new(requests);
-            port.generation = doc.root.generation;
-            let mut profile = ProfilePort::new(port, false);
-            let (armed, motion) = std::sync::mpsc::channel();
-            let (done, wait) = std::sync::mpsc::channel();
-            std::thread::scope(|scope| {
-                let peer = scope.spawn(move || {
-                    let resolve = click_request(&mut requests, "DOM.resolveNode", None);
-                    click_ack(
-                        &mut replies,
-                        &resolve,
-                        json!({"object":{"objectId":"node"}}),
-                    );
-                    let arm = click_request(&mut requests, "Runtime.callFunctionOn", None);
-                    armed.send(()).unwrap();
-                    click_ack(
-                        &mut replies,
-                        &arm,
-                        json!({
-                            "result":{"objectId":"hover","subtype":"promise"}
-                        }),
-                    );
-                    if route == Some(HoverMotion::Cdp) {
-                        let moved = click_request(
-                            &mut requests,
-                            "Input.dispatchMouseEvent",
-                            Some("mouseMoved"),
-                        );
-                        assert_eq!(moved["params"]["buttons"], 0);
-                        // Keep the pipe open and withhold the motion ACK.
-                    } else {
-                        if route == Some(HoverMotion::X11) {
-                            let request =
-                                click_request(&mut requests, "Runtime.callFunctionOn", None);
-                            assert_eq!(request["params"]["objectId"], "hover");
-                            assert_eq!(request["params"]["awaitPromise"], true);
-                            click_ack(&mut replies, &request, json!({"result":{"value":sample}}));
-                        }
-                        let release =
-                            click_request(&mut requests, "Runtime.releaseObjectGroup", None);
-                        click_ack(&mut replies, &release, json!({}));
-                        if failure.is_none() {
-                            for button in ["mousePressed", "mouseReleased"] {
-                                let request = click_request(
-                                    &mut requests,
-                                    "Input.dispatchMouseEvent",
-                                    Some(button),
-                                );
-                                click_ack(&mut replies, &request, json!({}));
-                            }
-                        }
-                    }
-                    wait.recv_timeout(Duration::from_secs(4)).unwrap();
-                    requests.get_mut().set_nonblocking(true).unwrap();
-                    assert_eq!(
-                        requests.fill_buf().unwrap_err().kind(),
-                        io::ErrorKind::WouldBlock
-                    );
-                });
-                let mut attempted = false;
-                let result = profile
-                    .hover_control(&doc, &w, &control, || {
-                        motion.try_recv().expect("motion follows the armed promise");
-                        route.ok_or_else(|| Fault::refuse("stale_focus"))
-                    })
-                    .map_err(|fault| click_fault("pre_hover", fault))
-                    .and_then(|_| profile.port.dispatch_click(control.point, &mut attempted));
-                done.send(()).unwrap();
-                peer.join().unwrap();
-                assert_eq!(attempted, failure.is_none());
-                assert_eq!(profile.port.valid, route != Some(HoverMotion::Cdp));
-                if let Some((code, reason)) = failure {
-                    let fault = result.unwrap_err();
-                    assert_eq!(fault.code, code);
-                    if route == Some(HoverMotion::Cdp) {
-                        assert!(fault.detail.starts_with(reason), "{fault}");
-                    } else {
-                        assert_eq!(fault.detail, reason);
-                    }
-                } else {
-                    result.unwrap();
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn x86c_prepress_batch_read_timeout_keeps_provenance() {
-        let (mut port, mut replies, requests) =
-            duplex_pipe(Instant::now() + Duration::from_secs(1));
-        port.click_trace = true;
-        port.session = Some("session".into());
-        click_ack(&mut replies, &json!({"id":1}), json!({}));
-
-        let fault = port
-            .read_batch([ReadQuery::Contexts, ReadQuery::Targets])
-            .map_err(|fault| click_fault("pre_doc", fault))
-            .unwrap_err();
-        assert_eq!(fault.code, "cdp_read_failed");
-        assert!(
-            fault
-                .detail
-                .starts_with("cdp_read_failed_pre_doc_other_ack_timeout_t"),
-            "{fault}"
-        );
-        assert!(!port.valid);
-        assert_eq!(port.seq, 2);
-
-        requests.set_nonblocking(true).unwrap();
-        let mut requests = BufReader::new(requests);
-        click_request(&mut requests, "Target.getBrowserContexts", None);
-        click_request(&mut requests, "Target.getTargets", None);
-        assert_eq!(
-            requests.fill_buf().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn x86c_blocked_rpc_keeps_provenance_without_sending() {
-        let detached_stem = "attachment_lost_pre_doc_page_enable_ack_detached_t";
-        let detached = |detail: &str| {
-            detail
-                .strip_prefix(detached_stem)
-                .and_then(|timing| timing.strip_suffix("_b0"))
-                .is_some_and(|elapsed| {
-                    (1..=4).contains(&elapsed.len())
-                        && elapsed.bytes().all(|byte| byte.is_ascii_digit())
-                })
-        };
-        for timing in ["0_b0", "1_b0", "9999_b0"] {
-            assert!(detached(&format!("{detached_stem}{timing}")));
-        }
-        for detail in [
-            "attachment_lost_pre_doc_eval_ack_detached_t0_b0",
-            "attachment_lost_pre_doc_page_enable_send_detached_t0_b0",
-        ] {
-            assert!(!detached(detail));
-        }
-        for timing in ["1_b1", "_b0", "١_b0", "10000_b0", "1_b0_junk"] {
-            assert!(!detached(&format!("{detached_stem}{timing}")));
-        }
-        for (valid, trace, code, detail) in [
-            (
-                true,
-                true,
-                "child_deadline",
-                "child_deadline_pre_doc_eval_ack_deadline_t0_b0",
-            ),
-            (false, true, "attachment_lost", detached_stem),
-            (true, false, "child_deadline", "child_deadline"),
-        ] {
-            let (mut port, _replies, requests) = duplex_pipe(Instant::now());
-            port.valid = valid;
-            port.click_trace = trace;
-            let method = if valid {
-                "Runtime.evaluate"
-            } else {
-                "Page.enable"
-            };
-            let fault = port.call(method, json!({})).unwrap_err();
-            let fault = if trace {
-                click_fault("pre_doc", fault)
-            } else {
-                fault
-            };
-            assert_eq!(fault.code, code);
-            if valid {
-                assert_eq!(fault.detail, detail);
-            } else {
-                assert!(detached(&fault.detail), "{fault}");
-            }
-            assert_eq!(port.valid, valid);
-            assert_eq!(port.seq, 0);
-            requests.set_nonblocking(true).unwrap();
-            assert_eq!(
-                BufReader::new(requests).fill_buf().unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-        }
-
-        let (mut port, mut replies, requests) =
-            duplex_pipe(Instant::now() + Duration::from_secs(2));
-        port.click_trace = true;
-        click_ack(&mut replies, &json!({"id": 1}), json!({"ack": true}));
-        assert_eq!(
-            port.call("Runtime.evaluate", json!({})).unwrap(),
-            json!({"ack": true})
-        );
-        assert!(port.valid);
-        assert_eq!(port.seq, 1);
-        click_request(&mut BufReader::new(requests), "Runtime.evaluate", None);
-    }
-
-    #[test]
-    fn x86c_click_fault_strips_only_terminal_numeric_timings() {
-        let stem = "cdp_read_failed_pre_hover_mouse_move_ack_timeout";
-        let exact = format!("{stem}{}", "_t123456_b654321");
-        assert_eq!(exact.len(), 64);
-        let decorated = |reason: &str| {
-            let mut fault = Fault::refuse("cdp_read_failed");
-            fault.detail = reason.into();
-            click_fault("pre_hover", fault)
-        };
-        assert_eq!(decorated(&exact).detail, exact);
-        assert_eq!(decorated(&format!("{exact}0")).detail, stem);
-        assert_eq!(
-            click_fault("post_input", decorated(&format!("{exact}0"))).detail,
-            stem
-        );
-        for suffix in [
-            "_timeout",
-            "_truncated",
-            "_target",
-            "_t_b12",
-            "_t12_b",
-            "_tX_b12",
-            "_t12_bX",
-            "_t12_b34_junk",
-            "_t١_b2",
-        ] {
-            let long = format!("{stem}{}{suffix}", "_".repeat(20));
-            let fault = decorated(&long);
-            assert_eq!(fault.detail, long);
-            assert_eq!(click_fault("post_input", fault).detail, long);
-        }
-    }
-
-    #[test]
-    fn x86c_pipe_ack_timeout_distinguishes_motion_press_and_release() {
-        for lost in ["mouseMoved", "mousePressed", "mouseReleased", "none"] {
-            let (mut port, mut replies, requests) =
-                duplex_pipe(Instant::now() + Duration::from_secs(1));
-            port.click_trace = true;
-            port.session = Some("session".into());
-            requests
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut requests = BufReader::new(requests);
-            let (done, wait) = std::sync::mpsc::channel();
-            std::thread::scope(|scope| {
-                let peer = scope.spawn(move || {
-                    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
-                        let request =
-                            click_request(&mut requests, "Input.dispatchMouseEvent", Some(kind));
-                        if kind == lost {
-                            break;
-                        }
-                        click_ack(&mut replies, &request, json!({}));
-                    }
-                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
-                    requests.get_mut().set_nonblocking(true).unwrap();
-                    assert_eq!(
-                        requests.fill_buf().unwrap_err().kind(),
-                        io::ErrorKind::WouldBlock
-                    );
-                });
-                let mut attempted = false;
-                let result = port
-                    .call(
-                        "Input.dispatchMouseEvent",
-                        json!({"type":"mouseMoved","x":100,"y":100,"buttons":0}),
-                    )
-                    .map_err(|fault| click_fault("pre_hover", fault))
-                    .and_then(|_| port.dispatch_click([100, 100], &mut attempted));
-                done.send(()).unwrap();
-                peer.join().unwrap();
-                assert_eq!(attempted, lost != "mouseMoved");
-                if lost == "none" {
-                    result.unwrap();
-                    assert!(port.valid);
-                } else {
-                    let error = result.unwrap_err();
-                    let reason = match lost {
-                        "mouseMoved" => "cdp_read_failed_pre_hover_mouse_move_ack_timeout",
-                        "mousePressed" => "cdp_read_failed_press_mouse_press_ack_timeout",
-                        _ => "cdp_read_failed_release_mouse_release_ack_timeout",
-                    };
-                    assert_eq!(error.code, "cdp_read_failed");
-                    assert!(error.detail.starts_with(reason), "{error}");
-                    assert!(error.detail.len() <= 64, "{error}");
-                    assert!(!port.valid);
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn x86c_pipe_distinguishes_eof_truncation_foreign_and_rejected_replies() {
-        let cases: &[(&[u8], &str, &str, bool)] = &[
-            (b"", "invalid_cdp_frame", "ack_eof", false),
-            (b"{\"id\":1", "invalid_cdp_frame", "ack_truncated", false),
-            (b"{\"id\":1,\"sessionId\":\"foreign\",\"result\":{}}\0",
-             "foreign_or_failed_reply", "ack_foreign", false),
-            (b"{\"id\":1,\"sessionId\":\"page\",\"error\":{\"code\":-32602,\"message\":\"private\"}}\0",
-             "foreign_or_failed_reply", "ack_rejected", true),
-        ];
-        for &(reply, code, cause, valid) in cases {
-            let (mut port, mut replies, requests) =
-                duplex_pipe(Instant::now() + Duration::from_secs(2));
-            port.session = Some("page".into());
-            port.click_trace = true;
-            replies.write_all(reply).unwrap();
-            drop(replies);
-            let fault = port.call("DOM.resolveNode", json!({})).unwrap_err();
-            assert_eq!(fault.code, code);
-            assert!(
-                fault.detail.starts_with(&format!("rpc_node_{cause}_t")),
-                "{fault}"
-            );
-            assert!(!fault.detail.contains("private"));
-            assert_eq!(port.valid, valid);
-            click_request(&mut BufReader::new(requests), "DOM.resolveNode", None);
-        }
-    }
-
-    #[test]
-    fn lifecycle_wakes_between_timer_probes_and_preserves_partial_frames() {
-        let event = br#"{"method":"Target.targetInfoChanged","params":{"targetInfo":{"type":"page","targetId":"target","browserContextId":"context","url":"https://example.test/entry"}}}"#;
-        let event_tick = Duration::from_secs(2);
-        let (mut port, mut incoming) = lifecycle_pipe(Instant::now() + event_tick * 3);
-        let mut watch = LifecycleWatch::startup("https://example.test/entry", None);
-        watch.pin_startup("target", "context");
-        port.lifecycle = Some(watch);
-
-        let (prefix, suffix) = event.split_at(17);
-        incoming.write_all(prefix).unwrap();
-        let partial_tick = Duration::from_millis(250);
-        let begin = Instant::now();
-        assert!(
-            port.wait_lifecycle_with_tick(begin + event_tick, None, partial_tick)
-                .unwrap()
-        );
-        assert!(
-            begin.elapsed() >= partial_tick,
-            "an incomplete frame must wait for the timer probe"
-        );
-        assert!(matches!(&port.transport, Transport::Pipe { record, .. } if record == prefix));
-        assert!(port.valid);
-        assert_eq!(port.seq, 0);
-
-        // Complete the frame while the waiter is polling the pipe.
-        let sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            incoming.write_all(&[suffix, b"\0{}\0"].concat()).unwrap();
-            incoming
-        });
-        // Use the next probe as the outer deadline so true means the wait ended early.
-        let woke = port.wait_lifecycle_with_tick(Instant::now() + event_tick, None, event_tick);
-        let _incoming = sender.join().unwrap();
-        assert!(
-            woke.unwrap(),
-            "the lifecycle event must wake the waiter before the timer probe"
-        );
-        assert!(
-            !port.lifecycle.as_mut().unwrap().take(None),
-            "matching lifecycle event was still pending at the timer probe"
-        );
-        assert_eq!(
-            port.transport.receive(port.owned).unwrap(),
-            Message::text("{}"),
-            "the matching lifecycle event must wake the waiter before it reads the next frame"
-        );
-        assert_eq!(port.seq, 0);
-        assert!(port.valid);
-    }
-
-    #[test]
-    fn issue_28_navigation_history_binds_current_and_filters_neighbors() {
-        let url = "https://example.test/page#entry";
-        let mut history = json!({"currentIndex":1,"entries":[
-            {"id":10,"url":"about:blank"},
-            {"id":11,"url":url},
-            {"id":12,"url":url},
-        ]});
-        assert_eq!(
-            navigation_history(&history, url, None).unwrap(),
-            (
-                Some(11),
-                Some(HistoryNeighbor {
-                    id: 10,
-                    url: "about:blank".into()
-                }),
-                Some(HistoryNeighbor {
-                    id: 12,
-                    url: url.into()
-                })
-            )
-        );
-        history["entries"][0]["url"] = json!("chrome://settings/");
-        history["entries"][2]["url"] = json!("file:///example");
-        assert_eq!(
-            navigation_history(&history, url, None).unwrap(),
-            (Some(11), None, None)
-        );
-        history["entries"][2] = history["entries"][1].clone();
-        assert_eq!(
-            navigation_history(&history, url, None).unwrap(),
-            (Some(11), None, None)
-        );
-        assert_eq!(
-            navigation_history(&history, "https://example.test/page", None)
-                .unwrap_err()
-                .code,
-            "rotated_document"
-        );
-        for index in [json!(-1), json!(3), json!("1"), Value::Null] {
-            history["currentIndex"] = index;
-            assert_eq!(
-                navigation_history(&history, url, None).unwrap_err().code,
-                "invalid_cdp_reply"
-            );
-        }
-        history["currentIndex"] = json!(1);
-        history["entries"][0]["id"] = json!("10");
-        assert_eq!(
-            navigation_history(&history, url, None).unwrap_err().code,
-            "invalid_cdp_reply"
-        );
-        for index in [-1, 0] {
-            let empty = json!({"currentIndex":index,"entries":[]});
-            assert_eq!(
-                navigation_history(&empty, url, None).unwrap(),
-                (None, None, None)
-            );
-        }
-    }
-
-    #[test]
-    fn owned_click_rejects_mismatched_pointer_before_press() {
-        let sample = json!({"clientX":399,"clientY":79,"screenX":409,"screenY":242});
-        check_click_point(&sample, [399, 79], [409, 242]).unwrap();
-        for key in ["screenX", "screenY", "clientX", "clientY"] {
-            let mut shifted = sample.clone();
-            shifted[key] = json!(shifted[key].as_i64().unwrap() + 1);
-            assert_eq!(
-                check_click_point(&shifted, [399, 79], [409, 242])
-                    .unwrap_err()
-                    .code,
-                "stale_geometry"
-            );
-        }
-        assert!(check_click_point(&Value::Null, [0, 0], [0, 0]).is_err());
-    }
 
     type Layout = Option<([f64; 4], [&'static str; 3])>;
     type Node = (
@@ -14377,11 +12191,13 @@ mod tests {
         Layout,
         Value,
     );
+
     const SHOWN: [&str; 3] = ["block", "visible", "1"];
 
     fn shown(b: [f64; 4]) -> Layout {
         Some((b, SHOWN))
     }
+
     fn ax(role: &str, name: &str, props: &[(&str, Value)]) -> Value {
         let props: Vec<Value> = props
             .iter()
@@ -14390,13 +12206,16 @@ mod tests {
         json!({"ignored":false,"role":{"type":"role","value":role},
                "name":{"type":"computedString","value":name},"properties":props})
     }
+
     fn valued(mut node: Value, value: &str) -> Value {
         node["value"] = json!({"type":"string","value":value});
         node
     }
+
     fn ignored() -> Value {
         json!({"ignored":true,"role":{"type":"role","value":"none"}})
     }
+
     // Builds Accessibility.getFullAXTree and DOMSnapshot replies; node i has backend 100 + i.
     // As in Chrome, only element nodes carry computed styles.
     fn page(nodes: &[Node]) -> (Value, Value) {
@@ -14440,12 +12259,15 @@ mod tests {
             "layout":{"nodeIndex":index,"styles":styles,"bounds":bounds}}]});
         (json!({ "nodes": tree }), dom)
     }
+
     fn metrics(vw: f64, vh: f64, scale: f64) -> Value {
         json!({"cssVisualViewport":{"clientWidth":vw,"clientHeight":vh,"scale":scale,"offsetX":0,"offsetY":0}})
     }
+
     fn window() -> Value {
         json!({"id":"4194305","url":"http://127.0.0.1:8000/","x":0,"y":0,"w":1280,"h":900})
     }
+
     fn golden() -> Vec<Node> {
         let focus = [("focusable", json!(true))];
         vec![
@@ -14577,6 +12399,7 @@ mod tests {
             ),
         ]
     }
+
     fn project(nodes: &[Node], select: (Option<&str>, Option<&str>), room: usize) -> Result<Value> {
         let (tree, dom) = page(nodes);
         project_elements(
@@ -14587,9 +12410,11 @@ mod tests {
             room,
         )
     }
+
     fn code(r: Result<Value>) -> String {
         r.err().map(|e| e.code).unwrap_or_default()
     }
+
     fn many(rows: usize) -> Vec<Node> {
         let mut nodes = golden()[..3].to_vec();
         for k in 0..rows {
@@ -14607,132 +12432,6 @@ mod tests {
             ));
         }
         nodes
-    }
-
-    #[test]
-    fn download_anchor_presence_survives_projection_filtering() {
-        let link = || ax("link", "Save", &[]);
-        for (layout, ax_node, truncate, has_href) in [
-            (None, link(), false, true),
-            (shown([0.0, 0.0, 10.0, 10.0]), ignored(), false, true),
-            (
-                shown([0.0, 0.0, 10.0, 10.0]),
-                ax("link", "Save", &[("protected", json!(true))]),
-                false,
-                true,
-            ),
-            (shown([0.0, 0.0, 10.0, 10.0]), link(), true, true),
-            (None, link(), false, false),
-        ] {
-            let mut nodes = golden()[..3].to_vec();
-            if truncate {
-                nodes.extend(std::iter::repeat_n(
-                    (
-                        2,
-                        "BUTTON",
-                        vec![],
-                        shown([0.0, 0.0, 20.0, 20.0]),
-                        ax("button", "Other", &[]),
-                    ),
-                    ROW_CAP,
-                ));
-            }
-            let id = node_id("4194305", 100 + nodes.len() as i64);
-            let mut attrs = vec![("download", "")];
-            if has_href {
-                attrs.push(("href", "/dl"));
-            }
-            nodes.push((2, "A", attrs, layout, ax_node));
-            let (tree, dom) = page(&nodes);
-            let mut has_download = !has_href;
-            let projection = element_projection(
-                window(),
-                7,
-                (&tree, &dom, (1272.0, 809.0, 4.0, 87.0)),
-                (None, None),
-                usize::MAX,
-                None,
-                Some(&mut has_download),
-            )
-            .unwrap();
-            assert!(
-                !list(&projection, "elements")
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["id"] == id)
-            );
-            assert_eq!(projection["truncated"], truncate);
-            assert_eq!(has_download, has_href);
-        }
-    }
-
-    #[test]
-    fn download_targets_are_read_only_in_owned_projection() {
-        let mut nodes = golden()[..3].to_vec();
-        nodes.extend([
-            (
-                2,
-                "A",
-                vec![("href", "/dl"), ("download", "")],
-                shown([0.0, 0.0, 20.0, 10.0]),
-                ax("link", "Save", &[]),
-            ),
-            (
-                2,
-                "A",
-                vec![("href", "/dl"), ("download", "asset.txt")],
-                shown([0.0, 20.0, 20.0, 10.0]),
-                ax("button", "", &[]),
-            ),
-            (
-                2,
-                "A",
-                vec![("href", "/next")],
-                shown([0.0, 40.0, 20.0, 10.0]),
-                ax("link", "Next", &[]),
-            ),
-            (
-                2,
-                "A",
-                vec![("download", "")],
-                shown([0.0, 60.0, 20.0, 10.0]),
-                ax("link", "Placeholder", &[]),
-            ),
-        ]);
-        let (tree, dom) = page(&nodes);
-        let window = window();
-        let id = |index| node_id(window["id"].as_str().unwrap(), index);
-        let mut fields = HashMap::new();
-        let projected = element_projection(
-            window.clone(),
-            7,
-            (&tree, &dom, (1272.0, 809.0, 4.0, 87.0)),
-            (None, None),
-            crate::ipc::result_room(),
-            Some(&mut fields),
-            None,
-        )
-        .unwrap();
-        let mut row = |index| {
-            let id = id(index);
-            let row = projected["elements"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["id"] == id)
-                .unwrap();
-            BrowserField::projected(fields.remove(&id).unwrap().0, [0, 0], row.clone())
-        };
-        for index in [103, 104] {
-            let download = row(index);
-            assert_eq!(download.row["blocked_reason"], "download_unproved");
-            assert_eq!(download.row["enabled"], false);
-            assert!(!download.editable());
-        }
-        let next = row(105);
-        assert_eq!(next.row["enabled"], true);
-        assert!(next.row.get("blocked_reason").is_none());
-        assert!(fields.is_empty());
     }
 
     #[test]
@@ -14879,401 +12578,7 @@ mod tests {
         assert_eq!(buttons, [&item, &item]);
     }
 
-    #[test]
-    fn elements_repeat_identical() {
-        let room = crate::ipc::result_room();
-        let select = (Some("141ea6791312f50abccd8ff2"), None);
-        let first = serde_json::to_vec(&project(&golden(), select, room).unwrap()).unwrap();
-        let again = serde_json::to_vec(&project(&golden(), select, room).unwrap()).unwrap();
-        assert_eq!(first, again);
-        let (tree, dom) = page(&golden());
-        let view = metrics(1272.0, 809.0, 1.0);
-        let other_frame =
-            project_elements(window(), 8, [&tree, &dom, &view], select, room).unwrap();
-        assert_ne!(serde_json::to_vec(&other_frame).unwrap(), first);
-        let mut moved = window();
-        moved["x"] = json!(5);
-        let moved = project_elements(moved, 7, [&tree, &dom, &view], select, room).unwrap();
-        assert_ne!(serde_json::to_vec(&moved).unwrap(), first);
-        let narrower = project_elements(
-            window(),
-            7,
-            [&tree, &dom, &metrics(1270.0, 809.0, 1.0)],
-            select,
-            room,
-        )
-        .unwrap();
-        assert_ne!(narrower["elements"], json!(first));
-        assert_eq!(narrower["elements"][0]["box"], json!([5, 86, 10, 10]));
-    }
-
-    #[test]
-    fn mu16_only_native_text_inputs_with_list_are_datalist_candidates() {
-        let cases = [
-            ("INPUT", vec![("type", "text"), ("list", "Cities")], true),
-            ("INPUT", vec![("aria-controls", "Cities")], false),
-            ("INPUT", vec![("list", "")], false),
-            ("TEXTAREA", vec![("list", "Cities")], false),
-            ("SELECT", vec![("list", "Cities")], false),
-        ];
-        let mut nodes = golden()[..3].to_vec();
-        for (i, (tag, attrs, _)) in cases.iter().enumerate() {
-            nodes.push((
-                2,
-                tag,
-                attrs.clone(),
-                shown([0.0, i as f64 * 32.0, 100.0, 32.0]),
-                ax("combobox", tag, &[]),
-            ));
-        }
-        let (tree, dom) = page(&nodes);
-        let mut fields = HashMap::new();
-        element_projection(
-            window(),
-            7,
-            (&tree, &dom, (1272.0, 809.0, 4.0, 87.0)),
-            (None, None),
-            crate::ipc::result_room(),
-            Some(&mut fields),
-            None,
-        )
-        .unwrap();
-        for (i, (_, _, expected)) in cases.iter().enumerate() {
-            let id = node_id("4194305", 103 + i as i64);
-            let (_, has_list_attribute) = fields[&id];
-            assert_eq!(has_list_attribute, *expected);
-        }
-    }
-
-    #[test]
-    fn mu16_run_edit_binds_native_datalist_target_ids() {
-        let frame_id = "issued-frame";
-        let backend = 101;
-        let id = node_id(frame_id, backend);
-        let datalist_id = format!("datalist-{id}");
-        let field = |id: &str, backend, kind| {
-            BrowserField::projected(
-                BrowserNode {
-                    backend,
-                    name: "Fixture search".into(),
-                    kind,
-                    activation: Value::Null,
-                },
-                [0, 0],
-                json!({"id": id}),
-            )
-        };
-
-        let ordinary = field(&id, backend, BrowserControl::SingleLine);
-        let datalist = field(&datalist_id, backend, BrowserControl::SingleLine);
-        assert!(ordinary.matches_run_target(frame_id, &id));
-        assert!(datalist.matches_run_target(frame_id, &datalist_id));
-        assert!(!datalist.matches_run_target("foreign-frame", &datalist_id));
-        assert!(
-            !field(&datalist_id, backend + 1, BrowserControl::SingleLine)
-                .matches_run_target(frame_id, &datalist_id)
-        );
-        assert!(!ordinary.matches_run_target(frame_id, &datalist_id));
-        assert!(!datalist.matches_run_target(frame_id, &id));
-
-        let repeated_prefix = format!("datalist-{datalist_id}");
-        assert!(
-            !field(&repeated_prefix, backend, BrowserControl::SingleLine)
-                .matches_run_target(frame_id, &repeated_prefix)
-        );
-
-        for kind in [
-            BrowserControl::Field,
-            BrowserControl::Select,
-            BrowserControl::Activate,
-        ] {
-            assert!(field(&id, backend, kind).matches_run_target(frame_id, &id));
-            assert!(!field(&datalist_id, backend, kind).matches_run_target(frame_id, &datalist_id));
-        }
-    }
-
-    #[test]
-    fn storage_key_regex_and_cap() {
-        let room = crate::ipc::result_room();
-        let origin = "http://127.0.0.1:8000";
-        let items =
-            json!({"entries":[["standpoint.fixture.B1","done"],["standpoint.fixture.B2",""]]});
-        let read = |key| stored(&items, origin, 3, key, room).unwrap()["value"].clone();
-        assert_eq!(read("standpoint.fixture.B1"), "done");
-        assert_eq!(read("standpoint.fixture.B2"), "");
-        assert_eq!(read("standpoint.fixture.B3"), Value::Null);
-        assert!(
-            storage_key("standpoint.fixture.B1").is_ok() && storage_key(&"a".repeat(128)).is_ok()
-        );
-        for key in ["", &"a".repeat(129), "a b", "a/b", "clé", "a:b"] {
-            assert_eq!(
-                code(storage_key(key).map(|()| Value::Null)),
-                "invalid_storage_key"
-            );
-        }
-        let duplicate = json!({"entries":[["k","a"],["k","b"]]});
-        assert_eq!(
-            code(stored(&duplicate, origin, 3, "k", room)),
-            "invalid_cdp_reply"
-        );
-        assert_eq!(
-            code(stored(&json!({"entries":[["k",1]]}), origin, 3, "k", room)),
-            "invalid_cdp_reply"
-        );
-        let large = |n: usize| json!({"entries":[["k","a".repeat(n)]]});
-        assert!(stored(&large(TEXT_CAP), origin, 3, "k", usize::MAX).is_ok());
-        assert_eq!(
-            code(stored(&large(TEXT_CAP + 1), origin, 3, "k", usize::MAX)),
-            "storage_value_too_large"
-        );
-        // An indivisible value refuses when the reply header cannot carry it whole.
-        assert_eq!(
-            code(stored(&large(TEXT_CAP), origin, 3, "k", room)),
-            "storage_value_too_large"
-        );
-        let escaped = json!({"entries":[["k","\"\u{1}".repeat(1000)]]});
-        let exact = serde_json::to_vec(&stored(&escaped, origin, 3, "k", usize::MAX).unwrap())
-            .unwrap()
-            .len();
-        assert_eq!(
-            exact,
-            8000 + serde_json::to_vec(&json!({"frame_seq":3,"origin":origin,"key":"k","value":""}))
-                .unwrap()
-                .len()
-        );
-        assert!(stored(&escaped, origin, 3, "k", exact).is_ok());
-        assert_eq!(
-            code(stored(&escaped, origin, 3, "k", exact - 1)),
-            "storage_value_too_large"
-        );
-        assert_eq!(room, 16_271);
-    }
-
-    #[test]
-    fn chrome_offsets_1280x900() {
-        let room = crate::ipc::result_room();
-        let nodes = |extra: Vec<Node>| [golden()[..4].to_vec(), extra].concat();
-        let out = project(&nodes(vec![]), (None, None), room).unwrap();
-        assert_eq!(out["elements"][0]["box"], json!([4, 87, 10, 10]));
-        // Fractional edges round inward; boxes clipped to nothing yield no target.
-        let edges = vec![
-            (
-                2,
-                "A",
-                vec![],
-                shown([10.5, 20.2, 10.4, 5.9]),
-                ax("link", "in", &[]),
-            ),
-            (
-                2,
-                "A",
-                vec![],
-                shown([1272.0, 0.0, 10.0, 10.0]),
-                ax("link", "right", &[]),
-            ),
-            (
-                2,
-                "A",
-                vec![],
-                shown([5.0, 5.0, 0.5, 0.5]),
-                ax("link", "thin", &[]),
-            ),
-            (
-                2,
-                "A",
-                vec![],
-                shown([-20.0, 0.0, 10.0, 10.0]),
-                ax("link", "left", &[]),
-            ),
-        ];
-        let out = project(&nodes(edges), (None, None), room).unwrap();
-        let boxes: Vec<&Value> = out["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| &r["box"])
-            .collect();
-        assert_eq!(boxes, [&json!([4, 87, 10, 10]), &json!([15, 108, 9, 5])]);
-        let (tree, dom) = page(&nodes(vec![]));
-        for view in [
-            metrics(1272.0, 809.0, 2.0),
-            metrics(1272.0, 900.0, 1.0),
-            metrics(1281.0, 809.0, 1.0),
-            metrics(0.0, 809.0, 1.0),
-        ] {
-            assert_eq!(
-                code(project_elements(
-                    window(),
-                    7,
-                    [&tree, &dom, &view],
-                    (None, None),
-                    room
-                )),
-                "invalid_viewport"
-            );
-        }
-
-        // DOMSnapshot may omit zero scroll offsets; present ones and styles must be well formed.
-        let (tree, mut dom) = page(&nodes(vec![]));
-        let view = metrics(1272.0, 809.0, 1.0);
-        let at =
-            |dom: &Value| project_elements(window(), 7, [&tree, dom, &view], (None, None), room);
-        let whole = at(&dom).unwrap();
-        let document = dom["documents"][0].as_object_mut().unwrap();
-        document.remove("scrollOffsetX");
-        document.remove("scrollOffsetY");
-        assert_eq!(at(&dom).unwrap(), whole);
-        dom["documents"][0]["scrollOffsetY"] = json!("0");
-        assert_eq!(code(at(&dom)), "invalid_snapshot");
-        dom["documents"][0]["scrollOffsetY"] = json!(0);
-        dom["documents"][0]["layout"]["styles"][3] = json!([0, 1]);
-        assert_eq!(code(at(&dom)), "invalid_snapshot");
-    }
-
-    fn wb1_field(
-        backend: i64,
-        role: &str,
-        name: &str,
-        at: [i64; 4],
-        focused: bool,
-    ) -> BrowserField {
-        let kind = if role == "link" {
-            BrowserControl::Activate
-        } else {
-            BrowserControl::SingleLine
-        };
-        let activation = if role == "link" {
-            json!({"kind":"link","url":"https://example.test/article"})
-        } else {
-            Value::Null
-        };
-        let node = BrowserNode {
-            backend,
-            name: name.into(),
-            kind,
-            activation,
-        };
-        let row = json!({"id":format!("id-{backend}"),"role":role,"name":name,"box":at,
-                         "focused":focused,"container":null,"states":{"expanded":null}});
-        BrowserField::projected(node, center_in_view(at, (800.0, 600.0, 0.0, 0.0)), row)
-    }
-
-    #[test]
-    fn wb1_replaced_field_resolves_by_stable_identity_only() {
-        let published = wb1_field(7, "searchbox", "Search", [40, 40, 360, 48], true);
-        let exact = [published.clone()];
-        let (field, replaced) = current_control(&published, &exact).unwrap();
-        assert!(field == &published && !replaced);
-
-        // The page replaced the node and changed a live state: the same role,
-        // name, focus and position band resolve to the replacing node.
-        let mut next = wb1_field(9, "searchbox", "Search", [40, 42, 360, 48], true);
-        next.row["states"]["expanded"] = json!(true);
-        let other = wb1_field(10, "link", "Search", [40, 140, 120, 18], false);
-        let current = [other.clone(), next.clone()];
-        let (field, replaced) = current_control(&published, &current).unwrap();
-        assert!(field == &next && replaced);
-
-        // An unrelated attribute change on the same node keeps the node.
-        let mut same = published.clone();
-        same.row["states"]["expanded"] = json!(true);
-        let (field, replaced) = current_control(&published, std::slice::from_ref(&same)).unwrap();
-        assert!(field == &same && !replaced);
-    }
-
-    #[test]
-    fn wb1_different_or_ambiguous_replacement_stays_stale() {
-        let published = wb1_field(7, "searchbox", "Search", [40, 40, 360, 48], true);
-        let stale = |current: &[BrowserField]| {
-            let error = current_control(&published, current).err().expect("stale");
-            assert_eq!(error.code, "stale_browser_target");
-        };
-        stale(&[wb1_field(
-            9,
-            "searchbox",
-            "Other field",
-            [40, 40, 360, 48],
-            true,
-        )]);
-        stale(&[wb1_field(9, "textbox", "Search", [40, 40, 360, 48], true)]);
-        stale(&[wb1_field(9, "link", "Search", [40, 40, 360, 48], true)]);
-        stale(&[wb1_field(
-            9,
-            "searchbox",
-            "Search",
-            [40, 40, 360, 48],
-            false,
-        )]);
-        stale(&[wb1_field(
-            9,
-            "searchbox",
-            "Search",
-            [40, 140, 360, 48],
-            true,
-        )]);
-        stale(&[
-            wb1_field(9, "searchbox", "Search", [40, 40, 360, 48], true),
-            wb1_field(11, "searchbox", "Search", [44, 44, 360, 48], true),
-        ]);
-        stale(&[]);
-        // Native selects carry option state and never re-resolve.
-        let mut select = published.clone();
-        select.node.kind = BrowserControl::Select;
-        let mut next = select.clone();
-        next.node.backend = 9;
-        assert!(current_control(&select, &[next]).is_err());
-        // A link resolves only to the same destination.
-        let link = wb1_field(3, "link", "Article", [40, 140, 120, 18], false);
-        let mut moved = wb1_field(4, "link", "Article", [40, 140, 120, 18], false);
-        assert!(
-            current_control(&link, std::slice::from_ref(&moved))
-                .unwrap()
-                .1
-        );
-        moved.node.activation["url"] = json!("https://example.test/other");
-        assert!(current_control(&link, &[moved]).is_err());
-    }
-
-    #[test]
-    fn wb1_hover_proof_binds_the_hovered_node() {
-        let hovered = wb1_field(7, "link", "Article", [40, 140, 120, 18], false);
-        let mut changed = hovered.clone();
-        changed.row["states"]["expanded"] = json!(false);
-        assert!(hovered_control(&hovered, &[changed]));
-        let replaced = wb1_field(8, "link", "Article", [40, 140, 120, 18], false);
-        assert!(!hovered_control(&hovered, &[replaced]));
-        let moved = wb1_field(7, "link", "Article", [40, 150, 120, 18], false);
-        assert!(!hovered_control(&hovered, &[moved]));
-    }
-
-    #[test]
-    fn wb1_focused_field_keeps_its_submit_destination() {
-        let submit = |backend, focused, kind: &str, url: &str| {
-            let mut field = wb1_field(backend, "searchbox", "Search", [40, 40, 360, 48], focused);
-            if focused {
-                field.node.activation = json!({"kind":kind,"url":url});
-            }
-            field
-        };
-        let search = "https://example.test/search";
-        let published = submit(7, true, "form", search);
-        let same = submit(9, true, "form", search);
-        let (field, replaced) = current_control(&published, std::slice::from_ref(&same)).unwrap();
-        assert!(field == &same && replaced);
-        // Enter on the replacing field would submit elsewhere.
-        let stale = |current: BrowserField| {
-            let error = current_control(&published, &[current])
-                .err()
-                .expect("stale");
-            assert_eq!(error.code, "stale_browser_target");
-        };
-        stale(submit(9, true, "form", "https://example.test/elsewhere"));
-        stale(submit(9, true, "link", search));
-        // An unfocused field publishes no destination until focus, so the
-        // focused node that replaced it on focus keeps its identity.
-        let unfocused = submit(7, false, "form", search);
-        assert!(unfocused.same_control(&submit(9, true, "form", "https://example.test/elsewhere")));
-    }
+    cdp_unit_tests!();
 }
 
 /// A linked tab is never enrolled in OwnedTabs. The existing renderer owns

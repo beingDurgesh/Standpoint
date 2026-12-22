@@ -4,7 +4,7 @@ Start the installed entry point with `mcp` and no task argument. Keep the same s
 
 ## Run a bounded plan
 
-On a dynamic connection, check `tools/list` for `standpoint_run` and read `result.run` from `standpoint_capabilities`. Execute when the tool is listed and `result.run.request` supplies the schema. A matching build whose Run probe cannot start keeps the tool listed with `available=false`, a reason and a remedy. An identity or negotiation mismatch withdraws both. Use `standpoint_propose` and `standpoint_wait_verify` for individual actions while Run is unavailable.
+On a dynamic connection, check `tools/list` for `standpoint_run` and read `result.run` from `standpoint_capabilities`. A matching build whose Run probe cannot start keeps the tool listed with `available=false`, a reason and a remedy. An identity or negotiation mismatch withdraws both. Use `standpoint_propose` and `standpoint_wait_verify` for individual actions while Run is unavailable. Use `result.run.request` for the schema when Run is available. [Run ownership](../MAP.md#bounded-runs-over-mcp)
 
 Select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` with its opaque top-level `context`, a new `run_id`, `steps` and `timeout_ms`. Copy `schema` from `result.run.request` and `evidence_policy` from `result.run.evidence_policy`. Give each input at least the advertised `min_room_ms` for its route. The GUI routes are CDP, AT-SPI and visual. Check [serial eligibility](#provisioned-vm-console) separately after opening a prepared VM. Omit the control-v2 fields `request_id` and `dry_run` in both modes.
 
@@ -154,7 +154,7 @@ The transport projects the top-level `next_action` and `retryable` pair for mapp
 <!-- BEGIN TOOL MAP REFUSALS -->
 `tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
 
-**`standpoint_run`** Use the evidence policy and route limits in result.run. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
+**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
 
 | Reply or symptom | Retryable | Next action |
 |---|---|---|
@@ -215,7 +215,7 @@ Verify the signed release tag or hosted asset attestation, checksums and runtime
 
 For paired qualification, compare `git show HEAD:lab.lock` in Product with `git rev-parse HEAD` in Lab. Exact-release mode requires equality. Run the Lab runner with `--mode exact-release --scope full` against those immutable revisions. Record both commits, lock digests, case IDs, terminal statuses and exact artifact digests. A later Lab log commit needs the serial integration pin update and a fresh qualification run.
 
-REL36 `lab.lock` pins `a5fd49fe104a6bbd3801da406a7d1ab9a083dd21` [MEASURED]. The later Lab receipt `86e0d58` records `standpoint-0.0.36-cp312-abi3-linux_aarch64.whl`, RECORD and an extracted-wheel MCP handshake at Product `f1f7736` [CITED]. Full installed exact-pair, hosted REL36 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0036--2026-12-18) · [Install and release evidence](../MAP.md#promises)
+REL37 `lab.lock` pins `7d4272136b1bbc48014d7096161c6229fd7d84c4` [MEASURED]. Lab receipt `d3d4fcf` records `standpoint-0.0.37-cp312-abi3-linux_aarch64.whl`, RECORD and an extracted-wheel MCP handshake at Product `e8b622d` [CITED]. Installed exact-pair, hosted REL37 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0037--2026-12-20) · [Install and release evidence](../MAP.md#promises)
 
 For each issue, record the parent failure or an independently planted contrast, the candidate result and observable effect or refusal, and cleanup. An accepted fixture can substantiate its case and environment. Installed or hosted status requires a receipt for that route and revision. [Open issues](../README.md#support)
 

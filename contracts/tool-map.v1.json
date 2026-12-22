@@ -481,7 +481,7 @@
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "foreign_clipboard_owner", "clipboard_source_unproved"],
           "description": "Act on a fresh observation using its context.",
-          "input_sha256": "42c80b8593f1c443a08150261762e8c3dc39f1e33b09a359b9089574a8b25cdc",
+          "input_sha256": "ed9d13bf23462368f5c7cb804485ef4e0f52fc5a95f8a3636a2ebf65edc6fd1a",
           "branches": {
             "decision.action": ["click", "key", "type", "select_window", "type_visible", "key_visible", "click_at", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"],
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "copy", "paste"]
@@ -1318,9 +1318,9 @@
           ],
           "remedies": ["-32602", "REFUSED", "RUN_REPLY_UNCERTAIN"],
           "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with only schema, mode and the original run_id on the owning connection.",
-          "limits": ["Use the evidence policy and route limits in result.run.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
+          "limits": ["Use the evidence policy and route limits in result.run.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
           "cost": "One bounded native call for execute or rejoin.",
-          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable"],
+          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation"],
           "description": "Execute a bounded plan from a live observation or rejoin its committed prefix.",
           "input_sha256": "411e3c67658f3ecb76da8fd7315d308374faaf68469614bae6cf1e2a19782f02"
         }

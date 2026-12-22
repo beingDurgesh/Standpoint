@@ -4809,6 +4809,7 @@ pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
 pub(crate) fn browser_tooltips(
     x: &X,
     w: &Witness,
+    mut suggestion: Option<SurfaceRect>,
     mut visit: impl FnMut(u32, SurfaceRect),
 ) -> Result<()> {
     let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
@@ -4816,17 +4817,48 @@ pub(crate) fn browser_tooltips(
         .intern_atom(true, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
         .reply()?
         .atom;
-    require(kind != 0 && tooltip != 0, "unproved_browser_popup")?;
+    let notification = if suggestion.is_some() {
+        x.intern_atom(true, b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?
+            .reply()?
+            .atom
+    } else {
+        0
+    };
+    require(kind != 0, "unproved_browser_popup")?;
     intersections(x, w, |id, rect| {
         let property = x
             .get_property(false, id, kind, AtomEnum::ATOM, 0, 1)?
             .reply()?;
-        require(
-            property.bytes_after == 0
-                && property.value32().is_some_and(|atoms| atoms.eq([tooltip])),
-            "unproved_browser_popup",
-        )?;
-        visit(id, rect);
+        let is_type = |atom| {
+            atom != 0
+                && property.bytes_after == 0
+                && property.value32().is_some_and(|atoms| atoms.eq([atom]))
+        };
+        if is_type(tooltip) {
+            visit(id, rect);
+        } else {
+            require(is_type(notification), "unproved_browser_popup")?;
+            let [left, top, right, bottom] = suggestion
+                .take()
+                .ok_or_else(|| Fault::refuse("unproved_browser_popup"))?;
+            let [l, t, r, b] = rect;
+            // A native suggestion window is attached above or below the
+            // focused field, with its midpoint inside the field's width.
+            require(
+                (left..right).contains(&((l + r) / 2))
+                    && ((0..=2).contains(&(t - bottom)) || (0..=2).contains(&(top - b))),
+                "unproved_browser_popup",
+            )?;
+            let role = x.intern_atom(true, b"WM_WINDOW_ROLE")?.reply()?.atom;
+            require(role != 0, "unproved_browser_popup")?;
+            let role = x
+                .get_property(false, id, role, AtomEnum::STRING, 0, 2)?
+                .reply()?;
+            require(
+                role.bytes_after == 0 && role.value == b"popup",
+                "unproved_browser_popup",
+            )?;
+        }
         Ok(true)
     })
 }
@@ -4969,6 +5001,12 @@ fn intersections(
     Ok(())
 }
 #[cfg(test)]
+#[allow(unused_macros)]
+macro_rules! x11_unit_tests {
+    () => {};
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::{
@@ -4982,80 +5020,8 @@ pub(crate) mod tests {
         time::Duration,
     };
 
-    #[test]
-    fn hover_baseline_compares_rgb_and_rejects_mismatched_images() {
-        for (depth, bpp, masks, order, ignored, changed) in [
-            (
-                15,
-                16,
-                [0x7c00, 0x03e0, 0x001f],
-                ImageOrder::MSB_FIRST,
-                0,
-                1,
-            ),
-            (
-                24,
-                24,
-                [0xff0000, 0xff00, 0xff],
-                ImageOrder::LSB_FIRST,
-                3,
-                0,
-            ),
-            (
-                24,
-                32,
-                [0xff0000, 0xff00, 0xff],
-                ImageOrder::LSB_FIRST,
-                3,
-                0,
-            ),
-            (
-                24,
-                32,
-                [0xff0000, 0xff00, 0xff],
-                ImageOrder::MSB_FIRST,
-                0,
-                3,
-            ),
-        ] {
-            let image = |visual, data| DrawableImage {
-                reply: GetImageReply {
-                    depth,
-                    visual,
-                    data,
-                    ..Default::default()
-                },
-                format: Format {
-                    depth,
-                    bits_per_pixel: bpp,
-                    scanline_pad: 32,
-                },
-                visual: Visualtype {
-                    class: VisualClass::TRUE_COLOR,
-                    red_mask: masks[0],
-                    green_mask: masks[1],
-                    blue_mask: masks[2],
-                    ..Default::default()
-                },
-                order,
-                capture_ns: 0,
-            };
-            let extent = (1, 2);
-            let before = HoverBaseline::from_image(extent, image(1, vec![0; 8])).unwrap();
-            let mut fresh = vec![0; 8];
-            fresh[4 + ignored] = 0x80;
-            let ignored_bits = HoverBaseline::from_image(extent, image(1, fresh.clone())).unwrap();
-            assert!(before.same_rgb(&ignored_bits));
-            fresh[4 + changed] = 1;
-            let changed_rgb = HoverBaseline::from_image(extent, image(1, fresh)).unwrap();
-            assert!(!before.same_rgb(&changed_rgb));
-            let other_visual = HoverBaseline::from_image(extent, image(2, vec![0; 8])).unwrap();
-            assert!(!before.same_rgb(&other_visual));
-            assert!(HoverBaseline::from_image(extent, image(1, vec![0; 4])).is_err());
-        }
-    }
-
     static XVFB: Mutex<()> = Mutex::new(());
+
     pub(crate) const XMESSAGE: &str = "/usr/bin/xmessage";
 
     pub(crate) fn require_xmessage(test: &str) -> bool {
@@ -5098,18 +5064,23 @@ pub(crate) mod tests {
     pub(crate) fn fail_next_drag_move() {
         FAIL_DRAG_MOVE.set(true);
     }
+
     pub(crate) fn fail_next_hover_after_drain() {
         HOVER_AFTER_DRAIN.set(true);
     }
+
     pub(crate) fn fail_next_ping_start() {
         PING_BAD_START.set(true);
     }
+
     pub(crate) fn fail_next_ping_enable() {
         PING_ENABLE_UNSENT.set(true);
     }
+
     pub(crate) fn ping_context_id() -> u32 {
         PING_CONTEXT.with(|id| id.get())
     }
+
     /// Move the pointer off the receiver after a clean drain.
     pub(super) fn hover_after_drain(x: &X) -> Result<()> {
         if HOVER_AFTER_DRAIN.replace(false) {
@@ -5117,13 +5088,16 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+
     pub(super) fn ping_context(context: u32) {
         PING_CONTEXT.with(|id| id.set(context));
     }
+
     /// Refuse the enable before it leaves this client.
     pub(super) fn ping_enable_unsent() -> bool {
         PING_ENABLE_UNSENT.replace(false)
     }
+
     /// Corrupt a real RECORD_START reply so that its validation refuses.
     pub(super) fn ping_start(mut start: Vec<u8>) -> Vec<u8> {
         if PING_BAD_START.replace(false) && !start.is_empty() {
@@ -5131,6 +5105,7 @@ pub(crate) mod tests {
         }
         start
     }
+
     pub(crate) struct TestDisplay {
         pub(crate) work: PathBuf,
         n: u16,
@@ -5139,6 +5114,7 @@ pub(crate) mod tests {
         _reservation: UnixListener,
         _serial: MutexGuard<'static, ()>,
     }
+
     impl TestDisplay {
         pub(crate) fn new() -> Self {
             Self::with_args(&[])
@@ -5227,6 +5203,7 @@ pub(crate) mod tests {
             (self.n, self.auth, (pid, start(pid).unwrap()))
         }
     }
+
     impl Drop for TestDisplay {
         fn drop(&mut self) {
             if self.server.try_wait().unwrap().is_none() {
@@ -5240,35 +5217,6 @@ pub(crate) mod tests {
 
     pub(crate) fn key_for(x: &X, symbol: impl Into<u32>) -> u8 {
         keycode(x).unwrap()(symbol.into()).unwrap().0
-    }
-
-    #[test]
-    fn record_deadline_caps_and_restores_end() {
-        let _restore = XDeadline(super::END.get());
-        let cap = Duration::from_secs(1);
-        for prior in [
-            None,
-            Some(Instant::now() + cap / 2),
-            Some(Instant::now() + cap * 2),
-        ] {
-            super::END.set(prior);
-            let earliest = Instant::now() + cap;
-            {
-                let _limit = XDeadline::limit();
-                let latest = Instant::now() + cap;
-                let observed = super::END.get().expect("record wait must have a deadline");
-                let bound = |until| prior.map_or(until, |prior| prior.min(until));
-                assert!((bound(earliest)..=bound(latest)).contains(&observed));
-                let unwind = std::panic::catch_unwind(|| {
-                    let _nested = XDeadline::limit();
-                    super::END.set(None);
-                    std::panic::resume_unwind(Box::new(()));
-                });
-                assert!(unwind.is_err());
-                assert_eq!(super::END.get(), Some(observed));
-            }
-            assert_eq!(super::END.get(), prior);
-        }
     }
 
     pub(crate) fn window(x: &X, parent: u32, at: i16, class: WindowClass) -> u32 {
@@ -5287,188 +5235,5 @@ pub(crate) mod tests {
         w
     }
 
-    const SHIFT: u8 = 50;
-    const CTRL: u8 = 37;
-    const END: u8 = 115;
-    const RETURN: u8 = 36;
-
-    /// A fixed keymap: modifiers, End and Return, lowercase on level 0, uppercase on level 1.
-    fn find(sym: u32) -> Result<(u8, usize)> {
-        match sym {
-            0xffe1 => Ok((SHIFT, 0)),
-            0xffe3 => Ok((CTRL, 0)),
-            0xff57 => Ok((END, 0)),
-            0xff0d => Ok((RETURN, 0)),
-            0x41..=0x5a => Ok((sym as u8 + 32, 1)),
-            0x20..=0x7e => Ok((sym as u8, 0)),
-            _ => Err(Fault::refuse("unsupported_key")),
-        }
-    }
-    fn codes(text: &str, append: bool) -> Result<Vec<Vec<u8>>> {
-        Ok(typed(&find, text, append)?
-            .into_iter()
-            .map(|s| s.codes)
-            .collect())
-    }
-
-    #[test]
-    fn caret_text_never_jumps_to_end() {
-        let body = vec![vec![SHIFT, b'h'], vec![b'i'], vec![RETURN]];
-        assert_eq!(codes("Hi\n", false).unwrap(), body);
-        let mut append = vec![vec![CTRL, END]];
-        append.extend(body);
-        assert_eq!(codes("Hi\n", true).unwrap(), append);
-        for append in [false, true] {
-            assert_eq!(codes("", append).unwrap_err().code, "invalid_text");
-            let long = "x".repeat(1025);
-            assert_eq!(codes(&long, append).unwrap_err().code, "invalid_text");
-            assert_eq!(codes("a\tb", append).unwrap_err().code, "unsupported_key");
-        }
-    }
-
-    #[test]
-    fn game1_root_group_hint_preserves_primary_and_modal_ownership() {
-        use x11rb::wrapper::ConnectionExt as _;
-
-        let display = TestDisplay::new();
-        let x = display.connect();
-        let root = root(&x);
-        let main = window(&x, root, 0, WindowClass::INPUT_OUTPUT);
-        let dialog = window(&x, root, 30, WindowClass::INPUT_OUTPUT);
-        let hint = |id, parent| {
-            x.change_property32(
-                PropMode::REPLACE,
-                id,
-                AtomEnum::WM_TRANSIENT_FOR,
-                AtomEnum::WINDOW,
-                &[parent],
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-        };
-        let window_type = |id, name: &[u8]| {
-            let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
-            x.change_property32(
-                PropMode::REPLACE,
-                id,
-                atom(b"_NET_WM_WINDOW_TYPE"),
-                AtomEnum::ATOM,
-                &[atom(name)],
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-        };
-        hint(main, root);
-        hint(dialog, root);
-        window_type(main, b"_NET_WM_WINDOW_TYPE_NORMAL");
-        window_type(dialog, b"_NET_WM_WINDOW_TYPE_DIALOG");
-        let owner = std::process::id();
-        let owned = |pid| pid == owner;
-        assert_eq!(client_pid(&x, main).unwrap(), Some(owner));
-        assert!(primary(&x, main).unwrap());
-        assert!(!primary(&x, dialog).unwrap());
-        assert_eq!(owned_modal(&x, main, owned).unwrap(), main);
-        x.set_input_focus(InputFocus::PARENT, main, 0u32)
-            .unwrap()
-            .check()
-            .unwrap();
-        assert_eq!(owned_focus(&x, main, owned).unwrap(), [(main, owner, None)]);
-        assert_eq!(
-            owned_focus(&x, main, |_| false).unwrap_err().code,
-            "focus_mismatch"
-        );
-        hint(dialog, main);
-        assert!(!primary(&x, dialog).unwrap());
-        assert_eq!(owned_modal(&x, main, owned).unwrap(), dialog);
-    }
-
-    #[test]
-    fn game1_directcolor_capture_requires_the_default_display_colormap() {
-        let display = TestDisplay::new();
-        let x = display.connect();
-        let screen = &x.setup().roots[0];
-        let depth = screen.root_depth;
-        let visual = screen
-            .allowed_depths
-            .iter()
-            .filter(|d| d.depth == depth)
-            .flat_map(|d| &d.visuals)
-            .find(|v| {
-                v.class == VisualClass::DIRECT_COLOR
-                    && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
-            })
-            .unwrap()
-            .visual_id;
-        let colormap = x.generate_id().unwrap();
-        let id = x.generate_id().unwrap();
-        x.create_colormap(ColormapAlloc::ALL, colormap, screen.root, visual)
-            .unwrap()
-            .check()
-            .unwrap();
-        let attrs = CreateWindowAux::new()
-            .colormap(colormap)
-            .background_pixel(0x224466)
-            .border_pixel(0);
-        x.create_window(
-            depth,
-            id,
-            screen.root,
-            0,
-            0,
-            32,
-            32,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            visual,
-            &attrs,
-        )
-        .unwrap()
-        .check()
-        .unwrap();
-        x.map_window(id).unwrap().check().unwrap();
-        let pid = std::process::id();
-        let w = witness_with(&x, id, pid, start(pid).unwrap(), false).unwrap();
-        let (rgb, _, _, _) = captured(&x, &w).unwrap();
-        assert!(rgb.chunks_exact(3).all(|pixel| pixel == [0x22, 0x44, 0x66]));
-        x.install_colormap(colormap).unwrap().check().unwrap();
-        assert_eq!(captured(&x, &w).unwrap_err().code, "unsupported_layout");
-    }
-
-    #[test]
-    fn program_foreign_transient_refused() {
-        // 10 main; 11 owned dialog on 10; 16 owned dialog on 11; 12 a foreign top-level;
-        // 13 owned but transient for 12; 14 and 15 an owned transient cycle; 17 owned, untethered;
-        // 18 an owned child window and 19 a foreign one embedded in an owned top-level.
-        let link = |id| {
-            Ok(match id {
-                10 => (true, None),
-                11 => (true, Some(10)),
-                16 => (true, Some(11)),
-                12 => (false, None),
-                13 => (true, Some(12)),
-                14 => (true, Some(15)),
-                15 => (true, Some(14)),
-                17 => (true, None),
-                18 => (true, None),
-                19 => (false, None),
-                _ => unreachable!(),
-            })
-        };
-        assert!(chain(10, 10, 10, link).unwrap().is_empty());
-        assert_eq!(chain(10, 11, 11, link).unwrap(), vec![11]);
-        assert_eq!(chain(10, 16, 16, link).unwrap(), vec![16, 11]);
-        assert_eq!(chain(10, 18, 11, link).unwrap(), vec![11]);
-        let refused = |focus, top| chain(10, focus, top, link).unwrap_err().code;
-        assert_eq!(refused(12, 12), "focus_mismatch");
-        assert_eq!(refused(13, 13), "foreign_transient");
-        assert_eq!(refused(14, 14), "foreign_transient");
-        assert_eq!(refused(17, 17), "focus_mismatch");
-        // Focus on a foreign window inside main or an owned dialog is never owned focus.
-        assert_eq!(refused(19, 10), "foreign_focus");
-        assert_eq!(refused(19, 16), "foreign_focus");
-        // Inside a foreign top-level it is only focus elsewhere.
-        assert_eq!(refused(19, 12), "focus_mismatch");
-    }
+    x11_unit_tests!();
 }
