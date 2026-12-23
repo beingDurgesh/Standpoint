@@ -1,0 +1,266 @@
+name: Standpoint v0.0.40 vs v0.0.41 - Ubuntu 26.04 / Python 3.14.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  compare:
+    name: Test ${{ matrix.release_tag }} on Ubuntu 26.04 / CPython 3.14.4
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release_tag: v0.0.40
+            expected: legacy_dependency_failure
+          - release_tag: v0.0.41
+            expected: published_python314_success
+    env:
+      UPSTREAM_REPO: oguirado/Standpoint
+      RELEASE_TAG: ${{ matrix.release_tag }}
+      EXPECTED_RESULT: ${{ matrix.expected }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Create private work and evidence directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 -p "${RUNNER_TEMP}/standpoint-evidence"
+          mkdir -m 700 -p "${RUNNER_TEMP}/standpoint-work"
+          {
+            printf 'release_tag=%s\n' "$RELEASE_TAG"
+            printf 'expected_result=%s\n' "$EXPECTED_RESULT"
+            printf 'workflow=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$GITHUB_WORKFLOW" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } > "${RUNNER_TEMP}/standpoint-evidence/run-info.txt"
+
+      - name: Fetch the exact tagged source revision
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE="${RUNNER_TEMP}/standpoint-source"
+          git clone --depth 1 --branch "$RELEASE_TAG" \
+            "https://github.com/${UPSTREAM_REPO}.git" "$SOURCE"
+          REVISION="$(git -C "$SOURCE" rev-parse HEAD)"
+          test "$(git -C "$SOURCE" status --porcelain --untracked-files=all)" = ""
+          printf 'revision=%s\n' "$REVISION" >> "$GITHUB_OUTPUT"
+          {
+            printf 'source_revision=%s\n' "$REVISION"
+            git -C "$SOURCE" log -1 --format='source_commit_date=%cs%nsource_commit=%H%nsource_subject=%s'
+          } >> "${RUNNER_TEMP}/standpoint-evidence/run-info.txt"
+          git -C "$SOURCE" log -1 --format='%H%n%cs%n%s' \
+            > "${RUNNER_TEMP}/standpoint-evidence/source-commit.txt"
+
+      - name: Install documented desktop and runtime prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config python3-dev python3-pip python3-venv \
+            bubblewrap dbus-daemon at-spi2-core gedit xvfb xauth \
+            x11-utils xdotool tk tesseract-ocr tesseract-ocr-eng python3-jsonschema \
+            libgl1 libxkbcommon-x11-0 binutils zstd jq gh rustc cargo
+
+      - name: Verify runner identity and documented prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON=/usr/bin/python3
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          test "$("$PYTHON" -IB -c 'import platform; print(platform.python_version())')" = 3.14.4
+          {
+            uname -a
+            cat /etc/os-release
+            "$PYTHON" -IB --version
+            "$PYTHON" -IB -m pip --version
+            "$PYTHON" -IB -c 'import sysconfig; from pathlib import Path; p=Path(sysconfig.get_path("include"), "Python.h"); assert p.is_file(), p; print(p)'
+            rustc --version
+            cargo --version
+            cc --version | head -n 1
+            gh --version | head -n 1
+            jq --version
+            command -v git jq Xvfb xauth dbus-daemon dbus-run-session gdbus gedit gh
+          } | tee "${RUNNER_TEMP}/standpoint-evidence/host-prerequisites.txt"
+
+          cd "${RUNNER_TEMP}/standpoint-source"
+          cargo metadata --offline --locked --no-deps --format-version 1 \
+            | jq -er '.packages[].edition' \
+            > "${RUNNER_TEMP}/standpoint-evidence/cargo-metadata.txt"
+
+          MCP_HOME="$(mktemp -d "${RUNNER_TEMP}/standpoint-a11y.XXXXXX")"
+          chmod 700 "$MCP_HOME"
+          mkdir -m 700 "$MCP_HOME/.config" "$MCP_HOME/runtime"
+          env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u DBUS_SESSION_BUS_ADDRESS \
+            HOME="$MCP_HOME" XDG_CONFIG_HOME="$MCP_HOME/.config" \
+            XDG_RUNTIME_DIR="$MCP_HOME/runtime" \
+            dbus-run-session -- gdbus call --session --dest org.a11y.Bus \
+              --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress \
+              | tee "${RUNNER_TEMP}/standpoint-evidence/accessibility-bus.txt"
+
+      - name: Verify the published release checksum manifest and extract pins
+        id: release
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+        run: |
+          set -euo pipefail
+          ASSET_DIR="${RUNNER_TEMP}/standpoint-release-assets"
+          mkdir -m 700 "$ASSET_DIR"
+          BASE="https://github.com/${UPSTREAM_REPO}/releases/download/${RELEASE_TAG}"
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            "$BASE/SHA256SUMS-x86_64" \
+            --output "$ASSET_DIR/SHA256SUMS-x86_64"
+
+          gh attestation verify "$ASSET_DIR/SHA256SUMS-x86_64" \
+            --repo "$UPSTREAM_REPO" \
+            --signer-workflow "${UPSTREAM_REPO}/.github/workflows/release-x86_64.yml" \
+            --source-digest "$REVISION" \
+            | tee "${RUNNER_TEMP}/standpoint-evidence/release-attestation.txt"
+
+          MANIFEST_SHA256="$(awk '$2 == "runtime-manifest-x86_64.json" {print $1}' "$ASSET_DIR/SHA256SUMS-x86_64")"
+          INSTALLER_SHA256="$(awk '$2 == "standpoint-install-x86_64" {print $1}' "$ASSET_DIR/SHA256SUMS-x86_64")"
+          test "${#MANIFEST_SHA256}" -eq 64
+          test "${#INSTALLER_SHA256}" -eq 64
+          [[ "$MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$INSTALLER_SHA256" =~ ^[a-f0-9]{64}$ ]]
+
+          printf 'manifest_sha256=%s\ninstaller_sha256=%s\n' \
+            "$MANIFEST_SHA256" "$INSTALLER_SHA256" \
+            >> "${RUNNER_TEMP}/standpoint-evidence/run-info.txt"
+          printf 'manifest_sha256=%s\n' "$MANIFEST_SHA256" >> "$GITHUB_OUTPUT"
+          printf 'installer_sha256=%s\n' "$INSTALLER_SHA256" >> "$GITHUB_OUTPUT"
+          cp "$ASSET_DIR/SHA256SUMS-x86_64" \
+            "${RUNNER_TEMP}/standpoint-evidence/SHA256SUMS-x86_64"
+
+      - name: Run the published bootstrap using CPython 3.14.4
+        id: bootstrap
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          MANIFEST_SHA256: ${{ steps.release.outputs.manifest_sha256 }}
+          INSTALLER_SHA256: ${{ steps.release.outputs.installer_sha256 }}
+        run: |
+          set -euo pipefail
+          SOURCE="${RUNNER_TEMP}/standpoint-source"
+          EVIDENCE="${RUNNER_TEMP}/standpoint-evidence"
+          WORK="${RUNNER_TEMP}/standpoint-work"
+          PREFIX="$WORK/native"
+          WHEELHOUSE="$WORK/empty-wheelhouse"
+          mkdir -m 700 "$WHEELHOUSE"
+
+          {
+            printf 'target_python=%s\n' "$(/usr/bin/python3 -IB --version 2>&1)"
+            printf 'target_interpreter=/usr/bin/python3\n'
+            printf 'target_arch=%s\n' "$(uname -m)"
+            printf 'release_revision=%s\n' "$REVISION"
+          } | tee -a "$EVIDENCE/run-info.txt"
+
+          set +e
+          if [[ "$RELEASE_TAG" == "v0.0.40" ]]; then
+            # v0.0.40 has only cp312 dependency pins. An empty offline wheelhouse
+            # intentionally reproduces the published installer refusal.
+            "$SOURCE/install/linux/install.sh" bootstrap \
+              --revision "$REVISION" \
+              --prefix "$PREFIX" \
+              --json \
+              --python /usr/bin/python3 \
+              --release-tag "$RELEASE_TAG" \
+              --manifest-sha256 "$MANIFEST_SHA256" \
+              --installer-sha256 "$INSTALLER_SHA256" \
+              --wheelhouse "$WHEELHOUSE" \
+              > "$EVIDENCE/bootstrap.stdout" \
+              2> "$EVIDENCE/bootstrap.stderr"
+          else
+            # v0.0.41 selects dependencies_by_python for cp314 and fetches the
+            # exact published wheels when no wheelhouse is supplied.
+            "$SOURCE/install/linux/install.sh" bootstrap \
+              --revision "$REVISION" \
+              --prefix "$PREFIX" \
+              --json \
+              --python /usr/bin/python3 \
+              --release-tag "$RELEASE_TAG" \
+              --manifest-sha256 "$MANIFEST_SHA256" \
+              --installer-sha256 "$INSTALLER_SHA256" \
+              > "$EVIDENCE/bootstrap.stdout" \
+              2> "$EVIDENCE/bootstrap.stderr"
+          fi
+          STATUS=$?
+          set -e
+          printf '%s\n' "$STATUS" > "$EVIDENCE/bootstrap.exit-code"
+          cat "$EVIDENCE/bootstrap.stderr"
+
+          if [[ "$RELEASE_TAG" == "v0.0.40" ]]; then
+            if [[ "$STATUS" -ne 0 ]] && \
+              grep -Eiq 'artifact_drift: wheelhouse/(numpy|pillow).*cp312' "$EVIDENCE/bootstrap.stderr"; then
+              CLASSIFICATION='EXPECTED_V040_CP312_DEPENDENCY_WHEEL_REFUSAL_REPRODUCED'
+            else
+              echo "Unexpected v0.0.40 result (exit=$STATUS)." >&2
+              exit 1
+            fi
+          else
+            if [[ "$STATUS" -eq 0 ]] && jq -e --arg revision "$REVISION" '
+              .schema == "standpoint.bootstrap-receipt/v1" and
+              .revision == $revision and
+              .serverInfo.name == "standpoint" and
+              .doctor.runtime == "available" and
+              .doctor.extension.revision == $revision and
+              .cleanup.owned_objects_absent == true
+            ' "$EVIDENCE/bootstrap.stdout" > /dev/null; then
+              CLASSIFICATION='V041_PUBLISHED_CP314_INSTALL_DOCTOR_MCP_SMOKE_AND_CLEANUP_PASSED'
+            else
+              echo "Unexpected v0.0.41 result (exit=$STATUS)." >&2
+              exit 1
+            fi
+          fi
+
+          printf 'classification=%s\n' "$CLASSIFICATION" \
+            | tee "$EVIDENCE/classification.txt" \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Write test summary
+        if: always()
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          CLASSIFICATION: ${{ steps.bootstrap.outputs.classification }}
+        run: |
+          {
+            echo "## Standpoint ${RELEASE_TAG} - Ubuntu 26.04 / CPython 3.14.4"
+            echo
+            echo '| Field | Result |'
+            echo '|---|---|'
+            echo '| Runner | GitHub-hosted Ubuntu 26.04 x86_64 |'
+            echo '| Python | CPython 3.14.4 (`/usr/bin/python3`) |'
+            echo "| Release | \`${RELEASE_TAG}\` |"
+            echo "| Source revision | \`${REVISION:-not reached}\` |"
+            echo "| Expected outcome | \`${EXPECTED_RESULT}\` |"
+            echo "| Observed classification | \`${CLASSIFICATION:-not reached}\` |"
+            echo
+            if [[ "$RELEASE_TAG" == "v0.0.40" ]]; then
+              echo 'This is the legacy control: the job passes only when the expected cp312 dependency-wheel refusal is reproduced.'
+            else
+              echo 'This is the fixed-release test: the job passes only when the published cp314 dependency set installs, doctor/MCP smoke checks succeed, and cleanup is verified.'
+            fi
+            echo
+            echo 'The bootstrap stdout/stderr, attestation output, host prerequisites and source identity are attached as a workflow artifact.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload installation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: standpoint-${{ matrix.release_tag }}-ubuntu2604-python314-evidence
+          path: ${{ runner.temp }}/standpoint-evidence/
+          if-no-files-found: warn
+          retention-days: 14
