@@ -1,4 +1,4 @@
-name: Standpoint v0.0.40 vs v0.0.41 - Ubuntu 26.04 / Python 3.14.4
+name: Standpoint v0.0.40 vs v0.0.41 - Ubuntu 26.04 / Python 3.14.4 (verified wheelhouse)
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - release_tag: v0.0.40
-            expected: legacy_dependency_failure
+            expected: dependency_wheel_incompatible
           - release_tag: v0.0.41
             expected: published_python314_success
     env:
@@ -126,7 +126,7 @@ jobs:
             --repo "$UPSTREAM_REPO" \
             --signer-workflow "${UPSTREAM_REPO}/.github/workflows/release-x86_64.yml" \
             --source-digest "$REVISION" \
-            | tee "${RUNNER_TEMP}/standpoint-evidence/release-attestation.txt"
+            2>&1 | tee "${RUNNER_TEMP}/standpoint-evidence/release-attestation.txt"
 
           MANIFEST_SHA256="$(awk '$2 == "runtime-manifest-x86_64.json" {print $1}' "$ASSET_DIR/SHA256SUMS-x86_64")"
           INSTALLER_SHA256="$(awk '$2 == "standpoint-install-x86_64" {print $1}' "$ASSET_DIR/SHA256SUMS-x86_64")"
@@ -143,6 +143,85 @@ jobs:
           cp "$ASSET_DIR/SHA256SUMS-x86_64" \
             "${RUNNER_TEMP}/standpoint-evidence/SHA256SUMS-x86_64"
 
+      - name: Prepare the exact v0.0.40 pinned CPython 3.12 wheelhouse
+        if: matrix.release_tag == 'v0.0.40'
+        shell: bash
+        env:
+          MANIFEST_SHA256: ${{ steps.release.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/standpoint-work"
+          EVIDENCE="${RUNNER_TEMP}/standpoint-evidence"
+          BASE="https://github.com/${UPSTREAM_REPO}/releases/download/${RELEASE_TAG}"
+          MANIFEST_FILE="$WORK/runtime-manifest-x86_64.json"
+          WHEELHOUSE="$WORK/v040-cp312-wheelhouse"
+          mkdir -m 700 "$WHEELHOUSE"
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            "$BASE/runtime-manifest-x86_64.json" --output "$MANIFEST_FILE"
+          printf '%s  %s\n' "$MANIFEST_SHA256" "$MANIFEST_FILE" \
+            | sha256sum --check --strict \
+            | tee "$EVIDENCE/v040-manifest-check.txt"
+          cp "$MANIFEST_FILE" "$EVIDENCE/v040-runtime-manifest.json"
+
+          /usr/bin/python3 - "$MANIFEST_FILE" "$WHEELHOUSE" <<'PY' \
+            | tee "$EVIDENCE/v040-wheelhouse-inventory.txt"
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          manifest_path = Path(sys.argv[1])
+          wheelhouse = Path(sys.argv[2])
+          manifest = json.loads(manifest_path.read_bytes())
+          dependencies = manifest.get("dependencies")
+          if not isinstance(dependencies, list) or not dependencies:
+              raise SystemExit("release manifest has no dependency wheel pins")
+
+          for dependency in dependencies:
+              filename = dependency["filename"]
+              pin = dependency["row"]
+              parts = filename.split("-")
+              if len(parts) < 5 or not filename.endswith(".whl"):
+                  raise SystemExit(f"unexpected wheel filename: {filename}")
+              project = parts[0].replace("_", "-")
+              version = parts[1]
+              expected_sha256 = pin["sha256"]
+              expected_bytes = pin["bytes"]
+              expected_mode = pin["mode"]
+
+              metadata_url = f"https://pypi.org/pypi/{quote(project)}/{quote(version)}/json"
+              request = Request(metadata_url, headers={"User-Agent": "Standpoint-release-repro/1.0"})
+              with urlopen(request, timeout=60) as response:
+                  metadata = json.load(response)
+              matches = [item for item in metadata["urls"] if item.get("filename") == filename]
+              if len(matches) != 1:
+                  raise SystemExit(f"expected exactly one PyPI file for {filename}, found {len(matches)}")
+              item = matches[0]
+              if item["digests"]["sha256"] != expected_sha256 or item["size"] != expected_bytes:
+                  raise SystemExit(f"PyPI metadata does not match release pin for {filename}")
+
+              with urlopen(item["url"], timeout=120) as response:
+                  content = response.read()
+              observed_sha256 = hashlib.sha256(content).hexdigest()
+              if len(content) != expected_bytes or observed_sha256 != expected_sha256:
+                  raise SystemExit(f"downloaded wheel does not match release pin: {filename}")
+
+              destination = wheelhouse / filename
+              destination.write_bytes(content)
+              os.chmod(destination, expected_mode)
+              print(f"{filename}  bytes={len(content)}  sha256={observed_sha256}  source=PyPI")
+
+          if len(list(wheelhouse.glob("*.whl"))) != len(dependencies):
+              raise SystemExit("wheelhouse inventory count does not match release manifest")
+          PY
+
+          find "$WHEELHOUSE" -maxdepth 1 -type f -name '*.whl' -printf '%f\n' \
+            | sort > "$EVIDENCE/v040-wheelhouse-files.txt"
+
       - name: Run the published bootstrap using CPython 3.14.4
         id: bootstrap
         shell: bash
@@ -156,8 +235,6 @@ jobs:
           EVIDENCE="${RUNNER_TEMP}/standpoint-evidence"
           WORK="${RUNNER_TEMP}/standpoint-work"
           PREFIX="$WORK/native"
-          WHEELHOUSE="$WORK/empty-wheelhouse"
-          mkdir -m 700 "$WHEELHOUSE"
 
           {
             printf 'target_python=%s\n' "$(/usr/bin/python3 -IB --version 2>&1)"
@@ -168,8 +245,9 @@ jobs:
 
           set +e
           if [[ "$RELEASE_TAG" == "v0.0.40" ]]; then
-            # v0.0.40 has only cp312 dependency pins. An empty offline wheelhouse
-            # intentionally reproduces the published installer refusal.
+            WHEELHOUSE="$WORK/v040-cp312-wheelhouse"
+            test -d "$WHEELHOUSE"
+            test "$(find "$WHEELHOUSE" -maxdepth 1 -type f -name '*.whl' | wc -l)" -gt 0
             "$SOURCE/install/linux/install.sh" bootstrap \
               --revision "$REVISION" \
               --prefix "$PREFIX" \
@@ -182,8 +260,6 @@ jobs:
               > "$EVIDENCE/bootstrap.stdout" \
               2> "$EVIDENCE/bootstrap.stderr"
           else
-            # v0.0.41 selects dependencies_by_python for cp314 and fetches the
-            # exact published wheels when no wheelhouse is supplied.
             "$SOURCE/install/linux/install.sh" bootstrap \
               --revision "$REVISION" \
               --prefix "$PREFIX" \
@@ -202,10 +278,10 @@ jobs:
 
           if [[ "$RELEASE_TAG" == "v0.0.40" ]]; then
             if [[ "$STATUS" -ne 0 ]] && \
-              grep -Eiq 'artifact_drift: wheelhouse/(numpy|pillow).*cp312' "$EVIDENCE/bootstrap.stderr"; then
-              CLASSIFICATION='EXPECTED_V040_CP312_DEPENDENCY_WHEEL_REFUSAL_REPRODUCED'
+              grep -Eiq 'dependency_wheel_incompatible: (numpy|pillow)-.*requires a wheel compatible with cp314-cp314-linux_x86_64' "$EVIDENCE/bootstrap.stderr"; then
+              CLASSIFICATION='EXPECTED_V040_CP312_DEPENDENCY_WHEEL_INCOMPATIBILITY_REPRODUCED'
             else
-              echo "Unexpected v0.0.40 result (exit=$STATUS)." >&2
+              echo "Unexpected v0.0.40 result (exit=$STATUS); expected dependency_wheel_incompatible, not an artifact_drift or missing-wheel error." >&2
               exit 1
             fi
           else
@@ -248,12 +324,12 @@ jobs:
             echo "| Observed classification | \`${CLASSIFICATION:-not reached}\` |"
             echo
             if [[ "$RELEASE_TAG" == "v0.0.40" ]]; then
-              echo 'This is the legacy control: the job passes only when the expected cp312 dependency-wheel refusal is reproduced.'
+              echo 'The exact v0.0.40 dependency wheels were downloaded from PyPI and checked against the published manifest byte counts and SHA-256 pins. The job passes only when the installer reports dependency_wheel_incompatible for the CPython 3.14.4 interpreter.'
             else
-              echo 'This is the fixed-release test: the job passes only when the published cp314 dependency set installs, doctor/MCP smoke checks succeed, and cleanup is verified.'
+              echo 'The fixed-release test passes only when the published CPython 3.14 dependency set installs, doctor/MCP smoke checks succeed, and cleanup is verified.'
             fi
             echo
-            echo 'The bootstrap stdout/stderr, attestation output, host prerequisites and source identity are attached as a workflow artifact.'
+            echo 'Bootstrap stdout/stderr, release attestation output, manifest, wheelhouse inventory, host prerequisites and source identity are attached as workflow artifacts.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload installation evidence
