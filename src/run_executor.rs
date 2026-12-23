@@ -11,7 +11,7 @@ use crate::{
     },
     atspi::run_ax as ax,
     cdp::{
-        RunField,
+        RunField, browser_edit_key,
         page_wait::{Anchor, Progress, Want},
     },
     run_protocol::{
@@ -447,6 +447,8 @@ impl RunJob {
             failed_barrier: false,
             #[cfg(test)]
             lab: None,
+            #[cfg(test)]
+            presses: LATER_PRESSES.take(),
         };
         #[cfg(test)]
         if let Some((digest, depth)) = selected
@@ -651,6 +653,8 @@ struct GuiExecutor<'a, 'b> {
     failed_barrier: bool,
     #[cfg(test)]
     lab: Option<Box<Lab<'a>>>,
+    #[cfg(test)]
+    presses: bool,
 }
 
 impl StepTrace {
@@ -745,6 +749,33 @@ fn reserve(r: &Receipt) -> Result<()> {
     )
 }
 
+/// The inputs a Run may send to a screen that nobody has looked at yet: focus
+/// a text field, type into it or use an editing key, each read back. Every
+/// other input is a press. It can send, pay, delete or overwrite, so it is only
+/// sent as the first step. A form can take Enter as its submit, even in a text
+/// area, and a letter can be a shortcut where no named field receives it.
+fn edits_text(step: &Step) -> bool {
+    match (&step.action, &step.expect) {
+        (Command::Click {}, Some(Expect::State {}))
+        | (Command::Type { .. }, Some(Expect::Value {})) => true,
+        (Command::Key { keysym }, Some(Expect::State {})) => browser_edit_key(keysym),
+        _ => false,
+    }
+}
+
+/// Whether the live target is a text field. A drop-down or slider is not: a
+/// page can submit when its value changes.
+fn holds_text(b: &Binding, id: &str) -> bool {
+    match &b.owned_browser {
+        Some(browser) => browser
+            .publication
+            .as_ref()
+            .and_then(|at| at.field(id).ok())
+            .is_some_and(|field| field.text_receiver().is_some()),
+        None => matches!(Subject::from_binding(b, id), Ok(Subject::Editor(_))),
+    }
+}
+
 enum Ready<'s> {
     Visual(Box<VisualGuard<'s>>, Box<Proposal>, Option<Box<RasterMask>>),
     Semantic(Box<SemanticGuard<'s>>),
@@ -826,15 +857,19 @@ impl GuiExecutor<'_, '_> {
         Ok(())
     }
 
+    /// `later` marks a step behind the first one, which may not be a press.
     fn prepare<'s>(
         &mut self,
         step: &'s Step,
         proposal: Option<&str>,
         window: &StepWindow<'_>,
+        later: bool,
     ) -> Result<Ready<'s>> {
         if let Some(error) = self.stop.take() {
             return Err(error);
         }
+        let later = later && !step.is_read() && !matches!(step.action, Command::Scroll { .. });
+        require(!later || edits_text(step), "look_first")?;
         let run = &mut self.grounding;
         if let Some(Expect::Region { r#box: area }) = step.expect {
             // Grounding may retire the publication. Freeze its no-input
@@ -880,7 +915,9 @@ impl GuiExecutor<'_, '_> {
                     || !matches!(&step.action, Command::Type { text } if text.contains('\n')),
                 "multiline_text_use_one_key_visible_per_call",
             )?;
-            Ok(Ready::Semantic(Box::new(run.semantic(step, window)?)))
+            let guard = run.semantic(step, window)?;
+            require(!later || holds_text(run.binding, guard.id()), "look_first")?;
+            Ok(Ready::Semantic(Box::new(guard)))
         }
     }
 }
@@ -919,13 +956,17 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 .any(|p| matches!(text_target(p), Some(Locator::Id { id: later }) if later == id)),
             _ => false,
         };
+        let later = index > 0;
+        #[cfg(test)]
+        let later = later && !self.presses;
         let mut replacement = None;
         let mut raster = None;
         let mut handover = None;
         let last = usize::from(index) + 1 == self.journal.plan().steps.len();
         let ready = with_child_deadline(window.deadline(), || match local.as_ref() {
             Ok(mapped) => {
-                self.prepare(mapped.as_ref().unwrap_or(step), proposal.as_deref(), window)
+                let step = mapped.as_ref().unwrap_or(step);
+                self.prepare(step, proposal.as_deref(), window, later)
             }
             Err(error) => Err(error.clone()),
         });
@@ -1771,7 +1812,7 @@ impl<'a> GuiExecutor<'a, '_> {
         }
         let proposal = token()?;
         let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window)
+            self.prepare(step, Some(&proposal), window, false)
         });
         let Ok(Ready::Visual(guard, p, _)) = ready else {
             // Nothing was journaled or sent. Stale grounding is not a stop.
@@ -2031,7 +2072,7 @@ impl<'a> GuiExecutor<'a, '_> {
         }
         let proposal = token()?;
         let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window)
+            self.prepare(step, Some(&proposal), window, false)
         });
         let Ok(Ready::Visual(guard, p, _)) = ready else {
             window.check()?;
@@ -2259,7 +2300,7 @@ impl<'a> GuiExecutor<'a, '_> {
         }
         self.lab()?.stale = false;
         let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window)
+            self.prepare(step, Some(&proposal), window, false)
         });
         let (guard, p) = match ready {
             Ok(Ready::Visual(guard, p, _)) => (guard, p),
@@ -2727,6 +2768,10 @@ fn visual_proposal(
             action["dy"] = json!(dy);
             ("scroll", true)
         }
+        Command::Hold(hold) => {
+            action["hold"] = json!(hold);
+            ("hold", true)
+        }
         Command::Type { text } => {
             action["text"] = json!(text);
             ("type_visible", false)
@@ -2886,7 +2931,8 @@ impl Attempt<'_, '_> {
                     let ack = &record["ack"];
                     if ack["frame_id"] == proposal.frame
                         && ack["control_epoch"].as_u64() == r.epoch[0].checked_add(1)
-                        && ack["events"].as_u64().is_some_and(|n| n > 0)
+                        && (ack["events"].as_u64().is_some_and(|n| n > 0)
+                            || ack["hold"]["stopped"].is_string())
                         && matches!(
                             ack["native"].as_str(),
                             Some("checked_xtest" | "checked_cdp")
@@ -3553,6 +3599,9 @@ thread_local! {
     // The H0 lane's decisions and tracker audit for the latest fresh run
     // on this thread that opted in.
     pub(super) static H0_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
+    // One-shot for the next run on this thread: later steps may be presses. The
+    // Lab drives its lanes, guards, journal and skills with plans of several.
+    pub(super) static LATER_PRESSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Named cuts of the lane, for the Lab to interrupt: "intent" after both
     // intents and before any motion, "terminal" before an ordinal's own
     // terminal and "publish" between it and the public record. H2 adds
@@ -4931,13 +4980,16 @@ impl Delivery<'_, '_> {
         )?;
         let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
         let requested = matches!(step.expect, Some(Expect::Delivery {}));
+        let script_state = matches!(step.expect, Some(Expect::State {}))
+            && matches!(input, BrowserInput::Click { .. })
+            && field.script_activation();
         let supported = match step.expect {
             Some(Expect::Document {}) => navigation && field.navigates(),
             Some(Expect::Delivery {}) => navigation,
-            _ => !navigation || form,
+            _ => !navigation || form || script_state,
         };
         require(supported, "unsupported_expectation")?;
-        let kind = if navigation && !requested {
+        let kind = if navigation && !requested && !script_state {
             Input::Navigation
         } else {
             Input::Browser
@@ -4992,6 +5044,9 @@ impl Delivery<'_, '_> {
         };
         let readback = if form || requested {
             None
+        } else if script_state {
+            owned_cdp_deadline(&mut browser.port)?;
+            Some(browser.port.arm_run_state(&at.document, field)?)
         } else {
             let fields = at
                 .fields
@@ -5080,6 +5135,12 @@ impl Delivery<'_, '_> {
             return Ok((effect, Feedback::Stable(proof)));
         }
         let readback = readback.ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+        if script_state {
+            require(effect["kind"] == "dom_changed", "unjoined_effect")?;
+            let witness = Witnessed::Browser(Box::new(readback));
+            let proof = Visible::verify(b, area, &cold, &pressed, witness, self.window)?;
+            return Ok((effect, Feedback::Stable(proof)));
+        }
         if navigation {
             require(
                 effect["kind"] == "document_changed"

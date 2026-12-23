@@ -1629,6 +1629,10 @@ fn run_keeper(
     let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
     let mut window = Some(BufReader::new(UnixStream::from(stdin)));
     let peer = ipc::pin_peer(&socket)?;
+    let identity = ipc::identity(&socket, Some(peer))?;
+    let host = identity["host"]
+        .as_str()
+        .ok_or_else(|| Fault::refuse("invalid_reply"))?;
     let (control, geometry) = loop {
         let budget = RequestBudget::current(Kind::Ordinary);
         match view(&socket, peer, &session, &budget).and_then(|(frame, _)| {
@@ -1639,11 +1643,22 @@ fn run_keeper(
             ))
         }) {
             Ok(taken) => break taken,
-            // An AI action in flight finishes first.
+            // An AI action in flight finishes first. A hold ends once it knows of the person.
             Err(e)
                 if (busy(&e) || matches!(e.code.as_str(), "stale_view" | "held_input"))
                     && mono_ns() < end
-                    && !readable(window.as_ref().unwrap().get_ref(), 20) => {}
+                    && !readable(window.as_ref().unwrap().get_ref(), 20) =>
+            {
+                if e.code == "session_busy" {
+                    let ask = Operation::HumanControl {
+                        session: session.clone(),
+                        host: host.into(),
+                        geometry: 0,
+                        epoch: 0,
+                    };
+                    let _ = ipc::call_pinned(&socket, ask, Some(peer));
+                }
+            }
             Err(e) => return Err(e),
         }
     };

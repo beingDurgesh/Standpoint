@@ -638,12 +638,48 @@ pub(super) struct VisualGuard<'s> {
 
 const POINT_PAINT_WINDOW: Duration = Duration::from_millis(150);
 
-/// An unbound Browser click needs a prompt repaint under the pressed point,
-/// with the same surrounding pixels before the press and through settlement.
+/// How far a control paints its outline inside its box.
+const INSET: i64 = 8;
+
+/// The box of the smallest listed control under a point.
+pub(super) fn clicked_control(listed: &[BrowserField], (x, y): Pixel) -> Option<x11::SurfaceRect> {
+    let boxes = listed.iter().map(BrowserField::bounds);
+    boxes
+        .filter(|&c| x11::covers(c, [x.into(), y.into()]))
+        .min_by_key(|[l, t, r, b]| (r - l) * (b - t))
+}
+
+/// How much of its top and bottom edge a control shows. A cover hides it.
+fn edge(plane: Plane<'_>, [l, t, r, b]: x11::SurfaceRect) -> usize {
+    let Rect { x, y, w, h } = plane.area;
+    let area = [x, y, x + w, y + h].map(i64::from);
+    // From the pixel outside to the third one inside.
+    let sides = [[t - 1, t, t + 1, t + 2], [b, b - 1, b - 2, b - 3]];
+    let across = |x: i64, side: [i64; 4]| {
+        side.map(|y| x11::covers(area, [x, y]).then(|| plane.row(x as u32, y as u32, 1)))
+    };
+    let places = (l..r).flat_map(|x| sides.map(|side| (x, side)));
+    places
+        .filter(|&(x, side)| {
+            let line = across(x, side);
+            // An edge goes on along the side. The strokes of a text do not.
+            line == across(x + 1, side) && line.iter().any(|at| at.is_some() && *at != line[1])
+        })
+        .count()
+}
+
+/// An unbound Browser click needs a prompt answer that holds. A listed control
+/// must itself show a new shape. Elsewhere the page must repaint under the
+/// pressed point, inside surrounding pixels that never change.
 pub(super) struct BrowserRegion {
     region: Rect,
     outer: Rect,
     point: Pixel,
+    control: Option<x11::SurfaceRect>,
+    /// The region right before the press, after the hover.
+    pressed: Vec<u8>,
+    /// How much of its edge the control showed then.
+    edge: usize,
     perimeter: String,
     pressed_ns: u64,
 }
@@ -653,6 +689,7 @@ impl BrowserRegion {
         x: &X,
         w: &Witness,
         proof: &RasterProof,
+        control: Option<x11::SurfaceRect>,
         point: Pixel,
         pixels: &[u8],
     ) -> Result<Option<Self>> {
@@ -669,22 +706,77 @@ impl BrowserRegion {
             w: 1,
             h: 1,
         };
-        if pixels != proof.before_rgb || !contains(region, point_box) {
+        if control.is_none() && pixels != proof.before_rgb || !contains(region, point_box) {
             return Ok(None);
         }
-        let outer = padded(region, extent(w.width, w.height), 1);
+        let window = extent(w.width, w.height);
+        let outer = padded(region, window, 1);
         if outer == region {
             return Ok(None);
         }
-        let bytes = timed("observe_capture", || read_pixels(x, w, true, outer))?;
-        let plane = Plane::new(outer, &bytes)?;
-        Ok((plane.copy(region)? == pixels).then(|| Self {
+        let seen = control.map_or(outer, |edges| {
+            let [x, y, right, bottom] = edges.map(|at| at.max(0) as u32);
+            let (w, h) = (right - x, bottom - y);
+            union(outer, padded(Rect { x, y, w, h }, window, 1))
+        });
+        let bytes = timed("observe_capture", || read_pixels(x, w, true, seen))?;
+        let plane = Plane::new(seen, &bytes)?;
+        let press = Self {
             region,
             outer,
             point,
+            control,
+            pressed: pixels.to_vec(),
+            edge: control.map_or(0, |control| edge(plane, control)),
             perimeter: perimeter(plane, outer, region),
             pressed_ns: crate::action::mono_ns(),
-        }))
+        };
+        let still = match (control, &*proof.hover_tail.borrow()) {
+            // The colours of a hover can still fade here.
+            (Some(control), RasterHoverTail::Sample(tail)) => {
+                !press.reshaped(control, tail, pixels)
+            }
+            _ => proof.hover_clean(Some(pixels)),
+        };
+        Ok((still && plane.copy(region)? == pixels).then_some(press))
+    }
+
+    /// Whether a control shows another text or mark between two pictures.
+    /// Hover, press and focus outline it, and give each colour a new one.
+    fn reshaped(&self, [l, t, r, b]: x11::SurfaceRect, from: &[u8], to: &[u8]) -> bool {
+        let inset = INSET.min((r - l).min(b - t) / 4);
+        let inner = [l + inset, t + inset, r - inset, b - inset];
+        let (x, y, w) = (self.region.x, self.region.y, self.region.w as usize);
+        let pixels = || {
+            let pairs = from.as_chunks::<3>().0.iter().zip(to.as_chunks::<3>().0);
+            pairs.enumerate().filter_map(move |(i, (&a, &b))| {
+                let at = [i64::from(x) + (i % w) as i64, i64::from(y) + (i / w) as i64];
+                x11::covers(inner, at).then_some((at, a, b))
+            })
+        };
+        let mut pairs = HashMap::new();
+        for (_, a, b) in pixels() {
+            *pairs.entry((a, b)).or_insert(0) += 1;
+        }
+        // What most pixels of one colour became, and what they were.
+        let mut most = HashMap::new();
+        for ((a, b), count) in pairs {
+            for (key, other) in [((true, a), b), ((false, b), a)] {
+                let known = most.entry(key).or_insert((count, other));
+                *known = (*known).max((count, other));
+            }
+        }
+        // Chrome can draw the edge of a letter a little differently.
+        let alike = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16);
+        let (mut count, mut l, mut t, mut r, mut b) = (0, i64::MAX, i64::MAX, 0, 0);
+        for ([x, y], from, to) in pixels() {
+            let paint = alike(most[&(true, from)].1, to) && alike(most[&(false, to)].1, from);
+            if from != to && !paint {
+                (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+                count += 1;
+            }
+        }
+        count >= 9 && r - l > 1 && b - t > 1
     }
 
     pub(super) fn paint(
@@ -729,7 +821,8 @@ impl BrowserRegion {
                 };
                 let plane = Plane::new(self.outer, &bytes)?;
                 if Instant::now() >= cutoff
-                    || perimeter(plane, self.outer, self.region) != self.perimeter
+                    || self.control.is_none()
+                        && perimeter(plane, self.outer, self.region) != self.perimeter
                 {
                     return Ok(None);
                 }
@@ -742,9 +835,13 @@ impl BrowserRegion {
                 }
                 _ => break,
             };
-            if proof.changed(&rgb, gesture, None)
-                && rgb[offset..offset + 3] != proof.before_rgb[offset..offset + 3]
-            {
+            let answered = if let Some(control) = self.control {
+                self.reshaped(control, &self.pressed, &rgb)
+            } else {
+                proof.changed(&rgb, gesture, None)
+                    && rgb[offset..offset + 3] != proof.before_rgb[offset..offset + 3]
+            };
+            if answered {
                 check_window()?;
                 if Instant::now() >= cutoff {
                     break;
@@ -787,17 +884,32 @@ pub(super) struct BrowserPaint {
 
 impl BrowserPaint {
     pub(super) fn confirms(&self, frame: &Frame, pixels: &[u8], crop: &[u8]) -> Result<bool> {
-        let plane = Plane::new(extent(frame.width, frame.height), pixels)?;
-        Ok(crop == self.rgb
-            && perimeter(plane, self.press.outer, self.press.region) == self.press.perimeter)
+        if let Some(control) = self.press.control {
+            // Its press paint can still fade, and its focus ring grow.
+            let plane = Plane::new(extent(frame.width, frame.height), pixels)?;
+            return Ok(!self.press.reshaped(control, &self.rgb, crop)
+                && 2 * edge(plane, control) >= self.press.edge);
+        }
+        Ok(crop == self.rgb && self.perimeter(frame, pixels)? == self.press.perimeter)
     }
 
-    pub(super) fn record(&self, effect: &mut Value, document: &str, baseline: &str) {
+    fn perimeter(&self, frame: &Frame, pixels: &[u8]) -> Result<String> {
+        let plane = Plane::new(extent(frame.width, frame.height), pixels)?;
+        Ok(perimeter(plane, self.press.outer, self.press.region))
+    }
+
+    pub(super) fn record(
+        &self,
+        effect: &mut Value,
+        document: &str,
+        settled: (&Frame, &[u8]),
+    ) -> Result<()> {
         effect["document_id"] = json!(document);
-        effect["pressed_region_sha256"] = json!(baseline);
-        effect["perimeter_sha256"] = json!(self.press.perimeter);
+        effect["pressed_region_sha256"] = json!(frame::digest(&self.press.pressed));
+        effect["perimeter_sha256"] = json!(self.perimeter(settled.0, settled.1)?);
         effect["pressed_mono_ns"] = json!(self.press.pressed_ns);
         effect["paint_mono_ns"] = json!(self.paint_ns);
+        Ok(())
     }
 }
 
@@ -831,11 +943,16 @@ impl VisualGuard<'_> {
                         PointerAction::Scroll(at, x, y) if at == self.point && (x,y) == (*dx,*dy)
                     )
             }
+            RunAction::Hold(hold) => {
+                action.kind == "hold"
+                    && action.point() == Some(self.point)
+                    && action.hold.as_ref() == Some(hold)
+            }
             RunAction::Type { text } => {
                 action.kind == "type_visible" && action.text.as_ref() == Some(text)
             }
             RunAction::Key { keysym } => {
-                action.kind == "key_visible" && action.keysym.as_ref() == Some(keysym)
+                action.kind == "key_visible" && action.chord()? == crate::action::chord(keysym)?.0
             }
             _ => false,
         };

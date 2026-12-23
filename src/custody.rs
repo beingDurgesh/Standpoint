@@ -97,12 +97,16 @@ pub(crate) struct Lease {
 impl Service {
     pub(crate) fn reserve(&self, session: &str, host: &str) -> Result<Lease> {
         require(host == self.incarnation, "foreign_host")?;
-        let handle = self
+        let entry = self
             .live
             .get(session)
-            .map(|entry| &entry.binding)
             .ok_or_else(|| Fault::refuse("retired_session"))?;
-        let mut b = handle.try_lock().map_err(try_lock_fault)?;
+        let handle = &entry.binding;
+        let mut b = handle.try_lock().map_err(|busy| {
+            // A hold in flight ends for a person. Any other input finishes first.
+            entry.asked.store(true, Ordering::Release);
+            try_lock_fault(busy)
+        })?;
         require(
             b.owned.is_some() && b.profile.is_none(),
             "private_target_required",

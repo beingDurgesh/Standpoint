@@ -63,6 +63,18 @@ PIP_FIND_LINKS="$WHEELHOUSE" "$R/install/linux/install.sh" bootstrap \
 jq -e '.schema == "standpoint.bootstrap-receipt/v1" and .cleanup.owned_objects_absent' "$WORK/bootstrap.json"
 ```
 
+For a verified published tag with per-interpreter pins, run the line for your Ubuntu release.
+
+```bash
+PYVER=3.12  # Ubuntu 24.04
+# PYVER=3.14  # Ubuntu 26.04, use this assignment instead
+"$R/install/linux/install.sh" bootstrap --revision "$REV" --prefix "$WORK/native" --json \
+  --python "/usr/bin/python$PYVER" --release-tag "$TAG" \
+  --manifest-sha256 "$MANIFEST_SHA256" --installer-sha256 "$INSTALLER_SHA256"
+```
+
+Bootstrap uses matching files from `--wheelhouse` when supplied and fetches missing pins for a published tag. A local `--release` stays offline and prints a command to fetch and verify a missing file.
+
 For remote asset selection, replace `--release "$RELEASE"` with `--release-tag "$TAG"`. HTTP 404 for the manifest allows an unpinned tag to fall back to source from a clean checkout at `REV`. A present manifest requires both pins. For an offline source build, omit the release selector and both digest options and use a clean checkout at `REV` with the Cargo cache and approved wheelhouse. Use a fresh private prefix to select a different generation.
 
 The receipt binds the release, generation, manifest and installer, doctor and MCP revision, saved bytes and cleanup. Register its `client` entry. If bootstrap fails, check the failing stage. Pin or handshake failure produces no receipt. A failed probe after installation can be retried against the same verified generation.
@@ -92,7 +104,7 @@ Use a fresh private prefix. Expect install and verify to report the same revisio
 
 ### Supported CPython
 
-Release wheels built from this revision use CPython's stable ABI. One `cp312-abi3-linux_<arch>` wheel carries `standpoint/_native.abi3.so`, and every CPython 3.12 or later imports it, including CPython 3.14 on Ubuntu 26.04 LTS. The release manifest records `abi.tag` `cp312-abi3-linux_<arch>`, `abi.soabi` `abi3` and `abi.ext_suffix` `.abi3.so`. Releases published before this change, including `0.0.23` (`cp312-cp312-linux_x86_64` and `cp312-cp312-linux_aarch64`), target exactly CPython 3.12. On a host without CPython 3.12, use one of these options for those releases:
+Release wheels built from this revision use CPython's stable ABI. One `cp312-abi3-linux_<arch>` wheel carries `standpoint/_native.abi3.so`, and CPython 3.12, 3.13 and 3.14 can import it on the matching architecture. The release manifest records `abi.tag` `cp312-abi3-linux_<arch>`, `abi.soabi` `abi3` and `abi.ext_suffix` `.abi3.so`. Releases published before this change, including `0.0.23` (`cp312-cp312-linux_x86_64` and `cp312-cp312-linux_aarch64`), target exactly CPython 3.12. On a host without CPython 3.12, use one of these options for those releases:
 
 - Use an Ubuntu 24.04 host or container with its system CPython 3.12.
 - Build a private CPython 3.12 without `sudo` and pass its absolute path as `--python`, then build the release locally with that interpreter as described under [Locked offline wheel install](#locked-offline-wheel-install) so the manifest pins it.
@@ -101,7 +113,7 @@ Release wheels built from this revision use CPython's stable ABI. One `cp312-abi
 
 - The pinned interpreter row always qualifies.
 - A pinned row whose size contradicts its sha256 admits no interpreter.
-- For an abi3 release, any other interpreter row qualifies when root or the installing user owns the CPython without setuid, setgid or group/other write, and its own tag is `cp3XY-cp3XY-linux_<arch>` with `3.XY` at or above the wheel minimum. This includes the pinned bytes under another mode, such as an owner-only `0700` copy. Free-threaded and other ABI-flagged builds do not qualify. The installer moves the release members into that interpreter's venv `platlib`, for example `lib/python3.14/site-packages`, and keeps the supplied manifest and its digest. `venv --copies` gives every copied interpreter in `app/bin` mode `0755`, so install and verify expect the admitted bytes at that mode. When that installed copy differs from the pin, install and verify report `"interpreter": "abi3"` instead of `"pinned"`, and bootstrap records `provenance.interpreter: abi3` with `local_interpreter_sha256` on both `x86_64` and `aarch64`. Verify reconstructs the venv the interpreter itself creates, including the CPython 3.13+ `.gitignore`, prompt and `include` layout and the CPython 3.14 UTF-8 interpreter alias. The dependency wheels in the manifest must also suit that interpreter. A manifest that pins `cp312` NumPy or Pillow wheels stops at `wheel_stage` (`is not a supported wheel on this platform`) under CPython 3.14. Build the manifest with the target interpreter and its own offline wheelhouse, as described under [Locked offline wheel install](#locked-offline-wheel-install).
+- For an abi3 release, any other interpreter row qualifies when root or the installing user owns the CPython without setuid, setgid or group/other write, and its own tag is `cp3XY-cp3XY-linux_<arch>` with `3.XY` at or above the wheel minimum. This includes the pinned bytes under another mode, such as an owner-only `0700` copy. Free-threaded and other ABI-flagged builds do not qualify. The installer moves the release members into that interpreter's venv `platlib`, for example `lib/python3.14/site-packages`, and keeps the supplied manifest and its digest. `venv --copies` gives every copied interpreter in `app/bin` mode `0755`, so install and verify expect the admitted bytes at that mode. When that installed copy differs from the pin, install and verify report `"interpreter": "abi3"` instead of `"pinned"`, and bootstrap records `provenance.interpreter: abi3` with `local_interpreter_sha256` on both `x86_64` and `aarch64`. Verify reconstructs the venv the interpreter itself creates, including the CPython 3.13+ `.gitignore`, prompt and `include` layout and the CPython 3.14 UTF-8 interpreter alias. For a manifest with `dependencies_by_python`, CPython 3.12 selects the original `dependencies` and later versions select their pinned rows by interpreter tag. A manifest created before those rows were added can still be pinned for a different interpreter through `install/linux/wheel_backend.py` with the target CPython and its offline wheelhouse.
 - For a legacy `cp312-cp312-linux_x86_64` release, `/usr/bin/python3.12` may differ from the pinned digest when `/usr/bin/python3` selects it, it is root-owned without setuid, setgid or group/other write, its mode matches the pin, its bytes match the dpkg md5sum of the installed Ubuntu `python3.12-minimal:amd64` package and its ABI matches `abi.tag`. Install and verify then report `"interpreter": "distro_patch"`, keep the supplied manifest and its digest, and verify re-proves the package identity. Any other legacy interpreter must match the pin exactly.
 
 `standpoint-install` refuses any other interpreter before installation with a named reason:
@@ -112,7 +124,17 @@ Release wheels built from this revision use CPython's stable ABI. One `cp312-abi
 
 Every detail names the required tag. `install.sh bootstrap` keeps its own early checks and messages. For an abi3 release it refuses a contradicting pin or a writable interpreter with `artifact_drift: python` and an older, flagged or foreign CPython with `python_abi_mismatch` or `wrong_python_abi` on both architectures.
 
-On aarch64, the same `cp312-abi3-linux_aarch64` wheel installed and verified under the pinned CPython 3.12.3, an owner-only copy of it, and CPython 3.14.6 at modes `0755` and `0700` with a CPython 3.14 NumPy and Pillow wheelhouse. CPython 3.11.15 was refused with `python_abi_mismatch`. CPython 3.13 and `x86_64` installs have not been exercised.
+The published dependency matrix retains NumPy 2.2.6 and Pillow 11.3.0 for CPython 3.12 and 3.13 on both architectures. CPython 3.14 retains Pillow 11.3.0, which publishes wheels for both architectures, and uses NumPy 2.3.2, the earliest stable NumPy release with wheels for that interpreter on both architectures. [NumPy wheel files](https://pypi.org/project/numpy/2.3.2/#files) · [Pillow wheel files](https://pypi.org/project/pillow/11.3.0/#files)
+
+| Environment and CPython | Install route | Standpoint build and dependency wheels | Measured stage |
+|---|---|---|---|
+| Ubuntu 26.04.1 x86_64 host, 3.12.16 | Published release installer | Public v0.0.40 with pinned NumPy 2.2.6 and Pillow 11.3.0 | Installed, passed the probes and cleaned up [CITED]. |
+| Ubuntu 26.04.1 x86_64 host, 3.14.4 | Published release installer | Public v0.0.40 abi3 wheel with NumPy and Pillow pins for CPython 3.12 | Install returned `artifact_drift` on the dependency wheels [CITED]. |
+| Ubuntu 26.04.1 x86_64 host, 3.12.16 | Native matrix installer | PYVER1 candidate for v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, opened a private GTK Program, delivered an MCP click and closed with owned objects absent [CITED]. |
+| Ubuntu 26.04.1 x86_64 host, 3.14.4 | Native matrix installer | PYVER1 candidate for v0.0.41 with locally pinned NumPy 2.5.5 and Pillow 13.0.0 | Installed, passed doctor, opened a private GTK Program, delivered an MCP click and saved a file before cleanup [CITED]. Installed evidence for the published NumPy 2.3.2 and Pillow 11.3.0 pair is absent. |
+| Linux aarch64, 3.12.3 and 3.14.6 | Native install and verify | Prior local abi3 wheel and separately pinned wheelhouses | Installed and verified on both interpreters. CPython 3.11.15 returned `python_abi_mismatch` [CITED]. |
+
+In both PYVER1 Program runs, the GTK fixture confirmed activation by writing a file. Standpoint returned `UNPROVED` with `region_change_unproved` and both sessions closed with their owned objects absent [CITED]. Installed CPython 3.13 evidence is absent on both architectures. [PYVER1 release notes](../CHANGELOG.md#0041--2026-12-23)
 
 ### Ubuntu 26.04 and the bwrap AppArmor profile
 
@@ -164,7 +186,10 @@ PIP_APP="$PIP_ROOT/app"
 "$PYTHON" -IB -m venv "$PIP_APP"
 PIP_PYTHON="$PIP_APP/bin/python"
 PIP_LOCK="$PIP_APP/runtime-wheels.lock"
-jq -er '.dependencies[] |
+PYTHON_TAG=$("$PIP_PYTHON" -IB -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+jq -er --arg python "$PYTHON_TAG" '
+  (if $python == "cp312" or .dependencies_by_python == null then .dependencies
+   else .dependencies_by_python[$python] // error("no pinned wheels for " + $python) end)[] |
   ((.filename | split("-") | .[0:2] | join("==")) + " --hash=sha256:" + .row.sha256)' \
   "$MANIFEST" > "$PIP_LOCK"
 "$PIP_PYTHON" -IB -m pip --isolated --disable-pip-version-check install \

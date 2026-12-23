@@ -10,6 +10,7 @@ import pwd
 import re
 from secrets import token_hex
 import selectors
+import shlex
 import shutil
 import socket
 import stat
@@ -73,12 +74,13 @@ def _python_abi(python, probe="_abi"):
 
 def _require_python_abi(python, abi):
     """A legacy ``cpXY-cpXY`` release needs the exact ABI; an abi3 release any CPython >= its minimum."""
+    observed = _python_abi(python, "_interpreter_abi")
     if wheel_backend.abi3_release(abi) is None:
-        # A legacy row is the interpreter's own ABI, not the abi3 row ``_abi`` now describes.
-        _require(_python_abi(python, "_interpreter_abi") == abi, "wrong_python_abi")
-        return
-    refusal = wheel_backend.abi3_refusal(abi, _python_abi(python, "_interpreter_abi"))
-    _require(refusal is None, ": ".join(refusal or ()))
+        _require(observed == abi, "wrong_python_abi")
+    else:
+        refusal = wheel_backend.abi3_refusal(abi, observed)
+        _require(refusal is None, ": ".join(refusal or ()))
+    return observed
 
 
 def _wheel_rows(wheel: Path, abi: dict) -> list[dict]:
@@ -91,8 +93,38 @@ def _wheel_rows(wheel: Path, abi: dict) -> list[dict]:
     return files
 
 
+# PyPI file metadata for the stock release's later CPython wheels. Pillow 11.3.0
+# also has cp314 wheels. NumPy 2.3.2 is the first stable NumPy with cp314 wheels.
+_DEPENDENCY_PINS = {
+    "aarch64": (
+        ("cp313", "numpy-2.2.6", 17, 14010719, "f92729c95468a2f4f15e9bb94c432a9229d0d50de67304399627a943201baa2f"),
+        ("cp313", "pillow-11.3.0", 27, 5973503, "c37d8ba9411d6003bba9e518db0db0c58a680ab9fe5179f040b0463644bc9805"),
+        ("cp314", "numpy-2.3.2", 27, 14296292, "af58de8745f7fa9ca1c0c7c943616c6fe28e75d0c81f5c295810e3c83b5be92f"),
+        ("cp314", "pillow-11.3.0", 27, 5973336, "41742638139424703b4d01665b807c6468e23e699e8e90cffefe291c5832b027"),
+    ),
+    "x86_64": (
+        ("cp313", "numpy-2.2.6", 17, 16526072, "1bc23a79bfabc5d056d106f9befb8d50c31ced2fbc70eedb8155aec74a45798f"),
+        ("cp313", "pillow-11.3.0", 27, 6642574, "13f87d581e71d9189ab21fe0efb5a23e9f28552d5be6979e84001d3b8505abe8"),
+        ("cp314", "numpy-2.3.2", 27, 16638913, "fed5527c4cf10f16c6d0b6bee1f89958bccb0ad2522c8cadc2efd318bcd545f5"),
+        ("cp314", "pillow-11.3.0", 27, 6642699, "93efb0b4de7e340d99057415c749175e24c8864302369e05914682ba642e5d77"),
+    ),
+}
+
+
+def _later_dependency_pins(arch, dependencies):
+    base = [entry["filename"].split("-", 3)[:3] for entry in dependencies]
+    if base != [["numpy", "2.2.6", "cp312"], ["pillow", "11.3.0", "cp312"]]:
+        return {}
+    matrix = {}
+    for tag, package, glibc, size, digest in _DEPENDENCY_PINS[arch]:
+        legacy = f"manylinux2014_{arch}" if glibc == 17 else f"manylinux_2_28_{arch}"
+        filename = f"{package}-{tag}-{tag}-manylinux_2_{glibc}_{arch}.{legacy}.whl"
+        matrix.setdefault(tag, []).append(dict(filename=filename, row=dict(bytes=size, mode=0o644, sha256=digest)))
+    return matrix
+
+
 def manifest(out: Path, wheel: Path, installer: Path, helper: Path, wheelhouse: Path,
-             revision: str, python: Path | None = None) -> Path:
+             revision: str, python: Path | None = None, *, later_pins: bool = True) -> Path:
     """Publish the release manifest after resolving its offline wheel closure."""
     current = Path(sys.executable).absolute()
     python = current if python is None else python.absolute()
@@ -125,6 +157,8 @@ def manifest(out: Path, wheel: Path, installer: Path, helper: Path, wheelhouse: 
         release = dict(schema="standpoint.native-release/v1", revision=revision, arch=os.uname().machine, abi=abi,
                        interpreter=interpreter, installer=_native_file_row(installer), helper=_native_file_row(helper),
                        wheel=product, files=_wheel_rows(downloaded, abi), dependencies=dependencies)
+        if later_pins and (matrix := _later_dependency_pins(release["arch"], dependencies)):
+            release["dependencies_by_python"] = matrix
         draft.write_text(json.dumps(release, sort_keys=True) + "\n", encoding="utf-8")
         os.link(draft, result)
     return result
@@ -406,7 +440,8 @@ def _check_artifact(path, pin, fault):
 
 
 def _fetch_asset(url, path, limit):
-    with urlopen(url, timeout=60) as response, path.open("xb") as stream:
+    with urlopen(url, timeout=60) as response, os.fdopen(
+            os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
         while chunk := response.read(1 << 20):
             limit -= len(chunk)
             _require(limit >= 0, f"release asset exceeds expected size: {path.name}")
@@ -931,17 +966,74 @@ def _x86_release_inputs(payload, python, wheelhouse):
              "wrong_python_architecture")
     _require_python_abi(python, abi)
 
+    if payload.get("dependencies_by_python") is None:
+        _require(wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
+        _check_dependency_wheels(payload, payload["dependencies"], wheelhouse)
+    return actual, patched
+
+
+def _check_dependency_wheels(payload, dependencies, wheelhouse, missing=None):
     names = {payload["wheel"]["filename"]}
-    for wheel in payload["dependencies"]:
+    for wheel in dependencies:
         name, pin = wheel["filename"], wheel["row"]
         _require(re.fullmatch(r"[A-Za-z0-9_.-]+\.whl", name) and name not in names, "invalid_wheel_inventory")
         names.add(name)
         _check_file_row(pin, name)
-        path = wheelhouse / name
+        path = wheelhouse / name if wheelhouse is not None else None
+        if missing is not None and (path is None or not os.path.lexists(path)):
+            missing.append(wheel)
+            continue
         fault = f"artifact_drift: wheelhouse/{name}"
-        _require(path.is_file() and not path.is_symlink(), fault)
+        _require(path is not None and path.is_file() and not path.is_symlink(), fault)
         _check_artifact(path, pin, fault)
-    return actual, patched
+
+
+def _dependency_wheelhouse(payload, python, wheelhouse, work, *, published):
+    observed = _require_python_abi(python, payload["abi"])
+    tag = observed["tag"].split("-", 1)[0]
+    label = f"CPython 3.{tag[3:]} ({tag}, {python})"
+    dependencies = (payload["dependencies"] if tag == "cp312"
+                    else payload["dependencies_by_python"].get(tag))
+    _require(dependencies, f"dependency_wheels_unpinned: {label}")
+    missing = []
+    _check_dependency_wheels(payload, dependencies, wheelhouse, missing)
+    if not missing:
+        return wheelhouse
+
+    def download_source(wheel):
+        name, pin = wheel["filename"], wheel["row"]
+        package = name.split("-", 1)[0].lower()
+        url = f"https://files.pythonhosted.org/packages/{tag}/{package[0]}/{package}/{name}"
+        dest = shlex.quote(str(wheelhouse / name if wheelhouse is not None else Path(name)))
+        checksum = shlex.quote(f"{pin['sha256']}  {name}")
+        check = f"printf '%s\\n' {checksum} | sha256sum --check"
+        if wheelhouse is not None:
+            check = f"(cd {shlex.quote(str(wheelhouse))} && {check})"
+        remedy = f"artifact_unavailable: {name} for {label}. Run: (umask 022; curl -fL -o {dest} {url} && {check})"
+        return url, remedy
+
+    if not published:
+        _, remedy = download_source(missing[0])
+        raise ValueError(remedy)
+
+    staged = work / "dependency-wheels"
+    staged.mkdir(mode=0o700)
+    missing_names = {wheel["filename"] for wheel in missing}
+    for wheel in dependencies:
+        name, pin = wheel["filename"], wheel["row"]
+        path = staged / name
+        if name in missing_names:
+            url, remedy = download_source(wheel)
+            try:
+                _fetch_asset(url, path, pin["bytes"])
+            except OSError as error:
+                raise ValueError(f"{remedy} ({error})") from None
+        else:
+            path.touch(mode=0o600, exist_ok=False)
+            shutil.copyfile(wheelhouse / name, path, follow_symlinks=False)
+        _check_artifact(path, pin, f"artifact_drift: wheelhouse/{name}")
+        path.chmod(pin["mode"])
+    return staged
 
 
 def _stage_distro_release(work, release, payload, interpreter):
@@ -1012,6 +1104,7 @@ def _bootstrap_release(args, work, python, wheelhouse):
     _require(not wheel_backend.git("status", "--porcelain", "--untracked-files=all"),
              "source build requires a clean checkout")
     release = work / "release"
+    _require(wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
     pins = json.loads(subprocess.check_output(
         [python, "-IB", source, "--out", release, "--wheelhouse", wheelhouse]))
     manifest_pin, installer_pin = (pins[key] for key in ("manifest_sha256", "installer_sha256"))
@@ -1021,12 +1114,24 @@ def _bootstrap_release(args, work, python, wheelhouse):
     return release, payload, manifest_pin, installer_pin, {"route": "source", "reason": source_reason}
 
 
+class _NativeRefusal(subprocess.SubprocessError):
+    def __init__(self, returncode):
+        self.returncode = returncode if returncode > 0 else 128 - returncode
+
+
+def _native_reply(argv, **kwargs):
+    try:
+        return json.loads(subprocess.check_output(argv, **kwargs))
+    except subprocess.CalledProcessError as error:
+        # Native stderr is inherited, so its refusal is already visible to the caller.
+        raise _NativeRefusal(error.returncode) from None
+
+
 def _bootstrap(args):
     _require(re.fullmatch(r"[a-f0-9]{40}", args.revision), "expected a full Git revision")
     prefix = _bootstrap_prefix(args.prefix)
-    _require(args.wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
-    wheelhouse = args.wheelhouse.resolve(strict=True)
-    _require(wheelhouse.is_dir(), "offline wheelhouse must be a directory")
+    wheelhouse = args.wheelhouse.resolve(strict=True) if args.wheelhouse is not None else None
+    _require(wheelhouse is None or wheelhouse.is_dir(), "offline wheelhouse must be a directory")
     python = args.python.resolve(strict=True)
     source = Path(__file__).resolve()
     shell = source.with_name("install.sh")
@@ -1044,13 +1149,15 @@ def _bootstrap(args):
         pinned = ["--prefix", prefix, "--manifest", index, "--manifest-sha256", manifest_pin]
 
         def verify():
-            return json.loads(subprocess.check_output(
-                [*native, "verify", *pinned, "--python", python], cwd=work, env=env, timeout=120))
+            return _native_reply([*native, "verify", *pinned, "--python", python], cwd=work, env=env, timeout=120)
 
         if not os.path.lexists(prefix / "current"):
-            installed = json.loads(subprocess.check_output(
-                [*native, "install", *pinned, "--python", python, "--wheelhouse", wheelhouse],
-                cwd=work, env=env, timeout=300))
+            if payload.get("dependencies_by_python") is not None:
+                wheelhouse = _dependency_wheelhouse(payload, python, wheelhouse, work,
+                                                    published=provenance["route"] == "published")
+            _require(wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
+            installed = _native_reply([*native, "install", *pinned, "--python", python, "--wheelhouse", wheelhouse],
+                                      cwd=work, env=env, timeout=300)
         else:
             installed = verify()
         _require(installed["revision"] == args.revision and installed["runtime_manifest_sha256"] == manifest_pin,
@@ -1101,6 +1208,8 @@ def _bootstrap_main():
     parser.add_argument("--installer-sha256")
     try:
         receipt = _bootstrap(parser.parse_args(sys.argv[2:]))
+    except _NativeRefusal as error:
+        parser.exit(error.returncode)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"standpoint bootstrap: {error}\n")
     print(json.dumps(receipt, sort_keys=True))

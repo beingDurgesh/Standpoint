@@ -75,6 +75,7 @@ const VENV_PYTHON_MODE: u32 = 0o755;
 struct Admission {
     row: FileRow,
     platlib: String,
+    tag: String,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +104,7 @@ struct Release {
     helper: FileRow,
     wheel: Wheel,
     dependencies: Vec<Wheel>,
+    dependencies_by_python: Option<BTreeMap<String, Vec<Wheel>>>,
     files: Vec<Member>,
 }
 
@@ -156,6 +158,7 @@ struct Inputs {
     python: Interpreter,
     helper: File,
     wheels: Vec<File>,
+    plain_seed: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -234,8 +237,27 @@ impl Release {
             .strip_suffix(&product_suffix)
             .filter(|s| s.starts_with("standpoint-") && s.len() > "standpoint-".len())
             .ok_or_else(|| Fault::refuse("wrong_wheel_platform"))?;
+        let later = release.dependencies_by_python.iter().flatten();
+        if release.dependencies_by_python.is_some() {
+            require(
+                release.abi.abi3_minimum() == Some(12)
+                    && !release.dependencies.is_empty()
+                    && later.clone().any(|(tag, _)| tag == "cp313")
+                    && later.clone().any(|(tag, _)| tag == "cp314")
+                    && later.clone().all(|(tag, wheels)| {
+                        tag.strip_prefix("cp3")
+                            .and_then(|minor| minor.parse::<u32>().ok())
+                            .is_some_and(|minor| minor > 12 && *tag == format!("cp3{minor}"))
+                            && wheels.len() == release.dependencies.len()
+                            && wheels
+                                .iter()
+                                .all(|wheel| wheel.filename.contains(&format!("-{tag}-{tag}-")))
+                    }),
+                "invalid_wheel_inventory",
+            )?;
+        }
         let mut wheels = BTreeSet::new();
-        for wheel in std::iter::once(&release.wheel).chain(&release.dependencies) {
+        for wheel in release.wheels().chain(later.flat_map(|(_, wheels)| wheels)) {
             require(
                 wheel.filename.ends_with(".whl")
                     && wheel
@@ -308,6 +330,14 @@ impl Release {
     /// (`lib/python3.14/...` for a `cp312-abi3` wheel), so its member paths move there; a
     /// legacy release has already proved the exact platlib.
     fn admit(&mut self, admission: Admission) -> Result<()> {
+        if let Some(mut matrix) = self.dependencies_by_python.take() {
+            let tag = admission.tag.split('-').next().unwrap_or_default();
+            if tag != "cp312" {
+                self.dependencies = matrix
+                    .remove(tag)
+                    .ok_or_else(|| mismatch("dependency_wheels_unpinned", &admission.tag))?;
+            }
+        }
         self.interpreter = FileRow {
             mode: VENV_PYTHON_MODE,
             ..admission.row
@@ -1204,6 +1234,7 @@ fn check_python_for(
             return Ok(Admission {
                 row,
                 platlib: abi.platlib,
+                tag: abi.tag,
             });
         }
         Err(reason) => reason,
@@ -1261,6 +1292,28 @@ fn data_row(data: &[u8], mode: u32) -> FileRow {
     }
 }
 
+// CPython can serialize equivalent seed bytecode differently depending on which objects
+// the pip process already interned. Let pip install the seed without compiling it.
+const VENV_WITHOUT_SEED_BYTECODE: &str = r#"
+import sys, venv
+
+def setup_pip(builder, context):
+    builder._call_new_python(context, '-IB', '-c', '''
+import ensurepip
+
+run_pip = ensurepip._run_pip
+
+def install_seed(args, *pos, **kw):
+    return run_pip([*args, '--no-compile'], *pos, **kw)
+
+ensurepip._run_pip = install_seed
+ensurepip.bootstrap(upgrade=True, default_pip=True)
+''')
+
+venv.EnvBuilder._setup_pip = setup_pip
+venv.main(['--copies', sys.argv[1]])
+"#;
+
 const RECORD_PROBE: &str = r#"
 import atexit, base64, configparser, contextlib, csv, ensurepip, hashlib, io, json, os, stat
 import sys, sysconfig, tempfile, venv, warnings, zipfile
@@ -1277,6 +1330,8 @@ launcher = json.loads(sys.argv[4])
 manifest = (root / 'runtime/runtime-manifest.json').read_bytes()
 assert hashlib.sha256(manifest).hexdigest() == sys.argv[5], 'manifest changed'
 release = json.loads(manifest)
+dependency_matrix = release.get('dependencies_by_python')
+plain_seed = dependency_matrix is not None and sys.version_info.minor >= 13
 interpreter = json.loads(sys.argv[6])
 app = root / 'app'
 base = str(app)
@@ -1447,7 +1502,7 @@ def wheel(archive, product=False, pin=None):
                 layout[physical(dest)] = value
                 add(dest, value)
                 installed[dest] = seal(value)
-                if pin is None and dest.suffix == '.py':
+                if pin is None and not plain_seed and dest.suffix == '.py':
                     target = physical(dest)
                     try:
                         mtime = int(target.stat().st_mtime)
@@ -1516,7 +1571,10 @@ def wheel(archive, product=False, pin=None):
 
 for seed in seeds.values():
     wheel(seed)
-for item in [release['wheel'], *release['dependencies']]:
+dependencies = release['dependencies']
+if dependency_matrix is not None and sys.version_info.minor != 12:
+    dependencies = dependency_matrix[f'cp3{sys.version_info.minor}']
+for item in [release['wheel'], *dependencies]:
     wheel(root / 'runtime' / item['filename'], item is release['wheel'], item['row']['sha256'])
 
 directories = {str(parent): 0o755 for path in (*files, include)
@@ -1672,12 +1730,13 @@ fn stage(
         )?;
     }
     let python = &inputs.python;
-    checked(
-        interpreter(&python.file, &python.path, &work)
-            .args(["-IBS", "-m", "venv", "--copies"])
-            .arg(path.join("app")),
-        "venv_stage",
-    )?;
+    let mut venv = interpreter(&python.file, &python.path, &work);
+    if inputs.plain_seed {
+        venv.args(["-IBS", "-c", VENV_WITHOUT_SEED_BYTECODE]);
+    } else {
+        venv.args(["-IBS", "-m", "venv", "--copies"]);
+    }
+    checked(venv.arg(path.join("app")), "venv_stage")?;
     let app_python = path.join(PYTHON);
     let mut app_binary = open_at(generation_fd, PYTHON, READ, Mode::empty())?;
     check_row(&mut app_binary, &release.interpreter, PYTHON)?;
@@ -2195,14 +2254,22 @@ fn run() -> Result<()> {
         None
     };
 
-    let mut admitted = None;
-    let inputs = if let (true, Some((source, _, _, release))) = (install_mode, &release) {
+    // The installed venv copies the admitted interpreter; the manifest bytes keep their pin.
+    let pinned_python = release.as_ref().map(|(.., r)| FileRow {
+        mode: r.interpreter.mode,
+        bytes: r.interpreter.bytes,
+        sha256: r.interpreter.sha256.clone(),
+    });
+    let inputs = if let (true, Some((source, _, _, release))) = (install_mode, &mut release) {
         let root = path_arg("wheelhouse")?;
         let (wheel_parent, wheel_leaf) = artifact_parent(root)?;
         let wheelhouse = open_at(&wheel_parent, wheel_leaf, READ | DIR, Mode::empty())
             .map_err(|e| artifact_error(root.display(), e))?;
         let python = open_python(path_arg("python")?)?;
-        admitted = Some(check_python(&python, release, Path::new("/"))?);
+        let admission = check_python(&python, release, Path::new("/"))?;
+        let plain_seed =
+            release.dependencies_by_python.is_some() && !admission.tag.starts_with("cp312-");
+        release.admit(admission)?;
         let helper = admit_file(source, HELPER, &release.helper)?;
         native::check_elf(&mut helper.try_clone()?, true)?;
         (&helper).rewind()?;
@@ -2210,7 +2277,7 @@ fn run() -> Result<()> {
             .wheels()
             .map(|wheel| {
                 let dir = if wheel.filename == release.wheel.filename {
-                    source
+                    &*source
                 } else {
                     &wheelhouse
                 };
@@ -2221,19 +2288,11 @@ fn run() -> Result<()> {
             python,
             helper,
             wheels,
+            plain_seed,
         })
     } else {
         None
     };
-    // The installed venv copies the admitted interpreter; the manifest bytes keep their pin.
-    let pinned_python = release.as_ref().map(|(.., r)| FileRow {
-        mode: r.interpreter.mode,
-        bytes: r.interpreter.bytes,
-        sha256: r.interpreter.sha256.clone(),
-    });
-    if let (Some(admission), Some((.., release))) = (admitted, &mut release) {
-        release.admit(admission)?;
-    }
     let python = if !install_mode && options.contains_key("python") {
         Some(open_python(path_arg("python")?)?)
     } else {
@@ -2348,6 +2407,111 @@ fn prefix_creation_mode_is_owner_only() {
 }
 
 #[test]
+fn release_dependency_matrix_selects_only_pinned_interpreters() {
+    use serde_json::{Value, json};
+
+    let platlib = "lib/python3.12/site-packages";
+    let dist = concat!("standpoint-", env!("CARGO_PKG_VERSION"));
+    let row = FileRow {
+        mode: 0o644,
+        bytes: 0,
+        sha256: "0".repeat(64),
+    };
+    let wheel = |tag: &str| json!({"filename": format!("numpy-2.0.0-{tag}-{tag}-linux_{ARCH}.whl"), "row": row});
+    let manifest = |abi: &str, soabi: &str| {
+        let tag = format!("cp312-{abi}-linux_{ARCH}");
+        let suffix = format!(".{soabi}.so");
+        let mut files = vec![json!({"path": "bin/standpoint-host", "row": row})];
+        let member = |path: &str| json!({"path": format!("{platlib}/{path}"), "row": row});
+        files.extend(PRODUCT_FILES.iter().copied().map(member));
+        files.push(member(&format!("standpoint/_native{suffix}")));
+        files.extend(
+            ["METADATA", "WHEEL", "entry_points.txt"]
+                .map(|name| member(&format!("{dist}.dist-info/{name}"))),
+        );
+        json!({
+            "schema": "standpoint.native-release/v1",
+            "revision": "0".repeat(40),
+            "arch": ARCH,
+            "abi": {"tag": tag, "soabi": soabi, "ext_suffix": suffix, "platlib": platlib},
+            "interpreter": row, "installer": row, "helper": row,
+            "wheel": {"filename": format!("{dist}-{tag}.whl"), "row": row},
+            "dependencies": [wheel("cp312")],
+            "dependencies_by_python": {"cp313": [wheel("cp313")], "cp314": [wheel("cp314")]},
+            "files": files,
+        })
+    };
+    let parse = |value: &Value| Release::parse(&serde_json::to_vec(value).unwrap(), false);
+    let valid = manifest("abi3", "abi3");
+    let admission = |minor| Admission {
+        row: FileRow {
+            mode: row.mode,
+            bytes: row.bytes,
+            sha256: row.sha256.clone(),
+        },
+        platlib: format!("lib/python3.{minor}/site-packages"),
+        tag: format!("cp3{minor}-cp3{minor}-linux_{ARCH}"),
+    };
+    for (minor, expected) in [(12, "cp312"), (13, "cp313"), (14, "cp314")] {
+        let mut release = parse(&valid).unwrap();
+        release.admit(admission(minor)).unwrap();
+        assert_eq!(release.dependencies.len(), 1);
+        assert_eq!(
+            release.dependencies[0].filename,
+            wheel(expected)["filename"].as_str().unwrap()
+        );
+    }
+    let refusal = parse(&valid).unwrap().admit(admission(15)).unwrap_err();
+    assert_eq!(refusal.code, "dependency_wheels_unpinned");
+
+    let invalid_inventory = |value: &Value, case: &str| {
+        assert_eq!(
+            parse(value).err().unwrap().code,
+            "invalid_wheel_inventory",
+            "{case}"
+        );
+    };
+    for tag in ["cp313", "cp314"] {
+        let mut invalid = valid.clone();
+        invalid["dependencies_by_python"]
+            .as_object_mut()
+            .unwrap()
+            .remove(tag);
+        invalid_inventory(&invalid, tag);
+    }
+    let mut invalid = valid.clone();
+    invalid["dependencies_by_python"]["cp31x"] = json!([wheel("cp31x")]);
+    invalid_inventory(&invalid, "invalid interpreter key");
+
+    for (case, field, replacement) in [
+        (
+            "wrong wheel count",
+            "/dependencies_by_python/cp313",
+            json!([]),
+        ),
+        (
+            "wrong filename tag",
+            "/dependencies_by_python/cp314",
+            json!([wheel("cp315")]),
+        ),
+        (
+            "duplicate filename",
+            "/dependencies",
+            json!([wheel("cp313")]),
+        ),
+    ] {
+        let mut invalid = valid.clone();
+        *invalid.pointer_mut(field).unwrap() = replacement;
+        invalid_inventory(&invalid, case);
+    }
+    let soabi = format!("cpython-312-{ARCH}-linux-gnu");
+    invalid_inventory(
+        &manifest("cp312", &soabi),
+        "interpreter-specific release ABI",
+    );
+}
+
+#[test]
 fn release_inventory_distinguishes_current_and_installed_legacy() {
     let platlib = "lib/python3.12/site-packages";
     let soabi = format!("cpython-312-{ARCH}-linux-gnu");
@@ -2440,6 +2604,7 @@ fn python_refusals_name_the_required_cpython_tag() {
             row: row(""),
         },
         dependencies: Vec::new(),
+        dependencies_by_python: None,
         files: Vec::new(),
     };
     let work = env::temp_dir();
@@ -2628,6 +2793,7 @@ fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
             row: filler(),
         },
         dependencies: Vec::new(),
+        dependencies_by_python: None,
         files: Vec::new(),
     };
     let foreign = |of: &FileRow| FileRow {
@@ -2752,6 +2918,7 @@ fn abi3_release_admits_trusted_newer_cpython() {
             row: foreign(),
         },
         dependencies: Vec::new(),
+        dependencies_by_python: None,
     };
     assert_eq!(abi3("12", "x").abi3_minimum(), Some(12));
     assert_eq!(abi3("11", "x").abi3_minimum(), None);
@@ -2882,6 +3049,7 @@ fn abi3_admission_parity_and_abi_refusals() {
             row: pinned(),
         },
         dependencies: Vec::new(),
+        dependencies_by_python: None,
     };
 
     // check_abi3 names the reason for each probed ABI.

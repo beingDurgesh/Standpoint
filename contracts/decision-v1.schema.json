@@ -56,12 +56,6 @@
       "minLength": 1,
       "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[0-9]|[pP][lL][uU][sS]|[mM][iI][nN][uU][sS]|[aA][sS][tT][eE][rR][iI][sS][kK]|[sS][lL][aA][sS][hH]|[eE][qQ][uU][aA][lL]|[pP][eE][rR][iI][oO][dD]|[cC][tT][rR][lL]\\+[aAsSyYzZ]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
     },
-    "VisualKeysym": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Program Ctrl+D uses key_visible. The key action reserves Ctrl+D for prepared serial EOF. Use copy or paste for the private clipboard. Browser sessions refuse Ctrl+D.",
-      "pattern": "^(?![cC][tT][rR][lL]\\+[cCvV](?![\\s\\S]))(?:[cC][tT][rR][lL]\\+)?(?:[aA][lL][tT]\\+)?(?:[sS][hH][iI][fF][tT]\\+)?(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[pP][lL][uU][sS]|[mM][iI][nN][uU][sS]|[aA][sS][tT][eE][rR][iI][sS][kK]|[mM][uU][lL][tT][iI][pP][lL][yY]|[sS][lL][aA][sS][hH]|[eE][qQ][uU][aA][lL]|[pP][eE][rR][iI][oO][dD]|[pP][rR][iI][oO][rR]|[nN][eE][xX][tT]|[pP][aA][gG][eE]_?(?:[uU][pP]|[dD][oO][wW][nN])|[a-zA-Z0-9]|[fF](?:[1-9]|1[0-2])|[kK][pP]_(?:[0-9]|[eE][nN][tT][eE][rR]|[mM][uU][lL][tT][iI][pP][lL][yY]|[aA][dD][dD]|[sS][eE][pP][aA][rR][aA][tT][oO][rR]|[sS][uU][bB][tT][rR][aA][cC][tT]|[dD][eE][cC][iI][mM][aA][lL]|[dD][iI][vV][iI][dD][eE]|[eE][qQ][uU][aA][lL]))(?![\\s\\S])"
-    },
     "TypeText": {
       "type": "string",
       "minLength": 1,
@@ -81,6 +75,46 @@
       "maxLength": 14336,
       "pattern": "^(?:[^\\u0000-\\u001f\\u007f-\\u009f]|\\n)+(?![\\s\\S])",
       "description": "Exact text for the focused target. A Browser field or rich editor takes accents and line breaks, up to 14336 UTF-8 bytes as JSON, where a line break, quote or backslash counts twice. Repeat the action for a longer text, up to 65536 UTF-16 units per field. A slider takes its value as a number. Program and serial sessions refuse everything beyond 1024 printable ASCII characters and line feeds."
+    },
+    "HoldButton": {"enum": ["left", "middle", "right"]},
+    "HoldKey": {"type": "string", "minLength": 1, "maxLength": 16},
+    "HoldMs": {"type": "integer", "minimum": 1, "maximum": 2000},
+    "Hold": {
+      "type": "object",
+      "description": "One motion at most, by or path. The hold starts at x and y or at the first point of path. A program that has taken the pointer reads by alone.",
+      "additionalProperties": false,
+      "required": ["ms"],
+      "properties": {
+        "ms": {"$ref": "#/$defs/HoldMs"},
+        "keys": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/HoldKey"}},
+        "button": {"$ref": "#/$defs/HoldButton"},
+        "by": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dx", "dy"],
+          "properties": {
+            "dx": {"type": "integer", "minimum": -4096, "maximum": 4096},
+            "dy": {"type": "integer", "minimum": -4096, "maximum": 4096},
+            "ms": {"$ref": "#/$defs/HoldMs"}
+          }
+        },
+        "path": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/Point"}},
+        "taps": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at"],
+            "properties": {
+              "key": {"$ref": "#/$defs/HoldKey"},
+              "button": {"$ref": "#/$defs/HoldButton"},
+              "at": {"type": "integer", "minimum": 0, "maximum": 1999},
+              "ms": {"$ref": "#/$defs/HoldMs"}
+            }
+          }
+        }
+      }
     },
     "Point": {
       "type": "object",
@@ -129,7 +163,8 @@
     "OwnedKeysym": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?:[bB][aA][cC][kK][sS][pP][aA][cC][eE]|[dD][eE][lL][eE][tT][eE]|[rR][eE][tT][uU][rR][nN]|[eE][nN][tT][eE][rR]|[tT][aA][bB]|[eE][sS][cC][aA][pP][eE]|[hH][oO][mM][eE]|[eE][nN][dD]|[lL][eE][fF][tT]|[rR][iI][gG][hH][tT]|[uU][pP]|[dD][oO][wW][nN]|[0-9]|[pP][lL][uU][sS]|[mM][iI][nN][uU][sS]|[aA][sS][tT][eE][rR][iI][sS][kK]|[sS][lL][aA][sS][hH]|[eE][qQ][uU][aA][lL]|[pP][eE][rR][iI][oO][dD]|[cC][tT][rR][lL]\\+[aAcCdDsSvVyYzZ]|[sS][hH][iI][fF][tT]\\+[tT][aA][bB]|[cC][tT][rR][lL]\\+[sS][hH][iI][fF][tT]\\+[hH][oO][mM][eE])(?![\\s\\S])"
+      "description": "One character or key name of the session's keyboard layout, after any of ctrl+, alt+, shift+ and super+, like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left. A few chords are refused with their reason: in a browser those that close its window or open developer tools.",
+      "pattern": "^(?:[A-Za-z]+\\+){0,4}(?:[^\\s\\u0000-\\u001f\\u007f-\\u009f]|[A-Za-z0-9_]{2,32})(?![\\s\\S])"
     },
     "OwnedMinimalAction": {
       "oneOf": [

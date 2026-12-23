@@ -3,7 +3,7 @@
 //! claim, including on rejoin. Nothing here issues grants or input.
 use crate::{
     Fault, Result,
-    action::{mono_ns, run_journal::ReceiptTiming, valid_id, valid_text},
+    action::{Hold, mono_ns, run_journal::ReceiptTiming, valid_id, valid_text},
     frame::digest,
     native::digest_form,
     require,
@@ -428,9 +428,18 @@ pub enum Action {
     Click {},
     ClickAt {},
     RightClick {},
-    Type { text: String },
-    Key { keysym: String },
-    Scroll { dx: i16, dy: i16 },
+    Type {
+        text: String,
+    },
+    Key {
+        keysym: String,
+    },
+    Scroll {
+        dx: i16,
+        dy: i16,
+    },
+    /// It starts at the target.
+    Hold(Hold),
     Wait {},
     Assert {},
 }
@@ -683,14 +692,12 @@ impl Step {
                 require(text.len() <= 1024, "text_too_large")?;
                 require(valid_text(text, true), "invalid_text")
             }
-            Action::Key { keysym } => require(
-                !keysym.is_empty() && !keysym.chars().any(char::is_control),
-                "invalid_keysym",
-            ),
+            Action::Key { keysym } => crate::action::chord(keysym).map(drop),
             Action::Scroll { dx, dy } => {
                 let distance = u32::from(dx.unsigned_abs()) + u32::from(dy.unsigned_abs());
                 require((1..=16).contains(&distance), "invalid_scroll_delta")
             }
+            Action::Hold(hold) => hold.check(),
             _ => Ok(()),
         }
     }
@@ -723,6 +730,14 @@ impl Step {
             return Err(Fault::refuse("invalid_input_step"));
         };
         target.check(frame, index, self.timeout_ms)?;
+        if let Action::Hold(hold) = &self.action {
+            require(
+                hold.path
+                    .iter()
+                    .all(|p| u32::from(p.x) < frame.width && u32::from(p.y) < frame.height),
+                "outside_frame",
+            )?;
+        }
         if let Expect::Region { r#box: area } = expect {
             area.check(frame)?;
         }
@@ -762,6 +777,7 @@ impl Step {
                 Action::ClickAt {}
                 | Action::RightClick {}
                 | Action::Scroll { .. }
+                | Action::Hold(..)
                 | Action::Type { .. }
                 | Action::Key { .. },
             ) => "region",
@@ -773,7 +789,7 @@ impl Step {
                 return Err(unsupported(
                     "action",
                     match route {
-                        Route::Visual => "click_at | right_click | scroll | type | key",
+                        Route::Visual => "click_at | right_click | scroll | type | key | hold",
                         Route::Atspi | Route::Cdp => "click | type | key",
                         Route::Serial => "type | key",
                     },
@@ -795,7 +811,13 @@ impl Step {
             .capabilities
             .min_room_ms
             .get(&route)
-            .map(|&minimum| Some(minimum))
+            .map(|&minimum| {
+                let held = match &self.action {
+                    Action::Hold(hold) => u32::from(hold.ms),
+                    _ => 0,
+                };
+                Some(minimum + held)
+            })
             .ok_or_else(|| Fault::refuse("unsupported"))
     }
 }
@@ -900,8 +922,15 @@ impl Request {
                     (1..=MAX_STEPS).contains(&plan.steps.len()),
                     "invalid_step_count",
                 )?;
-                for step in &mut plan.steps {
-                    step.normalize()?;
+                for (index, step) in plan.steps.iter_mut().enumerate() {
+                    step.normalize()
+                        .map_err(|error| match error.code.as_str() {
+                            "unsupported_chord" => {
+                                let path = format!("/steps/{index}/action/keysym");
+                                Fault::wire(&error.code, &path, crate::action::KEY_FORM)
+                            }
+                            _ => error,
+                        })?;
                 }
             }
             Self::Rejoin { run_id, .. } => require(valid_id(run_id), "invalid_identifier")?,

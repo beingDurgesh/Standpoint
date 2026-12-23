@@ -21,7 +21,7 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 IMAGE_LIMIT = 33 * 1024 * 1024
 DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
-RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS)
+RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS, "hold")
 CLICK_AT_FALLBACK = "click_at_fallback:"
 TEXT_RECEIVER_EFFECTS = {"single_line": "exact-text-single-line", "multiline": "exact-text-multiline"}
 CLIPBOARD_EFFECTS = {kind: f"private-clipboard-{kind}" for kind in sorted(CLIPBOARD_ACTIONS)}
@@ -39,6 +39,8 @@ _OCR_UNAVAILABLE = {"ocr_unavailable", "ocr_binary_unavailable", "ocr_data_unava
 _OCR_LIMITATIONS = _OCR_UNAVAILABLE | {"ocr_label_limit", "ocr_no_text", "ocr_timeout"}
 _OCR_BLOCK_AMBIGUOUS = "ocr_block_ambiguous"
 _OCR_MARK_TEXT_LIMIT = 128  # Match the native crop label bound.
+# Tesseract treats confidence below 0.7 as low enough to retry inverted text.
+_OCR_READABLE_CONFIDENCE = 70
 
 _NS_PER_SECOND = 1_000_000_000
 
@@ -234,7 +236,7 @@ def _program_raster_actions(witness, ax, edit, *, editor):
         return set()
     actions = {"click_at", *POINTER_ACTIONS} if raster.get("pointer") is True else set()
     if raster.get("key") is True:
-        actions.add("key_visible")
+        actions.update(("key_visible", "hold") if actions else ("key_visible",))
     if raster.get("text") is True and (not editor or edit is not None and edit["focused"]):
         actions.add("type_visible")
     return actions
@@ -424,6 +426,11 @@ def _visual_targets(frame, meta, semantic_boxes):
     return targets, limits, geometry
 
 
+def _mark_centre_in(box, elements):
+    x, y = box["x"] + box["w"] // 2, box["y"] + box["h"] // 2
+    return any(b["x"] <= x < b["x"] + b["w"] and b["y"] <= y < b["y"] + b["h"] for b in elements)
+
+
 def _join_ocr_blocks(selected, geometry, blocks):
     matches = {identity: [] for identity in selected}
     mark_boxes = [(identity, dict(zip(("x", "y", "w", "h"), bounds, strict=True))) for identity, bounds in geometry]
@@ -459,12 +466,14 @@ def _join_ocr_blocks(selected, geometry, blocks):
     return reasons
 
 
-def _label_retained_marks(frame, meta, rows, geometry, limits, options, *, require_inventory=False):
+def _label_retained_marks(frame, meta, rows, geometry, limits, options, *, require_inventory=False,
+                          confidence=None):
     selected = {row["id"]: row for row in rows if row["source"] == "visual" and not row["name"]}
+    scored = selected if confidence is None else selected | {row["id"]: row for row in rows if row["id"] in confidence}
     reasons = set()
-    if not selected:
+    if not scored:
         return reasons
-    indices = [index for index, (identity, _) in enumerate(geometry) if identity in selected]
+    indices = [index for index, (identity, _) in enumerate(geometry) if identity in scored]
     try:
         label_selected = getattr(frame, "_label_marks", None)
         selected_batch = callable(label_selected)
@@ -481,7 +490,13 @@ def _label_retained_marks(frame, meta, rows, geometry, limits, options, *, requi
             mark = inventory["marks"][index]
             label = mark.get("label") or {}
             name = label["text"] if label.get("trusted") is False else ""
-            updates.append((selected[mark["id"]], name, mark.get("label_reason")))
+            identity = mark["id"]
+            if identity in selected:
+                updates.append((selected[identity], name, mark.get("label_reason")))
+            if (confidence is not None and identity in confidence and name
+                    and scored[identity]["name"] in ("", name)
+                    and type(score := label.get("confidence")) is int and 0 <= score <= 100):
+                confidence[identity] = score
         ocr = inventory.get("ocr") or {}
         crop_reasons = {reason for _, _, reason in updates} | {ocr.get("code"), ocr.get("reason")}
         unavailable = None
@@ -499,7 +514,7 @@ def _label_retained_marks(frame, meta, rows, geometry, limits, options, *, requi
                 row.setdefault("label_reason", reason)
         if skipped := sum(reason == "ocr_label_limit" for _, _, reason in updates):
             # Legacy frames label the entire raw inventory in one batch.
-            cap = len(indices) - skipped if selected_batch else sum(
+            cap = len(updates) - skipped if selected_batch else sum(
                 mark.get("label_reason") != "ocr_label_limit" for mark in inventory["marks"]
             )
             reasons.add(f"ocr_label_limit:cap={cap},skipped={skipped}")
@@ -515,7 +530,8 @@ def _label_retained_marks(frame, meta, rows, geometry, limits, options, *, requi
     return reasons
 
 
-def _label_targets(frame, meta, rows, geometry, limits, ocr, reason, options, *, require_inventory=False):
+def _label_targets(frame, meta, rows, geometry, limits, ocr, reason, options, *, require_inventory=False,
+                   confidence=None):
     if reason in _OCR_UNAVAILABLE:
         for row in rows:
             if row["source"] == "visual" and not row["name"]:
@@ -525,10 +541,10 @@ def _label_targets(frame, meta, rows, geometry, limits, ocr, reason, options, *,
     if blocks := ocr.get("blocks"):
         selected = {row["id"]: row for row in rows if row["source"] == "visual"}
         reasons.update(_join_ocr_blocks(selected, geometry, blocks))
-    if require_inventory:
-        crops = _label_retained_marks(frame, meta, rows, geometry, limits, options, require_inventory=True)
-    else:
-        crops = _label_retained_marks(frame, meta, rows, geometry, limits, options)
+    options_for_projection = {"require_inventory": True} if require_inventory else {}
+    if confidence is not None:
+        options_for_projection["confidence"] = confidence
+    crops = _label_retained_marks(frame, meta, rows, geometry, limits, options, **options_for_projection)
     return None if crops is None else reasons | crops
 
 
@@ -585,7 +601,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
                        first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False,
-                        text_receiver=None, clipboard=False, target_pages=None, retained_click_refusals=None):
+                       untold=None, popups=(), text_receiver=None, clipboard=False, target_pages=None, retained_click_refusals=None):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     clipboard = clipboard and (compact or "targets" in include)
     # Only the positive native witness on an owned, unmodal CDP document counts.
@@ -597,7 +613,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     coverage = None
     cut_limitations = []
     click_omission_count = None
-    popups = ()
     focused_edit = False
     clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
     raster_actions = set(RASTER_ACTIONS) if raster and kind != "program" and (
@@ -649,19 +664,61 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             source = "atspi"
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
+    needs_marks = (
+        "click_at" in raster_actions and not visual_pending and ("targets" in include or compact and not include)
+        and not any(target["name"].strip() or target["actions"] or target["editable"] and target["enabled"]
+                    for target in targets)
+    )
+    if needs_marks:
+        # A target-only view without usable elements includes the ordinary compact mark labels.
+        compact = True
     window_shortcuts = bool(raster_actions)
     # Visual marks belong to the compact inventory. The full form keeps its AX rows.
     scan_marks = compact and "click_at" in raster_actions
-    labels_on_request = source in {"cdp", "atspi"} and bool(targets) and not {"labels", "ocr"} & include
+    limit = _COMPACT_CALCULATOR_LIMIT if calculator else COMPACT_TARGET_LIMIT
+    if kind == "program" and any("type" in target["actions"] for target in targets):
+        # Leave room for the editor value and its focus and readiness fields.
+        limit = min(limit, _COMPACT_EDITABLE_PROGRAM_LIMIT)
+    labels_on_request = (source in {"cdp", "atspi"} and bool(targets) and not needs_marks
+                         and not {"labels", "ocr"} & include)
+    browser_complete = kind == "browser" and source == "cdp" and untold is not None
+    program_complete = (kind == "program" and source == "atspi" and coverage is not None
+                        and coverage["status"] == "complete" and not cut_limitations
+                        and not witness.get("click_budget_omitted") and not witness.get("click_inventory_changed")
+                        and not {"ax_click_budget_omitted", "ax_click_inventory_changed"}.intersection(limitations))
+    offered = [row for row in targets if row["actions"]]
+    sent, named, places = offered, [], ()
+    if scan_marks and (browser_complete or program_complete) and not {"ocr", "description"} & include:
+        if any(row["name"].strip() for row in offered):
+            # Actionable elements precede raster marks in the compact order.
+            offered.sort(key=lambda row: _target_order(row, calculator))
+            split = len(offered) if "targets" in include else limit
+            sent = offered[:split]
+            named = [row["box"] for row in sent if row["name"].strip()]
+            places = [*(untold or ()), *(dict(zip("xywh", popup, strict=True)) for popup in popups),
+                      *(row["box"] for row in offered[split:])]
     if scan_marks:
         with _dispatch_span("marks", enabled=kind == "program"):
-            semantic_boxes = [target["box"] for target in targets if target["actions"]]
+            semantic_boxes = [row["box"] for row in sent]
             visual, raw_limits, geometry = _visual_targets(frame, meta, semantic_boxes)
     else:
         visual, raw_limits, geometry = [], None, ()
     mark_limits = raw_limits.copy() if raw_limits is not None else None
     if mark_limits is not None and kind == "program":
         mark_limits["omitted"] += len(geometry) - len(visual)
+    left_out, filterable = [], set()
+    if named:
+        kept = []
+        for row in visual:
+            box = row["box"]
+            if any(_box_intersection(box, place) for place in places):
+                kept.append(row)
+            elif _mark_centre_in(box, named) or (browser_complete and labels_on_request):
+                left_out.append(row)
+            else:
+                kept.append(row)
+                filterable.add(row["id"])
+        visual = kept
     mark_count = len(visual)
     image_reason = None
     if "image" in include:
@@ -671,7 +728,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     image = _image(frame, evidence) if image_reason else {"status": "omitted"}
     if image_reason and "sha256" not in image:
         raster_actions.clear()
-        visual = []
+        visual, left_out = [], []
         mark_limits = None
     point_hints = {}
     if "click_at" in raster_actions:
@@ -699,10 +756,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if compact:
         inventory.sort(key=lambda row: _target_order(row, calculator))
         if "targets" not in include:
-            limit = _COMPACT_CALCULATOR_LIMIT if calculator else COMPACT_TARGET_LIMIT
-            if kind == "program" and any("type" in target["actions"] for target in targets):
-                # Leave room for the editor value and its focus and readiness fields.
-                limit = min(limit, _COMPACT_EDITABLE_PROGRAM_LIMIT)
             omitted = max(0, len(inventory) - limit)
             if target_pages is not None and omitted:
                 tail = inventory[limit:]
@@ -733,12 +786,23 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         )
     ocr_reasons = set()
     if label_marks:
+        confidence = dict.fromkeys(filterable) if filterable else None
         with _dispatch_span("marks", enabled=kind == "program"):
-            ocr_reasons.update(_label_targets(frame, meta, inventory, geometry, raw_limits, ocr, reason, ocr_options))
+            ocr_reasons.update(_label_targets(frame, meta, inventory, geometry, raw_limits, ocr, reason, ocr_options,
+                                              confidence=confidence))
             if not read_ocr and ocr["status"] == "failed" and any(
                 row["source"] == "visual" and not row["name"] for row in inventory
             ):
                 ocr_reasons.add("ocr_failed")
+        if confidence is not None:
+            unreadable = {row["id"] for row in inventory if row["id"] in filterable and (
+                ((score := confidence[row["id"]]) is not None and score < _OCR_READABLE_CONFIDENCE)
+                or (browser_complete and not row["name"] and row.get("label_reason") == "ocr_no_text")
+            )}
+            left_out.extend(row for row in inventory if row["id"] in unreadable)
+            inventory = [row for row in inventory if row["id"] not in unreadable]
+            mark_count -= len(unreadable)
+            retained_marks -= len(unreadable)
     def click_limits(rows):
         ids = {row["id"] for row in rows}
         return {f"{click_refusals[target]}:{target}" for target in ids & click_refusals.keys()} | {
@@ -774,7 +838,9 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
 
         target_pages.append(CompactTargetPages(tail, limit, label_page))
     if mark_limits is not None:
-        if labels_on_request and retained_marks:
+        if left_out:
+            mark_limits["left_out"] = len(left_out)
+        if labels_on_request and (retained_marks or left_out):
             mark_limits["labels"] = "on_request"
             ocr_reasons.add("mark_labels_on_request")
         mark_limits["omitted"] += mark_count - retained_marks
@@ -787,7 +853,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     elif source == "none":
         limitations.append("structure_unavailable")
     if retained_targets is not None:
-        retained_targets.extend(inventory)
+        # The marks left out of the reply still resolve on this frame.
+        retained_targets.extend([*inventory, *left_out])
     if compact and "targets" not in include:
         inventory = _compact_names(inventory)
     inventory_sha = digest(json_bytes(inventory))
@@ -870,7 +937,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         result["ax_click_targets_omitted"] = click_omission_count
     if coverage is not None:
         result["ax_coverage"] = coverage
-    if popups:
+    if popups and kind == "program":
         result["program_popups"] = [dict(zip("xywh", box, strict=True)) for box in popups]
     if compact:
         if image_reason:

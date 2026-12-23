@@ -20,13 +20,16 @@ _WIRE_EXPECTED = {
     "invalid_utf8": ("UTF-8 JSON",),
     "invalid_request": ("valid Run JSON",),
     "invalid_message": ("valid JSON message", "complete JSON message", "valid JSON syntax (expected value or delimiter)"),
+    # src/action.rs::KEY_FORM.
+    "unsupported_chord": ("one character or key name, after any of ctrl+, alt+, shift+ and super+, "
+                          "like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left",),
 }
-_STEP_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|action/kind|expect/kind)")
+_STEP_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|action/kind|action/keysym|expect/kind)")
 # Each Run target kind selects the actions that src/run_protocol.rs::Step::check admits with it.
 _STEP_ACTIONS = {
     "session": "type | key",
     **dict.fromkeys(("id", "relation"), "click | type | key"),
-    **dict.fromkeys(("point", "match"), "click_at | right_click | scroll | type | key"),
+    **dict.fromkeys(("point", "match"), "click_at | right_click | scroll | type | key | hold"),
 }
 
 
@@ -56,6 +59,8 @@ def _step_expected(steps, path):
         actions = _STEP_ACTIONS[target]
     except (IndexError, KeyError, TypeError):
         return None, ()
+    if match[2] == "action/keysym":
+        return ("unsupported_chord", _WIRE_EXPECTED["unsupported_chord"]) if action == "key" else (None, ())
     if match[2] == "target":
         return "unsupported_target", ({"id | relation | point | match", "point | match"} if target == "session" else
                                       {"session"} if target in ("point", "match") else {"session", "point | match"})

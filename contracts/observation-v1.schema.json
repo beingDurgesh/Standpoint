@@ -126,7 +126,26 @@
           "items": {"$ref": "control-v2.schema.json#/$defs/Box"}
         },
         "windows": {"type": "array", "items": {"type": "object"}},
-        "tabs": {"type": "array", "items": {"type": "object"}}
+        "tabs": {"type": "array", "items": {"type": "object"}},
+        "downloads": {
+          "description": "The newest files that pages of this Browser session downloaded, whatever started them. The files leave with the session.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {"$ref": "#/$defs/Download"}
+        }
+      }
+    },
+    "Download": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "state", "bytes"],
+      "properties": {
+        "name": {"description": "The name that the page suggested, without path parts and control characters.", "type": "string", "minLength": 1},
+        "state": {"enum": ["started", "finished", "canceled"]},
+        "bytes": {"type": "integer", "minimum": 0},
+        "path": {"description": "The finished file.", "type": "string", "pattern": "^/"},
+        "reason": {"description": "The files of the session would take more than 2 GiB.", "const": "size_limit"}
       }
     },
     "NestedObservation": {
@@ -189,6 +208,11 @@
         "scan_complete": {"type": "boolean"},
         "truncated": {"type": "boolean"},
         "omitted": {"type": "integer", "minimum": 0},
+        "left_out": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Visual marks suppressed in a complete view with named elements. The projection preserves marks in visual-only areas and uses OCR confidence when available. This count is separate from omitted. Include ocr or description to get the unfiltered projection."
+        },
         "labels": {"const": "on_request"}
       }
     },
@@ -257,7 +281,7 @@
         "actions": {
           "type": "array",
           "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "select_window",
-                             "click_at", "type_visible", "key_visible", "scroll", "drag", "double_click", "right_click"]},
+                             "click_at", "type_visible", "key_visible", "scroll", "drag", "double_click", "right_click", "hold"]},
           "uniqueItems": true
         },
         "effects": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},

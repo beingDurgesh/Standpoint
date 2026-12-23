@@ -44,7 +44,7 @@ from standpoint.effects import (
 )
 from standpoint.protocol import (
     REQUEST, RUN, RUN_INPUT, RUN_TOOL, InvalidRequest, OperationRegistry, RunOperation, _CONTRACTS, _ENVELOPE,
-    _canonical_op, _schema_key, clipboard_action, negotiated_run, program_ax_state, remedy,
+    _canonical_op, _schema_key, chord, clipboard_action, negotiated_run, program_ax_state, remedy,
     validate, validate_run, visual_text,
 )
 from standpoint.observation import (
@@ -99,7 +99,8 @@ _REGION = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Region"})
 _POINT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Point"})
 _SCROLL_DELTA = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/ScrollDelta"})
 _VISUAL_TEXT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualText"})
-_VISUAL_KEYSYM = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/VisualKeysym"})
+_HOLD = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/Hold"})
+_KEYSYM = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/OwnedKeysym"})
 _ID = _CONTRACTS.resolve({"$ref": "#/$defs/Id"})
 # A dynamic observe reads Browser text against the current view instead of taking a new one.
 _TEXT_FIELDS = {
@@ -160,6 +161,11 @@ def _caret_content_sha256(rgb, width, box, caret):
         else:
             hashed.update(pixels)
     return hashed.hexdigest()
+
+
+def _held(action):
+    """The members of a hold. A minimal action has them beside its kind."""
+    return action.get("hold", action) if action["kind"] == "hold" else {}
 
 
 def _reason(value, fallback):
@@ -227,7 +233,7 @@ def _reply(request, sha, outcome):
         reply["result"].update({key: deepcopy(value) for key, value in outcome.result.items()
                            if key in {"proposal_id", "observation_id", "status", "delivery", "effect", "goal",
                                       "evidence_levels", "decision_sha256", "planner_calls", "original_request_id",
-                                      "next_action", "next_context", "windows"}})
+                                      "next_action", "next_context", "windows", "changed"}})
         if "next_context" in reply["result"] and "observation" in outcome.result:
             reply["result"]["observation"] = deepcopy(outcome.result["observation"])
     action = (reply["error_detail"]["next_action"] if outcome.code == "HOLD"
@@ -294,7 +300,7 @@ class _FacadeRegistry(OperationRegistry):
             self._object(click_fields | {"mark_id": by_kind["click"]["properties"]["target"]}),
         ]})
         for kind, field, underlying in (("type_visible", "text", _VISUAL_TEXT),
-                                        ("key_visible", "keysym", _VISUAL_KEYSYM)):
+                                        ("key_visible", "keysym", _KEYSYM)):
             actions.append(self._object({"kind": {"const": kind}, field: underlying, "region": _REGION}))
             native_actions.append(self._object(null_slots
                                                | {"kind": {"const": kind}, field: underlying}))
@@ -313,6 +319,11 @@ class _FacadeRegistry(OperationRegistry):
             fields = fields | {"kind": {"const": kind}}
             actions.append(self._object(fields | {"region": _REGION}))
             native_actions.append(self._object(null_slots | fields))
+        held = {"kind": {"const": "hold"}}
+        actions.append(self._object(held | _POINT["properties"] | _HOLD["properties"] | {"region": _REGION},
+                                    ("kind", "ms", "region")))
+        place = {axis: {"oneOf": [{"type": "null"}, spec]} for axis, spec in _POINT["properties"].items()}
+        native_actions.append(self._object(null_slots | held | place | {"hold": _HOLD}))
         self._operations[PROPOSE] = replace(spec, minimal=minimal)
         wait = self._operations[WAIT_VERIFY]
         self.original = self._object({"original_request_id": _ID, "timeout_ms": _TIMEOUT}, ("original_request_id",))
@@ -353,6 +364,22 @@ class _FacadeRegistry(OperationRegistry):
                 raise InvalidRequest(-32602, path + "/to", "out_of_bounds", "drag distance of 1 to 1024 pixels")
         elif action["kind"] == "scroll" and not 1 <= abs(action["dx"]) + abs(action["dy"]) <= 16:
             raise InvalidRequest(-32602, path + "/dy", "out_of_bounds", "sum of absolute deltas from 1 to 16")
+        elif action["kind"] == "hold":
+            hold = action["hold"]
+            keys, taps, length = hold.get("keys", ()), hold.get("taps", ()), hold["ms"]
+            end = max((tap["at"] + tap.get("ms", 40) for tap in taps), default=0)
+            if (action["x"] is None) != (action["y"] is None):
+                raise InvalidRequest(-32602, path + ("/x" if action["x"] is None else "/y"), "required",
+                                     "both x and y, or neither", "complete_point")
+            if "by" in hold and "path" in hold:
+                raise InvalidRequest(-32602, path + "/path", "invalid", "by or path, not both")
+            if "by" in hold and not (any(hold["by"][axis] for axis in ("dx", "dy")) and hold["by"].get("ms", 1) <= length):
+                raise InvalidRequest(-32602, path + "/by", "out_of_bounds", "a motion that ends within ms")
+            if any(("key" in tap) == ("button" in tap) for tap in taps) or end > length:
+                raise InvalidRequest(-32602, path + "/taps", "invalid", "taps of one key or one button that end within ms")
+            if len(set(map(str.lower, keys))) != len(keys) or not hold.keys() & {"button", "by", "path"} and not (
+                    keys or taps):
+                raise InvalidRequest(-32602, path + "/keys", "invalid", "different keys, a button or a motion")
 
     def from_raw(self, verb, envelope, identity):
         if verb == RUN:
@@ -1020,6 +1047,7 @@ class Settlement:
     browser_documents: tuple[str, str] | None = None
     browser_tab_effect: dict | None = None
     browser_dialog: str | None = None
+    browser_download: dict | None = None
     browser_input_diagnostic: str | None = None
     expected_save: tuple[bytes, ...] = ()
     program_controls: ProgramControls | None = None
@@ -1194,7 +1222,7 @@ _UNSUPPORTED = {"unsupported_capability", "invalid_browser_text", "unproved_brow
 # Refusals that keep their plain code as the reason, with the next action where one helps.
 _BROWSER_REFUSED_ACTION = {"deadline": "observe", "retired_session": "inspect_session",
                            "browser_tooltip_overlap": "observe_then_retry_action", "unproved_browser_popup": None,
-                           "js_dialog_open": None, "download_unproved": None}
+                           "js_dialog_open": None}
 _BROWSER_RECAPTURE = {"rotated_document", "late_frame"}
 # A Browser document proved unpainted is recaptured inside the request deadline
 # and this scaled readiness window. Late paints were measured near 1.5 s.
@@ -1901,8 +1929,10 @@ class OwnedBrowser:
         self.handoff = False
         self.first_paint_pending = False
         self.paint_pending = False
-        self.download_targets = frozenset()
-        self.download_blocked = False
+        self.untold = None
+        self.popups = ()
+        self.targets_truncated = False
+        self.downloads = []
         self.profile = {"profile_id": binding["profile_id"], "profile_mode": binding["profile_mode"]}
         if "profile_name" in binding:
             self.profile["profile_name"] = binding["profile_name"]
@@ -1936,16 +1966,17 @@ class OwnedBrowser:
         self.handoff = False
         self.first_paint_pending = False
         self.paint_pending = False
-        self.download_targets = frozenset()
-        self.download_blocked = False
+        self.untold = None
+        self.popups = ()
+        self.targets_truncated = False
+        self.downloads = []
         projection = json.loads(self.session.browser_observe(frame["frame_id"]))
         require(projection["publication"] == frame["frame_id"] and
                 projection["sequence"] == frame["sequence"] and
                 wire.sha256(projection["document_id"]), "foreign Chrome publication")
         rows = projection["targets"]
-        self.download_targets = frozenset(row["id"] for row in rows
-                                          if row.get("blocked_reason") == "download_unproved")
-        self.download_blocked = bool(self.download_targets)
+        self.targets_truncated = projection.get("targets_truncated") is True
+        self.downloads = projection.get("downloads", [])
         self.text_receiver = projection.get("text_receiver")
         self.clipboard_receiver = projection.get("clipboard_receiver") is True
         targets = tuple(public_target(row["id"], row["role"], row["name"], row["box"], enabled=row["enabled"],
@@ -1965,23 +1996,20 @@ class OwnedBrowser:
         self.handoff = not self.modal and projection.get("handoff") is True
         self.first_paint_pending = not self.modal and projection.get("first_paint_pending") is True
         self.paint_pending = not self.modal and projection.get("paint_pending") is True
+        self.popups = projection.get("popups", ())
+        if "untold" in projection:
+            self.untold = [dict(zip("xywh", place, strict=True)) for place in projection["untold"]]
         return projection["document_id"], targets
-
-    @staticmethod
-    def blocks_visual_key(action, *, owned):
-        if action["kind"] != "key_visible":
-            return False
-        keysym = action["keysym"].lower()
-        return keysym == "ctrl+d" or (owned and keysym in {"alt+f4", "alt+up"})
 
     @staticmethod
     def tab_command(observation, action):
         tabs = getattr(observation, "browser_tabs", None)
         kind = action["kind"]
         if kind == "key_visible":
-            keysym = action["keysym"].lower()
+            keysym = chord(action)
             operation = _TAB_KEYS.get(keysym)
-            if operation is not None:
+            # Without another tab, Ctrl+W closes the window. The resident refuses that with its reason.
+            if operation is not None and (operation != "close" or keysym in (tabs or {}).get("tab_shortcuts", ())):
                 return operation, dict(kind="tab_key", target=observation.document_id, keysym=keysym)
         if (kind == "type_visible" and tabs is not None and tabs["tab_url"]
                 and "\t" not in action["text"]
@@ -2013,7 +2041,7 @@ class OwnedBrowser:
     @classmethod
     def visual_edit(cls, observation, action, region):
         return region is not None and (
-            action["kind"] == "key_visible" and action["keysym"].lower() in _BROWSER_EDIT_KEYS
+            action["kind"] == "key_visible" and chord(action) in _BROWSER_EDIT_KEYS
             and cls.edit_target(observation, "key", region)
             or action["kind"] == "type_visible" and cls.edit_target(observation, "type", region))
 
@@ -2022,7 +2050,7 @@ class OwnedBrowser:
         clipboard = clipboard_action(action)
         kind = clipboard or action["kind"]
         modal = getattr(observation, "browser_modal", False)
-        keysym = (action.get("keysym") or "").lower()
+        keysym = chord(action)
         select_key = False
         native_select = False
         if tab_command is not None:
@@ -2042,8 +2070,6 @@ class OwnedBrowser:
             select_key = not modal and kind == "key" and self.select_key(observation, keysym)
             if (modal and kind != "key") or (kind == "key" and keysym not in allowed_keys and not (select_key or edit_key)):
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason="unsupported_capability")
-            if kind == "click" and action["element_id"] in getattr(observation, "download_targets", ()):
-                raise BrowserActionRefused("REFUSED", reason="download_unproved", delivery_reason="download_unproved")
             if clipboard:
                 targets = [row for row in observation.targets if row["focused"] and row["enabled"]
                            and row["editable"] and "select" not in row]
@@ -2106,8 +2132,10 @@ class OwnedBrowser:
         browser_documents = None
         tab_effect = None
         browser_dialog = None
+        browser_download = None
         diagnostic = None
         if isinstance(effect, dict):
+            browser_download = effect.get("download")
             if effect.get("kind") == "unproved":
                 reason = effect.get("diagnostic" if kind == "click" else "reason")
                 if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
@@ -2170,6 +2198,8 @@ class OwnedBrowser:
                 browser_effect = ("structured-field-focus", native_action["target"])
             elif not modal and kind == "click" and effect.get("kind") == "dom_changed":
                 browser_effect = ("structured-dom-change", native_action["target"])
+            elif not modal and kind in {"click", "key"} and effect.get("kind") == "download" and browser_download:
+                browser_effect = ("download-started", native_action["target"])
             elif (kind == "click" and effect.get("kind") == "form_submitted"
                   and effect.get("trusted") is True and effect.get("default_prevented") is True):
                 browser_effect = ("form-submitted", native_action["target"])
@@ -2185,7 +2215,8 @@ class OwnedBrowser:
         return Settlement(proof["control_epoch"], evidence, browser_effect=browser_effect,
                           browser_value_sha256=value_sha256,
                           browser_documents=browser_documents, browser_tab_effect=tab_effect,
-                          browser_dialog=browser_dialog, browser_input_diagnostic=diagnostic,
+                          browser_dialog=browser_dialog, browser_download=browser_download,
+                          browser_input_diagnostic=diagnostic,
                           click_facts=click_facts)
 
 
@@ -2230,6 +2261,43 @@ class _SessionExecutor:
                 self._jobs.put(None)
         if wait and self._started:
             self._thread.join(timeout=_SHUTDOWN_SECONDS)
+
+
+def _pressed(actor, observed, action, region):
+    """The action and region that carry a key: `key` when something reads its effect back, else the whole frame."""
+    if action["kind"] != "key" or region is not None:
+        return action, region
+    extent = observed.metadata.get("width"), observed.metadata.get("height")
+    if None in extent:
+        return action, region
+    keysym = chord(action)
+    if actor.kind == "browser":
+        tabs = getattr(observed, "browser_tabs", None) or {}
+        read_back = (getattr(observed, "browser_modal", False)
+                     or actor.browser is not None and (
+                         keysym in {"return", "enter"} and any(
+                             row["focused"] and "key" in row["actions"] for row in observed.targets)
+                         or OwnedBrowser.select_key(observed, keysym)
+                         or keysym in _BROWSER_EDIT_KEYS and OwnedBrowser.edit_target(observed, "key")))
+        offered = observed.raster or keysym in tabs.get("tab_shortcuts", ())
+    else:
+        controls = observed.program_controls
+        dialog = (observed.window is not None and observed.window.dialog
+                  or controls is not None and controls.dialog)
+        read_back = (dialog and keysym in {"return", "enter", "escape", "tab"}
+                     or keysym == "tab" and controls is not None and controls.focus is not None
+                     or keysym in {"ctrl+s", "ctrl+shift+s"} and (
+                         getattr(actor.allocation, "program_documents", None) is not None
+                         or getattr(actor.allocation, "program_document", None) is not None))
+        offered = not read_back and actor.kind == "program" and "key_visible" in observed.program_raster_actions
+    if read_back or not offered or clipboard_action(action) in getattr(observed, "clipboard_actions", ()):
+        return action, region
+    return action | {"kind": "key_visible"}, dict(zip(_REGION_KEYS, (0, 0, *extent), strict=True))
+
+
+def _window_shortcut(actor, observed, action):
+    return (actor.kind == "program" and getattr(observed, "windows", None) is not None
+            and action["kind"] == "key_visible" and chord(action) in _WINDOW_SHORTCUTS)
 
 
 class SessionActor:
@@ -2504,7 +2572,7 @@ class SessionActor:
         require(isinstance(run, str) and bool(run.strip()), "missing native run")
         decision = proposal.native_decision or proposal.supplied.decision
         action = decision["action"]
-        bound_save = (action["kind"] == "key" and (action["keysym"] or "").lower() == "ctrl+s"
+        bound_save = (action["kind"] == "key" and chord(action) == "ctrl+s"
                       and getattr(self.allocation, "program_document", None) is not None)
         if self.kind == "program" and (action["kind"] == "type" or bound_save):
             target = "edit-" + original["frame_id"]
@@ -3070,6 +3138,10 @@ class SessionActor:
     def _raster_effect(self, proposal, effect, epoch):
         original = proposal.metadata
         native_after = effect["after"]
+        if self.browser is not None and effect.get("kind") == "browser-download" and effect.get("download"):
+            # The resident joined the file to this input. The checked frame after it is the successor.
+            return _EffectProof("download-started", proposal.supplied.decision["action"]["kind"], str(original["xid"]),
+                                original["frame_id"], native_after["frame_id"])
         region = proposal.supplied.decision["expectation"]["region"]
         before, after = effect.get("before_region_sha256"), effect.get("after_region_sha256")
         recapture = effect.get("recapture_region_sha256")
@@ -3255,6 +3327,8 @@ class SessionActor:
             if result["status"] == "settled":
                 if settled.browser_tab_effect:
                     result["effect"]["tab_change"] = settled.browser_tab_effect
+                if settled.browser_download:
+                    result["effect"]["download"] = settled.browser_download
                 if wants_view and result["effect"]["kind"] in {"structured-field-focus", "structured-field-value"}:
                     retained = BrowserSettlementFrame(self.session, frame, after, description,
                                                       proposal.document_id, expires_ns)
@@ -3269,9 +3343,9 @@ class SessionActor:
         if type(strokes) is not int or type(events) is not int:
             return False
         if native == "checked_cdp":
-            return (self.browser is not None and kind == "type_visible"
-                    and (not action["text"].isascii() or "\t" in action["text"])
-                    and strokes == 0 and events == 1)
+            inserted = (kind == "type_visible" and (not action["text"].isascii() or "\t" in action["text"])
+                        or kind == "key_visible" and chord(action) == "ctrl+v")
+            return self.browser is not None and inserted and strokes == 0 and events == 1
         if native != "checked_xtest":
             return False
         if kind in POINTER_ACTIONS:
@@ -3288,12 +3362,31 @@ class SessionActor:
             return strokes == 0 and events == expected and ack.get("buttons_released") is True
         if kind == "click_at":
             return strokes == 0 and events == 3
+        if kind == "hold":
+            sent, by = ack.get("hold"), action["hold"].get("by")
+            return (strokes == 0 and ack.get("buttons_released") is True and isinstance(sent, dict)
+                    and type(sent.get("ms")) is int and (isinstance(sent.get("stopped"), str) or (
+                        events > 0 and sent["ms"] >= action["hold"]["ms"]
+                        and (by is None or sent.get("moved") == [by["dx"], by["dy"]]))))
         if kind == "key_visible":
-            return strokes == 1 and events == 2 * len(action["keysym"].split("+"))
+            # The layout can add Shift and the third level key.
+            return strokes == 1 and events - 2 * len(chord(action).split("+")) in (0, 2, 4)
         text = action["text"]
         if (not text.isascii() or "\t" in text) and ack.get("selection_cleared") is True:
             return strokes == 1 and events == 4
         return strokes == len(text) and 2 * strokes <= events <= 4 * strokes and events % 2 == 0
+
+    @staticmethod
+    def _sent_hold(hold, ack):
+        """What a hold sent before releasing its input."""
+        sent = {key: hold[key] for key in ("keys", "button") if hold.get(key)}
+        sent.update((key, ack[key]) for key in ("ms", "moved", "taps", "stopped") if key in ack)
+        if ack.get("grabbed"):
+            sent["pointer"] = "taken_by_program"
+        if "stopped" in ack:
+            # All that went out is up again. Nobody can say what the program made of the part that is missing.
+            sent["rest"] = "unknown"
+        return sent
 
     def _program_clipboard_settlement(self, proposal, settled, terminal, kind):
         original = proposal.metadata
@@ -3356,7 +3449,7 @@ class SessionActor:
         filename_edit = (self.kind == "program" and action["kind"] == "type"
                          and native_action["kind"] == "type_visible")
         raster = native_action["kind"] in RASTER_ACTIONS and not filename_edit
-        keysym = (action["keysym"] or "").lower()
+        keysym = chord(action)
         modal = self.kind == "program" and controls is not None and controls.dialog and keysym in {"return", "escape"}
         before, ack = terminal.get("before"), terminal.get("ack")
         joined = (terminal["dispatch_count"] == 1 and isinstance(ack, dict) and self._issued_frame(before, original)
@@ -3366,6 +3459,8 @@ class SessionActor:
                        ack.get("native") == "checked_xtest" and type(ack.get("strokes")) is int
                        and ack["strokes"] == _visual_strokes(native_action)))
         delivery = delivery_evidence(terminal, joined=joined)
+        if joined and native_action["kind"] == "hold":
+            delivery["sent"] = self._sent_hold(native_action["hold"], ack["hold"])
         if not joined or terminal["status"] != "settled" and not (modal or filename_edit):
             return self._verification(proposal, delivery)
         if modal:
@@ -3444,6 +3539,8 @@ class SessionActor:
             result["status"] = "unproved"
             if readback_reason != "independent_effect_unproved":
                 result["delivery"]["reason"] = readback_reason
+        if proof is not None and raster and self.browser is not None and "download" in native_effect:
+            result["effect"]["download"] = native_effect["download"]
         if proof is not None and raster and self.kind == "program":
             fallback = native_effect.get("ax_fallback")
             if fallback in ("ax_deadline", "ax_tree_incomplete", "ax_spreadsheet_editor_unavailable",
@@ -3970,15 +4067,19 @@ class SessionActor:
             # successor pays for before publication.
             reserve = max(0.5, 2 * (now - started)) + (_VISUAL_PAINTED_RESERVE * scale if paid else 0)
             resume = now + _VISUAL_READY_PAUSE
-            if resume >= ready_by or deadline - resume <= reserve:
+            if self.closing.is_set() or self.stopping.is_set() or deadline - resume <= reserve:
                 return observed
+            if resume >= ready_by:
+                break
             if self.closing.wait(_VISUAL_READY_PAUSE):
                 return observed
             # The pending view stays valid until a successor is admitted.
             now = time.monotonic()
             if (self.closing.is_set() or self.stopping.is_set()
-                    or now >= ready_by or deadline - now <= reserve):
+                    or deadline - now <= reserve):
                 return observed
+            if now >= ready_by:
+                break
             prior = getattr(self, "_visual_ocr_by", None)
             self._visual_ocr_by = deadline - _VISUAL_PUBLISH_ROOM * scale
             try:
@@ -3988,7 +4089,12 @@ class SessionActor:
                 return _observe_refusal(error) or _observe_failure(error)
             finally:
                 self._visual_ocr_by = prior
-        return observed
+        else:
+            return observed
+        limitations = observed.result.get("limitations", ())
+        if "visual_settle_timeout" in limitations:
+            return observed
+        return replace(observed, result={**observed.result, "limitations": [*limitations, "visual_settle_timeout"]})
 
     @staticmethod
     def _program_allowance(request, view_deadline):
@@ -4125,8 +4231,8 @@ class SessionActor:
                     paint_pending = getattr(self.browser, "paint_pending", False)
                     if browser_modal:
                         limitations.append("js_dialog_open")
-                    if getattr(self.browser, "download_blocked", False) is True:
-                        limitations.append("download_unproved")
+                    if getattr(self.browser, "targets_truncated", False):
+                        limitations.append("browser_targets_truncated")
                     source = "cdp"
                 except ValueError as error:
                     if retained is not None:
@@ -4197,6 +4303,10 @@ class SessionActor:
             target_pages = [] if self.kind in {"browser", "program"} and not self.input_fenced else None
             raster_actions = set()
             ocr_deadline = getattr(request, "deadline", deadline)
+            if (ocr_deadline is not None and include is not None and not {"labels", "ocr"} & set(include)
+                    and ("targets" in include or compact and not include)):
+                # Labels that the caller did not name never cost the view its deadline.
+                ocr_deadline -= _VISUAL_PUBLISH_ROOM * (getattr(request, "scale", None) or _request_scale())
             ocr_by = getattr(self, "_visual_ocr_by", None)
             if ocr_by is not None:
                 ocr_deadline = ocr_by if ocr_deadline is None else min(ocr_deadline, ocr_by)
@@ -4213,6 +4323,8 @@ class SessionActor:
                                         include=include, input_available=can_execute,
                                         targets=targets, source=source, limitations=limitations,
                                         first_paint_pending=first_paint_pending, visual_pending=paint_pending,
+                                        untold=getattr(self.browser, "untold", None),
+                                        popups=getattr(self.browser, "popups", ()),
                                         program_editor=program_editor,
                                         program_save=save_offer, compact=compact,
                                         calculator=readback is not None and readback.calculator,
@@ -4228,6 +4340,8 @@ class SessionActor:
                                         retained_click_refusals=click_refusals)
             if browser_modal and "key" in result["capabilities"]["actions"]:
                 result["capabilities"]["effects"] = ["structured-modal-closed"]
+            if downloads := getattr(self.browser, "downloads", None):
+                result["downloads"] = downloads
             if browser_tabs is not None:
                 result["tabs"] = compact_browser_tabs(browser_tabs["tabs"])
                 if browser_input:
@@ -4260,7 +4374,8 @@ class SessionActor:
                         caps["effects"].insert(0, "visible-buffer-insert")
                     if "structure_unavailable" in result["limitations"]:
                         structure = {"source": "atspi"}
-                        structure.update({"inventory_sha256": result["inventory_sha256"]} if compact
+                        structure.update({"inventory_sha256": result["inventory_sha256"]}
+                                         if compact or "visual_marks" in result
                                          else {"nodes": list(targets)})
                         result["structure"] = structure
                         result["limitations"].remove("structure_unavailable")
@@ -4325,10 +4440,6 @@ class SessionActor:
             self.observation.text_receiver = next(
                 (receiver for receiver, effect in TEXT_RECEIVER_EFFECTS.items()
                  if effect in result["capabilities"]["effects"]), None)
-            if source == "cdp" and (download_targets := getattr(self.browser, "download_targets", None)):
-                self.observation.download_targets = download_targets.intersection(row["id"] for row in retained_targets)
-                if target_pages:
-                    self.observation.page_download_targets = download_targets
             if ((windows is not None or self.browser is not None and self.published_lease is not None)
                     and self.lease != self.published_lease):
                 result["next_context"] = _context(self.lease)
@@ -4481,6 +4592,8 @@ class SessionActor:
                     raise InvalidRequest(-32602, f"{path}/{axis}", "out_of_bounds", "coordinate inside the frame")
 
         check_point(x, y, "/action")
+        for index, point in enumerate(_held(action).get("path", ())):
+            check_point(point["x"], point["y"], f"/action/path/{index}")
         if action["kind"] == "drag":
             start, end = action["from"], action["to"]
             check_point(start["x"], start["y"], "/action/from")
@@ -4488,6 +4601,7 @@ class SessionActor:
         return x, y
 
     def _observation_allows(self, observed, action, region, *, expectation_kind=None):
+        action, region = _pressed(self, observed, action, region)
         kind = action["kind"]
         modal = getattr(observed, "browser_modal", False)
         if clipboard := clipboard_action(action):
@@ -4497,7 +4611,7 @@ class SessionActor:
             return False
         if self.browser is not None and kind == "key":
             allowed = {"return", "enter", "escape"} if modal else {"return", "enter"}
-            keysym = (action["keysym"] or "").lower()
+            keysym = chord(action)
             return (keysym in allowed or not modal and OwnedBrowser.select_key(observed, keysym)
                     or keysym in _BROWSER_EDIT_KEYS and OwnedBrowser.edit_target(observed, "key"))
         if kind == "select_window":
@@ -4509,13 +4623,13 @@ class SessionActor:
             return False
         if not box_in_bounds(tuple(region[key] for key in _REGION_KEYS), width, height):
             return False
-        points = (action["from"], action["to"]) if kind == "drag" else (action,)
+        points = ((action["from"], action["to"]) if kind == "drag" else (action, *_held(action).get("path", ())))
         if any(not 0 <= value < limit
                for point in points for axis, limit in (("x", width), ("y", height))
                if (value := point.get(axis)) is not None):
             return False
-        if kind == "key_visible" and (action["keysym"] or "").lower() in _WINDOW_SHORTCUTS:
-            return self.kind == "program" and observed.windows is not None
+        if _window_shortcut(self, observed, action):
+            return True
         if self.browser is not None and (tab := OwnedBrowser.tab_command(observed, action)) is not None:
             _, native_action = tab
             tabs = observed.browser_tabs or {}
@@ -4528,6 +4642,7 @@ class SessionActor:
         return observed.raster and callable(getattr(self.allocation, execute, None))
 
     def _observation_refusal(self, observed, action, region):
+        action, region = _pressed(self, observed, action, region)
         kind = action["kind"]
         if (kind in RASTER_ACTIONS and self.browser is not None and not observed.raster
                 and not getattr(observed, "browser_modal", False)
@@ -4566,11 +4681,11 @@ class SessionActor:
             self._retire_observation()
             return Outcome(False, "STALE_FRAME")
         decision = request["args"]["decision"]
-        action = decision["action"]
-        if self.kind == "browser" and OwnedBrowser.blocks_visual_key(action, owned=self.browser is not None):
-            return Outcome(False, "UNSUPPORTED_CAPABILITY")
         expectation = decision.get("expectation", {})
-        region = expectation.get("region")
+        action, region = _pressed(self, observed, decision["action"], expectation.get("region"))
+        if action is not decision["action"]:
+            expectation = {"kind": "changed_region", "region": region}
+            decision = decision | {"action": action, "expectation": expectation}
         if (refused := self._observation_refusal(observed, action, region)) is not None:
             return refused
         if not self._observation_allows(observed, action, region, expectation_kind=expectation.get("kind")):
@@ -4588,7 +4703,7 @@ class SessionActor:
                 return Outcome(False, "REFUSED", {"status": "refused", "delivery": delivery},
                                error_detail={"stage": f"{self.kind}_input", "reason": reason})
         select = action["kind"] == "select_window"
-        shortcut = action["kind"] == "key_visible" and (action["keysym"] or "").lower() in _WINDOW_SHORTCUTS
+        shortcut = _window_shortcut(self, observed, action)
         windows = getattr(observed, "windows", None)
         tab_command = OwnedBrowser.tab_command(observed, action) if self.browser is not None else None
         visual_edit = self.browser is not None and OwnedBrowser.visual_edit(observed, action, region)
@@ -4620,7 +4735,7 @@ class SessionActor:
             if (self.kind == "program" and action["kind"] == "key_visible"
                     and getattr(self.allocation, "program_documents", None) is not None
                     and observed.window is not None and not observed.window.dialog):
-                keysym = action["keysym"].lower()
+                keysym = chord(action)
                 if keysym == "ctrl+shift+s" or (
                         keysym == "ctrl+s" and getattr(self.allocation, "program_document", None) is None
                         and observed.window.title
@@ -4639,14 +4754,15 @@ class SessionActor:
                                        expectation={"kind": "changed_region", "region": filename["box"]})
         call = getattr(request, "mcp_call", None)
         cancellation = DispatchCancellation(lambda: self._current_authority(observed.metadata["control_epoch"]),
-                                            call, request_scoped=(browser_raster or serial_run) and call is not None)
+                                            call, request_scoped=call is not None and (
+                                                browser_raster or serial_run or action["kind"] == "hold"))
         if not observed.claim():
             self._retire_observation()
             return Outcome(False, "STALE_FRAME")
         proposal = settled = settlement_frame = None
         modal_exit = (self.kind == "program" and observed.program_controls is not None
                       and observed.program_controls.dialog and observed.window is not None
-                      and action["kind"] == "key" and (action["keysym"] or "").lower() in {"return", "escape"})
+                      and action["kind"] == "key" and chord(action) in {"return", "escape"})
         watches = ExitStack()
         try:
             exit_wake = watches.enter_context(_program_exit_wake(observed.window)) if modal_exit else None
@@ -4662,6 +4778,8 @@ class SessionActor:
                 supplied = self.requests.claim_observation(request, identity, observed.expires_ns)
                 if supplied is None:
                     return Outcome(False, "STALE_FRAME")
+                if decision is not request["args"]["decision"]:
+                    supplied = replace(supplied, decision=deepcopy(decision))
                 proposal = self.proposal = Proposal(identity, dict(request["context"]), observed.identity,
                                                     request["request_id"], supplied, observed.metadata,
                                                     window=observed.window, document_id=observed.document_id,
@@ -4682,7 +4800,7 @@ class SessionActor:
                     if cancellation.is_set():
                         raise ProgramActionRefused("CANCELLED")
                     receipt = program_window_key(self.session, observed.metadata["frame_id"],
-                                                 action["keysym"].lower())
+                                                 chord(action))
                 elif tab_command is not None:
                     settled = self.browser.execute(observed, supplied.decision, self.images, cancellation, tab_command)
                 elif cdp:
@@ -4722,6 +4840,9 @@ class SessionActor:
             self._legacy_shadow(proposal, result, settled)
             evidence = settled.evidence or self._native_evidence(settled.native_reply)
             result.update(decision_sha256=supplied.sha256, planner_calls=[])
+            native = (settled.native_reply or {}).get("terminal") or {}
+            if changed := (native.get("effect") or {}).get("changed"):
+                result["changed"] = changed
             if result["status"] == "settled":
                 if result["effect"].get("kind") in {"program-modal-closed", "guest-serial-poweroff"}:
                     self.input_fenced = True
@@ -4772,6 +4893,9 @@ class SessionActor:
                     detail = self._program_detail(proposal.supplied.decision["action"], error.error_detail["reason"])
                 elif native_refusal and not custody_refusal:
                     detail = {"stage": f"{self.kind}_input", "reason": native_reason}
+                    fields = wire.native_fault_fields(native_reason, error.rc, getattr(error, "detail", None))
+                    if "expected" in fields:
+                        detail["expected"] = fields["expected"]
                 if code == "CANCELLED":
                     self._native_custody()
                 delivery = delivery_evidence(None, attempted=False)
@@ -5180,7 +5304,7 @@ class _ReceiverActor(SessionActor):
 
     def _observation_allows(self, observed, action, region, *, expectation_kind=None):
         return (region is None and action["kind"] == "key"
-                and (action.get("keysym") or "").lower() in {"up", "down"})
+                and chord(action) in {"up", "down"})
 
     def _settlement(self, proposal, settled, exit_wake=None):
         receipt = settled.native_reply
@@ -5811,8 +5935,6 @@ class TransportCoordinator(Dispatcher):
             if not serial_action_allowed(action):
                 return False
         actor = self.sessions.get(context.binding["session_id"])
-        if self._session_key_denied(actor, action):
-            return False
         observed = actor.observation if actor is not None else None
         kind = action["kind"]
         if observed is None or observed.identity != context.binding["observation_id"]:
@@ -5824,15 +5946,12 @@ class TransportCoordinator(Dispatcher):
             return refused
         if not actor._observation_allows(observed, action, region):
             return False
-        if kind == "click" and action["target"] in getattr(observed, "download_targets", ()):
-            # Let the actor record the refusal for this published target.
-            return
         if (kind == "click" and observed.target_pages is not None
                 and any(row["id"] == action["target"] and "click" in row["actions"] for row in observed.targets)):
             return
         if kind not in RASTER_ACTIONS:
             return super()._check_action(context, action)
-        if kind == "key_visible" and action["keysym"].lower() in _WINDOW_SHORTCUTS:
+        if _window_shortcut(actor, observed, action):
             return
         if actor.browser is not None and OwnedBrowser.tab_command(observed, action) is not None:
             return
@@ -5890,8 +6009,6 @@ class TransportCoordinator(Dispatcher):
         if "target" in raster:
             raster["mark_id"] = raster.pop("target")
         actions = [action, raster]
-        if raster.keys() == {"kind", "keysym", "region"} and str(action["keysym"]).lower() == "space":
-            actions.append({"kind": "type_visible", "text": " ", "region": raster["region"]})
         if kind == "click_at" and row:
             actions.append({"kind": "click", "target": identifier})
         actions.append({key: value for key, value in action.items() if key != "region"})
@@ -5908,13 +6025,6 @@ class TransportCoordinator(Dispatcher):
              and actor.observation.identity == arguments.get("context")), None)
         actor = live.get(session) if isinstance(session, str) else None
         return (OBSERVE, _context(actor.lease)) if actor is not None else (SESSION_LIST, {})
-
-    @staticmethod
-    def _session_key_denied(actor, action):
-        serial_only = action["kind"] == "key" and action["keysym"].lower() == "ctrl+d"
-        return ((serial_only and not (isinstance(actor, SerialVmActor) and actor._serial() is not None))
-                or (actor is not None and actor.kind == "browser"
-                    and OwnedBrowser.blocks_visual_key(action, owned=actor.browser is not None)))
 
     def _finish_context(self, request, reply, identity, *, publish):
         result = reply["result"]
@@ -5964,10 +6074,7 @@ class TransportCoordinator(Dispatcher):
                 return _reply(request, reply["effective_request_sha256"], Outcome(False, "STALE_FRAME"))
             rows, _ = page
             known = {row["id"] for row in observed.targets}
-            newly_offered = tuple(row for row in rows if row["id"] not in known)
-            observed.targets += newly_offered
-            if downloads := getattr(observed, "page_download_targets", None):
-                observed.download_targets |= downloads.intersection(row["id"] for row in newly_offered)
+            observed.targets += tuple(row for row in rows if row["id"] not in known)
             if index + 1 < len(pages.cursors):
                 return reply | {"next_cursor": pages.cursors[index + 1]}
             return reply
@@ -7071,7 +7178,7 @@ class TransportCoordinator(Dispatcher):
                     action = decision["action"]
                     expectation = decision.get("expectation", {})
                     observed = actor.observation if isinstance(actor, SessionActor) else None
-                    if getattr(request, "capability_denied", False) or self._session_key_denied(actor, action):
+                    if getattr(request, "capability_denied", False):
                         return _reply(request, sha, Outcome(False, "UNSUPPORTED_CAPABILITY"))
                     if (observed is not None and observed.identity == request["context"]["observation_id"]
                             and observation_remaining_ns(observed.expires_ns) > 0):

@@ -98,6 +98,10 @@ pub struct VisualMark {
 pub struct MarkLabel {
     pub text: String,
     pub trusted: bool,
+    /// The lowest confidence, from 0 to 100, that the reader gave a word of the
+    /// text. No reader scored a glyph that its own shape names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
 }
 
 impl MarkLabel {
@@ -108,8 +112,11 @@ impl MarkLabel {
             .take(LABEL_CHAR_LIMIT)
             .collect();
         let text: String = words.join(" ").chars().take(LABEL_CHAR_LIMIT).collect();
-        let trusted = false;
-        (!text.is_empty()).then_some(Self { text, trusted })
+        (!text.is_empty()).then_some(Self {
+            text,
+            trusted: false,
+            confidence: None,
+        })
     }
 }
 
@@ -1286,14 +1293,17 @@ impl LabelPage {
         }
     }
 
-    fn label(&self, text: &str) -> Option<MarkLabel> {
+    fn label(&self, text: &str, confidence: Option<u8>) -> Option<MarkLabel> {
         // Small one-band glyphs can be misread as two disconnected bars.
         let bars = self.ink_height <= 12 && text == "=" && self.ink_bands != 2;
         let allowed = |set: &str| text.chars().all(|c| set.contains(c));
         if bars || !self.whitelist.is_none_or(allowed) {
             None
         } else {
-            MarkLabel::from_ocr(text)
+            MarkLabel::from_ocr(text).map(|label| MarkLabel {
+                confidence,
+                ..label
+            })
         }
     }
 
@@ -1569,11 +1579,12 @@ fn cubic_samples(length: usize, scale: usize) -> Vec<[(usize, f32); 4]> {
 const OCR_TSV_HEADER: &str =
     "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
 
-fn read_label_pages(tsv: &str, extents: &[(usize, usize)]) -> Result<Vec<String>> {
+/// The text of each page and the lowest confidence of its words.
+fn read_label_pages(tsv: &str, extents: &[(usize, usize)]) -> Result<Vec<(String, Option<u8>)>> {
     let mut rows = tsv.lines();
     let invalid = "ocr_invalid_pages";
     require(rows.next() == Some(OCR_TSV_HEADER), invalid)?;
-    let mut text = Vec::<String>::with_capacity(extents.len());
+    let mut text = Vec::<(String, Option<u8>)>::with_capacity(extents.len());
     for row in rows {
         let mut fields = row.splitn(12, '\t');
         let level = fields.next().unwrap_or_default();
@@ -1597,22 +1608,23 @@ fn read_label_pages(tsv: &str, extents: &[(usize, usize)]) -> Result<Vec<String>
         let (width, height) = extents[page - 1];
         if level == "1" {
             require((x, y, w, h) == (0, 0, width, height), invalid)?;
-            text.push(String::new());
+            text.push((String::new(), None));
             continue;
         }
         require(fits((x, y, w, h), width, height), invalid)?;
-        let confidence = fields.next().and_then(|field| field.parse::<f32>().ok());
-        require(
-            confidence.is_some_and(|c| (0.0..=100.0).contains(&c)),
-            invalid,
-        )?;
+        let confidence = fields
+            .next()
+            .and_then(|field| field.parse::<f32>().ok())
+            .filter(|c| (0.0..=100.0).contains(c))
+            .ok_or_else(|| Fault::refuse(invalid))? as u8;
         let word = fields.next().ok_or_else(|| Fault::refuse(invalid))?;
-        let label = &mut text[page - 1];
+        let (label, lowest) = &mut text[page - 1];
         if !word.is_empty() && label.len() < 4 * LABEL_CHAR_LIMIT {
             if !label.is_empty() {
                 label.push(' ');
             }
             label.push_str(word);
+            *lowest = Some(lowest.map_or(confidence, |least| least.min(confidence)));
         }
     }
     require(text.len() == extents.len(), invalid)?;
@@ -1810,8 +1822,8 @@ impl Ocr {
             .into_iter()
             .zip(pages)
             .zip(text)
-            .map(|(((slot, key), page), text)| {
-                let label = page.label(&text);
+            .map(|(((slot, key), page), (text, confidence))| {
+                let label = page.label(&text, confidence);
                 labels[slot] = label.clone();
                 CachedLabelCrop {
                     scope: Arc::clone(&scope),
@@ -2238,8 +2250,9 @@ mod tests {
         let extents = [(40, 44), (40, 44)];
         let tsv = format!("{OCR_TSV_HEADER}\n{page1}\n{page2}\n{word2}");
         let labels = read_label_pages(&tsv, &extents).unwrap();
-        assert!(labels[0].is_empty());
-        let label = MarkLabel::from_ocr(&labels[1]).unwrap();
+        assert_eq!(labels[0], (String::new(), None));
+        assert_eq!(labels[1].1, Some(96));
+        let label = MarkLabel::from_ocr(&labels[1].0).unwrap();
         assert_eq!(label.text, "Save");
         assert!(!label.trusted);
         let crossing = "5\t1\t1\t1\t1\t1\t35\t2\t20\t20\t96\tSave";

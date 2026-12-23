@@ -1,6 +1,6 @@
 [package]
 name = "standpoint-bindings"
-version = "0.0.40"
+version = "0.0.41"
 edition = "2024"
 description = "Python bindings for Standpoint's Linux session engine"
 license = "AGPL-3.0-only"

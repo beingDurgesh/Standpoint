@@ -938,13 +938,13 @@ impl ProgramReader {
         mode: ProgramRead<'_>,
         budget: Duration,
     ) -> Result<ProgramSample> {
-        self.probe_with_insert(w, title, modal, mode, budget, None)
+        self.probe_with_insert(w, || Ok(title.to_owned()), modal, mode, budget, None)
     }
 
     pub(crate) fn probe_with_insert(
         &mut self,
         w: &Witness,
-        title: &str,
+        title: impl Fn() -> Result<String>,
         modal: bool,
         mode: ProgramRead<'_>,
         budget: Duration,
@@ -1020,7 +1020,7 @@ impl ProgramReader {
             absent.insert(process, None);
             pending = None;
             loop {
-                let mut window = match program_window(&bus, &app, w, title, modal, end).await {
+                let mut window = match program_window(&bus, &app, w, &title()?, modal, end).await {
                     Ok(sample) => sample,
                     Err(error) if observing && error.code == WINDOW_MISMATCH => {
                         pending = Some((error, None));
@@ -1145,14 +1145,13 @@ impl ProgramReader {
                     return Ok(sample);
                 }
                 let reason = match &sample.snapshot.editable {
-                    Ok(edit) if !edit.focused => EDITABLE_UNAVAILABLE,
                     Err(reason) if reason == EDITABLE_MISSING || reason == EDITABLE_UNAVAILABLE => {
                         reason
                     }
                     _ => return Ok(sample),
                 };
                 let error = Fault::refuse(reason);
-                // A joined unfocused editable or click inventory remains observable.
+                // Keep the last complete click inventory while the editable is pending.
                 pending = Some((error, Some(sample)));
                 sleep(PROGRAM_POLL_INTERVAL).await;
             }
@@ -1476,13 +1475,15 @@ async fn program_window(
     };
     let path = window.path_as_str();
     // Reserve time to recheck the application and registry after the tree read.
+    let tree_end = crate::authority::child_deadline(0.4, PROGRAM_TREE_BUDGET);
+    let now = Instant::now();
     let tree_budget = end
-        .saturating_duration_since(Instant::now())
+        .saturating_duration_since(now)
         .saturating_sub(PROGRAM_POLL_INTERVAL)
-        .min(PROGRAM_TREE_BUDGET);
+        .min(tree_end.saturating_duration_since(now));
     // The walk stops at three quarters of its budget and names what it left
     // out. The rest reads the chosen editable and the cut subtree labels.
-    let walk_end = Instant::now() + tree_budget * 3 / 4;
+    let walk_end = now + tree_budget * 3 / 4;
     match timeout(
         tree_budget,
         program_tree(bus, app, window, surface, editable_window, gtk4, walk_end),

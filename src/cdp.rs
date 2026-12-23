@@ -18,12 +18,12 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     os::{
         fd::{AsFd, AsRawFd},
-        unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
+        unix::{ffi::OsStrExt, fs::DirBuilderExt, net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tungstenite::{Message, WebSocket, client::client_with_config, protocol::WebSocketConfig};
 use x11rb::{
@@ -624,6 +624,329 @@ impl OwnedTabs {
     }
 }
 
+/// The files of one session's download folder hold at most this much together.
+const DOWNLOAD_ROOM: u64 = 2 * 1024 * 1024 * 1024;
+/// How long after a click its last request can still be on the way here.
+const DOWNLOAD_SLACK: u64 = 50;
+/// A small file is there at once. A larger one is reported as started.
+const DOWNLOAD_WAIT: Duration = Duration::from_millis(500);
+/// How long a closed page can still answer the command that it was reading.
+const CLOSED_PAGE_GRACE: Duration = Duration::from_millis(100);
+/// The newest downloads that one observation carries.
+const DOWNLOAD_ROWS: usize = 8;
+
+/// One download as Chrome's own events tell it.
+struct Download {
+    guid: String,
+    frame: String,
+    generation: u64,
+    url: String,
+    name: String,
+    state: &'static str,
+    bytes: u64,
+    total: u64,
+    at: u64,
+    path: Option<PathBuf>,
+    refused: bool,
+    clicked: bool,
+}
+
+/// A navigation that a page asked for since the last input. A popup has no
+/// frame here. Chrome names it when the tab is born.
+struct Ask {
+    frame: Option<String>,
+    url: String,
+    at: u64,
+    ended: bool,
+}
+
+/// What the page did with the last trusted click, in milliseconds of the epoch.
+#[derive(Clone, Default, Deserialize)]
+struct Clicked {
+    start: u64,
+    end: u64,
+    /// The link that was clicked, and every link its handlers clicked.
+    named: Vec<String>,
+    /// Links that the page clicked at another time, and when.
+    other: Vec<(String, u64)>,
+}
+
+#[derive(Default)]
+struct Downloads {
+    dir: Option<PathBuf>,
+    rows: Vec<Download>,
+    /// The rows before the last input, when that input began and on which page.
+    before: usize,
+    since: u64,
+    world: i64,
+    generation: u64,
+    clicked: Option<Clicked>,
+    asks: Vec<Ask>,
+    popups: Vec<(String, bool)>,
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis() as u64)
+}
+
+/// The part of a URL that both the page and the download event carry.
+fn bare_url(url: &str) -> &str {
+    let url = url.split('#').next().unwrap_or_default();
+    url.char_indices()
+        .nth(2048)
+        .map_or(url, |(end, _)| &url[..end])
+}
+
+/// A file name that a page suggests, as one harmless name of the folder.
+fn download_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '/'
+            | '\\'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let name = name.trim_start_matches(['.', ' ']).trim_end();
+    let (stem, dot, kind) = match name.rfind('.').filter(|at| name.len() - at <= 16) {
+        Some(at) => (&name[..at], ".", &name[at + 1..]),
+        None => (name, "", ""),
+    };
+    let mut end = stem.len().min(180);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    match &stem[..end] {
+        "" => "download".into(),
+        stem => format!("{stem}{dot}{kind}"),
+    }
+}
+
+impl Download {
+    fn row(&self) -> Value {
+        let mut row = json!({"name":self.name,"state":self.state,"bytes":self.bytes});
+        if let Some(path) = &self.path {
+            row["path"] = json!(path);
+        }
+        if self.refused {
+            row["reason"] = json!("size_limit");
+        }
+        row
+    }
+
+    /// End a download that leaves no file, not even one that Chrome has completed.
+    fn drop_file(&mut self, dir: Option<&Path>) {
+        self.state = "canceled";
+        let saved = dir.filter(|_| !self.guid.contains('/'));
+        let saved = saved.map(|dir| dir.join(&self.guid));
+        for file in self.path.take().into_iter().chain(saved) {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    /// Give a finished file its own name, or the next free number of it. A
+    /// file that finds no room beside the bytes already `held` goes.
+    fn keep(&mut self, dir: &Path, held: u64) {
+        let from = dir.join(&self.guid);
+        let file = fs::symlink_metadata(&from).ok();
+        let file = file.filter(|file| file.is_file() && !self.guid.contains('/'));
+        let whole = file.is_some();
+        self.bytes = self.bytes.max(file.map_or(0, |file| file.len()));
+        self.refused |= held.saturating_add(self.bytes) > DOWNLOAD_ROOM;
+        if self.refused {
+            return self.drop_file(Some(dir));
+        }
+        let (stem, kind) = match self.name.rfind('.').filter(|at| *at > 0) {
+            Some(at) => self.name.split_at(at),
+            None => (self.name.as_str(), ""),
+        };
+        let named = (0..1000).filter(|_| whole).find_map(|n| {
+            let to = dir.join(match n {
+                0 => self.name.clone(),
+                n => format!("{stem} ({n}){kind}"),
+            });
+            // A link never replaces a file that has the name already.
+            fs::hard_link(&from, &to).ok().map(|()| to)
+        });
+        if named.is_some() {
+            let _ = fs::remove_file(&from);
+        }
+        self.path = named.or_else(|| whole.then_some(from));
+        if self.path.is_none() {
+            self.state = "canceled";
+        }
+    }
+}
+
+impl Downloads {
+    fn event(&mut self, event: &str, params: &Value, generation: u64) {
+        let text = |key: &str| params[key].as_str().unwrap_or_default().to_owned();
+        match event {
+            "Browser.downloadWillBegin" => self.rows.push(Download {
+                guid: text("guid"),
+                frame: text("frameId"),
+                generation,
+                url: text("url"),
+                name: download_name(&text("suggestedFilename")),
+                state: "started",
+                bytes: 0,
+                total: 0,
+                at: epoch_ms(),
+                path: None,
+                refused: false,
+                clicked: false,
+            }),
+            "Browser.downloadProgress" => {
+                let held = self.held();
+                let Some(row) = self
+                    .rows
+                    .iter_mut()
+                    .rfind(|row| row.state == "started" && params["guid"] == row.guid.as_str())
+                else {
+                    return;
+                };
+                let bytes = |key: &str| params[key].as_f64().unwrap_or(0.0) as u64;
+                row.bytes = row.bytes.max(bytes("receivedBytes"));
+                row.total = bytes("totalBytes");
+                match params["state"].as_str() {
+                    Some("completed") => {
+                        row.state = "finished";
+                        match &self.dir {
+                            Some(dir) => row.keep(dir, held),
+                            None => row.state = "canceled",
+                        }
+                    }
+                    Some("canceled") => row.state = "canceled",
+                    _ => {}
+                }
+            }
+            "Target.targetCreated" if params["targetInfo"]["openerId"].is_string() => {
+                if let Some(id) = params["targetInfo"]["targetId"].as_str() {
+                    self.popups.push((id.to_owned(), false));
+                }
+            }
+            // This tab shows a page of its own.
+            "Target.targetInfoChanged" if params["targetInfo"]["url"] != "" => {
+                for (id, shown) in &mut self.popups {
+                    *shown |= params["targetInfo"]["targetId"] == id.as_str();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn page_event(&mut self, event: &str, params: &Value) {
+        let frame = params["frameId"].as_str();
+        let ask = |frame: Option<&str>| Ask {
+            frame: frame.map(str::to_owned),
+            url: params["url"].as_str().unwrap_or_default().to_owned(),
+            at: epoch_ms(),
+            ended: false,
+        };
+        match event {
+            "Page.frameRequestedNavigation" if self.asks.len() < 64 => self.asks.push(ask(frame)),
+            "Page.windowOpen" if self.asks.len() < 64 => self.asks.push(ask(None)),
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                for ask in self
+                    .asks
+                    .iter_mut()
+                    .filter(|ask| ask.frame.as_deref() == frame)
+                {
+                    ask.ended = event == "Page.frameStoppedLoading";
+                }
+            }
+            "Page.frameNavigated" => {
+                let frame = params["frame"]["id"].as_str();
+                self.asks
+                    .retain(|ask| ask.frame.is_none() || ask.frame.as_deref() != frame);
+            }
+            _ => {}
+        }
+    }
+
+    /// Later downloads are weighed against the input that starts now.
+    fn arm(&mut self, doc: &OwnedDocument) {
+        (self.before, self.since) = (self.rows.len(), epoch_ms());
+        (self.world, self.generation) = (doc.world, doc.root.generation);
+        self.clicked = None;
+        self.asks.clear();
+        self.popups.clear();
+    }
+
+    /// The download that the last click caused. The page named its URL while
+    /// that click ran, or the navigation that the click asked for ended in it.
+    /// A page that also downloads by itself gets no benefit of the clock.
+    fn caused(&self, clicked: &Clicked) -> Option<usize> {
+        let quiet = !self.rows[..self.before]
+            .iter()
+            .any(|row| row.generation == self.generation && !row.clicked);
+        let during =
+            |at: u64| quiet && (clicked.start..=clicked.end + DOWNLOAD_SLACK).contains(&at);
+        let named = |url: &str| {
+            let named = |name: &String| bare_url(name) == bare_url(url);
+            clicked.named.iter().any(named)
+        };
+        (self.before..self.rows.len()).find(|&index| {
+            let row = &self.rows[index];
+            // The bytes of such a URL are in the page. Nothing delays them.
+            let local = ["blob:", "data:"]
+                .iter()
+                .any(|scheme| row.url.starts_with(scheme));
+            named(&row.url)
+                || local
+                    && during(row.at)
+                    && !clicked
+                        .other
+                        .iter()
+                        .any(|(url, at)| *url == row.url && !during(*at))
+                || self.asks.iter().any(|ask| {
+                    (named(&ask.url) || during(ask.at))
+                        && match &ask.frame {
+                            // A redirect gives the file another URL than the one asked for.
+                            Some(frame) => {
+                                *frame == row.frame
+                                    && (ask.ended || bare_url(&ask.url) == bare_url(&row.url))
+                            }
+                            None => self.popups.iter().any(|(id, _)| *id == row.frame),
+                        }
+                })
+        })
+    }
+
+    /// An answer to the last input is still on its way.
+    fn awaited(&self, clicked: &Clicked) -> bool {
+        self.asks
+            .iter()
+            .any(|ask| ask.frame.is_some() && !ask.ended)
+            || self.popups.iter().any(|(_, shown)| !shown)
+            || !clicked.named.is_empty()
+    }
+
+    /// The bytes of the finished files.
+    fn held(&self) -> u64 {
+        let finished = self.rows.iter().filter(|row| row.state == "finished");
+        finished.fold(0, |held, row| held.saturating_add(row.bytes))
+    }
+
+    /// The first running download that finds no room in the folder.
+    fn excess(&self) -> Option<usize> {
+        let mut used = self.held();
+        self.rows.iter().position(|row| {
+            let runs = row.state == "started" && !row.refused;
+            if runs {
+                used = used.saturating_add(row.bytes.max(row.total));
+            }
+            runs && used > DOWNLOAD_ROOM
+        })
+    }
+}
+
 // Only mutually independent reads belong to a flight. In particular no input,
 // focus toggle, context creation or modal handling can cross this boundary.
 #[derive(Clone, Copy)]
@@ -700,7 +1023,7 @@ struct Port {
     tabs: Option<OwnedTabs>,
     dialog_serial: u64,
     dialog: Option<JavaScriptDialog>,
-    download_triggered: bool,
+    downloads: Downloads,
     owned_world: Option<OwnedWorld>,
     world_revision: u64,
     view: PageView,
@@ -1408,7 +1731,7 @@ impl Port {
             tabs: None,
             dialog_serial: 0,
             dialog: None,
-            download_triggered: false,
+            downloads: Downloads::default(),
             owned_world: None,
             world_revision: 0,
             view: PageView::default(),
@@ -1872,8 +2195,8 @@ impl Port {
             watch.event(res);
         }
         if res.get("sessionId").is_none() {
-            if self.owned && event == "Browser.downloadWillBegin" {
-                self.download_triggered = true;
+            if self.owned {
+                self.downloads.event(event, &res["params"], self.generation);
             }
             if let Some(tabs) = &mut self.tabs {
                 tabs.event(event, &res["params"]);
@@ -1895,6 +2218,7 @@ impl Port {
             && self.session.is_some()
             && res["sessionId"].as_str() == self.session.as_deref()
         {
+            self.downloads.page_event(event, &res["params"]);
             match event {
                 "Page.frameNavigated"
                 | "Page.navigatedWithinDocument"
@@ -2051,7 +2375,8 @@ impl Port {
             return Ok(Some(InterruptedReply::Gpu));
         }
         if let Some(interrupted) = self.interrupted.get(&id)
-            && res.get("sessionId").map(Value::as_str) == interrupted.as_deref().map(Some)
+            && (res.get("sessionId").map(Value::as_str) == interrupted.as_deref().map(Some)
+                || interrupted.is_some() && lost_session(res))
         {
             require(
                 valid_cdp_result(res) || valid_cdp_error(res),
@@ -2322,13 +2647,24 @@ impl Port {
         let mut retired = false;
         let mut acknowledged = None;
         let mut count = 0;
+        let mut grace = None;
         while count < 256 {
-            let message = self.transport.receive(self.owned).inspect_err(|fault| {
-                if resumable(method) && (session.is_none() || session == page.0.as_deref()) {
-                    let pending = (self.seq, session.map(str::to_owned));
-                    self.cut_read(fault, self.seq, page.clone(), std::iter::once(pending));
-                }
-            })?;
+            let message = match grace {
+                Some(until) => self.transport.receive_idle(until, self.owned)?,
+                None => Some(self.transport.receive(self.owned).inspect_err(|fault| {
+                    if resumable(method) && (session.is_none() || session == page.0.as_deref()) {
+                        let pending = (self.seq, session.map(str::to_owned));
+                        self.cut_read(fault, self.seq, page.clone(), std::iter::once(pending));
+                    }
+                })?),
+            };
+            let Some(message) = message else {
+                require(self.interrupted.len() < 256, "cdp_event_limit")?;
+                self.interrupted
+                    .insert(self.seq, session.map(str::to_owned));
+                self.valid = true;
+                return Err(Fault::refuse("stale_target"));
+            };
             let s = match message {
                 Message::Text(s) => s,
                 Message::Ping(_) | Message::Pong(_) => {
@@ -2351,6 +2687,10 @@ impl Port {
                     detached |= session.is_some() && id == session;
                     if session.is_some() && (id.is_none() || id == session) {
                         require(self.owned && id.is_some(), "attachment_lost")?;
+                        // Only a dialog still needs its ACK.
+                        grace = handling
+                            .is_none()
+                            .then(|| self.transport.end().min(Instant::now() + CLOSED_PAGE_GRACE));
                     }
                 }
                 let serial = self.dialog_serial;
@@ -2391,9 +2731,10 @@ impl Port {
             if interrupted.is_some() {
                 continue;
             }
+            let lost = detached && lost_session(&res);
             require(
                 res["id"] == self.seq
-                    && res.get("sessionId").map(Value::as_str) == session.map(Some),
+                    && (lost || res.get("sessionId").map(Value::as_str) == session.map(Some)),
                 "foreign_or_failed_reply",
             )?;
             require(acknowledged.is_none(), "foreign_or_failed_reply")?;
@@ -2558,6 +2899,12 @@ impl Port {
         require(after == doc, "rotated_document")?;
         Ok((doc, node))
     }
+}
+
+/// Chrome answers a command for a closed page without naming the page.
+fn lost_session(reply: &Value) -> bool {
+    reply.get("sessionId").is_none()
+        && reply["error"] == json!({"code":-32001,"message":"Session with given id not found."})
 }
 
 fn lost_context(error: &Value) -> bool {
@@ -3028,7 +3375,6 @@ enum BrowserControl {
     Select,
     Slider,
     Activate,
-    Download,
     /// Any of the above while the page disables it. Reported, never operated.
     Disabled,
 }
@@ -3128,17 +3474,10 @@ impl BrowserField {
     }
 
     fn projected(node: BrowserNode, point: [i64; 2], row: Value) -> Self {
-        let download = node.kind == BrowserControl::Download;
-        let enabled = !matches!(
-            node.kind,
-            BrowserControl::Download | BrowserControl::Disabled
-        );
+        let enabled = node.kind != BrowserControl::Disabled;
         let mut field = Self { node, point, row };
         field.row["enabled"] = json!(enabled);
         field.row["editable"] = json!(field.editable());
-        if download {
-            field.row["blocked_reason"] = json!("download_unproved");
-        }
         field
     }
 
@@ -3175,10 +3514,6 @@ impl BrowserField {
 
     fn refuse_inert(&self) -> Result<()> {
         require(
-            self.node.kind != BrowserControl::Download,
-            "download_unproved",
-        )?;
-        require(
             self.node.kind != BrowserControl::Disabled,
             "unsupported_capability",
         )
@@ -3208,6 +3543,10 @@ impl BrowserField {
 
     pub(crate) fn handles_submit(&self) -> bool {
         self.navigates() && self.node.activation["nativeSelect"] == true
+    }
+
+    pub(crate) fn script_activation(&self) -> bool {
+        self.node.activation["kind"] == "script"
     }
 
     pub(crate) fn enters(&self) -> bool {
@@ -3314,6 +3653,7 @@ struct Published {
     document: OwnedDocument,
     fields: Vec<BrowserField>,
     redrawn: HashMap<i64, i64>,
+    untold: Untold,
 }
 
 impl Published {
@@ -3407,9 +3747,11 @@ pub(crate) fn check_browser_text_surface(
 fn safe_activation(activation: &Value) -> bool {
     match activation["kind"].as_str() {
         Some("script") => true,
-        Some("link" | "form") => activation["url"]
-            .as_str()
-            .is_some_and(|url| url != "about:blank" && browser_url(url).is_ok()),
+        Some("link" | "form") => activation["url"].as_str().is_some_and(|url| {
+            url != "about:blank" && browser_url(url).is_ok()
+                || activation["download"] == true
+                    && (url.starts_with("blob:") || url.starts_with("data:"))
+        }),
         _ => false,
     }
 }
@@ -3899,7 +4241,6 @@ trait EditSurface: Copy {
     ) -> Result<()> {
         self.guard(field, input, false, false).map(drop)
     }
-    fn clipboard_vacant(self) -> Result<()>;
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument>;
 }
 
@@ -4004,10 +4345,6 @@ impl EditSurface for OwnedSurface<'_> {
         Ok((bytes, parked))
     }
 
-    fn clipboard_vacant(self) -> Result<()> {
-        x11::clipboard_vacant(self.1)
-    }
-
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument> {
         port.navigation_successor(self.0, self.1, self.2, doc)
     }
@@ -4027,7 +4364,6 @@ fn guard_owned(
         let popups = x11::browser_surface(x, w)?;
         if clipboard {
             require(popups.is_empty(), "unproved_browser_popup")?;
-            surface.clipboard_vacant()?;
         }
         let click = matches!(input, BrowserInput::Click { .. });
         if click {
@@ -4659,6 +4995,7 @@ enum BrowserRasterEffect {
     Control {
         proved: std::cell::Cell<bool>,
         until: std::cell::Cell<Option<Instant>>,
+        run_state: bool,
     },
     Dismiss,
     Menu {
@@ -5046,7 +5383,10 @@ impl EditorKey {
 
 pub(crate) fn browser_edit_key(keysym: &str) -> bool {
     matches!(
-        keysym.to_ascii_lowercase().as_str(),
+        crate::action::chord(keysym)
+            .map(|(_, name)| name)
+            .unwrap_or_default()
+            .as_str(),
         "ctrl+a"
             | "ctrl+shift+home"
             | "left"
@@ -5079,7 +5419,7 @@ fn writes_text(keys: &[u32]) -> bool {
     match key {
         // BackSpace, Return, keypad Enter and Delete.
         0xff08 | 0xff0d | 0xff8d | 0xffff => true,
-        _ if modifiers.contains(&0xffe9) => false,
+        _ if modifiers.contains(&0xffe9) || modifiers.contains(&0xffeb) => false,
         // Ctrl with b, i, u, v, x, y or z.
         _ if modifiers.contains(&0xffe3) => {
             matches!(key, 0x62 | 0x69 | 0x75 | 0x76 | 0x78..=0x7a)
@@ -5297,7 +5637,6 @@ pub(crate) struct ProfilePort {
     /// Session and world where an insertion guard may still be listening.
     armed_insert: Option<(String, i64)>,
     wait: Option<page_wait::Baseline>,
-    download_anchors: Option<(u64, u64)>,
 }
 
 impl HoverQualifier for ProfilePort {
@@ -5586,7 +5925,6 @@ impl ProfilePort {
             published: None,
             armed_insert: None,
             wait: None,
-            download_anchors: None,
         }
     }
     pub(crate) fn invalidate(&mut self) {
@@ -5596,7 +5934,6 @@ impl ProfilePort {
     pub(crate) fn clear_owned_world(&mut self) {
         self.scope = None;
         self.published = None;
-        self.download_anchors = None;
         if let Some(hover) = self.pending_hover.take() {
             self.deferred_hover_release = Some(hover.session);
         }
@@ -5916,11 +6253,13 @@ impl ProfilePort {
         self.port.owned = true;
         require(self.command_line(p)?, "window_profile_unproved")?;
         // Both normal and modal startup require this browser-level acknowledgement.
-        self.port.rpc(
-            "Browser.setDownloadBehavior",
-            json!({"behavior":"deny","eventsEnabled":true}),
-            false,
-        )?;
+        // Chrome names each file by its ID, so a page chooses no path and no type.
+        let behavior = match &self.port.downloads.dir {
+            Some(dir) => json!({"behavior":"allowAndName","downloadPath":dir,"eventsEnabled":true}),
+            None => json!({"behavior":"deny","eventsEnabled":true}),
+        };
+        self.port
+            .rpc("Browser.setDownloadBehavior", behavior, false)?;
         let watch = self.startup_lifecycle(url, None)?;
         self.with_lifecycle(watch, |this| this.join_owned_ready(p, x, w, url, end))
     }
@@ -6063,8 +6402,140 @@ impl ProfilePort {
         self.service_deadline(Duration::from_secs(2));
     }
 
-    pub(crate) fn clear_download_triggered(&mut self) {
-        self.port.download_triggered = false;
+    /// Let this browser save files, only into `dir`, which is new and private.
+    pub(crate) fn allow_downloads(&mut self, dir: PathBuf) -> Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        self.port.downloads.dir = Some(dir);
+        Ok(())
+    }
+
+    pub(crate) fn arm_downloads(&mut self, doc: &OwnedDocument) {
+        self.port.downloads.arm(doc);
+    }
+
+    /// The last input opened a tab, and this browser still answers.
+    pub(crate) fn opened_tab(&self) -> bool {
+        self.port.valid && !self.port.downloads.popups.is_empty()
+    }
+
+    /// What the page did with the click since `arm_downloads`. A page that has
+    /// lost its session since then keeps its last answer.
+    fn clicked(&mut self) -> Option<Clicked> {
+        let read = r#"globalThis[Symbol.for("standpoint.owned.visibility")].clicked()"#;
+        let world = self.port.downloads.world;
+        if let Ok(mut reply) = self.port.evaluate_in(world, read)
+            && let Ok(clicked) = serde_json::from_value(reply["result"]["value"].take())
+        {
+            self.port.downloads.clicked = Some(clicked);
+        }
+        self.port
+            .downloads
+            .clicked
+            .clone()
+            .filter(|clicked| clicked.start >= self.port.downloads.since)
+    }
+
+    /// Whether the last click caused a download. Nothing is asked of the page
+    /// before a download has begun.
+    pub(crate) fn click_downloads(&mut self) -> bool {
+        let new = &self.port.downloads.rows[self.port.downloads.before..];
+        if new.is_empty() || new.iter().any(|row| row.clicked) {
+            return !new.is_empty();
+        }
+        let Some(clicked) = self.clicked() else {
+            return false;
+        };
+        let cause = self.port.downloads.caused(&clicked);
+        if let Some(index) = cause {
+            self.port.downloads.rows[index].clicked = true;
+        }
+        cause.is_some()
+    }
+
+    /// The public row of the download that the last click caused, once it has
+    /// ended or its short wait is over. Input was sent, so no failure here counts.
+    pub(crate) fn clicked_download(&mut self) -> Option<Value> {
+        let before = self.port.downloads.before;
+        let index = before
+            + self.port.downloads.rows[before..]
+                .iter()
+                .position(|row| row.clicked)?;
+        let end = self
+            .port
+            .transport
+            .end()
+            .min(Instant::now() + DOWNLOAD_WAIT);
+        let mut retry = Backoff::default();
+        while self.bound_downloads().is_ok()
+            && self.port.downloads.rows[index].state == "started"
+            && retry.wait(end)
+            && self
+                .port
+                .rpc("Browser.getVersion", json!({}), false)
+                .is_ok()
+        {}
+        Some(self.port.downloads.rows[index].row())
+    }
+
+    /// Stop what does not fit.
+    fn bound_downloads(&mut self) -> Result<()> {
+        while let Some(index) = self.port.downloads.excess() {
+            let row = &mut self.port.downloads.rows[index];
+            row.refused = true;
+            let guid = json!({"guid":row.guid});
+            match self.port.rpc("Browser.cancelDownload", guid, false) {
+                Ok(_) => {
+                    let downloads = &mut self.port.downloads;
+                    downloads.rows[index].drop_file(downloads.dir.as_deref());
+                }
+                Err(error) if !self.port.valid => return Err(error),
+                // It has ended already. Its own event tells how.
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest downloads of this session, whoever caused them.
+    pub(crate) fn downloads(&mut self) -> Result<Vec<Value>> {
+        self.bound_downloads()?;
+        let rows = &self.port.downloads.rows;
+        let skip = rows.len().saturating_sub(DOWNLOAD_ROWS);
+        Ok(rows[skip..].iter().map(Download::row).collect())
+    }
+
+    /// Join a download to the input that caused it. That download is an effect
+    /// of its own when nothing else was seen. `wait` lets a request that the
+    /// click has made still be answered.
+    fn join_download(
+        &mut self,
+        result: Result<(Value, Option<OwnedDocument>)>,
+        wait: bool,
+    ) -> Result<(Value, Option<OwnedDocument>)> {
+        if matches!(&result, Ok((_, Some(_))))
+            || matches!(&result, Err(error) if error.code == "js_dialog_open")
+        {
+            return result;
+        }
+        if wait && result.is_err() && !self.click_downloads() {
+            let left = self.port.transport.end();
+            let end = left - left.saturating_duration_since(Instant::now()) / 4;
+            let clicked = self.clicked().unwrap_or_default();
+            while self.port.generation == self.port.downloads.generation
+                && self.port.downloads.awaited(&clicked)
+                && !self.click_downloads()
+                && self.port.wait_lifecycle(end, None).is_ok_and(|room| room)
+            {}
+        }
+        if !self.click_downloads() {
+            return result;
+        }
+        let Some(download) = self.clicked_download() else {
+            return result;
+        };
+        let (mut effect, successor) = result.unwrap_or_else(|_| (json!({"kind":"download"}), None));
+        effect["download"] = download;
+        Ok((effect, successor))
     }
 
     /// Whether the last input has the reply to its last event.
@@ -6074,10 +6545,6 @@ impl ProfilePort {
 
     pub(crate) fn read_cut(&self) -> bool {
         self.port.cut.is_some()
-    }
-
-    pub(crate) fn download_triggered(&self) -> bool {
-        self.port.download_triggered
     }
 
     fn sample_pending_dialog(
@@ -6773,7 +7240,18 @@ impl ProfilePort {
                 suspended = self.port.session.clone();
             }
         }
-        let result = self.sample_document_with_focus_suspended(context, initial, &mut suspended);
+        let result = self
+            .sample_document_with_focus_suspended(context, initial, &mut suspended)
+            .map_err(|error| {
+                // A tab that the last click opened can close again under this
+                // read, as it does when it becomes a file. Its opener is still there.
+                let gone = error.code == "stale_target" && self.port.session.is_none();
+                if gone && self.opened_tab() {
+                    rotated_document()
+                } else {
+                    error
+                }
+            });
         if result.is_err() {
             self.restore_focus_emulation(suspended.as_deref())?;
         }
@@ -6793,6 +7271,10 @@ impl ProfilePort {
         };
         let target = field(&page, "/targetId")?;
         if self.owned_target.as_deref() != Some(target) || self.port.session.is_none() {
+            if self.port.session.is_some() && !self.port.downloads.popups.is_empty() {
+                // The page that opened this tab cannot be asked afterwards.
+                self.clicked();
+            }
             self.owned_target = None;
             self.owned_domains_ready = false;
             self.lifecycle_events = false;
@@ -6840,7 +7322,24 @@ impl ProfilePort {
                     if (!(key in globalThis)) {
                         let epoch = 0;
                         document.addEventListener("visibilitychange", () => { epoch += 1; }, true);
-                        Object.defineProperty(globalThis, key, {value: Object.assign(() => epoch, {context: $context})});
+                        // Which links the page itself clicks, and whether a trusted click was running then.
+                        let last = null;
+                        const links = [], cut = url => url.slice(0, 4096);
+                        addEventListener("click", event => {
+                            const link = event.composedPath().find(node => node.localName === "a" && typeof node.href === "string" && node.href);
+                            if (event.isTrusted) {
+                                const own = last = {event, start: Date.now(), end: 0, href: link && cut(link.href)};
+                                setTimeout(() => { own.end = Date.now(); });
+                            } else if (link) {
+                                links.push({url: cut(link.href), at: Date.now(), cause: last?.event.eventPhase ? last : null});
+                                links.splice(0, links.length - 32);
+                            }
+                        }, true);
+                        const clicked = () => last && {
+                            start: last.start, end: last.end || Date.now(),
+                            named: [last.href, ...links.filter(link => link.cause === last).map(link => link.url)].filter(Boolean),
+                            other: links.filter(link => !link.cause).map(link => [link.url, link.at])};
+                        Object.defineProperty(globalThis, key, {value: Object.assign(() => epoch, {context: $context, clicked})});
                     }
                     return {visible: document.visibilityState === "visible", epoch: globalThis[key](),
                         scroll: [scrollX, scrollY]};
@@ -7383,6 +7882,17 @@ impl ProfilePort {
         frame_id: &str,
         sequence: u64,
     ) -> Result<Vec<BrowserField>> {
+        self.owned_field_projection(doc, w, frame_id, sequence)
+            .map(|(fields, _)| fields)
+    }
+
+    pub(crate) fn owned_field_projection(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        frame_id: &str,
+        sequence: u64,
+    ) -> Result<(Vec<BrowserField>, bool)> {
         require(
             self.port.generation == doc.root.generation,
             "rotated_document",
@@ -7415,8 +7925,11 @@ impl ProfilePort {
                             "previous_id":previous_id,"last_id":self.port.seq,
                             "k":0,"eligible":1,"projected":1,"truncated":false}));
                     }
+                    if let Some(published) = &mut self.published {
+                        published.untold = None;
+                    }
                     self.scope = Some(scope);
-                    return Ok(vec![row]);
+                    return Ok((vec![row], false));
                 }
                 Ok(None) => {}
                 Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => {}
@@ -7433,13 +7946,18 @@ impl ProfilePort {
             )?;
         }
         let mut projections = 1;
-        let (fields, mut scope, has_download, revision) = loop {
-            let (fields, scope, has_download, revision, torn) =
-                self.project_fields(doc, w, frame_id, sequence)?;
+        let FieldProjection {
+            fields,
+            mut scope,
+            untold,
+            truncated,
+            ..
+        } = loop {
+            let projection = self.project_fields(doc, w, frame_id, sequence)?;
             // The page replaced nodes between the reads of one projection. A
             // control is then missing although the page never stopped showing it.
-            if !torn || projections == REDRAWS {
-                break (fields, scope, has_download, revision);
+            if !projection.torn || projections == REDRAWS {
+                break projection;
             }
             projections += 1;
         };
@@ -7450,6 +7968,7 @@ impl ProfilePort {
                     && published.document == *doc =>
             {
                 let fields = published.rebind(fields);
+                published.untold = untold;
                 if !published.redrawn.is_empty() {
                     scope = None;
                 }
@@ -7462,25 +7981,33 @@ impl ProfilePort {
                     document: doc.clone(),
                     fields: fields.clone(),
                     redrawn: HashMap::new(),
+                    untold,
                 });
                 fields
             }
         };
         self.scope = scope;
-        self.download_anchors = has_download.then_some((doc.root.generation, revision));
-        Ok(fields)
+        Ok((fields, truncated))
     }
 
-    /// One reading of the whole document. The flag tells that a node of the
-    /// reading was gone before the reading ended.
-    #[allow(clippy::type_complexity)]
+    /// The places of this publication that its fields do not tell.
+    pub(crate) fn untold(&self, frame_id: &str) -> Option<&[Place]> {
+        let published = self.published.as_ref();
+        published
+            .filter(|at| at.frame == frame_id)?
+            .untold
+            .as_deref()
+    }
+
+    /// One reading of the whole document, including redraw and cutoff flags
+    /// and the places its fields do not tell when the reading is complete.
     fn project_fields(
         &mut self,
         doc: &OwnedDocument,
         w: &x11::Witness,
         frame_id: &str,
         sequence: u64,
-    ) -> Result<(Vec<BrowserField>, Option<FieldScope>, bool, u64, bool)> {
+    ) -> Result<FieldProjection> {
         #[cfg(test)]
         let trace_start = self
             .port
@@ -7502,7 +8029,6 @@ impl ProfilePort {
             .map(|k| dom["documents"][0][k].as_f64().unwrap_or(0.0));
         let window = json!({"id":frame_id,"x":w.x,"y":w.y,"w":w.width,"h":w.height});
         let mut fields = HashMap::new();
-        let mut has_download = false;
         let snapshot = element_projection(
             window,
             sequence,
@@ -7510,7 +8036,6 @@ impl ProfilePort {
             (None, None),
             crate::ipc::result_room() / 2,
             Some(&mut fields),
-            Some(&mut has_download),
         )?;
         #[cfg(test)]
         let (eligible, mut k) = (fields.len(), 0);
@@ -7601,7 +8126,6 @@ impl ProfilePort {
                 projected.push(BrowserField::projected(node, point, row));
             }
             let scope = if let [control] = projected.as_slice()
-                && !has_download
                 && control.node.kind == BrowserControl::SingleLine
                 && control.row["role"] == "textbox"
                 && control.row["container"].is_null()
@@ -7638,7 +8162,14 @@ impl ProfilePort {
         for backend in unmatched_controls(&ax, &dom)?.into_iter().take(3) {
             torn |= !torn && self.detached(doc, backend)?;
         }
-        Ok((fields, scope, has_download, revision, torn))
+        let untold = projection_places(&snapshot, &fields, torn)?;
+        Ok(FieldProjection {
+            fields,
+            scope,
+            untold,
+            torn,
+            truncated: snapshot["truncated"] == true,
+        })
     }
 
     fn bind_scope(&mut self, doc: &OwnedDocument, control: &BrowserField) -> Result<bool> {
@@ -8205,11 +8736,32 @@ impl ProfilePort {
             if (!form) return false;
             globalThis[submitKey]?.abort.abort();
             const abort = new AbortController();
-            const watch = {node:this, form, abort, event:null};
+            const watch = {node:this, form, abort, event:null, visible:null};
             globalThis[submitKey] = watch;
             form.addEventListener("submit", event => {
                 if (event.isTrusted && event.submitter === this && event.target === form) watch.event = event;
             }, {capture:true, signal:abort.signal});
+            const initial = new WeakMap();
+            const rendered = node => node instanceof Text ? node.data :
+                node instanceof HTMLElement && shown(node) ? node.innerText : "";
+            const observer = new MutationObserver(records => {
+                if (!watch.event?.eventPhase) return;
+                for (const {target, type, oldValue, addedNodes, removedNodes} of records) {
+                    const text = type === "characterData";
+                    const element = text ? target.parentElement : target;
+                    if (!(element instanceof Element) || !shown(element)) continue;
+                    const removed = text ? oldValue : Array.from(removedNodes, node => node.textContent).join("");
+                    const before = initial.get(target) ?? removed;
+                    initial.set(target, before);
+                    const current = () => text ? rendered(target) :
+                        Array.from(addedNodes).filter(node => node.parentNode === target).map(rendered).join("");
+                    const after = current();
+                    if (after.trim() && after !== before)
+                        watch.visible = () => shown(element) && current() === after;
+                }
+            });
+            observer.observe(document, {subtree:true, childList:true, characterData:true, characterDataOldValue:true});
+            abort.signal.addEventListener("abort", () => observer.disconnect());
             setTimeout(() => {
                 abort.abort();
                 if (globalThis[submitKey] === watch) delete globalThis[submitKey];
@@ -8223,8 +8775,15 @@ impl ProfilePort {
             if (globalThis[key] && hits(this, x, y)) globalThis[key] = new WeakSet([this]);
             return globalThis[key]?.has(this) === true;
         }
-        if (operation === "watch_effect" || operation === "watch_raster") {
-            const key = Symbol.for("standpoint.owned.effect");
+        const canvas = operation === "watch_canvas_double";
+        if (canvas || ["watch_effect", "watch_raster", "watch_double", "watch_run_state"].includes(operation)) {
+            if (canvas && !(this instanceof HTMLCanvasElement)) return false;
+            const double = canvas || operation === "watch_double";
+            const runState = operation === "watch_run_state";
+            const flags = ["aria-checked", "aria-pressed", "aria-selected", "aria-expanded"];
+            const flagsPresent = flags.some(flag => this.hasAttribute(flag));
+            if (runState && !flagsPresent) return false;
+            const key = Symbol.for(runState ? "standpoint.run.state" : "standpoint.owned.effect");
             globalThis[key]?.abort.abort();
             const abort = new AbortController(), signal = abort.signal;
             // A page can answer after the click has been dispatched. Later work of
@@ -8232,8 +8791,7 @@ impl ProfilePort {
             // publishes is: its check, its expansion, the popup it announces, or
             // the menu that closes on the chosen item.
             const drawn = drawing(this, false);
-            const current = () => this.isConnected ? this : heir(x, y, drawn, false);
-            const flags = ["aria-checked", "aria-pressed", "aria-selected", "aria-expanded"];
+            const current = () => this.isConnected ? this : runState ? null : heir(x, y, drawn, false);
             const state = node => node && JSON.stringify([...flags.map(flag => node.getAttribute(flag)),
                 node.checked ?? null, node.indeterminate ?? null,
                 node.matches(":disabled") || node.getAttribute("aria-disabled") === "true"]);
@@ -8260,19 +8818,31 @@ impl ProfilePort {
                 held:null, direct:false,
                 own() {
                     const {held} = this;
-                    if (!this.clicked || !held) return false;
+                    if (double || runState || !this.clicked || !held) return false;
                     const now = state(current());
                     return !!now && held.state === armed && now !== held.state ||
                         !!popup && popups(popup).some(node => !held.popups.includes(node)) ||
                         held.menu && closed();
-                }};
+                },
+                accepts() { return !runState || this.changedState === state(current()); }};
             // Attribute only records delivered while the trusted click still
             // dispatches. Microtasks of each listener run before its phase ends,
             // even when a handler stops propagation; later tasks run after it.
             const observer = new MutationObserver(records => {
                 if (watch.click?.eventPhase) {
-                    watch.changed = true;
+                    if (canvas) return;
                     const node = current();
+                    if (runState) {
+                        const next = state(node);
+                        if (next && next !== watch.clickState && records.some(record =>
+                            record.target === node && flags.includes(record.attributeName))) {
+                            watch.changedState = next;
+                            watch.changed = true;
+                        }
+                        return;
+                    }
+                    watch.changed ||= !double || !!node && shown(node) &&
+                        records.some(record => node.contains(record.target));
                     watch.direct ||= records.some(record => record.target === node && flags.includes(record.attributeName));
                 } else if (!watch.pressed) watch.quiet = false;
             });
@@ -8290,24 +8860,53 @@ impl ProfilePort {
                 watch.held = {state:state(current()), popups:popup ? popups(popup) : [], menu:!!menu && shown(menu)};
                 watch.pressed = true;
             }, {capture:true, signal});
-            addEventListener("click", event => {
+            addEventListener(double ? "dblclick" : "click", event => {
                 if (!watch.pressed || watch.clicked || !own(event)) return;
                 observer.takeRecords();
+                if (runState) watch.clickState = state(current());
                 watch.click = event;
                 watch.clicked = true;
             }, {capture:true, signal});
+            if (canvas) {
+                // A canvas can repaint beyond the requested crop. Sample its own
+                // pixel at the press across the trusted event's dispatch instead.
+                const bitmap = new OffscreenCanvas(1,1).getContext("2d", {willReadFrequently:true});
+                bitmap.globalCompositeOperation = "copy";
+                const sample = () => {
+                    const r = this.getBoundingClientRect();
+                    if (!shown(this) || document.elementFromPoint(x,y) !== this || r.width !== this.width ||
+                        r.height !== this.height || this.clientWidth !== this.width ||
+                        this.clientHeight !== this.height) return null;
+                    try {
+                        bitmap.drawImage(this, Math.floor(x-r.x), Math.floor(y-r.y), 1,1, 0,0,1,1);
+                        return bitmap.getImageData(0,0,1,1).data.toString();
+                    } catch { return null; }
+                };
+                let before, after;
+                addEventListener("dblclick", event => {
+                    if (watch.click === event && event.clientX === x && event.clientY === y) before = sample();
+                }, {capture:true, signal});
+                addEventListener("dblclick", event => {
+                    if (watch.click !== event || !before) return;
+                    after = sample();
+                    watch.changed = !!after && before !== after;
+                }, {signal});
+                watch.accepts = () => sample() === after;
+            }
             // A native check changes no markup. Its own trusted event says so.
             addEventListener("change", event => {
                 if (watch.clicked && own(event)) watch.direct = true;
             }, {capture:true, signal});
             // The page can still move after the last read. Whatever slid under
-            // the point must not take the one press that follows this call.
+            // the point must not take any press of the gesture that follows.
             // The same control drawn again in its place still takes it.
             let foreign;
-            for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"])
+            const guarded = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+            if (double) guarded.push("dblclick");
+            for (const type of runState ? [] : guarded)
                 addEventListener(type, event => {
                     if (!event.isTrusted) return;
-                    if (type === "pointerdown") foreign = foreign === undefined &&
+                    if (type === "pointerdown" && foreign === undefined) foreign =
                         event.clientX === x && event.clientY === y &&
                         !event.composedPath().includes(this) && !own(event);
                     if (!foreign) return;
@@ -8318,16 +8917,17 @@ impl ProfilePort {
             setTimeout(() => {
                 abort.abort();
                 if (globalThis[key] === watch) delete globalThis[key];
-            }, operation === "watch_raster" ? 5000 : 2000);
-            return popup || menu || "checked" in this && /^(checkbox|radio)$/.test(this.type) ||
-                flags.some(flag => this.hasAttribute(flag)) ? "state" : true;
+            }, operation === "watch_effect" ? 2000 : 5000);
+            return flagsPresent || popup || menu || "checked" in this && /^(checkbox|radio)$/.test(this.type)
+                ? "state" : true;
         }
         if (operation === "read_submit") {
             const watch = globalThis[submitKey];
             if (!watch || watch.node !== this) return false;
             watch.abort.abort();
             delete globalThis[submitKey];
-            return this.form === watch.form && watch.event?.defaultPrevented === true;
+            return this.form === watch.form && watch.event?.defaultPrevented === true
+                ? (watch.visible?.() ? "changed" : "handled") : false;
         }
         if (operation === "hit") {
             // Content without a role of its own belongs to the control, also when
@@ -8349,8 +8949,9 @@ impl ProfilePort {
         const baseTarget = base ? base.getAttribute("target") : "";
         if (this.localName === "a" && this.hasAttribute("href")) {
             const target = this.getAttribute("target") || baseTarget;
-            if (!sameTab(target) || this.hasAttribute("download")) return null;
-            return {kind:"link", url:this.href, href:this.getAttribute("href"), target,
+            // A download needs no tab of its own, whatever the target says.
+            if (!sameTab(target) && !this.hasAttribute("download")) return null;
+            return {kind:"link", url:this.href, href:this.getAttribute("href"), target, download:this.hasAttribute("download"),
                     rel:this.getAttribute("rel"), ping:this.getAttribute("ping")};
         }
         const entering = operation === "enter";
@@ -9326,76 +9927,6 @@ impl ProfilePort {
         Ok(())
     }
 
-    fn refuse_raster_download(
-        &mut self,
-        doc: &OwnedDocument,
-        w: &x11::Witness,
-        gesture: &Gesture,
-    ) -> Result<()> {
-        let points = match gesture {
-            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
-                Some(((*x, *y), None))
-            }
-            Gesture::Pointer(PointerAction::Drag(start, end)) => Some((*start, Some(*end))),
-            Gesture::Chord(keys) if matches!(keys.last(), Some(0xff0d | 0xff8d)) => None,
-            Gesture::VisualText(text) if text.contains('\n') => None,
-            _ => return Ok(()),
-        };
-        let (start, end) = if let Some((start, end)) = points {
-            let (width, height, left, top) = self.owned_viewport(doc, w)?;
-            let local = |(x, y)| [f64::from(x) - left, f64::from(y) - top];
-            let (start, end) = (local(start), end.map(local));
-            if std::iter::once(start)
-                .chain(end)
-                .any(|[x, y]| x < 0.0 || y < 0.0 || x >= width || y >= height)
-            {
-                return Ok(());
-            }
-            (Some(start), end)
-        } else {
-            (None, None)
-        };
-        // The live hit also covers descendants and links omitted from the AX inventory.
-        let expression = format!(
-            r#"((start, end) => {{
-                if (start === null && !document.hasFocus()) return false;
-                const getter = (type, key) => Object.getOwnPropertyDescriptor(type, key).get;
-                const shadow = getter(Element.prototype, "shadowRoot");
-                const slot = getter(Element.prototype, "assignedSlot");
-                const parent = getter(Node.prototype, "parentElement");
-                const host = getter(ShadowRoot.prototype, "host");
-                const up = node => {{
-                    const container = slot.call(node) || parent.call(node);
-                    if (container) return container;
-                    const root = Node.prototype.getRootNode.call(node);
-                    return root instanceof ShadowRoot ? host.call(root) : null;
-                }};
-                const anchorAt = point => {{
-                    const pick = root => point === null ? root.activeElement : root.elementFromPoint(...point);
-                    let node = pick(document);
-                    for (let root; node && (root = shadow.call(node));) {{
-                        const inner = pick(root);
-                        if (!inner || inner === node) break;
-                        node = inner;
-                    }}
-                    for (; node; node = up(node)) {{
-                        if (Element.prototype.matches.call(node, "a[href][download]")) return node;
-                    }}
-                    return null;
-                }};
-                const anchor = anchorAt(start);
-                return anchor !== null && (end === null || anchor === anchorAt(end));
-            }})({}, {})"#,
-            json!(start),
-            json!(end),
-        );
-        let reply = self.port.evaluate_in(doc.world, &expression)?;
-        let download = reply["result"]["value"]
-            .as_bool()
-            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
-        require(!download, "download_unproved")
-    }
-
     pub(crate) fn prepare_raster_readback(
         &mut self,
         doc: &OwnedDocument,
@@ -9503,14 +10034,6 @@ impl ProfilePort {
                     },
                 }));
         }
-        if self.download_anchors == Some((doc.root.generation, self.port.world_revision))
-            || fields
-                .iter()
-                .chain(issued.into_iter().flatten())
-                .any(|field| field.node.kind == BrowserControl::Download)
-        {
-            self.refuse_raster_download(doc, w, gesture)?;
-        }
         let matches_gesture = |field: &&BrowserField| match gesture {
             Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
                 field.covers(i64::from(*x), i64::from(*y))
@@ -9528,10 +10051,7 @@ impl ProfilePort {
         let matches_gesture = |field: &&BrowserField| {
             !matches!(
                 field.node.kind,
-                BrowserControl::Select
-                    | BrowserControl::Slider
-                    | BrowserControl::Download
-                    | BrowserControl::Disabled
+                BrowserControl::Select | BrowserControl::Slider | BrowserControl::Disabled
             ) && matches_gesture(field)
         };
         let mut candidates = fields.iter().filter(matches_gesture);
@@ -9584,7 +10104,23 @@ impl ProfilePort {
                 let Some(field) = target else {
                     return Ok(None);
                 };
-                if field.editable() {
+                if matches!(gesture, Gesture::Pointer(PointerAction::DoubleClick(_))) {
+                    if field.editable() {
+                        BrowserRasterEffect::Selection(field.clone(), self.field_value(doc, field)?)
+                    } else {
+                        let watch =
+                            self.control_details(doc, field.node.backend, "watch_double", point);
+                        let armed = self.release_controls(watch)?;
+                        if armed != true && armed != "state" {
+                            return Ok(None);
+                        }
+                        BrowserRasterEffect::Control {
+                            proved: false.into(),
+                            until: None.into(),
+                            run_state: false,
+                        }
+                    }
+                } else if field.editable() {
                     BrowserRasterEffect::Focus(field.clone(), self.field_value(doc, field)?)
                 } else {
                     let activation =
@@ -9611,6 +10147,7 @@ impl ProfilePort {
                         BrowserRasterEffect::Control {
                             proved: false.into(),
                             until: None.into(),
+                            run_state: false,
                         }
                     } else {
                         return Ok(None);
@@ -9771,6 +10308,58 @@ impl ProfilePort {
             .collect())
     }
 
+    pub(crate) fn arm_canvas_double(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        (x, y): (u16, u16),
+    ) -> Result<Option<BrowserRasterReadback>> {
+        let (vw, vh, left, top) = self.owned_viewport(doc, w)?;
+        let (x, y) = (f64::from(x) - left, f64::from(y) - top);
+        if !(0.0..vw).contains(&x) || !(0.0..vh).contains(&y) {
+            return Ok(None);
+        }
+        let point = [x as i64, y as i64];
+        let hit = self.port.read_query(ReadQuery::Hit(point))?;
+        let Some(backend) = hit["backendNodeId"]
+            .as_i64()
+            .filter(|_| hit["frameId"] == doc.root.frame)
+        else {
+            return Ok(None);
+        };
+        let watch = self.control_details(doc, backend, "watch_canvas_double", point);
+        Ok(
+            (self.release_controls(watch)? == true).then(|| BrowserRasterReadback {
+                document: doc.clone(),
+                effect: BrowserRasterEffect::Control {
+                    proved: false.into(),
+                    until: None.into(),
+                    run_state: false,
+                },
+            }),
+        )
+    }
+
+    pub(crate) fn arm_run_state(
+        &mut self,
+        doc: &OwnedDocument,
+        field: &BrowserField,
+    ) -> Result<BrowserRasterReadback> {
+        let watch = self.control_details(doc, field.node.backend, "watch_run_state", field.point);
+        require(
+            self.release_controls(watch)? == "state",
+            "unsupported_expectation",
+        )?;
+        Ok(BrowserRasterReadback {
+            document: doc.clone(),
+            effect: BrowserRasterEffect::Control {
+                proved: false.into(),
+                until: None.into(),
+                run_state: true,
+            },
+        })
+    }
+
     pub(crate) fn prove_raster_readback(
         &mut self,
         surface: OwnedSurface<'_>,
@@ -9783,9 +10372,14 @@ impl ProfilePort {
                 && after.root.loader != before.root.loader
                 && after.root.url != "about:blank");
         }
-        if let BrowserRasterEffect::Control { proved, until } = &proof.effect {
+        if let BrowserRasterEffect::Control {
+            proved,
+            until,
+            run_state,
+        } = &proof.effect
+        {
             if !proved.get() && after == before {
-                let read = format!("{READ_EFFECT}(false)");
+                let read = format!("{READ_EFFECT}(false,{run_state})");
                 let read = self.port.evaluate_in(after.world, &read)?;
                 proved.set(matches!(
                     read["result"]["value"].as_array().map(Vec::as_slice),
@@ -9915,6 +10509,16 @@ impl ProfilePort {
     pub(crate) fn clear_clipboard(&mut self) {
         self.clipboard = None;
         self.edit = None;
+    }
+
+    /// Hold `text` as a `copy` of this document at `generation` does.
+    pub(crate) fn hold_clipboard(&mut self, doc: &OwnedDocument, generation: u64, text: String) {
+        self.clipboard = Some((doc.clone(), generation, text));
+    }
+
+    pub(crate) fn held_clipboard(&self, doc: &OwnedDocument) -> Option<&str> {
+        let (owner, _, text) = self.clipboard.as_ref()?;
+        (owner == doc).then_some(text)
     }
 
     pub(crate) fn insert_raster_text(
@@ -10401,15 +11005,12 @@ impl ProfilePort {
             None
         };
         let keysym = match input {
-            BrowserInput::Key { keysym, .. } => keysym.to_ascii_lowercase(),
+            BrowserInput::Key { keysym, .. } => crate::action::chord(keysym)?.1,
             _ => String::new(),
         };
         let clipboard = input.clipboard_action();
         let copy = clipboard == Some("copy");
         let paste = clipboard == Some("paste");
-        if copy || paste {
-            surface.clipboard_vacant()?;
-        }
         let key = if !keysym.is_empty() && !copy && !paste {
             Some(EditorKey::new(&keysym).ok_or_else(unsupported_capability)?)
         } else {
@@ -10577,7 +11178,7 @@ impl ProfilePort {
             None
         };
         if matches!(input, BrowserInput::Click { .. }) {
-            let watch_submit = if !delivery.requested && field.handles_submit() {
+            let watch_submit = if !delivery.requested && field.node.activation["kind"] == "form" {
                 let capture =
                     self.control_details(doc, field.node.backend, "watch_submit", field.point);
                 let armed = self.release_controls(capture)?;
@@ -10604,14 +11205,16 @@ impl ProfilePort {
             };
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
+            let script = watch_effect.is_some();
             return self.with_lifecycle(watch, |this| {
+                this.port.downloads.arm(doc);
                 delivery.click(&mut this.port, field.point)?;
                 // Both mouse commands were acknowledged. Missing effect evidence must
                 // not erase known delivery or trigger a second dispatch.
                 let result = if let Some(before) = before.as_ref() {
                     this.editable_click_effect(surface, doc, field, before, delivery)
                         .map(|effect| (effect, None))
-                } else if watch_submit && this.handled_select_submit(surface, doc, field) {
+                } else if watch_submit && this.handled_submit(surface, doc, field) {
                     Ok((
                         json!({"kind":"form_submitted","trusted":true,"default_prevented":true}),
                         None,
@@ -10623,7 +11226,7 @@ impl ProfilePort {
                         .successor(this, doc)
                         .map(|doc| (json!({"kind":"document_changed"}), Some(doc)))
                 };
-                match result {
+                match this.join_download(result, script && !delivery.requested) {
                     Err(error) if error.code != "js_dialog_open" => {
                         let diagnostic = this
                             .port
@@ -10641,13 +11244,16 @@ impl ProfilePort {
         }
         if navigates {
             return self.with_lifecycle(watch, |this| {
+                this.port.downloads.arm(doc);
                 this.port
                     .dispatch_key(key.as_ref().expect("checked key"), delivery.attempted)?;
                 // As for a click, a missing successor keeps the known delivery.
-                match surface.successor(this, doc) {
-                    Ok(successor) => Ok((json!({"kind":"document_changed"}), Some(successor))),
+                let result = surface
+                    .successor(this, doc)
+                    .map(|doc| (json!({"kind":"document_changed"}), Some(doc)));
+                match this.join_download(result, false) {
                     Err(error) if error.code != "js_dialog_open" => Ok((unproved(error), None)),
-                    Err(error) => Err(error),
+                    result => result,
                 }
             });
         }
@@ -10837,7 +11443,7 @@ impl ProfilePort {
         }
     }
 
-    fn handled_select_submit(
+    fn handled_submit(
         &mut self,
         surface: impl EditSurface,
         doc: &OwnedDocument,
@@ -10845,7 +11451,7 @@ impl ProfilePort {
     ) -> bool {
         let capture = self.control_details(doc, field.node.backend, "read_submit", field.point);
         self.release_controls(capture)
-            .is_ok_and(|value| value == true)
+            .is_ok_and(|value| value == "changed" || value == "handled" && field.handles_submit())
             && surface.check_document(self, doc).is_ok()
     }
 
@@ -11071,6 +11677,8 @@ impl ProfilePort {
         let mut previous = None;
         loop {
             require(Instant::now() < end, "unsettled_browser_input")?;
+            // The click got a file. No document follows.
+            require(!self.click_downloads(), "download_started")?;
             match self.owned_document(p, x, w) {
                 Ok(after) => {
                     require(after.same_page(before), "foreign_target")?;
@@ -11248,16 +11856,17 @@ impl ProfilePort {
 // [clicked, quiet before the press, changed by the click, own state changed].
 // An own state that changed after the dispatch must also hold. A page that keeps
 // flipping it by itself does not prove this click.
-const READ_EFFECT: &str = r#"(finish => {
-    const key = Symbol.for("standpoint.owned.effect"), watch = globalThis[key];
+const READ_EFFECT: &str = r#"((finish, runState) => {
+    const key = Symbol.for(runState ? "standpoint.run.state" : "standpoint.owned.effect"), watch = globalThis[key];
     if (!watch) return null;
     watch.since = watch.own() ? watch.since ?? performance.now() : null;
     const settled = watch.since !== null && (watch.direct || performance.now() - watch.since >= 150);
-    if (finish || settled || watch.quiet && watch.changed) {
+    const changed = watch.changed && watch.accepts();
+    if (finish || settled || watch.quiet && changed) {
         watch.abort.abort();
         delete globalThis[key];
     }
-    return [watch.clicked, watch.quiet, watch.changed, settled];
+    return [watch.clicked, watch.quiet, changed, settled];
 })"#;
 
 const ACTIONS: [&str; 12] = [
@@ -11377,6 +11986,43 @@ fn unmatched_controls(ax: &Value, snapshot: &Value) -> Result<Vec<i64>> {
         .collect())
 }
 
+fn projection_places(snapshot: &Value, fields: &[BrowserField], torn: bool) -> Result<Untold> {
+    (!torn && snapshot["truncated"] == false)
+        .then(|| untold_places(&snapshot["places"], fields))
+        .transpose()
+}
+
+/// The places of a projection that its fields do not tell, without nested ones.
+fn untold_places(places: &Value, fields: &[BrowserField]) -> Result<Vec<Place>> {
+    let holds = |[x, y, w, h]: Place, [left, top, right, bottom]: x11::SurfaceRect| {
+        x <= left && y <= top && right <= x + w && bottom <= y + h
+    };
+    let mut places: Vec<(i64, bool, Place)> = serde_json::from_value(places.clone())?;
+    places.retain(|&(backend, drawn, place @ [x, y, w, h])| {
+        !fields.iter().any(|field| {
+            let [left, top, right, bottom] = field.bounds();
+            if drawn {
+                // The name of a control covers the picture on it.
+                let area = [left, top, right - left, bottom - top];
+                field.node.kind != BrowserControl::Disabled
+                    && !field.node.name.trim().is_empty()
+                    && holds(area, [x, y, x + w, y + h])
+            } else {
+                // A control around a field is a container, and the field speaks for it.
+                field.backend() == backend || holds(place, field.bounds())
+            }
+        })
+    });
+    places.sort_by_key(|&(.., [_, _, w, h])| std::cmp::Reverse(w * h));
+    let mut kept: Vec<Place> = Vec::new();
+    for (.., place @ [x, y, w, h]) in places {
+        if !kept.iter().any(|&outer| holds(outer, [x, y, x + w, y + h])) {
+            kept.push(place);
+        }
+    }
+    Ok(kept)
+}
+
 fn node_id(window: &str, backend: i64) -> String {
     crate::frame::digest(format!("{window}:{backend}").as_bytes())[..24].to_owned()
 }
@@ -11447,11 +12093,22 @@ fn project_elements(
         (text_of, text_container),
         room,
         None,
-        None,
     )
 }
 
 type Viewport = (f64, f64, f64, f64);
+/// Left, top, width and height in the window.
+type Place = [i64; 4];
+/// Where a complete page reading shows something that its fields do not tell.
+type Untold = Option<Vec<Place>>;
+
+struct FieldProjection {
+    fields: Vec<BrowserField>,
+    scope: Option<FieldScope>,
+    untold: Untold,
+    torn: bool,
+    truncated: bool,
+}
 
 fn center_in_view([left, top, width, height]: [i64; 4], (_, _, cx, cy): Viewport) -> [i64; 2] {
     [left + width / 2 - cx as i64, top + height / 2 - cy as i64]
@@ -11535,7 +12192,6 @@ fn element_projection(
     (text_of, text_container): (Option<&str>, Option<&str>),
     room: usize,
     mut owned_fields: Option<&mut HashMap<String, (BrowserNode, bool)>>,
-    has_download: Option<&mut bool>,
 ) -> Result<Value> {
     let strings = list(snapshot, "strings")?;
     let documents = list(snapshot, "documents")?;
@@ -11621,21 +12277,13 @@ fn element_projection(
         .map(|v| v.iter().filter_map(Value::as_i64).collect())
         .unwrap_or_default();
     let mut skipped_frames = documents.len() - 1;
-    let mut download_anchor = false;
     for (i, name) in names.iter().enumerate() {
         let name = string(strings, name)?;
-        download_anchor |= has_download.is_some()
-            && name.eq_ignore_ascii_case("a")
-            && attrs[i].contains_key("href")
-            && attrs[i].contains_key("download");
         if (name.eq_ignore_ascii_case("iframe") || name.eq_ignore_ascii_case("frame"))
             && !captured.contains(&(i as i64))
         {
             skipped_frames += 1;
         }
-    }
-    if let Some(has_download) = has_download {
-        *has_download = download_anchor;
     }
 
     let layout = &doc["layout"];
@@ -11752,7 +12400,6 @@ fn element_projection(
         if let Some(fields) = owned_fields.as_deref_mut() {
             let native = string(strings, &names[i])?.to_ascii_lowercase();
             let attr = |name| attrs[i].get(name).map(String::as_str);
-            let download = native == "a" && attr("href").is_some() && attr("download").is_some();
             if !tainted[i] {
                 let named = !name.trim().is_empty();
                 let input = attr("type").unwrap_or("text");
@@ -11762,9 +12409,7 @@ fn element_projection(
                 let writable = prop("readonly") != true
                     && attr("readonly").is_none()
                     && attr("aria-readonly") != Some("true");
-                let kind = if download {
-                    Some(BrowserControl::Download)
-                } else if host {
+                let kind = if host {
                     writable.then_some(BrowserControl::Rich)
                 } else if native == "select"
                     && attr("multiple").is_none()
@@ -11800,7 +12445,6 @@ fn element_projection(
                     || attr("disabled").is_some()
                     || attr("aria-disabled") == Some("true");
                 let kind = match kind {
-                    Some(BrowserControl::Download) => kind,
                     Some(_) if disabled => Some(BrowserControl::Disabled),
                     kind => kind,
                 };
@@ -11916,6 +12560,58 @@ fn element_projection(
         bounded_text(&mut out, "text", &joined, room)?;
     }
     require(serde_json::to_vec(&out)?.len() <= room, "reply_too_large")?;
+    if owned_fields.is_some() {
+        // Pictures, and every control. The caller takes out the controls that it
+        // offers. A reader gets no name here, only the place. The room is for rows
+        // that leave the resident, and these do not.
+        let clickable: HashSet<usize> = nodes["isClickable"]["index"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| usize::try_from(i.as_u64()?).ok())
+            .collect();
+        let form_control = |name: &Value| {
+            string(strings, name).is_ok_and(|name| {
+                ["button", "input", "select", "textarea"]
+                    .iter()
+                    .any(|native| name.eq_ignore_ascii_case(native))
+            })
+        };
+        let mut ids = HashMap::new();
+        for (i, id) in attrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| Some((i, a.get("id")?)))
+        {
+            ids.entry(id).or_insert(i);
+        }
+        let mut places = Vec::new();
+        for i in (0..count).filter(|&i| visible[i] && parent[i].is_some()) {
+            let native = string(strings, &names[i])?.to_ascii_lowercase();
+            let drawn = matches!(
+                native.as_str(),
+                "canvas" | "img" | "svg" | "video" | "iframe" | "frame" | "object" | "embed"
+            );
+            let node = by_backend.get(&backend[i]).copied();
+            if drawn
+                || clickable.contains(&i)
+                || form_control(&names[i])
+                || node.is_some_and(|n| n["ignored"] == false)
+                    && (ACTIONS.contains(&role(i)) || property(node, "focusable") == true)
+            {
+                // A label speaks for its control, which can be hidden behind it.
+                let owner = match attrs[i].get("for") {
+                    _ if native != "label" => Some(i),
+                    Some(id) => ids.get(id).copied(),
+                    None => (i + 1..count)
+                        .take_while(|&j| within(i, j))
+                        .find(|&j| form_control(&names[j])),
+                };
+                places.push((backend[owner.unwrap_or(i)], drawn, boxes[i]));
+            }
+        }
+        out["places"] = json!(places);
+    }
     Ok(out)
 }
 

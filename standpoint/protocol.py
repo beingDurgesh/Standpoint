@@ -23,7 +23,8 @@ _PLAIN = {
     "Use type_visible with an observed exact-text-multiline receiver for literal tabs":
         "text without tabs; type_visible takes them in an exact-text-multiline receiver",
     "key name or shortcut matching the proposal schema":
-        "a key like Return, Tab, Left or ctrl+a; key_visible takes more keys and a region",
+        "one character or key name, after any of ctrl+, alt+, shift+ and super+, "
+        "like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left",
     "projection from the issuing view": "cursor alone, without include, ocr_languages, container or page",
     'include ["text"] alone': 'include ["text"] without it',
     'include ["text"]': 'include ["text"] with it',
@@ -119,8 +120,12 @@ RUN_INPUT = json.loads(r'''{
         "Token":{"type":"string","minLength":1},
         "Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
         "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"}]},
-        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect","timeout_ms"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/PageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
-        "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}}]},
+        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect","timeout_ms"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/PageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key","hold"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
+        "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}},{"description":"Starts at the target, with by or path.","type":"object","additionalProperties":false,"required":["kind","ms"],"properties":{"kind":{"const":"hold"},"ms":{"$ref":"#/$defs/HoldMs"},"keys":{"type":"array","maxItems":4,"items":{"$ref":"#/$defs/HoldKey"}},"button":{"$ref":"#/$defs/HoldButton"},"by":{"type":"object","additionalProperties":false,"required":["dx","dy"],"properties":{"dx":{"type":"integer","minimum":-4096,"maximum":4096},"dy":{"type":"integer","minimum":-4096,"maximum":4096},"ms":{"$ref":"#/$defs/HoldMs"}}},"path":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/HoldPoint"}},"taps":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["at"],"properties":{"key":{"$ref":"#/$defs/HoldKey"},"button":{"$ref":"#/$defs/HoldButton"},"at":{"type":"integer","minimum":0,"maximum":1999},"ms":{"$ref":"#/$defs/HoldMs"}}}}}}]},
+        "HoldMs":{"type":"integer","minimum":1,"maximum":2000},
+        "HoldKey":{"type":"string","minLength":1,"maxLength":16},
+        "HoldButton":{"enum":["left","middle","right"]},
+        "HoldPoint":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535}}},
         "Locator":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"point"},"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},{"description":"Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.","type":"object","additionalProperties":false,"required":["kind","ref","search","offset","await_ms"],"properties":{"kind":{"const":"match"},"ref":{"type":"object","additionalProperties":false,"required":["box"],"properties":{"box":{"$ref":"#/$defs/Box"}}},"search":{"$ref":"#/$defs/Box"},"offset":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},"await_ms":{"$ref":"#/$defs/StepTimeout"}}},{"type":"object","additionalProperties":false,"required":["kind","relation"],"properties":{"kind":{"const":"relation"},"relation":{"$ref":"#/$defs/Relation"}}},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"session"}}}]},
         "U32":{"type":"integer","minimum":0,"maximum":4294967295},
         "Box":{"type":"object","additionalProperties":false,"required":["x","y","w","h"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"},"w":{"$ref":"#/$defs/U32","minimum":1},"h":{"$ref":"#/$defs/U32","minimum":1}}},
@@ -875,14 +880,29 @@ def _validate_arguments(context, args, *, mcp):
                                  "state_change with no region")
 
 
+def chord(action):
+    """The key of an action as the resident names it: lower case, modifiers in one order."""
+    name = (action.get("keysym") or "").lower()
+    plus = name == "+" or len(name) > 2 and name.endswith("++")
+    held, key = (name[:-2], "plus") if plus else name.rpartition("+")[::2]
+    held = ["ctrl" if each == "control" else each for each in held.split("+") if held]
+    order = {"ctrl": 0, "alt": 1, "shift": 2, "super": 3}
+    # What is no modifier goes last and keeps its place. The resident refuses it.
+    held.sort(key=lambda each: order.get(each, len(order)))
+    return "+".join([*held, "escape" if key == "esc" else key])
+
+
 def clipboard_action(action):
     kind = action["kind"]
     if kind == "key":
-        return _CLIPBOARD_KEYS.get((action.get("keysym") or "").lower())
+        return _CLIPBOARD_KEYS.get(chord(action))
     return kind if kind in CLIPBOARD_ACTIONS else None
 
 
 def _minimal_decision(observation, action):
+    if action["kind"] == "hold":
+        own = {key: value for key, value in action.items() if key in ("kind", "x", "y", "region")}
+        action = own | {"hold": {key: value for key, value in action.items() if key not in own}}
     slots = dict.fromkeys(("x", "y", "keysym", "text", "ms", "element_id", "mark_id")) | action
     region = slots.pop("region", None)
     slots.update(element_id=slots.pop("target", slots["mark_id"]), mark_id=None)

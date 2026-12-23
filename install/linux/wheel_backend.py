@@ -432,7 +432,7 @@ def pin_offline_release(source, source_sha256, wheelhouse, out):
             copy_artifact(source / name, staged / name, pin)
         try:
             manifest = release["manifest"](staged, staged / wheel, staged / installer, staged / helper,
-                                           wheelhouse, base["revision"])
+                                           wheelhouse, base["revision"], later_pins=False)
         except subprocess.CalledProcessError:
             raise ValueError(f"offline wheelhouse does not resolve for {interpreter_tag()}") from None
         bundled = staged / "wheelhouse"

@@ -91,6 +91,8 @@ def check_dependencies(args, installer_pin, installer_size):
         if len(data) > 4 << 20 or hashlib.sha256(data).hexdigest() != options["--manifest-sha256"]:
             return
         release = json.loads(data)
+        if release.get("dependencies_by_python") is not None:
+            return  # The native installer selects the pinned closure for the admitted interpreter.
         arch = os.uname().machine
         abi = release["abi"]
         tag = abi["tag"]

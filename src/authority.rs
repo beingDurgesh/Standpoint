@@ -17,7 +17,7 @@ pub(crate) fn serial_run_policy() -> crate::run_protocol::Capabilities {
 mod run_grounding;
 use crate::{
     Fault, Result,
-    action::{Action, FocusProgram, History, Ledger, PointerAction, Proposal},
+    action::{Action, FocusProgram, History, Hold, Ledger, PointerAction, Proposal},
     atspi::{
         APP_UNREGISTERED, Checkbox, ClickTarget, EDITABLE_MISSING, EDITABLE_UNAVAILABLE,
         EditSnapshot, Editable, FocusedDocument, PROGRAM_READ_BUDGET, PROGRAM_STARTUP_BUDGET,
@@ -49,6 +49,7 @@ use std::{
     sync::{
         Arc, Condvar, LockResult, Mutex as StdMutex, MutexGuard, PoisonError, TryLockError,
         TryLockResult, Weak,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1047,6 +1048,8 @@ struct WatchedWindows {
     child_focus: Option<(u32, u8)>,
     /// Also observe events consumed by refresh and publication during settlement.
     raster: Option<RasterFence>,
+    /// Areas of a window, by its XID, that changed between a look and the next click.
+    restless: Vec<(u32, x11::SurfaceRect)>,
     // Private to one grounded step. Loss of evidence drops only the observer.
     raster_trial: Option<Box<RasterTrial>>,
     #[cfg(test)]
@@ -1793,6 +1796,8 @@ struct Binding {
     view_releases: u64,
     credits: HashSet<String>,
     uncertain: bool,
+    /// A person asked for control while an operation held this binding.
+    asked: Arc<AtomicBool>,
     /// This Program's popups in the last frame that was not a passive view.
     popups: Vec<x11::SurfaceRect>,
     dead: WatchedWindows,
@@ -1953,7 +1958,7 @@ impl ProgramEdit {
             Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
                 RasterTargetView::covers(bounds, x, y)
             }
-            Gesture::Pointer(_) => false,
+            Gesture::Pointer(_) | Gesture::Hold(..) => false,
             _ => focused,
         };
         let views = snapshot.click_views();
@@ -1995,9 +2000,20 @@ impl ProgramEdit {
         multiple: bool,
         mode: ProgramRead<'_>,
     ) -> Result<ProgramSample> {
+        let title = title.ok_or_else(|| Fault::refuse(WINDOW_MISMATCH))?;
+        self.probe_with_title(w, || Ok(title.to_owned()), main, multiple, mode)
+    }
+
+    fn probe_with_title(
+        &mut self,
+        w: &Witness,
+        title: impl Fn() -> Result<String>,
+        main: u32,
+        multiple: bool,
+        mode: ProgramRead<'_>,
+    ) -> Result<ProgramSample> {
         let modal = w.xid != main;
         let reader = self.reader.as_mut().map_err(|error| error.clone())?;
-        let title = title.ok_or_else(|| Fault::refuse(WINDOW_MISMATCH))?;
         let startup = !modal && matches!(mode, ProgramRead::Observe { .. }) && self.startup_read;
         let mut end = if startup {
             child_deadline(5.0, PROGRAM_STARTUP_BUDGET)
@@ -2044,19 +2060,19 @@ impl ProgramEdit {
     fn capture_probe(
         &mut self,
         w: &Witness,
-        title: &str,
+        title: impl Fn() -> Result<String>,
         main: u32,
         multiple: bool,
         mode: ProgramRead<'_>,
     ) -> Result<ProgramSample> {
-        let sample = self.probe(w, Some(title), main, multiple, mode)?;
+        let sample = self.probe_with_title(w, &title, main, multiple, mode)?;
         #[cfg(test)]
         if let Some(after) = tests::AFTER_PROGRAM_PRE_PROBE.take() {
             after(&sample);
         }
         if sample.retained {
             // A poll's retained sample predates this capture. Pair two live reads.
-            self.probe(w, Some(title), main, multiple, ProgramRead::Recheck(None))
+            self.probe_with_title(w, title, main, multiple, ProgramRead::Recheck(None))
         } else {
             Ok(sample)
         }
@@ -3024,6 +3040,7 @@ impl Binding {
             view_releases: 0,
             credits: HashSet::new(),
             uncertain: false,
+            asked: Arc::default(),
             popups: Vec::new(),
             dead: WatchedWindows::default(),
         }
@@ -3645,11 +3662,11 @@ impl Binding {
         }
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
-        let fields = if at.document.tab_selected {
+        let (fields, truncated) = if at.document.tab_selected {
             b.port
-                .owned_fields(&at.document, &self.w, id, self.sequence)?
+                .owned_field_projection(&at.document, &self.w, id, self.sequence)?
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
@@ -3687,6 +3704,8 @@ impl Binding {
             })
             .and_then(BrowserField::text_receiver);
         at.fields = Some(fields);
+        let untold = b.port.untold(id).map(<[_]>::to_vec);
+        let popups = at.popups.clone();
         let document_id = at.document_id.clone();
         let clear_surface = at.popups.is_empty()
             && x11::grabbed(&self.x, || x11::browser_surface(&self.x, &self.w))
@@ -3700,6 +3719,7 @@ impl Binding {
         let current = at.world_revision == b.port.owned_world_revision();
         let paint_pending = current && at.paint_pending;
         let first_paint_pending = current && targets.is_empty() && at.first_paint_pending;
+        let downloads = b.port.downloads()?;
         let (mut projection, offer) = b.port.tab_projection(
             &at.document,
             b.key && clear_surface,
@@ -3717,6 +3737,9 @@ impl Binding {
         projection["sequence"] = json!(self.sequence);
         projection["document_id"] = json!(document_id);
         projection["targets"] = json!(targets);
+        if truncated {
+            projection["targets_truncated"] = json!(true);
+        }
         if let Some(receiver) = text_receiver {
             projection["text_receiver"] = json!(receiver);
         }
@@ -3729,6 +3752,18 @@ impl Binding {
         }
         if paint_pending {
             projection["paint_pending"] = json!(true);
+        }
+        projection["downloads"] = json!(downloads);
+        if !popups.is_empty() {
+            // The page does not know these.
+            let places = popups.iter().map(|&[l, t, r, b]| [l, t, r - l, b - t]);
+            projection["popups"] = json!(places.collect::<Vec<_>>());
+        }
+        if let Some(untold) = untold {
+            projection["untold"] = json!(untold);
+            if serde_json::to_vec(&projection)?.len() > crate::ipc::result_room() {
+                projection.as_object_mut().unwrap().remove("untold");
+            }
         }
         Ok(projection)
     }
@@ -3828,6 +3863,9 @@ impl Binding {
         let mut attempted = false;
         let click = matches!(input, BrowserInput::Click { .. });
         let clipboard = input.clipboard_action();
+        if clipboard == Some("paste") && !x11::clipboard_vacant(&self.x)? {
+            self.adopt_clipboard()?;
+        }
         let mut phase = "pre_doc";
         let mut reresolved = false;
         // Passive facts of a legacy click for the private V1 observer. The
@@ -3995,6 +4033,11 @@ impl Binding {
                 }
             };
             phase = "post_epoch";
+            if press.is_some() && effect["kind"] == "download" {
+                // A Run step names what it expects. A file is not that, but it is why.
+                effect["kind"] = json!("unproved");
+                effect["reason"] = json!("download_started");
+            }
             if reresolved && effect.is_object() {
                 effect["reresolved"] = json!(true);
             }
@@ -4006,6 +4049,9 @@ impl Binding {
             }
             if clipboard.is_some() || effect["kind"] == "field_key" {
                 effect["document_id"] = json!(at.document_id);
+            }
+            if clipboard == Some("copy") {
+                x11::clear_clipboard(&self.x)?;
             }
             self.refresh()?;
             require((self.geometry, self.control) == epoch, "stale_frame")?;
@@ -4035,6 +4081,56 @@ impl Binding {
             bound_click_feedback(&mut reply);
         }
         Ok(json_output(reply))
+    }
+
+    /// The text that `copy` holds for the window or the focused field of the document.
+    fn held_copy(&self) -> Option<&str> {
+        let Some(browser) = &self.owned_browser else {
+            let clip = self.clipboard.as_ref()?;
+            let current = clip.drawable == self.w.xid
+                && clip.geometry == self.geometry
+                && clip.generation <= self.control;
+            return current.then_some(&clip.text);
+        };
+        let at = browser.publication.as_ref()?;
+        let focused = |field: &BrowserField| field.editable() && field.row["focused"] == true;
+        at.fields.iter().flatten().find(|field| focused(field))?;
+        browser.port.held_clipboard(&at.document)
+    }
+
+    /// The clipboard of an owned display is the session's own: hold the text that its program
+    /// cut or copied there, as after a `copy`.
+    fn adopt_clipboard(&mut self) -> Result<()> {
+        let peer = match &self.program {
+            Some(program) => deadline_display_lock(&program.display)?.observe_display()?,
+            None => self
+                .owned
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("clipboard_display_unproved"))?
+                .observe_display()?,
+        };
+        let text = x11::clipboard_text(peer)?;
+        if let Some(browser) = &mut self.owned_browser {
+            let at = browser
+                .publication
+                .as_ref()
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            browser
+                .port
+                .hold_clipboard(&at.document, self.control, text);
+        } else {
+            require(
+                crate::action::valid_text(&text, true),
+                "invalid_clipboard_text",
+            )?;
+            self.clipboard = Some(ProgramClipboard {
+                text,
+                drawable: self.w.xid,
+                geometry: self.geometry,
+                generation: self.control,
+            });
+        }
+        Ok(())
     }
 
     /// The wire has the word on the arrival. After it, an error only leaves the effect unproved.
@@ -4305,13 +4401,23 @@ impl Binding {
         let expects_editor = ProgramEdit::expects_editor(&w, main);
         let edit_before = if read_program_ax && let Some(editor) = &mut self.program_edit {
             let title = x11::title(&self.x, w.xid)?;
+            let observing = self.visual.is_some();
+            let first = Cell::new(true);
+            // A document can rename the same drawable between AX polls.
+            let probe_title = || {
+                if observing && !first.replace(false) {
+                    x11::title(&self.x, w.xid)
+                } else {
+                    Ok(title.clone())
+                }
+            };
             // Settlement already polls for a successor frame with Visual taken.
-            let mode = if self.visual.is_some() {
+            let mode = if observing {
                 ProgramRead::Observe { expects_editor }
             } else {
                 ProgramRead::Recheck(None)
             };
-            let result = editor.capture_probe(&w, &title, main, multiple, mode);
+            let result = editor.capture_probe(&w, probe_title, main, multiple, mode);
             authority_live()?;
             Some(result)
         } else {
@@ -4692,12 +4798,23 @@ impl Binding {
             .map(|(_, epoch)| *epoch)
             .ok_or_else(|| Fault::refuse("invalid_grant"))?;
         self.refresh()?;
+        let paste = self.owned_browser.is_some() && matches!(g, Gesture::Paste(_));
+        let text;
+        let g = match g {
+            // A browser takes a held copy as a text, with the readback of one.
+            Gesture::Paste(held) if paste => {
+                text = Gesture::VisualText(held.clone());
+                &text
+            }
+            _ => g,
+        };
         let mut transfer = None;
         let mut browser_insert = None;
         let strokes = match g {
             Gesture::Text(text) => x11::strokes(&self.x, Some(text))?,
             Gesture::VisualText(text)
-                if self.owned_browser.is_some() && (!text.is_ascii() || text.contains('\t')) =>
+                if self.owned_browser.is_some()
+                    && (paste || !text.is_ascii() || text.contains('\t')) =>
             {
                 browser_insert = Some(text.as_str());
                 vec![]
@@ -4721,35 +4838,22 @@ impl Binding {
             },
             Gesture::Save => x11::strokes(&self.x, None)?,
             Gesture::Chord(keysyms) => {
-                let stroke = x11::chord(&self.x, keysyms).or_else(|error| {
-                    // The private X keymap can put operators on a shifted level
-                    // and keypad digits on a Num Lock level. Use the physical
-                    // keypad key in its current state, without toggling Num Lock.
-                    let keypad = match (keysyms.split_last(), error.code.as_str()) {
-                        (Some((&0x2b, _)), "unsupported_key") => 0xffab,
-                        (Some((&0x2a, _)), "unsupported_key") => 0xffaa,
-                        (Some((&0xffae, _)), "unsupported_key") => 0xff9f,
-                        (Some((key @ 0xffb0..=0xffb9, _)), "unsupported_key") => {
-                            const NAVIGATION: [u32; 10] = [
-                                0xff9e, 0xff9c, 0xff99, 0xff9b, 0xff96, 0xff9d, 0xff98, 0xff95,
-                                0xff97, 0xff9a,
-                            ];
-                            NAVIGATION[(key - 0xffb0) as usize]
-                        }
-                        _ => return Err(error),
-                    };
-                    let mut keys = keysyms.clone();
-                    *keys.last_mut().expect("keypad chord") = keypad;
-                    x11::chord(&self.x, &keys)
-                })?;
-                vec![stroke]
+                crate::action::sendable(keysyms, self.owned_browser.is_some())?;
+                vec![x11::chord(&self.x, keysyms)?]
             }
             Gesture::Paste(text) => {
                 transfer = Some(text.as_str());
                 vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
             }
-            Gesture::Click(..) | Gesture::Pointer(_) | Gesture::Copy => vec![],
+            Gesture::Click(..) | Gesture::Pointer(_) | Gesture::Hold(..) | Gesture::Copy => vec![],
         };
+        if transfer.is_some() && !x11::clipboard_vacant(&self.x)? {
+            // The transfer takes the clipboard over. Keep the text that is on it. A copied
+            // picture is lost, and the older text that it replaced does not come back.
+            if self.adopt_clipboard().is_err() {
+                self.clipboard = None;
+            }
+        }
         let owners = self
             .program
             .as_ref()
@@ -4775,6 +4879,10 @@ impl Binding {
             require(
                 match g {
                     Gesture::Click(..) | Gesture::Pointer(_) => browser.click,
+                    Gesture::Hold(hold, _) => {
+                        require(!hold.commands_browser(), "unsupported_chord")?;
+                        browser.click && browser.key
+                    }
                     Gesture::VisualText(_) => browser.type_text,
                     Gesture::Chord(_) => browser.key,
                     _ => false,
@@ -4803,6 +4911,9 @@ impl Binding {
                 .port
                 .owned_fields(&at.document, &self.w, frame, self.sequence)
                 .and_then(|fields| {
+                    if let (Some(press), &Gesture::Click(x, y)) = (&mut browser_press, g) {
+                        press.control = run_grounding::clicked_control(&fields, (x, y));
+                    }
                     browser.port.prepare_raster_readback(
                         &at.document,
                         &self.w,
@@ -4939,29 +5050,21 @@ impl Binding {
                                 "multiline_text_unsupported",
                             )?;
                         }
-                        if let Gesture::Chord(keys) = g
-                            && let [0xffe3, key @ (0x79 | 0x7a)] = keys.as_slice()
-                        {
-                            let ProgramTarget::Editable(edit) = target else {
-                                return Err(Fault::refuse("ax_edit_history_unproved"));
-                            };
-                            let history = reader
-                                .history
-                                .as_ref()
-                                .filter(|h| h.receiver.same_object(&receiver))
-                                .ok_or_else(|| Fault::refuse("ax_edit_history_unproved"))?;
-                            let current = if *key == 0x7a {
-                                &history.after
-                            } else {
-                                &history.before
-                            };
-                            require(
-                                edit.view("")["text"].as_str() == Some(current),
-                                "ax_edit_history_unproved",
-                            )?;
-                        }
-                        if !matches!(g, Gesture::Chord(keys)
-                            if !RasterEditable::has_key_readback(target, keys))
+                        // Without the edit that an undo or redo turns back, pixels are the proof.
+                        let known_history = |undo: bool| {
+                            reader.history.as_ref().is_some_and(|h| {
+                                let current = if undo { &h.after } else { &h.before };
+                                h.receiver.same_object(&receiver)
+                                    && matches!(target, ProgramTarget::Editable(edit)
+                                        if edit.view("")["text"].as_str() == Some(current))
+                            })
+                        };
+                        let unknown_history = matches!(g, Gesture::Chord(keys)
+                            if matches!(keys[..], [0xffe3, key @ (0x79 | 0x7a)]
+                                if !known_history(key == 0x7a)));
+                        if !unknown_history
+                            && !matches!(g, Gesture::Chord(keys)
+                                if !RasterEditable::has_key_readback(target, keys))
                         {
                             // Bind a named click receiver to the inventory it was
                             // issued from. Only a control new to this inventory
@@ -5054,6 +5157,20 @@ impl Binding {
                 x11::Selection::offer(display.observe_display()?)
             })
             .transpose()?;
+        // It takes its own connection, which has to be there before the server grab.
+        let mut hold = match g {
+            Gesture::Hold(hold, at) => {
+                let spare = match (&d, &self.owned) {
+                    (Some(d), _) => d.observe_display()?,
+                    (None, Some(owned)) => owned.observe_display()?,
+                    (None, None) => return Err(Fault::refuse("borrowed_read_only")),
+                };
+                self.asked.store(false, Ordering::Release);
+                Some(x11::HoldInput::arm(&self.x, &self.w, hold, *at, spare)?)
+            }
+            _ => None,
+        };
+        let mut sent_hold = None;
         let mut attempted = false;
         // The last release of this input has its reply. No later event takes that back.
         let mut acknowledged = false;
@@ -5074,11 +5191,14 @@ impl Binding {
                 x11::captured_region(&self.x, &self.w, region)
             }
         };
-        let browser_drag = focus.is_none()
-            && browser_path.is_some()
+        let staged_browser_point = browser_path
+            .filter(|_| focus.is_none())
+            .map(|[from, _]| from);
+        let canvas_double = RefCell::new(None);
+        let browser_drag = staged_browser_point.is_some()
             && matches!(g, Gesture::Pointer(PointerAction::Drag(..)));
-        let stage_click =
-            focus.is_none() && (program_click.is_some() || unbound_raster_click || browser_drag);
+        let stage_click = focus.is_none()
+            && (program_click.is_some() || unbound_raster_click || staged_browser_point.is_some());
         let measure_hover = self.owned_browser.is_some() && run_hover.is_none();
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
@@ -5145,11 +5265,10 @@ impl Binding {
                 x11::unobscured(&self.x, &self.w)?;
                 x11::focus(&self.x, target)?;
             }
-            let click_point = program_click.or(match *g {
+            let click_point = program_click.or(staged_browser_point).or(match *g {
                 Gesture::Click(px, py) if self.program.is_some() || browser.is_some() => {
                     Some((px, py))
                 }
-                Gesture::Pointer(PointerAction::Drag(from, _)) if browser_drag => Some(from),
                 _ => None,
             });
             let owned_hit = click_point
@@ -5179,7 +5298,10 @@ impl Binding {
                         "foreign_receiver",
                     )?;
                 }
-                let probe = x11::input_idle(&self.x, focused)?;
+                let probe = match &mut hold {
+                    Some(hold) => hold.place(&self.x, &self.w, focused, owned)?,
+                    None => x11::input_idle(&self.x, focused)?,
+                };
                 #[cfg(test)]
                 let canvas_active = dead.canvas.is_some() || dead.rest.is_some();
                 drain_observing(&self.x, main, (geometry, control, dead), |event| {
@@ -5193,6 +5315,7 @@ impl Binding {
                 let pointer = self.x.query_pointer(x11::root(&self.x))?.reply()?;
                 if let Gesture::Pointer(action) = *g
                     && proof.receiver.borrow().is_none()
+                    && canvas_double.borrow().is_none()
                     && !staged_right
                 {
                     let (x, y) = action.destination();
@@ -5227,6 +5350,16 @@ impl Binding {
                     guard.recheck(&self.x, &self.w, browser.is_some(), focused, owned, phase)?;
                 }
                 let pixels = raster_pixels(proof.region)?;
+                if self.program.is_some()
+                    && run_hover.is_none()
+                    && matches!(
+                        g,
+                        Gesture::Click(..) | Gesture::Pointer(PointerAction::RightClick(_))
+                    )
+                {
+                    let window = raster_pixels((0, 0, self.w.width, self.w.height))?;
+                    proof.window_rgb.borrow_mut().push(window);
+                }
                 #[cfg(test)]
                 if h0 && staged.is_none() {
                     rest_pixels = Some(pixels.clone());
@@ -5306,21 +5439,31 @@ impl Binding {
                     {
                         if !browser_drag {
                             press.point = run_grounding::BrowserRegion::press(
-                                &self.x, &self.w, proof, path[0], &pixels,
+                                &self.x,
+                                &self.w,
+                                proof,
+                                press.control,
+                                path[0],
+                                &pixels,
                             )?;
                             if press.point.is_some() {
                                 positioned_click = Some(path[0]);
                             }
                         }
-                        press.scoped =
-                            ScopedBrowserPress::arm(&self.x, &self.w, proof, path, &pixels)?;
+                        // Its own focus can paint next to the pointer.
+                        if press.control.is_none() {
+                            press.scoped =
+                                ScopedBrowserPress::arm(&self.x, &self.w, proof, path, &pixels)?;
+                        }
                     }
                     proof.pre_input_rgb.replace(Some(pixels));
                     proof.positioned_program_click.set(positioned_click);
                 } else if !bound_text_region && proof.differs(&proof.before_rgb, &pixels) {
-                    if self.program.is_some()
-                        && matches!(g, Gesture::Chord(_) | Gesture::VisualText(_))
-                        && proof.caret_changed(&pixels)
+                    // A hold plays a view that can move by itself.
+                    if matches!(g, Gesture::Hold(..))
+                        || (matches!(g, Gesture::Chord(_))
+                            || self.program.is_some() && matches!(g, Gesture::VisualText(_)))
+                            && proof.caret_changed(&pixels)
                     {
                         // Keep both samples: toggling back to the original caret
                         // state cannot become the action's visible effect.
@@ -5392,7 +5535,7 @@ impl Binding {
                         && x11::client_pid(&self.x, focus.focus)? == Some(self.w.pid),
                     "foreign_receiver",
                 )?;
-                x11::clipboard_vacant(&self.x)?;
+                x11::clear_clipboard(&self.x)?;
             }
             authority_live()?;
             // Validate before hover motion and resolve again under the second grab.
@@ -5598,6 +5741,15 @@ impl Binding {
                         &moved,
                     )
                 })?;
+                if self.program.is_some() && run_hover.is_none() {
+                    let mut widget = EVERYWHERE;
+                    for row in stage.geometry.iter().flatten().skip(1) {
+                        let [x, y, w, h, border] = row.map(i64::from);
+                        let (x, y) = (widget[0] + x + border, widget[1] + y + border);
+                        widget = [x, y, x + w, y + h];
+                    }
+                    proof.widget.set(Some(widget));
+                }
                 #[cfg(test)]
                 if let (Some(canvas), Some(probe)) = (&mut dead.canvas, &stage.probe) {
                     canvas.actual(probe);
@@ -5705,6 +5857,20 @@ impl Binding {
                 let confirmed = matches!(g, Gesture::Chord(_));
                 *join = Binding::startup_join(&self.x, windows, &self.w, owners, confirmed)?;
             }
+            if let Some(hold) = &mut hold {
+                let first = || {
+                    self.grant.take();
+                    attempted = true;
+                };
+                let live = || {
+                    authority_live()?;
+                    run_hover.map_or(Ok(()), |run| run.window.check())?;
+                    require(!self.asked.load(Ordering::Acquire), "control_requested")
+                };
+                sent_hold = Some(hold.deliver(&self.x, first, owned, live)?);
+                acknowledged = true;
+                return Ok((None, None));
+            }
             crate::ipc::proposal_input(|| {
                 self.grant.take();
                 attempted = true;
@@ -5787,7 +5953,9 @@ impl Binding {
             if raster.is_some()
                 && let Some(browser) = &mut self.owned_browser
             {
-                browser.port.clear_download_triggered();
+                if let Some(at) = &browser.publication {
+                    browser.port.arm_downloads(&at.document);
+                }
                 if staged.is_some() {
                     let at = browser
                         .publication
@@ -5804,6 +5972,25 @@ impl Binding {
                         &self.w,
                         &at.document,
                     )?;
+                    if let (Some(proof), Gesture::Pointer(PointerAction::DoubleClick(point))) =
+                        (raster, g)
+                    {
+                        let readback =
+                            browser
+                                .port
+                                .arm_canvas_double(&at.document, &self.w, *point);
+                        owned_cdp_deadline(&mut browser.port)?;
+                        browser.port.check_owned_document(
+                            &browser.profile,
+                            &self.x,
+                            &self.w,
+                            &at.document,
+                        )?;
+                        if let Ok(Some(readback)) = readback {
+                            proof.gesture_endpoints.set(None);
+                            canvas_double.replace(Some(readback));
+                        }
+                    }
                     // Lab only. Observe the unbound proposal after hover, before
                     // the final grabbed baseline. Never offer this as readback.
                     #[cfg(test)]
@@ -5866,10 +6053,17 @@ impl Binding {
             }
             Ok(delivery)
         });
+        if let Some(press) = browser_press {
+            press.canvas_double = canvas_double.into_inner();
+        }
         if run_hover.is_some()
             && let Some(wake) = &mut wake
         {
-            let sent = attempted && matches!(g, Gesture::Click(..) | Gesture::Pointer(_));
+            let sent = attempted
+                && matches!(
+                    g,
+                    Gesture::Click(..) | Gesture::Pointer(_) | Gesture::Hold(..)
+                );
             // H0 requests no motion with its press. An uncertain delivery
             // reports one only when its own bracket saw or cannot exclude it.
             #[cfg(test)]
@@ -6021,11 +6215,15 @@ impl Binding {
             ack["events"] = json!(match g {
                 Gesture::Click(..) => 3,
                 Gesture::Pointer(_) => pointer_events.expect("pointer event count"),
+                Gesture::Hold(..) => sent_hold.as_ref().map_or(0, |sent| sent.events),
                 _ if browser_insert.is_some() => 1,
                 _ => strokes.iter().map(x11::Stroke::event_count).sum::<usize>(),
             });
-            if matches!(g, Gesture::Pointer(_)) {
+            if matches!(g, Gesture::Pointer(_) | Gesture::Hold(..)) {
                 ack["buttons_released"] = json!(true);
+            }
+            if let Some(sent) = sent_hold {
+                ack["hold"] = json!(sent);
             }
             #[cfg(test)]
             if let Some((certificate, record)) = &rest_proof {
@@ -6647,6 +6845,7 @@ struct Live {
     owned: bool,
     private_display: bool,
     group: Option<rustix::process::Pid>,
+    asked: Arc<AtomicBool>,
     binding: Arc<AuthorityLock<Binding>>,
 }
 
@@ -6707,6 +6906,7 @@ impl Service {
                     .as_ref()
                     .is_some_and(|env| env.owns_display(display)),
                 group: b.program.as_ref().map(|p| p.group),
+                asked: b.asked.clone(),
                 binding: Arc::new(AuthorityLock::new(b)),
             },
         );
@@ -7023,6 +7223,12 @@ impl Service {
                         .check()?;
                     let mut port = port.ok_or_else(|| Fault::runtime("missing CDP pipe"))?;
                     timed("cdp", || {
+                        // Files go beside the other files of this session and leave with them.
+                        let home = info["xauthority"].as_str().map(Path::new);
+                        let home = home
+                            .and_then(Path::parent)
+                            .ok_or_else(|| Fault::runtime("missing session folder"))?;
+                        port.allow_downloads(home.join("downloads"))?;
                         port.owned_ready(&profile, &x, &w, initial_url)?;
                         if let Some(document) = local_document {
                             port.open_local_document((&profile, &x, &w), document)?;
@@ -8182,6 +8388,8 @@ pub(crate) enum Gesture {
     Chord(Vec<u32>),
     Click(u16, u16),
     Pointer(PointerAction),
+    /// Keys and one button held for a time, from a point if it names one.
+    Hold(Box<Hold>, Option<(u16, u16)>),
     Copy,
     Paste(String),
 }
@@ -8925,25 +9133,35 @@ fn browser_input_cap(input: &BrowserInput, field: Option<&BrowserField>) -> Dura
 
 /// Refuse an input whose point or path a popup of its own Program covers.
 fn check_program_popups(popups: &[x11::SurfaceRect], gesture: &Gesture) -> Result<()> {
-    let (from, to) = match *gesture {
-        Gesture::Click(x, y) => ((x, y), (x, y)),
-        Gesture::Pointer(PointerAction::Drag(from, to)) => (from, to),
-        Gesture::Pointer(action) => (action.destination(), action.destination()),
-        _ => return Ok(()),
+    if popups.is_empty() {
+        return Ok(());
+    }
+    let covered = |from: (u16, u16), to: (u16, u16)| {
+        let [x, y, right, bottom] = [from.0, from.1, to.0, to.1].map(i64::from);
+        let (dx, dy) = (right - x, bottom - y);
+        let steps = dx.abs().max(dy.abs()).max(1);
+        (0..=steps).any(|i| {
+            let point = [
+                x + (i * dx).div_euclid(steps),
+                y + (i * dy).div_euclid(steps),
+            ];
+            popups.iter().any(|&rect| x11::covers(rect, point))
+        })
     };
-    let [x, y, right, bottom] = [from.0, from.1, to.0, to.1].map(i64::from);
-    let (dx, dy) = (right - x, bottom - y);
-    // The same points that PointerInput certifies.
-    let steps = dx.abs().max(dy.abs()).max(1);
-    let covered = (0..=steps).any(|i| {
-        let point = [
-            x + (i * dx).div_euclid(steps),
-            y + (i * dy).div_euclid(steps),
-        ];
-        popups.iter().any(|&rect| x11::covers(rect, point))
-    });
+    let blocked = match *gesture {
+        Gesture::Click(x, y) => covered((x, y), (x, y)),
+        Gesture::Pointer(PointerAction::Drag(from, to)) => covered(from, to),
+        Gesture::Pointer(action) => covered(action.destination(), action.destination()),
+        Gesture::Hold(ref hold, at) => {
+            let mut last = None;
+            at.into_iter()
+                .chain(hold.path.iter().map(|p| (p.x, p.y)))
+                .any(|point| covered(last.replace(point).unwrap_or(point), point))
+        }
+        _ => false,
+    };
     require(
-        !covered,
+        !blocked,
         "program_popup_covers_input_move_pointer_then_observe",
     )
 }
@@ -8968,6 +9186,45 @@ fn differs<'a>(
                     before != after && !popups.iter().any(|&rect| x11::covers(rect, point))
                 })
     })
+}
+
+/// Whether two areas overlap or lie less than `gap` apart.
+fn adjoin(a: &x11::SurfaceRect, b: &x11::SurfaceRect, gap: i64) -> bool {
+    (0..2).all(|i| a[i] < b[i + 2] + gap && b[i] < a[i + 2] + gap)
+}
+
+/// The window points at which two samples of one region differ.
+fn changed_points<'a>(
+    before: &'a [u8],
+    after: &'a [u8],
+    (left, top, width): (u16, u16, u16),
+) -> impl Iterator<Item = [i64; 2]> + use<'a> {
+    let rows = |rgb| <[u8]>::chunks_exact(rgb, usize::from(width) * 3);
+    let rows = (i64::from(top)..).zip(rows(before).zip(rows(after)));
+    let rows = rows.filter(|(_, (before, after))| before != after);
+    rows.flat_map(move |(y, (before, after))| {
+        let pixels = before.as_chunks::<3>().0.iter().zip(after.as_chunks().0);
+        let pixels = (i64::from(left)..).zip(pixels);
+        pixels.filter_map(move |(x, (before, after))| (before != after).then_some([x, y]))
+    })
+}
+
+/// The separate areas of these points. Points less than `gap` apart, such as those of the
+/// letters of a text, are one area.
+fn changed_areas(points: impl Iterator<Item = [i64; 2]>, gap: i64) -> Vec<x11::SurfaceRect> {
+    let mut areas: Vec<x11::SurfaceRect> = Vec::new();
+    for [x, y] in points {
+        let mut new = [x, y, x + 1, y + 1];
+        while let Some(i) = areas.iter().position(|old| adjoin(old, &new, gap)) {
+            let old = areas.swap_remove(i);
+            for i in 0..2 {
+                new[i] = new[i].min(old[i]);
+                new[i + 2] = new[i + 2].max(old[i + 2]);
+            }
+        }
+        areas.push(new);
+    }
+    areas
 }
 
 fn check_browser_raster_surface(
@@ -9977,6 +10234,81 @@ mod raster_ax {
 
 const RASTER_STABILITY: Duration = Duration::from_millis(450);
 const RASTER_CLICK_RADIUS: usize = 48;
+/// How long a Program click waits for a first change. In 87 clicks of real tasks it came
+/// after 2 to 40 ms, and once after 178 ms.
+const REPAINT: Duration = Duration::from_millis(300);
+/// A window without a new change for one frame is still.
+const STILL: Duration = Duration::from_millis(20);
+const EVERYWHERE: x11::SurfaceRect = [0, 0, i64::MAX, i64::MAX];
+
+/// The points less than the click radius away.
+fn around(point: (u16, u16)) -> x11::SurfaceRect {
+    const RADIUS: i64 = RASTER_CLICK_RADIUS as i64;
+    let [x, y] = <[u16; 2]>::from(point).map(i64::from);
+    [x + 1 - RADIUS, y + 1 - RADIUS, x + RADIUS, y + RADIUS]
+}
+
+/// A caret is at most two pixels wide.
+fn wider_than_caret([left, top, right, bottom]: &x11::SurfaceRect) -> bool {
+    right - left > 2 && bottom - top > 2
+}
+
+/// What a Program click left changed in its window. It is reported, never claimed.
+struct ClickChanges {
+    pressed: Vec<u8>,
+    /// Each area and how long after the press it was first seen.
+    areas: Vec<(x11::SurfaceRect, Duration)>,
+    last: (Instant, String),
+}
+
+impl ClickChanges {
+    /// Take in one capture. True when the window is still after its first change, or had
+    /// the time to repaint and did not.
+    fn see(&mut self, f: &Frame, rgb: &[u8], proof: &RasterProof, press: Instant) -> bool {
+        let now = press.elapsed();
+        if self.last.1 != f.sha256 {
+            self.last = (Instant::now(), f.sha256.clone());
+            let popups = proof.popups.borrow();
+            let widget = proof.widget.get();
+            let receiver = proof.receiver.borrow();
+            let named = receiver.as_ref().and_then(RasterReceiver::control);
+            let named = named.filter(|_| widget.is_none()).map(|control| {
+                let (x, y, w, h) = control.view.bounds;
+                [x - 4, y - 4, x + w + 4, y + h + 4].map(i64::from)
+            });
+            // A tool tip is no answer. A named control is pressed without a hover first, so
+            // its own colours can still be that.
+            let hidden = |at| {
+                popups
+                    .iter()
+                    .chain(&named)
+                    .any(|&rect| x11::covers(rect, at))
+            };
+            let points = changed_points(&self.pressed, rgb, (0, 0, f.width));
+            let areas = changed_areas(points.filter(|&at| !hidden(at)), 8);
+            // A caret only tells something where the click fell: in its field, or near its
+            // point in a window that draws its own fields.
+            let field = widget.zip(proof.positioned_program_click.get());
+            let field = field.map(|(widget, point)| match widget {
+                EVERYWHERE => around(point),
+                _ => widget,
+            });
+            let told = |area: &x11::SurfaceRect| {
+                wider_than_caret(area) || field.is_some_and(|field| adjoin(area, &field, 0))
+            };
+            let first = |area| {
+                let old = self.areas.iter().find(|(old, _)| adjoin(old, area, 0));
+                old.map_or(now, |(_, at)| *at)
+            };
+            let areas = areas.iter().filter(|area| told(area));
+            self.areas = areas.map(|area| (*area, first(area))).collect();
+        }
+        let first = self.areas.iter().map(|(_, at)| *at).min();
+        first.map_or(now >= REPAINT, |first| {
+            self.last.0.elapsed() >= STILL || now >= first + REPAINT
+        })
+    }
+}
 
 type HoverTerminal<'a> = dyn Fn(Stamp, &StepWindow<'_>) -> Result<bool> + 'a;
 type HoverCapture<'a> = dyn FnMut() -> Result<Vec<u8>> + 'a;
@@ -10000,8 +10332,11 @@ struct RasterDispatch<'a, 'x> {
 
 #[derive(Default)]
 struct BrowserPress {
+    /// The box of the listed control under a click.
+    control: Option<x11::SurfaceRect>,
     point: Option<run_grounding::BrowserRegion>,
     scoped: Option<ScopedBrowserPress>,
+    canvas_double: Option<BrowserRasterReadback>,
 }
 
 /// A guarded Browser press can witness prompt paint adjacent to a click or
@@ -12412,6 +12747,8 @@ struct RasterDwell {
     stable_for: Duration,
     first: Option<RasterAnchor>,
     scoped_paint: Option<ScopedBrowserPaint>,
+    /// The press has its witness, which every later sample must keep.
+    witnessed: bool,
 }
 
 impl RasterDwell {
@@ -12420,6 +12757,7 @@ impl RasterDwell {
             stable_for,
             first: None,
             scoped_paint: None,
+            witnessed: false,
         }
     }
 
@@ -12511,8 +12849,8 @@ impl RasterDwell {
         probe: RasterProbe<'_>,
         validate: impl FnOnce() -> Option<(Instant, Option<ReceiverSuccessor>)>,
     ) -> Result<Option<(RasterCandidate, Option<ReceiverSuccessor>)>> {
-        let scoped_delivery = self.scoped_paint.is_some() && proof.dispatched.get();
-        if !scoped_delivery && !proof.changed(probe.rgb, gesture, None) {
+        let witnessed = self.witnessed && proof.dispatched.get();
+        if !witnessed && !proof.changed(probe.rgb, gesture, None) {
             self.reset();
             return Ok(None);
         }
@@ -12581,6 +12919,10 @@ struct RasterProof {
     // Both Program and unbound Browser clicks can use this checked point.
     positioned_program_click: std::cell::Cell<Option<(u16, u16)>>,
     pre_input_rgb: std::cell::RefCell<Option<Vec<u8>>>,
+    /// The X window of the control under a Program click, or `EVERYWHERE` when it has none.
+    widget: Cell<Option<x11::SurfaceRect>>,
+    /// The whole window under each grab of a Program click, the last one at its press.
+    window_rgb: RefCell<Vec<Vec<u8>>>,
     hover_tail: std::cell::RefCell<RasterHoverTail>,
     receiver: RefCell<Option<RasterReceiver>>,
     successor_basis: std::cell::RefCell<Option<SuccessorBasis>>,
@@ -12792,6 +13134,8 @@ impl RasterProof {
             gesture_endpoints: std::cell::Cell::new(None),
             positioned_program_click: std::cell::Cell::new(None),
             pre_input_rgb: std::cell::RefCell::new(None),
+            widget: Cell::new(None),
+            window_rgb: RefCell::default(),
             hover_tail: std::cell::RefCell::new(RasterHoverTail::NotRequired),
             receiver: std::cell::RefCell::new(None),
             successor_basis: std::cell::RefCell::new(None),
@@ -12831,7 +13175,9 @@ impl RasterProof {
             return None;
         }
         match *gesture {
-            Gesture::Click(x, y) => Some([(x, y); 2]),
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                Some([(x, y); 2])
+            }
             Gesture::Pointer(PointerAction::Drag(from, to)) => Some([from, to]),
             _ => None,
         }
@@ -12850,6 +13196,46 @@ impl RasterProof {
             .and_then(RasterReceiver::control)
             .is_none_or(|r| r.view.role == "button" && r.view.name.as_deref() == Some(""))
             .then_some(point)
+    }
+
+    /// Where the points that count answer a press at this point: in a changed patch, wider
+    /// than a caret, that covers it. In a low widget, which is one control, any such patch
+    /// answers. The edge does not count: a focus paints its ring there. Where the window draws
+    /// its own controls, only the paint at the height of the point tells: a ring is hollow
+    /// there, whatever touches it from outside. Empty without an answer.
+    fn pressed_area<P: Iterator<Item = [i64; 2]>>(
+        &self,
+        counted: impl Fn() -> P,
+        point: (u16, u16),
+    ) -> x11::SurfaceRect {
+        let Some(widget) = self.widget.get() else {
+            return around(point);
+        };
+        let point = <[u16; 2]>::from(point).map(i64::from);
+        let pressed = |&area: &x11::SurfaceRect| x11::covers(area, point);
+        let patches = |within, gap| {
+            let points = counted().filter(|&at| x11::covers(within, at));
+            changed_areas(points, gap).into_iter()
+        };
+        // A window that draws its own controls has only the patch to tell their edge from.
+        // The closest one is taken first, or a ring would be read with the label beside it.
+        let control = match widget {
+            EVERYWHERE => patches(widget, 4)
+                .find(pressed)
+                .or_else(|| patches(widget, 8).find(pressed)),
+            _ => Some(widget),
+        };
+        let answer = control.and_then(|[left, top, right, bottom]| {
+            let low = widget != EVERYWHERE && bottom - top < 2 * RASTER_CLICK_RADIUS as i64;
+            let edge = (right - left).min(bottom - top).div_euclid(8).min(4);
+            let (mut top, mut bottom) = (top + edge, bottom - edge);
+            if widget == EVERYWHERE {
+                (top, bottom) = (top.max(point[1] - 3), bottom.min(point[1] + 4));
+            }
+            patches([left + edge, top, right - edge, bottom], 8)
+                .find(|area| wider_than_caret(area) && (low || pressed(area)))
+        });
+        answer.unwrap_or_default()
     }
 
     fn hover_clean(&self, pre_input: Option<&[u8]>) -> bool {
@@ -12905,22 +13291,21 @@ impl RasterComparator<'_> {
             self.mask.is_some_and(|(_, mask)| mask[row * width + col])
                 || popups.iter().any(|&rect| x11::covers(rect, point))
         };
+        // The one definition of a pixel that counts: it differs from the look and from the
+        // sample before the press, and is not excluded.
+        let counted = || {
+            changed_points(live_before, after, (x, y, w)).filter(|&[px, py]| {
+                let (col, row) = (px as usize - usize::from(x), py as usize - usize::from(y));
+                let at = (row * width + col) * 3;
+                proof.before_rgb[at..at + 3] != after[at..at + 3] && !excluded(col, row)
+            })
+        };
+        let own = positioned_click.map(|point| proof.pressed_area(counted, point));
         let (mut left, mut top, mut right, mut bottom) = (width, usize::from(h), 0, 0);
         let mut count = 0;
-        for (index, ((before, live_before), after)) in proof
-            .before_rgb
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(live_before.as_chunks::<3>().0)
-            .zip(after.as_chunks::<3>().0)
-            .enumerate()
-        {
-            let (col, row) = (index % width, index / width);
-            if before == after || live_before == after || excluded(col, row) {
-                continue;
-            }
-            let (px, py) = (usize::from(x) + col, usize::from(y) + row);
+        for [px, py] in counted() {
+            let (px, py) = (px as usize, py as usize);
+            let (col, row) = (px - usize::from(x), py - usize::from(y));
             if effect_bounds
                 .is_some_and(|bounds| !crate::atspi::contains(bounds, (px as i32, py as i32, 1, 1)))
             {
@@ -12928,10 +13313,7 @@ impl RasterComparator<'_> {
             }
             // Require action-local evidence within the caller's region. The
             // full region still has to stabilize and match the recapture.
-            if positioned_click.is_some_and(|(x, y)| {
-                px.abs_diff(usize::from(x)) >= RASTER_CLICK_RADIUS
-                    || py.abs_diff(usize::from(y)) >= RASTER_CLICK_RADIUS
-            }) {
+            if own.is_some_and(|own| !x11::covers(own, [px as i64, py as i64])) {
                 continue;
             }
             if caret.is_some_and(|caret| caret.contains(col, row)) {
@@ -12965,7 +13347,9 @@ impl RasterComparator<'_> {
         if count < 9 || width < 3 || height < 3 {
             return false;
         }
-        if click_dot || width > 16 || height > 40 {
+        // What was pressed in a Program is already told from a caret.
+        let pressed = own.is_some() && proof.widget.get().is_some();
+        if pressed || click_dot || width > 16 || height > 40 {
             return true;
         }
         // Excluding pixels cannot supply the hole that disambiguates a
@@ -13381,12 +13765,18 @@ fn visual_gesture(a: &Action) -> Result<Gesture> {
         }
         "key" | "key_visible" => match a.chord()?.as_slice() {
             [0xffe3, 0x63] if a.kind == "key" => Gesture::Copy,
-            [0xffe3, 0x63] => return Err(Fault::refuse("invalid_clipboard_action")),
             [0xffe3, 0x76] => Gesture::Paste(String::new()),
             keys => Gesture::Chord(keys.to_vec()),
         },
         "type" | "type_visible" => Gesture::VisualText(a.text.clone().unwrap_or_default()),
         "scroll" | "drag" | "right_click" | "double_click" => Gesture::Pointer(a.pointer_action()?),
+        "hold" => {
+            let hold = a
+                .hold
+                .clone()
+                .ok_or_else(|| Fault::refuse("invalid_hold"))?;
+            Gesture::Hold(Box::new(hold), a.point())
+        }
         "copy" => Gesture::Copy,
         "paste" => Gesture::Paste(String::new()),
         _ => return Err(Fault::refuse("unsupported_action")),
@@ -13562,21 +13952,35 @@ impl Visual {
                 _ => visual_gesture(a)?,
             }
         };
-        let clipboard = matches!(gesture, Gesture::Copy | Gesture::Paste(_));
-        if clipboard {
-            x11::clipboard_vacant(&b.x)?;
-            require(b.program.is_some(), "clipboard_display_unproved")?;
-            if let Gesture::Paste(text) = &mut gesture {
-                let clip = b
-                    .clipboard
+        let paste = matches!(gesture, Gesture::Paste(_));
+        let vacant = !paste || x11::clipboard_vacant(&b.x)?;
+        if paste && raster.is_some() {
+            // Only a text field takes what `copy` holds. Anything else gets the key itself.
+            let field = b.owned_browser.is_some()
+                || b.program_edit
                     .as_ref()
-                    .filter(|clip| {
-                        clip.drawable == b.w.xid
-                            && clip.geometry == b.geometry
-                            && clip.generation <= b.control
-                    })
-                    .ok_or_else(|| Fault::refuse("clipboard_source_unproved"))?;
-                text.clone_from(&clip.text);
+                    .and_then(|edit| edit.publication.as_ref()?.snapshot().ok())
+                    .is_some_and(|view| {
+                        let target = ProgramEdit::raster_target(view, &gesture);
+                        matches!(target, Ok(Some(ProgramTarget::Editable(_))))
+                    });
+            // A pasting key takes what `copy` holds unless a program offers a newer copy.
+            gesture = match b.held_copy().filter(|_| vacant && field) {
+                Some(text) => Gesture::Paste(text.into()),
+                None => Gesture::Chord(vec![0xffe3, 0x76]),
+            };
+        }
+        let clipboard = matches!(gesture, Gesture::Copy | Gesture::Paste(_)) && raster.is_none();
+        if clipboard {
+            require(b.program.is_some(), "clipboard_display_unproved")?;
+            if !vacant {
+                b.adopt_clipboard()?;
+            }
+            if let Gesture::Paste(text) = &mut gesture {
+                *text = b
+                    .held_copy()
+                    .ok_or_else(|| Fault::refuse("clipboard_source_unproved"))?
+                    .into();
             }
         }
         if (raster.is_some() || clipboard)
@@ -13706,6 +14110,15 @@ impl Visual {
         if ack.is_ok() || b.uncertain {
             record["dispatch_count"] = json!(1);
         }
+        let windows = raster.as_ref().map(|proof| proof.window_rgb.take());
+        let mut windows = windows.unwrap_or_default();
+        if let Some(first) = windows.first() {
+            // Nothing was sent since the look, so the program changed this by itself.
+            let areas = changed_areas(changed_points(pixels, first, (0, 0, before.width)), 8);
+            let restless = &mut b.dead.restless;
+            restless.extend(areas.into_iter().map(|area| (source.xid, area)));
+            restless.drain(..restless.len().saturating_sub(8));
+        }
         record["ack"] = ack?.0;
         // A Program input can open or close a window. A Run proves its own steps, and a save has
         // its own readback. The window set still dates from the last refresh before the input.
@@ -13727,6 +14140,12 @@ impl Visual {
                 held: false,
                 foreign: false,
             });
+        }
+        if let Some(reason) = record["ack"]["hold"]["stopped"].as_str().map(str::to_owned) {
+            // Whoever ended the hold gets the session without a wait for its effect.
+            record["status"] = json!("unproved");
+            record["reason"] = json!(reason);
+            return Ok(());
         }
         if matches!(gesture, Gesture::Copy) {
             record["effect"] = json!({"kind":"private-clipboard-copy",
@@ -13824,10 +14243,21 @@ impl Visual {
             },
         );
         let settle_program_ax = ax_fallback.is_none() && !positioned_click;
-        let download_triggered = |b: &Binding| {
-            b.owned_browser
-                .as_ref()
-                .is_some_and(|browser| browser.port.download_triggered())
+        // A startup dialog that closes is awaited below.
+        let pressed = windows.pop().filter(|_| startup.is_none());
+        let mut changes = pressed.map(|pressed| ClickChanges {
+            pressed,
+            areas: Vec::new(),
+            last: (acknowledged, String::new()),
+        });
+        // The file that a click by position got is its effect, whatever was painted.
+        // A Run step proves its own region.
+        let downloads = |b: &mut Binding| {
+            hover.is_none()
+                && !matches!(gesture, Gesture::Pointer(PointerAction::DoubleClick(_)))
+                && b.owned_browser.as_mut().is_some_and(|browser| {
+                    owned_cdp_deadline(&mut browser.port).is_ok() && browser.port.click_downloads()
+                })
         };
         let settle = || -> Result<Option<Frame>> {
             let modal = focus.is_some();
@@ -13854,6 +14284,7 @@ impl Visual {
                 (None, None)
             };
             let prompt_browser_paint = click_paint.is_some() || scoped_paint.is_some();
+            dwell.witnessed = prompt_browser_paint;
             dwell.scoped_paint = scoped_paint;
             if let Some(proof) = &raster {
                 b.dead.raster = Some(RasterFence {
@@ -13937,11 +14368,15 @@ impl Visual {
                                 b.dead.main_lost = true;
                             }
                         }
-                        let browser_transition = b.owned_browser.is_some()
-                            && matches!(
-                                e.code.as_str(),
-                                "rotated_document" | "foreign_or_failed_reply"
-                            );
+                        // A tab that this input opened can close again, as when it becomes a file.
+                        let browser_transition =
+                            b.owned_browser
+                                .as_ref()
+                                .is_some_and(|browser| match e.code.as_str() {
+                                    "rotated_document" | "foreign_or_failed_reply" => true,
+                                    "stale_target" => browser.port.opened_tab(),
+                                    _ => false,
+                                });
                         let pending = browser_transition
                             || matches!(
                                 e.code.as_str(),
@@ -14018,6 +14453,9 @@ impl Visual {
                             && record["dispatch_count"] == 1,
                         "unjoined_effect",
                     )?;
+                    let over = changes
+                        .as_mut()
+                        .is_some_and(|changes| changes.see(&f, &bytes, proof, acknowledged));
                     if dwell.interrupted(&mut b.dead) {
                         if let Some(mut trial) = b.dead.raster_trial.take() {
                             if RasterSource::read(b, &f).as_ref() == Some(&trial.mask.source)
@@ -14088,7 +14526,7 @@ impl Visual {
                     if let Some(reason) = ax_fallback {
                         record["effect"]["ax_fallback"] = json!(reason);
                     }
-                    if download_triggered(b) {
+                    if downloads(b) {
                         authority_live()?;
                         return Ok(None);
                     }
@@ -14193,11 +14631,23 @@ impl Visual {
                                 .expect("browser readback")
                                 .proves_raster(&b.x, &b.w, &f.frame_id, readback)
                         })?;
-                        if download_triggered(b) {
+                        if downloads(b) {
                             authority_live()?;
                             return Ok(None);
                         }
                         if proved {
+                            let needs_canvas = unbound_browser_pointer && !prompt_browser_paint;
+                            let canvas_proved = needs_canvas
+                                && browser_press
+                                    .canvas_double
+                                    .as_ref()
+                                    .is_some_and(|readback| {
+                                        b.owned_browser
+                                            .as_mut()
+                                            .expect("owned Browser")
+                                            .proves_raster(&b.x, &b.w, &f.frame_id, readback)
+                                            .is_ok_and(|proved| proved)
+                                    });
                             // Fence through the last readback on the same connection.
                             // Never promote G if a drain raced its pixels.
                             b.x.get_input_focus()?.reply()?;
@@ -14212,7 +14662,7 @@ impl Visual {
                             if Instant::now() >= until {
                                 break;
                             }
-                            if unbound_browser_pointer && !prompt_browser_paint {
+                            if needs_canvas && !canvas_proved {
                                 // Leave the probe armed across interrupted dwell retries.
                                 // Only the ordinary, fenced F/G pair may cast a shadow vote.
                                 #[cfg(test)]
@@ -14244,9 +14694,8 @@ impl Visual {
                                             )
                                             .ok()?;
                                         authority_live().ok()?;
-                                        (Instant::now() < until
-                                            && !browser.port.download_triggered())
-                                        .then_some(vote)
+                                        (Instant::now() < until && !browser.port.click_downloads())
+                                            .then_some(vote)
                                     })();
                                     if let Some(vote) = vote {
                                         if let Some(report) = tests::CANVAS_VOTE.take() {
@@ -14264,11 +14713,7 @@ impl Visual {
                                 record["effect"]["before_document_id"] = json!(before);
                                 record["effect"]["after_document_id"] = json!(after);
                                 if let Some(paint) = &click_paint {
-                                    paint.record(
-                                        &mut record["effect"],
-                                        &after,
-                                        &proof.before_sha256,
-                                    );
+                                    paint.record(&mut record["effect"], &after, (&f, &bytes))?;
                                 }
                                 if let Some(paint) = &dwell.scoped_paint {
                                     record["effect"]["document_id"] = json!(after);
@@ -14279,9 +14724,10 @@ impl Visual {
                                     record["effect"]["pressed_mono_ns"] = json!(paint.pressed_ns);
                                     record["effect"]["paint_mono_ns"] = json!(paint.paint_ns);
                                 }
-                                if readback
-                                    .as_ref()
-                                    .is_some_and(BrowserRasterReadback::reports_semantic)
+                                if canvas_proved
+                                    || readback
+                                        .as_ref()
+                                        .is_some_and(BrowserRasterReadback::reports_semantic)
                                 {
                                     record["effect"]["semantic_readback"] = json!("cdp");
                                 }
@@ -14344,7 +14790,11 @@ impl Visual {
                             return Ok(None);
                         }
                     }
-                    if !wake.retry(b, &mut dwell, until)? {
+                    // A named receiver can answer in its accessibility tree a little later.
+                    let answered = positioned_click || acknowledged.elapsed() >= RASTER_STABILITY;
+                    if over && answered && dwell.first.is_none()
+                        || !wake.retry(b, &mut dwell, until)?
+                    {
                         break;
                     }
                     continue;
@@ -14601,9 +15051,67 @@ impl Visual {
             }
             other => other,
         };
-        if raster.is_some() && matches!(effect, Ok(None)) && download_triggered(b) {
-            record["status"] = json!("unproved");
-            record["reason"] = json!("download_unproved");
+        if raster.is_some()
+            && matches!(effect, Ok(None))
+            // Without a frame after the input there is no view to join the file to.
+            && record["effect"]["after"].is_object()
+            && downloads(b)
+            && let Some(row) = b
+                .owned_browser
+                .as_mut()
+                .and_then(|browser| browser.port.clicked_download())
+        {
+            if record["effect"]["region_changed"] != true {
+                record["effect"]["kind"] = json!("browser-download");
+            }
+            record["effect"]["download"] = row;
+            if let Some(record) = record.as_object_mut() {
+                record.remove("status");
+                record.remove("reason");
+            }
+        }
+        if let Some(ClickChanges { mut areas, .. }) = changes.filter(|c| !c.areas.is_empty()) {
+            let settled = record["effect"]["region_changed"] == true;
+            if settled || record["reason"] == "region_change_unproved" {
+                areas.sort_by_key(|([x, y, right, bottom], _)| (x - right) * (bottom - y));
+                let repeats = |area| {
+                    b.dead
+                        .restless
+                        .iter()
+                        .any(|(xid, old)| *xid == source.xid && adjoin(old, area, 0))
+                };
+                let boxes = areas.iter().take(3).map(|(area, at)| {
+                    let [x, y, right, bottom] = area;
+                    let mut entry = json!({"x":x,"y":y,"w":right - x,"h":bottom - y,"after_ms":at.as_millis() as u64});
+                    if repeats(area) {
+                        entry["repeats"] = json!(true);
+                    }
+                    entry
+                });
+                record["effect"]["changed"] = boxes.collect();
+                if !settled {
+                    let point = match gesture {
+                        Gesture::Click(x, y)
+                        | Gesture::Pointer(
+                            PointerAction::RightClick((x, y)) | PointerAction::DoubleClick((x, y)),
+                        ) => Some([i64::from(x), i64::from(y)]),
+                        _ => None,
+                    };
+                    let smallest = areas
+                        .iter()
+                        .min_by_key(|(area @ [x, y, right, bottom], _)| {
+                            (repeats(area), (right - x) * (bottom - y))
+                        });
+                    record["reason"] = if point
+                        .zip(smallest)
+                        .is_some_and(|(point, (area, _))| x11::covers(*area, point))
+                    {
+                        json!("changed_at_point")
+                    } else {
+                        json!("changed_elsewhere")
+                    };
+                }
+            }
         }
         let effect = if focus.is_some() {
             let receipt = b.finish_activation(effect.as_ref().ok().and_then(Option::as_ref));

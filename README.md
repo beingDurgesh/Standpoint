@@ -8,14 +8,14 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.40 supports exact text in Browser editors, bounded Runs that press several buttons using page conditions, and live session windows with human control. Full installed qualification is pending. [Release notes](CHANGELOG.md#0040--2026-12-22)
+Version 0.0.41 adds owned Browser downloads, held keys and pointer motion, and clearer feedback when a Program click changes the window. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0041--2026-12-23)
 
 | Surface | Evidence |
 |---|---|
 | Owned Chrome and Program | Installed checks exercised fresh Chrome field input, private clone cleanup and gedit insertion and save. Fixtures cover Chrome autocomplete, stable click geometry, tabs, dialogs, history and refusals, plus Program targets, audited Terminal and LibreOffice launchers, Calc, visual keys and trusted `/usr/games` discovery. Real-account input remains open. |
 | MCP and session lifecycle | Installed discovery, explicit close and EOF cleanup. Fixtures cover capabilities, replay, raw/MCP parity, nested and opaque close contexts, short waits and rejoin, compact observations and OCR line boxes. Spanish audit OCR accuracy remains open. |
 | Prepared and saved VM consoles | Fixtures cover graphical guests, saved VNC/SPICE binding and replay, QEMU serial poweroff and Firecracker admission. The external adapted QEMU route saw `INPUT_UNCERTAIN` on Ctrl+D. Installed native guest qualification remains open. |
-| Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` uses staged, attested assets after hosted smoke. A passing `0.0.6` hosted smoke was reported and its receipt is absent. Live end-to-end use with a real AI client remains open. |
+| Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` follows the hosted release qualification workflow. A passing `0.0.6` hosted smoke was reported and its receipt is absent. Live end-to-end use with a real AI client remains open. The abi3 release manifest pins NumPy and Pillow for CPython 3.12, 3.13 and 3.14 on both architectures. [Release qualification](docs/RUNBOOK.md#release-qualification) · [Measured install coverage](docs/AGENT_INSTALL.md#supported-cpython) |
 
 The truth map links implementations to witnesses and limits. See the live tracker for current open issues. [Truth map](MAP.md) · [Open issues](https://github.com/oguirado/Standpoint/issues?q=is%3Aissue+is%3Aopen)
 

@@ -1870,8 +1870,12 @@ def project_reply_remedy(reply):
         if (isinstance(action, str) and action and
                 (code == "NO_LEASE" or (code == "HOLD" and (reason, action) == ("session_busy", "retry_original")))):
             return reply | recovery | {"next_action": action}
-    if code == "UNPROVED" and (readback := remedy(reply["result"].get("next_action"))) is not None:
-        return reply | readback
+    if code == "UNPROVED":
+        result = reply["result"]
+        reason = detail.get("reason") if isinstance(detail, dict) else None
+        named = result.get("changed") and reason in ("changed_at_point", "changed_elsewhere")
+        if (readback := remedy(reason if named else result.get("next_action"))) is not None:
+            return reply | readback
     if "next_action" in reply:
         recovery = recovery | {"next_action": reply["next_action"]}
     return reply | recovery

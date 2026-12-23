@@ -4600,6 +4600,12 @@ impl Owned {
         }
     }
 
+    /// Another connection to the private display of a browser.
+    pub(crate) fn observe_display(&self) -> Result<X> {
+        let cookie = x11::cookie(&self.dir.join("Xauthority"), self.display)?;
+        x11::connect(self.display, &cookie, None)
+    }
+
     fn allocate_bus_socket(&mut self) -> Result<PathBuf> {
         if self.socket_dir.is_none() && crate::ipc::check_socket_length(&self.bus_socket()).is_err()
         {

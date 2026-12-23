@@ -165,7 +165,7 @@
         "cursor": {"$ref": "#/$defs/ObservationCursor"},
         "include": {
           "type": "array",
-          "description": "Use labels for a compact observation with OCR labels on retained visual marks. In a compact observation, ocr also requests those labels.",
+          "description": "Use labels for a compact observation with OCR labels on retained visual marks, as targets gives by itself when no element of the view has a name. In a compact observation, ocr also requests those labels.",
           "items": {"enum": ["image", "ocr", "structure", "targets", "description", "labels"]},
           "minItems": 1,
           "maxItems": 6,
@@ -666,7 +666,8 @@
       "required": ["stage", "reason"],
       "properties": {
         "reason": {"$ref": "#/$defs/DiagnosticText"},
-        "next_action": {"$ref": "#/$defs/DiagnosticText"}
+        "next_action": {"$ref": "#/$defs/DiagnosticText"},
+        "expected": {"$ref": "#/$defs/DiagnosticText"}
       },
       "oneOf": [
         {
@@ -799,6 +800,10 @@
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
         "next_context": {"$ref": "#/$defs/Session"},
         "observation": true,
+        "changed": {
+          "description": "Window areas that changed after a Program click. No proof that it caused them. repeats: the area also changed earlier without input.",
+          "type": "array", "maxItems": 3, "items": {"type": "object", "required": ["x", "y", "w", "h", "after_ms"]}
+        },
         "windows": {"type": "array", "items": {"type": "object"}}
       },
       "if": {"anyOf": [

@@ -18,6 +18,8 @@ from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
+from standpoint.protocol import chord, clipboard_action
+
 
 _dispatch_trace = ContextVar("program_dispatch_trace", default=None)
 _PROGRAM_READBACK_LIMIT = 64 * 1024 * 1024  # Match the resident's bounded snapshot.
@@ -617,7 +619,7 @@ class ProgramReadback:
 
 def program_interaction(action):
     return action["kind"] == "click" or (
-        action["kind"] == "key" and (action["keysym"] or "").lower() in _KEYS)
+        action["kind"] == "key" and chord(action) in _KEYS)
 
 
 def program_reply(reply, action):
@@ -644,7 +646,7 @@ def startup_successor(terminal):
 def _interaction_witness(observed, action, readback):
     controls = observed.program_controls
     target = None
-    key = (action["keysym"] or "").lower()
+    key = chord(action)
     if readback is None or controls is None or observed.window is None:
         raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "control_readback_unavailable")
     if action["kind"] == "click":
@@ -725,7 +727,7 @@ def _focused_filename(controls):
 def _save_as_enter_focus(window, decision):
     action = decision["action"]
     return (_save_as_window(window)
-            and action["kind"] == "key" and (action["keysym"] or "").lower() == "enter"
+            and action["kind"] == "key" and chord(action) == "enter"
             and action["element_id"] is None
             and decision["expectation"] == {"kind": "state_change", "region": None})
 
@@ -738,7 +740,7 @@ class _GeditSaveAs:
 
     def admit(self, observed, action, document):
         window = observed.window
-        key = (action.get("keysym") or "").lower()
+        key = chord(action)
         kind = action["kind"]
         if window is None:
             return None, None, None
@@ -873,7 +875,6 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     from standpoint import computer_use as cu
     from standpoint.coordinator import Settlement
     from standpoint.observation import RASTER_ACTIONS, program_editable
-    from standpoint.protocol import clipboard_action
     from standpoint.session import json_bytes, require
 
     meta = observed.metadata
@@ -889,7 +890,7 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
     interaction = program_interaction(action)
     raster = action["kind"] in RASTER_ACTIONS
     clipboard = clipboard_action(action)
-    save_key = action["kind"] == "key" and (action["keysym"] or "").lower() == "ctrl+s"
+    save_key = action["kind"] == "key" and chord(action) == "ctrl+s"
     save = save_key and command is None
     controls = target = edit = None
     if clipboard is not None:
@@ -947,7 +948,8 @@ def _execute_edit(client, run, observed, decision, identity, cancellation, *, do
         nonlocal original_reply
         if raster and not rejoin and cancellation.is_set():
             raise ProgramActionRefused("CANCELLED")
-        if raster and not rejoin and getattr(cancellation, "request_scoped", False):
+        # A hold can end while its request is still in flight.
+        if raster and not rejoin and (getattr(cancellation, "request_scoped", False) or action["kind"] == "hold"):
             control = client.proposal_control(raw)
             cancellation.attach_native(control)
             try:

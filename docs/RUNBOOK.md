@@ -10,7 +10,7 @@ Select targets from a fresh `standpoint_observe` reply. Send `mode: "execute"` w
 
 For Browser runs, use `result.run.cdp_steps` to match the observed target and expected proof. Activations and Enter use its `activation_min_room_ms`. Use the advertised initial budget for editable focus clicks. The reduced HV042 floor applies to qualified internal rechecks on the same focus probe. An acknowledged raster click can end `UNPROVED` with `region_change_unproved` when click-bound readback is missing. Before typing into a retained native datalist target, check the top-level `limitations` in `standpoint_observe` for `unproved_browser_popup:datalist-<id>`. Use individual proposals for Browser selects and to prove a script button's change. A Run can only [press it without proof](#press-a-button-without-proof). Public Run reserves `skill`, `chain`, `settlement` and `max_in_flight`. [Route evidence](../MAP.md#bounded-runs-over-mcp)
 
-Match each target to its actions and proof. Issued IDs take `click`, `type` or `key` with `state`, `value` or `document`. A `point` or `match` takes `click_at`, `right_click`, `scroll`, `type` or `key` with `region`. Serial plans use `session`. For a form, click each field, type into the same ID, then submit once. In a Browser, observe again after a `point` step before using IDs. A plan that mismatches them returns `REFUSED` before input with `result.path`, such as `/steps/1/target`, and the admitted kinds in `result.expected`. If `next_action` offers the same context, correct that step and execute with a new `run_id` without observing again. Otherwise observe first. [Run proof routes](../MAP.md#bounded-runs-over-mcp)
+Match each target to its actions and proof. Issued IDs take `click`, `type` or `key` with `state`, `value` or `document`. A `point` or `match` takes `click_at`, `right_click`, `scroll`, `type`, `key` or `hold` with `region`. Serial plans use `session`. For a form, click each field and type into the same ID, then observe and submit in a [new Run](#press-only-in-the-first-step). In a Browser, observe again after a `point` step before using IDs. A plan that mismatches them returns `REFUSED` before input with `result.path`, such as `/steps/1/target`, and the admitted kinds in `result.expected`. If `next_action` offers the same context, correct that step and execute with a new `run_id` without observing again. Otherwise observe first. [Run proof routes](../MAP.md#bounded-runs-over-mcp)
 
 To wait for a Browser answer, send a `wait` step with one of these `wait_until` predicates. Name the pane with the issued ID of any control inside it.
 
@@ -20,6 +20,12 @@ To wait for a Browser answer, send a `wait` step with one of these `wait_until` 
 ```
 
 The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around that control, or the page. `appears` needs one new visible match. `text_stable` needs text that differs from the start of the wait and then stays the same. `result.receipts[].matched` gives the match and its box, or the digest, length and stable time of the text. A pause in a stream also satisfies `text_stable`, so prefer `appears` when the page adds a control at the end. For a wait longer than one step, observe after `wait_unmet` and send the same predicate again, with the same container ID even when that control left the view. The first baseline holds until input is sent, so an answer that arrives between two Runs still counts. Observe before starting: what is already there never matches. `ambiguous_target`, `container_lost` and `rotated_document` end the wait early.
+
+### Press only in the first step
+
+A press is a click on a button, link, menu entry or drop-down, Enter (also in a text area), a shortcut, or any click or typing at a `point` or `match`. It can send, pay, delete or overwrite, so a Browser or Program Run sends one only as its first step, on the screen you have just observed. Later steps may wait, assert, scroll, click into a text field, type into it, and use `ctrl+a`, `ctrl+shift+home`, `left`, `right`, `home`, `end`, `backspace`, `delete`, `ctrl+z` and `ctrl+y` in it.
+
+A later press is not sent. The Run returns `STOPPED`, and the receipt at `result.stop_index` has `reason: "look_first"` and `dispatch_count: 0`. The steps before it stand, so a form is filled in and waits for its submit. Observe, check the screen and send the press as the first step of a new Run. This also holds after a press whose `wait_until` was met. A page that saves or sends by itself while text is typed stays outside this rule.
 
 ### Press a button without proof
 
@@ -32,7 +38,7 @@ Nothing can prove beforehand what a menu, Load more or script Save button will d
 
 The click goes once to any issued control that is not a text field or select, and needs the route's `min_room_ms`. Its step is always `UNPROVED` with `native_outcome: "delivered"`. Without `wait_until` the Run stops there, and `reason` tells what the page showed: `effect_unproved` when it changed during the click, `browser_click_effect_unobserved`, `browser_dom_changed_before_press`, `rotated_document` or `js_dialog_open`.
 
-With `wait_until`, the Run goes on once `appears`, `text_stable` or a `node` property such as `expanded` is met in the same document. A `node` state that already holds returns `condition_already_met` and sends nothing. The condition proves a state of the page, not that the click caused it: a page that adds the match by itself, or redraws it after different text, meets it too. After `wait_unmet`, observe and send the same predicate in a `wait` step. Its baseline is still the one from before the click, and a later click that is refused unsent keeps it. Observe again to use a control that the click added.
+The click must be the first step. With `wait_until`, the Run goes on once `appears`, `text_stable` or a `node` property such as `expanded` is met in the same document. A `node` state that already holds returns `condition_already_met` and sends nothing. The condition proves a state of the page, not that the click caused it: a page that adds the match by itself, or redraws it after different text, meets it too. After `wait_unmet`, observe and send the same predicate in a `wait` step. Its baseline is still the one from before the click, and a later click that is refused unsent keeps it. Observe again to use a control that the click added.
 
 ### Read the reply
 
@@ -73,11 +79,11 @@ Chrome singleton sockets and relocated private endpoints use the MCP process's `
 
 For `HOLD`, follow the stated retry delay and remedy. A session-open `HOLD` with reason `active_session_limit` or `display_range_exhausted` is terminal for that request ID. Follow `close_session_and_submit_new_request` to free capacity and open with a fresh ID. [MCP transport interruption](#mcp-transport-interruption)
 
-To recover a visual mark crowded out of a compact view, call `standpoint_observe` with the latest verified session binding. If open used `ready_include`, pass `include: ["targets"]` to lift the compact cap and include visual marks. If open omitted `ready_include`, pass `include: ["targets", "labels"]` to include visual marks. Use the recovered mark ID with the fresh reply's top-level `context`. You can also page a current compact view by passing its `next_cursor` as `cursor`. Use the paged mark ID with the original observation's top-level `context`.
+To recover a visual mark crowded out of a compact view, call `standpoint_observe` with the latest verified session binding. If open used `ready_include`, pass `include: ["targets"]` to lift the compact cap and include visual marks. If open omitted `ready_include`, pass `include: ["targets", "labels"]` to include visual marks in a view with named elements. Use the recovered mark ID with the fresh reply's top-level `context`. You can also page a current compact view by passing its `next_cursor` as `cursor`. Use the paged mark ID with the original observation's top-level `context`.
 
 If the successor is absent, focus or the document changed, or a proposal returns `STALE_FRAME`, `invalid_context` or `mixed_forms`, call `standpoint_observe` with the latest verified session binding. Select the target again and use the fresh view's context in one proposal form. After a historical reply without current context or a `NO_LEASE` refusal, recover authority first. For `HOLD` with reason `session_busy` and next action `retry_original`, wait for `retry_after_ms` and retry the same proposal. On `INPUT_UNCERTAIN`, recover the original delivery before further input, then observe from current authority.
 
-`UNPROVED` with `delivered` means that the input arrived and its effect was not proved. The session goes on, whatever the window did. Read the application independently before choosing the next action, and never repeat the input on this reply alone. Follow `result.next_action`: `read_result_observation` names a usable view in the same reply. Observe again for a late effect. MU38 Lab fixtures settled Browser canvas clicks and drags when prompt paint was tied to the press or swept path and the perimeter stayed stable. Timer, fade and outside paint controls stayed `UNPROVED`. The installed reproduction remains pending. [Canvas and hover evidence](../MAP.md#promises) · [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
+`UNPROVED` with `delivered` means that the input arrived and its effect was not proved. The session goes on, whatever the window did. Read the application independently before choosing the next action, and never repeat the input on this reply alone. Follow `result.next_action`: `read_result_observation` names a usable view in the same reply. Observe again for a late effect. MU38 Lab fixtures settled Browser canvas clicks and drags when prompt paint was tied to the press or swept path and the perimeter stayed stable. Timer, fade and outside paint controls stayed `UNPROVED`. For a Browser button, name its own box as the region. Another text or mark on the button proves the click. Its hover, focus and press colours, or a change beside it, do not. The installed reproduction remains pending. [Canvas and hover evidence](../MAP.md#promises) · [Issue #56](https://github.com/oguirado/Standpoint/issues/56)
 
 After `CLEANUP_UNPROVED`, repeat `standpoint_session_close` on the same connection with the same opaque context and a fresh `request_id`. Replaying the original ID retrieves its recorded outcome. When `error_detail.reason` is `program_residual`, `error_detail.next_action` names remaining custody and reports the disposition of the private display. After `CLOSED`, the original ID can still recover a retained reply and cleanup authority is retired.
 
@@ -91,7 +97,7 @@ An owned Browser view may carry `browser_visual_pending` even with CDP targets. 
 
 For Program structure, inspect `ax_coverage` when present. Its scope is `window` or `spreadsheet`. A `partial` walk carries reasons and `omitted_subtrees`. `ax_viewport_unproved` means the walk could not enclose a viewport and its controls may be unread. `ax_click_inventory_changed` reports a separate change to the click inventory. A label-bound click needs complete control readback, and the native receiver rechecks its extents before input. [Observation schema](../contracts/observation-v1.schema.json) · [Program evidence](../MAP.md#promises)
 
-Compact observations with CDP or AT-SPI targets return visual mark geometry without labels by default. When retained marks are unlabeled for this reason, the reply includes `visual_marks.labels = "on_request"` and the `mark_labels_on_request` limitation. Request `include: ["labels"]` for mark labels or include `"ocr"` in a compact view for labels and a separate full-frame OCR read. Views without semantic targets label their visual marks by default. Each compact page batches the crops that need Tesseract, which reads each crop on its own OCR page. Labels describe the current frame. Action verification uses its own effect evidence.
+Compact observations with named CDP or AT-SPI targets return visual mark geometry without labels by default. When retained marks are unlabeled for this reason, the reply includes `visual_marks.labels = "on_request"` and the `mark_labels_on_request` limitation. Request `include: ["labels"]` for mark labels or include `"ocr"` in a compact view for labels and a separate full-frame OCR read. Views without semantic targets label their visual marks by default. When no element of a Program or Browser view has a name, `include: ["targets"]` alone brings the visual marks with their labels. Labels that would pass the deadline of that view are left out with `ocr_timeout`. Each compact page batches the crops that need Tesseract, which reads each crop on its own OCR page. Labels describe the current frame. Action verification uses its own effect evidence.
 
 When a compact Browser or Program view returns `next_cursor`, call `standpoint_observe` with that value as `cursor`, the view's session binding fields and a fresh `request_id`. Choose `include` and `ocr_languages` on the initial observe. Each continuation returns the next `targets`, the issuing `observation_id` and `frame_id`, and the remaining row count in `targets_omitted`. The last page has a remaining count of zero [MEASURED]. The initial view carries AX coverage and counts visual mark omissions, including marks omitted from the first page. Page `limitations` and target `label_reason` report OCR limits independently. A replacement frame, custody change or expiry ends paging. On `STALE_FRAME`, start with a fresh observe. [Control schema](../contracts/control-v2.schema.json)
 
@@ -109,6 +115,22 @@ The reply has the rendered text of one page, its `page` number, the number of `p
 
 Field values, hidden elements and frames are not in the text. `limitations` names frames and shadow roots that were left out, and transparent text that was not. Masked text, a credential editor or an invisible one with content inside the pane refuses with `sensitive_text`. The text is an observation. It proves no effect of an earlier input.
 
+### Download a file
+
+Click the link or button as any other control, by name, by position or in a Run. When the click started a download, the reply is `SETTLED` and `result.effect.download` tells what Chrome reported.
+
+```json
+{"name": "invoice.pdf", "state": "finished", "bytes": 48213, "path": "/.../downloads/invoice.pdf"}
+```
+
+`state` is `started`, `finished` or `canceled`. The call waits half a second for a small file. A longer one is `started`, and `result.downloads` of the next observation has its final state. That list holds the newest eight files of the session, also those that the page saved by itself. `path` appears with `finished`.
+
+The folder is private to the session, also with a copied or a persistent profile, and never the user's own. Closing the session cancels what still runs and removes the folder with its finished files, so copy what you need first. The files of one session may hold 2 GiB together. Standpoint cancels a file that would exceed that, with `reason: "size_limit"`. It opens and runs nothing.
+
+A page suggests a name and no path. Separators and control characters become `_`, a leading dot is dropped and a name that exists gets a number.
+
+A click is proved by a file only when the page asked for it with that click. `UNPROVED` with a new row in `downloads` means that the connection was not seen, for example when the page first fetched the data. The first file that a page saves by itself within 50 ms of the click cannot be told from one that the click asked for. In a Run, the click stops with reason `download_started` or, with `wait_until`, goes on when its own condition is met. A browser that the user lent keeps its own download settings.
+
 ### Insert exact text
 
 Read `capabilities.actions`, `capabilities.effects` and `limitations` on a fresh observation. Use `type_visible` with that observation's context and a region covering the focused editor. In an owned Browser, a region that shares no area with the focused field returns `REFUSED` with `focused_field_outside_region` and `dispatch_count=0`. Click the intended field, observe again and resubmit. The text is normalized to NFC and accepts up to 1,024 UTF-8 bytes [CITED] after normalization. The semantic `type` proposal accepts ASCII and has its own receiver rules.
@@ -117,19 +139,59 @@ Read `capabilities.actions`, `capabilities.effects` and `limitations` on a fresh
 |---|---|---|
 | Owned Chrome text input | `exact-text-single-line` | Plain text. The owned field and document must still match. |
 | Owned Chrome textarea | `exact-text-multiline` | Plain text, line feeds and literal tabs. CDP inserts text outside the X keymap and verifies the value and selection. |
-| Owned Program with a focused single-line AT-SPI editor | `exact-text-single-line` | Plain text. The active X keymap supplies available strokes. Other Unicode uses an available private clipboard and exact value and caret readback. |
-| Owned Program with a focused multiline AT-SPI editor | `exact-text-multiline` | Plain text, line feeds and literal tabs. Tabs use the private clipboard, whose ownership and recipient are checked at delivery. |
+| Owned Program with a focused single-line AT-SPI editor | `exact-text-single-line` | Plain text. The active X keymap supplies available strokes. Other Unicode uses the clipboard of the session and exact value and caret readback. |
+| Owned Program with a focused multiline AT-SPI editor | `exact-text-multiline` | Plain text, line feeds and literal tabs. Tabs use the clipboard of the session, whose recipient is checked at delivery. |
 | Program without a qualified editable receiver, including unregistered Tk controls | `text_keymap_only` limitation | The active X keymap must represent every stroke. Exact insertion is unproved and literal tabs are refused. |
 
-When `literal_tab_unsupported` appears, focus an eligible multiline editor and observe again before submitting TSV. `key_visible` with `Tab` sends the Tab key for navigation or app shortcuts. A single-line offer reports `multiline_text_unsupported` for line feeds. When no exact receiver is witnessed, Browser raster actions can still send supported keymap strokes within the owned surface.
+When `literal_tab_unsupported` appears, focus an eligible multiline editor and observe again before submitting TSV. `key` or `key_visible` with `Tab` sends the Tab key for navigation or app shortcuts. A single-line offer reports `multiline_text_unsupported` for line feeds. When no exact receiver is witnessed, Browser raster actions can still send supported keymap strokes within the owned surface.
+
+### Press any key or shortcut
+
+`key`, `key_visible` and the `key` step of a visual run take the same form in every owned Browser and Program session: any of `ctrl+`, `alt+`, `shift+` and `super+`, in any order, then one key. A key is a character of the session's layout (`x`, `ñ`, `/`) or a name (`space`, `Return`, `F10`, `Page_Up`, `KP_Enter`). Any other key of the layout is written as its X keysym, such as `0x1008ff14` for play. Shift and the third level key are added when the layout needs them. All keys are up again after the call. Use `type` for text.
+
+`key` reads the effect back where the control allows it. Every other `key` is proved on the whole frame, so prefer `key_visible` with a region when something else on the screen moves. An unknown name returns `unsupported_chord` with the expected form, and a key that the layout lacks returns `unsupported_key`. Nothing is sent for the chords in this table:
+
+| Reason | Where | Chords |
+|---|---|---|
+| `closes_browser_window` | Browser | `Alt+F4`, `Ctrl+W`, `Ctrl+F4`, `Ctrl+Shift+W`, `Ctrl+Shift+Q` |
+| `opens_developer_tools` | Browser | `F12`, `Ctrl+Shift+C`, `Ctrl+Shift+I`, `Ctrl+Shift+J` |
+| `opens_browser_window` | Browser | `Ctrl+N`, `Ctrl+Shift+N` |
+| `locks_keyboard` | Everywhere | `Caps_Lock`, `Num_Lock` |
+
+With several tabs open, `Ctrl+W` still closes the current tab when `capabilities.tab_shortcuts` offers it. A borrowed window takes only the keys that its grant names, with neither Super nor the clipboard.
+
+### Hold keys or a button while the pointer moves
+
+`hold` keeps up to four keys and one mouse button down for `ms`, at most 2,000, and moves the pointer meanwhile. Use it to walk and turn, to turn a 3D view with the middle button, to paint or to scrub. Everything is up again when the reply comes, also after an error.
+
+```json
+{"kind": "hold", "ms": 600, "keys": ["w", "shift"], "by": {"dx": 200, "dy": 0, "ms": 80},
+ "taps": [{"button": "left", "at": 100, "ms": 200}], "region": {"x": 0, "y": 0, "w": 800, "h": 600}}
+```
+
+| Member | Meaning |
+|---|---|
+| `keys`, `button` | Held for the whole time. Keys take one name each, like `w`, `space`, `shift` or `f1`. Buttons are `left`, `middle` and `right`. |
+| `by` | Moves by an amount, evenly in steps of 8 ms, over its own `ms` or the whole time. |
+| `path` | Moves along up to 16 points at an even speed. One point stays there. Send `by` or `path`, not both. |
+| `x`, `y` | Where the pointer goes before anything is pressed. Without them a path starts at its first point, and any other hold where the pointer is. |
+| `taps` | At most two keys or buttons that go down at `at` and up after their `ms`, 40 by default. |
+
+`result.delivery.sent` says what went out: the keys, the button, `moved`, the taps and the real `ms`. The view comes after the end, as after any action. A hold does not need the region to look as it did in the observation, because the scene can move by itself. A region that keeps moving stays `UNPROVED`.
+
+A game or a fly mode takes the pointer for itself and reads only relative motion. Use `by` there. The reply then has `pointer: "taken_by_program"`, a point has no effect, and a path returns `pointer_grabbed` unsent. A page that locks the pointer first shows a browser bubble, and holds return `unproved_browser_popup` until it is gone. A Browser hold refuses Ctrl or Alt with another key, and F12.
+
+A person who takes control, a cancelled call or a lost window ends the hold at once. `sent.stopped` names the reason, and `sent.rest` is `unknown`. `ms` and `moved` tell how much had gone out. Nothing is sent again. If the resident itself is killed, a separate process lets go of the keys. A hold needs the private display of its session, so a borrowed window takes none.
+
+In a Run a hold starts at its target and counts as a press. Give its step more time than `ms`.
 
 ### Copy and paste in an owned session
 
-On Profile D, use a compact observation or request `"targets"` and check `capabilities.effects` for `private-clipboard-copy` and `private-clipboard-paste`. Submit `{"kind":"copy"}` with the source observation context. Copy requires a nonempty selection in an eligible text control and a vacant X11 clipboard on the private display. The selected bytes stay in the session and retain their original UTF-8 encoding, up to 1,024 bytes [CITED] of text without control characters.
+On Profile D, use a compact observation or request `"targets"` and check `capabilities.effects` for `private-clipboard-copy` and `private-clipboard-paste`. Submit `{"kind":"copy"}` with the source observation context. Copy requires a nonempty selection in an eligible text control and replaces what a program of the session last cut or copied. The selected bytes stay in the session and retain their original UTF-8 encoding, up to 1,024 bytes [CITED] of text without control characters.
 
-Focus and observe the destination in the same Chrome document or Program drawable. Submit `{"kind":"paste"}` with the new context. The receiver must still match at dispatch. Paste verifies the complete replacement value and caret, and returns its SHA-256 digest. Program releases its temporary X11 clipboard owner after transfer. A proved copy remains available if an acknowledged paste lacks readback. Password and other sensitive fields are excluded from the available receivers.
+Focus and observe the destination in the same Chrome document or Program drawable. Submit `{"kind":"paste"}` with the new context. The receiver must still match at dispatch. When a program of the session has cut or copied text since, by a key or a menu, paste takes that text. Paste verifies the complete replacement value and caret, and returns its SHA-256 digest. Program releases its temporary X11 clipboard owner after transfer. A proved copy remains available if an acknowledged paste lacks readback. Password and other sensitive fields are excluded from the available receivers.
 
-The `key` actions `Ctrl+C` and `Ctrl+V` use the same clipboard operations in eligible Browser and Program sessions. Prepared serial VMs use `Ctrl+C` for line interrupt. Rejoin an interrupted proposal with `standpoint_wait_verify` to recover its receipt and dispatch count.
+The `key` actions `Ctrl+C` and `Ctrl+V` use the same clipboard operations in eligible Browser and Program sessions. As `key_visible`, and `Ctrl+X` in both, they are pressed like any other key: the program cuts, copies or pastes by itself and the region is the proof. In a text field with the focus, `Ctrl+V` also takes the text that `copy` holds. The clipboard of an owned display belongs to its session. Replies carry a digest at most, never its content. Text that Standpoint enters by the clipboard keeps a copied text and replaces a copied picture. The text copied before that picture does not come back. Prepared serial VMs use `Ctrl+C` for line interrupt. Rejoin an interrupted proposal with `standpoint_wait_verify` to recover its receipt and dispatch count.
 
 ### Keep sign-ins in a persistent profile
 
@@ -230,7 +292,7 @@ The transport projects the top-level `next_action` and `retryable` pair for mapp
 <!-- BEGIN TOOL MAP REFUSALS -->
 `tools/list` supplies self-contained input schemas. Resolve `$ref` within each tool's schema. For `-32602`, use the reply's field path and `next_action`.
 
-**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. It stops the Run unless its wait_until was unmet before the click (else condition_already_met, not sent) and is met after it in the same document. The condition proves a page state, not that the click caused it. The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. A wait step sends no input. Neither proves an earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
+**`standpoint_run`** Use the evidence policy and route limits in result.run. CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. Unsupported activation expectations fail before input with unsupported_expectation. Network requests alone supply no proof. A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. It stops the Run unless its wait_until was unmet before the click (else condition_already_met, not sent) and is met after it in the same document. The condition proves a page state, not that the click caused it. In Browser and Program Runs a press may only be the first step. After it a Run may wait, assert, scroll, click into a text field (expect state), type into one (expect value) and use its editing keys: ctrl+a, ctrl+shift+home, left, right, home, end, backspace, delete, ctrl+z and ctrl+y (expect state). A later press stops the Run with look_first and dispatch_count 0. It works as the first step of a new Run on a fresh observation. The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. A wait step sends no input. Neither proves an earlier input. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document. Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt. The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests.
 
 | Reply or symptom | Retryable | Next action |
 |---|---|---|
@@ -266,6 +328,8 @@ The transport projects the top-level `next_action` and `retryable` pair for mapp
 | `REFUSED` | no | Read the terminal reason and correct the cause before requesting new input. |
 | `UNPROVED` | no | Check independent application state and recover any missing effect proof. |
 | `read_result_observation` | no | Read result.observation, then act with this reply's context. The effect is unproved and can still appear later. |
+| `changed_at_point` | no | The pressed control reacted and may have taken focus. Type if the new view shows an editable field with focus, or look again. Do not press again. |
+| `changed_elsewhere` | no | The window changed after the click. Look at the result.changed boxes in the new picture, judge whether this is the effect you wanted and go on from there. Do not repeat the click. |
 | `INPUT_UNCERTAIN` | no | Stop input and recover the original terminal before issuing another action. |
 | `UNCERTAIN_OUTCOME` | no | Recover the original result and inspect application state without replaying input. |
 | `RUN_REPLY_UNCERTAIN` | no | Call standpoint_run in rejoin mode with the original run_id on the owning connection. |
@@ -290,9 +354,11 @@ Send `Ctrl+D` only as the last step at an empty prompt. A verified `guest-serial
 
 Verify the signed release tag or hosted asset attestation, checksums and runtime manifest before accepting installed evidence. The installed handshake and doctor must identify the tested revision. Use the same revision for the hosted report and smoke artifacts. [Install pins](AGENT_INSTALL.md#bootstrap-once)
 
+Since v0.0.36, the hosted Linux `x86_64` workflow runs the installed offline smoke with `--skip-vm` for each published release and attests the published files [CITED]. Full installed exact-pair qualification requires the paired Lab run below. [Hosted release workflow](../.github/workflows/release-x86_64.yml)
+
 For paired qualification, compare `git show HEAD:lab.lock` in Product with `git rev-parse HEAD` in Lab. Exact-release mode requires equality. Run the Lab runner with `--mode exact-release --scope full` against those immutable revisions. Record both commits, lock digests, case IDs, terminal statuses and exact artifact digests. A later Lab log commit needs the serial integration pin update and a fresh qualification run.
 
-REL37 `lab.lock` pins `7d4272136b1bbc48014d7096161c6229fd7d84c4` [MEASURED]. Lab receipt `d3d4fcf` records `standpoint-0.0.37-cp312-abi3-linux_aarch64.whl`, RECORD and an extracted-wheel MCP handshake at Product `e8b622d` [CITED]. Installed exact-pair, hosted REL37 x86_64 and matched throughput qualification are absent. [Release notes](../CHANGELOG.md#0037--2026-12-20) · [Install and release evidence](../MAP.md#promises)
+REL37 `lab.lock` pins `7d4272136b1bbc48014d7096161c6229fd7d84c4` [MEASURED]. Lab receipt `d3d4fcf` records `standpoint-0.0.37-cp312-abi3-linux_aarch64.whl`, RECORD and an extracted-wheel MCP handshake at Product `e8b622d` [CITED]. Installed exact-pair and matched throughput qualification for REL37 are absent. [Release notes](../CHANGELOG.md#0037--2026-12-20) · [Install and release evidence](../MAP.md#promises)
 
 For each issue, record the parent failure or an independently planted contrast, the candidate result and observable effect or refusal, and cleanup. An accepted fixture can substantiate its case and environment. Installed or hosted status requires a receipt for that route and revision. [Open issues](../README.md#support)
 

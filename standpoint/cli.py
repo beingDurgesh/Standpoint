@@ -4036,13 +4036,7 @@ def _vm_control_contract(coordinator):
     guest["properties"].update(kind={"const": "guest_click"}, x={"type": "integer", "minimum": 0, "maximum": 65535},
                                y={"type": "integer", "minimum": 0, "maximum": 65535}, element_id={"type": "null"})
     actions.append(guest)
-    minimal = deepcopy(proposal.minimal)
-    for alternatives in (actions, minimal["properties"]["action"]["oneOf"]):
-        key = next(branch for branch in alternatives if branch["properties"]["kind"] == {"const": "key"})
-        keysym = key["properties"]["keysym"]
-        keysym["pattern"] = keysym["pattern"].replace(
-            ")(?!", "|[cC][tT][rR][lL]\\+[cCdD])(?!")
-    operations[PROPOSE] = replace(proposal, args=args, minimal=minimal)
+    operations[PROPOSE] = replace(proposal, args=args)
 
 
 def _serve_control(args, runs, *, selected_release=None):

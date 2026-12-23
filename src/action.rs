@@ -87,12 +87,150 @@ pub struct Action {
     from: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hold: Option<Hold>,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Point {
-    x: u16,
-    y: u16,
+pub(crate) struct Point {
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    Left = 1,
+    Middle,
+    Right,
+}
+
+/// A motion by an amount, spread evenly over its own time or over the whole hold.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct By {
+    pub(crate) dx: i16,
+    pub(crate) dy: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ms: Option<u16>,
+}
+
+/// One key or button that goes down and up inside a hold.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) button: Option<Button>,
+    pub(crate) at: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ms: Option<u16>,
+}
+
+impl Tap {
+    /// When it goes down and when it is up again.
+    pub(crate) fn span(&self) -> (u32, u32) {
+        let at = u32::from(self.at);
+        (at, at + u32::from(self.ms.unwrap_or(40)))
+    }
+}
+
+/// Up to four keys and one mouse button held for `ms`, with one motion meanwhile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hold {
+    pub(crate) ms: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) button: Option<Button>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) by: Option<By>,
+    #[serde(
+        default,
+        deserialize_with = "hold_path",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) path: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) taps: Vec<Tap>,
+}
+
+fn hold_path<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Point>, D::Error> {
+    let path = Vec::deserialize(d)?;
+    if path.is_empty() {
+        return Err(serde::de::Error::custom("empty hold path"));
+    }
+    Ok(path)
+}
+
+impl Hold {
+    /// The keysym of one held or tapped key.
+    pub(crate) fn key(name: &str) -> Result<u32> {
+        require(name.chars().count() <= 16, "unsupported_key")?;
+        let (keys, _) = chord(name).map_err(|_| Fault::refuse("unsupported_key"))?;
+        let [key] = keys[..] else {
+            return Err(Fault::refuse("unsupported_key"));
+        };
+        sendable(&keys, false)?;
+        Ok(key)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let time = |ms: u16| (1..=self.ms).contains(&ms);
+        let keys = self.keys.iter().map(|name| Self::key(name));
+        let keys = keys.collect::<Result<Vec<_>>>()?;
+        let taps = self.taps.iter().map(|tap| {
+            let key = tap.key.as_deref().map(Self::key).transpose()?;
+            Ok(((key, tap.button), tap.span()))
+        });
+        let taps = taps.collect::<Result<Vec<_>>>()?;
+        let tapped = |i: usize| {
+            let ((key, button), (at, end)) = taps[i];
+            key.is_some() != button.is_some()
+                && self.taps[i].ms.is_none_or(time)
+                && end <= u32::from(self.ms)
+                // A held key or button is already down, and so is one that another tap still holds.
+                && !key.is_some_and(|key| keys.contains(&key))
+                && (button.is_none() || button != self.button)
+                && taps[..i]
+                    .iter()
+                    .all(|(what, (from, to))| *what != (key, button) || at > *to || end < *from)
+        };
+        let moves = self.by.is_some() || !self.path.is_empty();
+        require(
+            (1..=2000).contains(&self.ms)
+                && keys.len() <= 4
+                && taps.len() <= 2
+                && self.path.len() <= 16
+                && (moves || self.button.is_some() || !keys.is_empty() || !taps.is_empty())
+                && (self.by.is_none() || self.path.is_empty())
+                && self.by.is_none_or(|by| {
+                    (by.dx, by.dy) != (0, 0)
+                        && (-4096..=4096).contains(&by.dx)
+                        && (-4096..=4096).contains(&by.dy)
+                        && by.ms.is_none_or(time)
+                })
+                && (0..keys.len()).all(|i| !keys[..i].contains(&keys[i]))
+                && (0..taps.len()).all(tapped),
+            "invalid_hold",
+        )
+    }
+
+    /// Whether these keys can form a command of the browser itself.
+    pub(crate) fn commands_browser(&self) -> bool {
+        let keys: Vec<_> = self
+            .keys
+            .iter()
+            .chain(self.taps.iter().filter_map(|tap| tap.key.as_ref()))
+            .filter_map(|name| Self::key(name).ok())
+            .collect();
+        let modifier = |key: &u32| matches!(key, 0xffe1..=0xffee);
+        keys.contains(&0xffc9)
+            || keys.iter().any(|key| modifier(key) && *key != 0xffe1)
+                && keys.iter().any(|key| !modifier(key))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -130,117 +268,153 @@ pub(crate) fn valid_visual_text(text: &str) -> bool {
             .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
 }
 
-/// Chord names and their X keysyms.
-const KEYSYMS: &[(&str, u32)] = &[
+/// How a key is written. contracts/wire.py admits the same words.
+pub(crate) const KEY_FORM: &str = "one character or key name, after any of ctrl+, alt+, shift+ and super+, \
+     like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left";
+
+/// The modifiers in the order that every chord takes.
+const MODIFIERS: [(&str, u32); 4] = [
     ("ctrl", 0xffe3),
-    ("shift", 0xffe1),
-    ("home", 0xff50),
-    ("end", 0xff57),
-    ("left", 0xff51),
-    ("right", 0xff53),
-    ("up", 0xff52),
-    ("down", 0xff54),
-    ("backspace", 0xff08),
-    ("delete", 0xffff),
-    ("return", 0xff0d),
-    ("enter", 0xff0d),
-    ("tab", 0xff09),
-    ("escape", 0xff1b),
-    ("a", 0x61),
-    ("c", 0x63),
-    ("o", 0x6f),
-    ("s", 0x73),
-    ("v", 0x76),
-    ("y", 0x79),
-    ("z", 0x7a),
-    ("0", 0x30),
-    ("1", 0x31),
-    ("2", 0x32),
-    ("3", 0x33),
-    ("4", 0x34),
-    ("5", 0x35),
-    ("6", 0x36),
-    ("7", 0x37),
-    ("8", 0x38),
-    ("9", 0x39),
-    ("plus", 0x2b),
-    ("minus", 0x2d),
-    ("asterisk", 0x2a),
-    ("slash", 0x2f),
-    ("equal", 0x3d),
-    ("period", 0x2e),
-];
-
-const VISUAL_KEYSYMS: &[(&str, u32)] = &[
     ("alt", 0xffe9),
-    ("multiply", 0x2a),
-    ("pageup", 0xff55),
-    ("page_up", 0xff55),
-    ("prior", 0xff55),
-    ("pagedown", 0xff56),
-    ("page_down", 0xff56),
-    ("next", 0xff56),
-    ("f1", 0xffbe),
-    ("f2", 0xffbf),
-    ("f3", 0xffc0),
-    ("f4", 0xffc1),
-    ("f5", 0xffc2),
-    ("f6", 0xffc3),
-    ("f7", 0xffc4),
-    ("f8", 0xffc5),
-    ("f9", 0xffc6),
-    ("f10", 0xffc7),
-    ("f11", 0xffc8),
-    ("f12", 0xffc9),
-    ("kp_enter", 0xff8d),
-    ("kp_multiply", 0xffaa),
-    ("kp_add", 0xffab),
-    ("kp_separator", 0xffac),
-    ("kp_subtract", 0xffad),
-    ("kp_decimal", 0xffae),
-    ("kp_divide", 0xffaf),
-    ("kp_equal", 0xffbd),
-    ("kp_0", 0xffb0),
-    ("kp_1", 0xffb1),
-    ("kp_2", 0xffb2),
-    ("kp_3", 0xffb3),
-    ("kp_4", 0xffb4),
-    ("kp_5", 0xffb5),
-    ("kp_6", 0xffb6),
-    ("kp_7", 0xffb7),
-    ("kp_8", 0xffb8),
-    ("kp_9", 0xffb9),
+    ("shift", 0xffe1),
+    ("super", 0xffeb),
 ];
 
-fn keysym(name: &str, visible: bool) -> Option<u32> {
-    KEYSYMS
+/// X names from each keysym on. Any other key is written as its character or its keysym, `0x` first.
+const KEY_NAMES: &[(u32, &str)] = &[
+    (
+        0x20,
+        "space exclam quotedbl numbersign dollar percent ampersand apostrophe parenleft parenright \
+         asterisk plus comma minus period slash",
+    ),
+    (0x2a, "multiply"),
+    (0x3a, "colon semicolon less equal greater question at"),
+    (
+        0x5b,
+        "bracketleft backslash bracketright asciicircum underscore grave",
+    ),
+    (0x7b, "braceleft bar braceright asciitilde"),
+    (0xfe50, "dead_grave dead_acute dead_circumflex dead_tilde"),
+    (0xfe57, "dead_diaeresis"),
+    (0xff08, "backspace tab"),
+    (0xff0d, "return"),
+    (0xff0d, "enter"),
+    (0xff13, "pause scroll_lock"),
+    (0xff1b, "escape"),
+    (0xff50, "home left up right down prior next end begin"),
+    (0xff55, "pageup pagedown"),
+    (0xff55, "page_up page_down"),
+    (0xff61, "print"),
+    (0xff63, "insert"),
+    (0xff65, "undo redo menu find cancel help"),
+    (0xff7f, "num_lock"),
+    (0xff8d, "kp_enter"),
+    (
+        0xff95,
+        "kp_home kp_left kp_up kp_right kp_down kp_prior kp_next kp_end kp_begin kp_insert \
+         kp_delete",
+    ),
+    (
+        0xffaa,
+        "kp_multiply kp_add kp_separator kp_subtract kp_decimal kp_divide kp_0 kp_1 kp_2 kp_3 kp_4 \
+         kp_5 kp_6 kp_7 kp_8 kp_9",
+    ),
+    (0xffbd, "kp_equal"),
+    (0xffe3, "control"),
+    (0xffe5, "caps_lock"),
+    (0xffff, "delete"),
+];
+
+/// What is never sent, by reason, and whether that holds only in a browser.
+const WITHHELD: &[(&str, bool, &[&str])] = &[
+    (
+        "closes_browser_window",
+        true,
+        &[
+            "alt+f4",
+            "ctrl+w",
+            "ctrl+f4",
+            "ctrl+shift+w",
+            "ctrl+shift+q",
+        ],
+    ),
+    (
+        "opens_developer_tools",
+        true,
+        &["f12", "ctrl+shift+c", "ctrl+shift+i", "ctrl+shift+j"],
+    ),
+    // The session would lose sight of its own window.
+    ("opens_browser_window", true, &["ctrl+n", "ctrl+shift+n"]),
+    // The lock would outlive the call and change the text typed after it.
+    ("locks_keyboard", false, &["caps_lock", "num_lock"]),
+];
+
+fn keysym(name: &str) -> Option<u32> {
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        // Latin-1 characters are their own keysyms.
+        return (!c.is_control()).then_some(match u32::from(c) {
+            c @ 0..=0xff => c,
+            c => 0x0100_0000 | c,
+        });
+    }
+    if let Some(code) = name.strip_prefix("0x") {
+        // Latin-1 has characters, which the refusals know.
+        return u32::from_str_radix(code, 16)
+            .ok()
+            .filter(|code| *code > 0xff);
+    }
+    if let Some(n @ 1..=35) = name.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
+        return Some(0xffbd + n);
+    }
+    let modifiers = MODIFIERS.iter().map(|(name, sym)| (*sym, *name));
+    KEY_NAMES
         .iter()
-        .chain(VISUAL_KEYSYMS.iter().filter(|_| visible))
-        .find(|(known, _)| known.eq_ignore_ascii_case(name))
-        .map(|(_, sym)| *sym)
-        .or_else(|| match name.as_bytes() {
-            [letter] if visible && letter.is_ascii_alphabetic() => {
-                Some(u32::from(letter.to_ascii_lowercase()))
-            }
-            _ => None,
+        .copied()
+        .chain(modifiers)
+        .find_map(|(first, names)| {
+            let at = names.split(' ').position(|known| known == name)?;
+            Some(first + at as u32)
         })
 }
 
-fn visual_chord(keys: &[u32]) -> bool {
-    const MODIFIERS: [u32; 3] = [0xffe3, 0xffe9, 0xffe1];
-    let Some((key, modifiers)) = keys.split_last() else {
-        return false;
+/// The keysyms of a chord, modifiers first, and its name in that order and in lower case.
+pub(crate) fn chord(name: &str) -> Result<(Vec<u32>, String)> {
+    let name = name.to_lowercase();
+    // The last plus of `ctrl++` is the key.
+    let (held, key) = match name.strip_suffix("++") {
+        Some(held) => (Some(held), "plus"),
+        None if name == "+" => (None, "plus"),
+        None => name
+            .rsplit_once('+')
+            .map_or((None, name.as_str()), |(held, key)| (Some(held), key)),
     };
-    let mut remaining = MODIFIERS.as_slice();
-    !MODIFIERS.contains(key)
-        && modifiers.iter().all(|modifier| {
-            if let Some(index) = remaining.iter().position(|m| m == modifier) {
-                remaining = &remaining[index + 1..];
-                true
-            } else {
-                false
-            }
-        })
+    // One name for the key that ends a dialog.
+    let key = if key == "esc" { "escape" } else { key };
+    let parse = || {
+        let mut held = held
+            .into_iter()
+            .flat_map(|held| held.split('+'))
+            .map(|name| MODIFIERS.iter().position(|row| Some(row.1) == keysym(name)))
+            .collect::<Option<Vec<_>>>()?;
+        held.sort_unstable();
+        let (names, mut keys): (Vec<_>, Vec<_>) = held.iter().map(|&i| MODIFIERS[i]).unzip();
+        keys.push(keysym(key)?);
+        let repeated = (1..keys.len()).any(|i| keys[..i].contains(&keys[i]));
+        (!repeated).then(|| (keys, [&names[..], &[key]].concat().join("+")))
+    };
+    parse().ok_or_else(|| Fault::wire("unsupported_chord", "/", KEY_FORM))
+}
+
+/// Refuse what the one table withholds from a browser or from a program.
+pub(crate) fn sendable(keys: &[u32], browser: bool) -> Result<()> {
+    let row = WITHHELD.iter().find(|(_, only, chords)| {
+        (browser || !only)
+            && chords
+                .iter()
+                .any(|name| chord(name).is_ok_and(|(withheld, _)| withheld == keys))
+    });
+    row.map_or(Ok(()), |(reason, _, _)| Err(Fault::refuse(reason)))
 }
 
 impl Action {
@@ -254,6 +428,7 @@ impl Action {
                 | "drag"
                 | "double_click"
                 | "right_click"
+                | "hold"
         )
     }
 
@@ -294,28 +469,7 @@ impl Action {
     }
 
     pub(crate) fn chord(&self) -> Result<Vec<u32>> {
-        let visible = self.kind == "key_visible";
-        self.keysym
-            .as_deref()
-            .unwrap_or_default()
-            .split('+')
-            .map(|name| keysym(name, visible))
-            .collect::<Option<Vec<_>>>()
-            .filter(|syms| {
-                if visible {
-                    return visual_chord(syms);
-                }
-                syms.len() <= 8
-                    && (syms.len() == 1
-                        || !syms
-                            .iter()
-                            .any(|sym| matches!(sym, 0x2a..=0x2b | 0x2d..=0x39 | 0x3d)))
-                    && (matches!(syms.as_slice(), [0xffe3, 0x63 | 0x76 | 0x79 | 0x7a])
-                        || !syms
-                            .iter()
-                            .any(|sym| matches!(sym, 0x63 | 0x76 | 0x79 | 0x7a)))
-            })
-            .ok_or_else(|| Fault::refuse("unsupported_chord"))
+        Ok(chord(self.keysym.as_deref().unwrap_or_default())?.0)
     }
     pub(crate) fn point(&self) -> Option<(u16, u16)> {
         Some((u16::try_from(self.x?).ok()?, u16::try_from(self.y?).ok()?))
@@ -465,7 +619,7 @@ impl Proposal {
         let pointed = match m {
             Mode::Visual => matches!(
                 a.kind.as_str(),
-                "click" | "click_at" | "scroll" | "double_click" | "right_click"
+                "click" | "click_at" | "scroll" | "double_click" | "right_click" | "hold"
             ),
             _ => a.kind == "guest_click",
         };
@@ -478,6 +632,7 @@ impl Proposal {
                 || (a.dx.is_none() && a.dy.is_none() && a.from.is_none() && a.to.is_none()),
             "invalid_pointer_gesture",
         )?;
+        require((a.kind == "hold") == a.hold.is_some(), "invalid_hold")?;
         match a.kind.as_str() {
             "guest_click" | "guest_key" if m != Mode::Visual => {
                 require(
@@ -542,6 +697,16 @@ impl Proposal {
             "scroll" | "drag" | "double_click" | "right_click" => {
                 a.pointer_action()?;
             }
+            "hold" if m == Mode::Visual => {
+                require(
+                    a.text.is_none()
+                        && a.keysym.is_none()
+                        && a.ms.is_none()
+                        && (a.point().is_some() || a.x.is_none() && a.y.is_none()),
+                    "invalid_hold",
+                )?;
+                a.hold.as_ref().expect("held input").check()?;
+            }
             "copy" | "paste" if m == Mode::Visual => require(
                 d.expectation.kind == "state_change"
                     && d.expectation.region.is_none()
@@ -561,17 +726,14 @@ impl Proposal {
                                 .is_some_and(|s| s.eq_ignore_ascii_case("ctrl+s"))),
                     "unsupported_chord",
                 )?;
-                match (a.kind.as_str(), a.chord()?.as_slice()) {
-                    ("key_visible", [0xffe3, 0x63]) => {
-                        return Err(Fault::refuse("invalid_clipboard_action"));
-                    }
-                    ("key", [0xffe3, 0x63 | 0x76]) => require(
+                let (keys, name) = chord(a.keysym.as_deref().unwrap_or_default())?;
+                if a.kind == "key" && matches!(keys[..], [0xffe3, 0x63 | 0x76]) {
+                    require(
                         d.expectation.kind == "state_change" && d.expectation.region.is_none(),
                         "invalid_clipboard_action",
-                    )?,
-                    _ => {}
+                    )?;
                 }
-                a.keysym = a.keysym.as_deref().map(str::to_ascii_lowercase);
+                a.keysym = Some(name);
             }
             "wait" | "done" => require(
                 a.text.is_none()

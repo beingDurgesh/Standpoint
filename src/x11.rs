@@ -1,6 +1,6 @@
 use crate::{
     Fault, Result,
-    action::PointerAction,
+    action::{Hold, PointerAction},
     frame, require,
     run_reactor::{AppLiveness, HoverQualifier, Stamp, StepWindow},
 };
@@ -8,13 +8,14 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::{
     io::Errno,
     net::sockopt::socket_peercred,
-    process::{PidfdFlags, Signal, getuid, pidfd_open, pidfd_send_signal},
+    process::{Pid, PidfdFlags, Signal, getuid, kill_process_group, pidfd_open, pidfd_send_signal},
 };
 use serde::Serialize;
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -1244,28 +1245,47 @@ pub fn grabbed<T>(x: &X, work: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// Probe current grab availability under the server grab.
 pub(crate) fn input_idle(x: &X, id: u32) -> Result<[u16; 4]> {
-    let mode = GrabMode::ASYNC;
-    let time = x11rb::CURRENT_TIME;
-    let k = x.grab_keyboard(false, id, time, mode, mode)?;
-    let keyboard = k.sequence_number() as u16;
-    require(k.reply()?.status == GrabStatus::SUCCESS, "stale_focus")?;
-    let k = x.ungrab_keyboard(time)?;
-    let ungrab_keyboard = k.sequence_number() as u16;
-    k.check().inspect_err(|_| disconnect(x))?;
+    let ([keyboard, ungrab_keyboard], taken) = keyboard_probe(x, id)?;
+    require(!taken, "stale_focus")?;
     let [pointer, ungrab_pointer] = pointer_idle(x, id)?;
     Ok([keyboard, ungrab_keyboard, pointer, ungrab_pointer])
 }
 
 fn pointer_idle(x: &X, id: u32) -> Result<[u16; 2]> {
-    let mode = GrabMode::ASYNC;
-    let time = x11rb::CURRENT_TIME;
+    let (probe, taken) = pointer_probe(x, id)?;
+    require(!taken, "stale_focus")?;
+    Ok(probe)
+}
+
+/// The requests of one probe, and whether another client holds the device.
+fn grab_probe(
+    x: &X,
+    status: GrabStatus,
+    grab: u16,
+    release: VoidCookie<'_, X>,
+) -> Result<([u16; 2], bool)> {
+    // It releases nothing of another client.
+    let ungrab = release.sequence_number() as u16;
+    release.check().inspect_err(|_| disconnect(x))?;
+    require(
+        matches!(status, GrabStatus::SUCCESS | GrabStatus::ALREADY_GRABBED),
+        "stale_focus",
+    )?;
+    Ok(([grab, ungrab], status != GrabStatus::SUCCESS))
+}
+
+fn keyboard_probe(x: &X, id: u32) -> Result<([u16; 2], bool)> {
+    let (mode, time) = (GrabMode::ASYNC, x11rb::CURRENT_TIME);
+    let k = x.grab_keyboard(false, id, time, mode, mode)?;
+    let grab = k.sequence_number() as u16;
+    grab_probe(x, k.reply()?.status, grab, x.ungrab_keyboard(time)?)
+}
+
+fn pointer_probe(x: &X, id: u32) -> Result<([u16; 2], bool)> {
+    let (mode, time) = (GrabMode::ASYNC, x11rb::CURRENT_TIME);
     let p = x.grab_pointer(false, id, EventMask::NO_EVENT, mode, mode, 0u32, 0u32, time)?;
-    let pointer = p.sequence_number() as u16;
-    require(p.reply()?.status == GrabStatus::SUCCESS, "stale_focus")?;
-    let p = x.ungrab_pointer(time)?;
-    let ungrab_pointer = p.sequence_number() as u16;
-    p.check().inspect_err(|_| disconnect(x))?;
-    Ok([pointer, ungrab_pointer])
+    let grab = p.sequence_number() as u16;
+    grab_probe(x, p.reply()?.status, grab, x.ungrab_pointer(time)?)
 }
 pub struct Stroke {
     codes: Vec<u8>,
@@ -1275,7 +1295,10 @@ impl Stroke {
         self.codes.len() * 2
     }
 }
-/// Look up keysyms on keymap levels 0-1 once Shift and Control are proved modifiers.
+/// The keys to hold for each level of a keymap: Shift, then the third level key.
+const LEVELS: [&[u32]; 4] = [&[], &[0xffe1], &[0xfe03], &[0xfe03, 0xffe1]];
+
+/// Look up the key and level of a keysym once Shift and Control are proved modifiers.
 fn keycode(x: &X) -> Result<impl Fn(u32) -> Result<(u8, usize)>> {
     let setup = x.setup();
     let first = setup.min_keycode;
@@ -1285,14 +1308,18 @@ fn keycode(x: &X) -> Result<impl Fn(u32) -> Result<(u8, usize)>> {
     let mods = x.get_modifier_mapping()?.reply()?;
     let per = mods.keycodes.len() / 8;
     let find = move |sym: u32| {
-        map.keysyms
-            .chunks(usize::from(map.keysyms_per_keycode))
-            .enumerate()
-            .find_map(|(i, row)| {
-                row.iter()
-                    .take(2)
-                    .position(|k| *k == sym)
-                    .map(|p| (first + i as u8, p))
+        // XKB lists the first group, the second group, then the upper levels of the first. A key
+        // that needs no third level key goes first.
+        [(0, [0, 1]), (2, [4, 5])]
+            .iter()
+            .find_map(|(level, columns)| {
+                map.keysyms
+                    .chunks(usize::from(map.keysyms_per_keycode))
+                    .enumerate()
+                    .find_map(|(i, row)| {
+                        let at = columns.iter().position(|&at| row.get(at) == Some(&sym))?;
+                        Some((first + i as u8, level + at))
+                    })
             })
             .ok_or_else(|| Fault::refuse("unsupported_key"))
     };
@@ -1320,13 +1347,12 @@ pub fn strokes(x: &X, text: Option<&str>) -> Result<Vec<Stroke>> {
 pub fn text(x: &X, text: &str) -> Result<Vec<Stroke>> {
     typed(&keycode(x)?, text, false)
 }
-/// Preflight level 0/1 strokes for the entire string before sending input.
+/// Preflight the strokes for the entire string before sending input.
 fn typed(
     find: &impl Fn(u32) -> Result<(u8, usize)>,
     text: &str,
     append: bool,
 ) -> Result<Vec<Stroke>> {
-    let shift = find(0xffe1)?.0;
     let ctrl = find(0xffe3)?.0;
     let mut result = Vec::new();
     require(!text.is_empty() && text.len() <= 1024, "invalid_text")?;
@@ -1342,24 +1368,53 @@ fn typed(
             c if u32::from(c) <= 0xff => u32::from(c),
             c => 0x01000000 | u32::from(c),
         };
-        let (k, level) = find(sym)?;
-        result.push(Stroke {
-            codes: if level == 1 { vec![shift, k] } else { vec![k] },
-        });
+        let (key, level) = find(sym)?;
+        let mut codes = held(find, level)?;
+        require(codes.len() < 2, "unsupported_key")?;
+        codes.push(key);
+        result.push(Stroke { codes });
     }
     Ok(result)
 }
-/// One chord pressed in order and released in reverse; each key must sit on level 0.
+fn held(find: &impl Fn(u32) -> Result<(u8, usize)>, level: usize) -> Result<Vec<u8>> {
+    let keys = LEVELS[level].iter();
+    keys.map(|&sym| Ok(find(sym)?.0)).collect()
+}
+
+/// The keypad key that carries an operator or a digit without Shift. Its current state is used:
+/// Num Lock is never toggled.
+fn keypad(sym: u32) -> Option<u32> {
+    const DIGITS: [u32; 10] = [
+        0xff9e, 0xff9c, 0xff99, 0xff9b, 0xff96, 0xff9d, 0xff98, 0xff95, 0xff97, 0xff9a,
+    ];
+    match sym {
+        0x2b => Some(0xffab),
+        0x2a => Some(0xffaa),
+        0xffae => Some(0xff9f),
+        0xffb0..=0xffb9 => Some(DIGITS[(sym - 0xffb0) as usize]),
+        _ => None,
+    }
+}
+
+/// One chord pressed in order and released in reverse, with the keys that reach its level.
 pub fn chord(x: &X, keysyms: &[u32]) -> Result<Stroke> {
     let find = keycode(x)?;
-    let codes = keysyms.iter().map(|&sym| {
-        let (code, level) = find(sym)?;
-        require(level == 0, "unsupported_key")?;
-        Ok(code)
-    });
-    Ok(Stroke {
-        codes: codes.collect::<Result<_>>()?,
-    })
+    let mut codes = Vec::new();
+    for &sym in keysyms {
+        let mut key = find(sym);
+        if !matches!(key, Ok((_, 0)))
+            && let Some(sym) = keypad(sym)
+        {
+            key = find(sym).or(key);
+        }
+        let (key, level) = key?;
+        for code in held(&find, level)?.into_iter().chain([key]) {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    Ok(Stroke { codes })
 }
 pub(crate) fn inject(x: &X, ty: u8, detail: u8, pos: (i16, i16)) -> Result<()> {
     xtest::fake_input(x, ty, detail, 0, root(x), pos.0, pos.1, 0)?.check()?;
@@ -3718,6 +3773,381 @@ impl PointerInput {
     }
 }
 
+/// A hold moves in steps this far apart in time.
+const HOLD_STEP_MS: u32 = 8;
+
+/// Lets go of what a hold may press when this process, or its connection, is lost before it does.
+/// The server keeps a key down after the client that pressed it is gone.
+struct Backstop {
+    // Its socket belongs to the child, which writes the releases once our end of the pipe closes.
+    _x: X,
+    child: Child,
+}
+
+impl Backstop {
+    fn arm(x: X, held: impl Iterator<Item = (u8, u8)>) -> Result<Self> {
+        let opcode = x
+            .extension_information(xtest::X11_EXTENSION_NAME)?
+            .ok_or_else(|| Fault::refuse("xtest_unavailable"))?
+            .major_opcode;
+        let mut releases = Vec::new();
+        for (kind, detail) in held {
+            let request = xtest::FakeInputRequest {
+                type_: kind + 1,
+                detail,
+                time: 0,
+                root: root(&x),
+                root_x: 0,
+                root_y: 0,
+                deviceid: 0,
+            };
+            releases.extend_from_slice(&request.serialize(opcode).0[0]);
+        }
+        let socket = x.stream().0.as_fd().try_clone_to_owned()?;
+        let child = Command::new("/bin/sh")
+            // The server drops what it has not read yet from a socket that is already closed.
+            .args(["-c", "/usr/bin/tail -c 4096; /usr/bin/sleep 1"])
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(socket)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut armed = Self { _x: x, child };
+        let pipe = armed.child.stdin.as_mut().expect("piped stdin");
+        io::Write::write_all(pipe, &releases)?;
+        Ok(armed)
+    }
+
+    fn fire(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Backstop {
+    fn drop(&mut self) {
+        // The group goes before the pipe closes, so no late release meets the next input.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// What a hold sent before everything it pressed was up again.
+#[derive(Default, Serialize)]
+pub(crate) struct Held {
+    ms: u64,
+    moved: [i32; 2],
+    taps: usize,
+    #[serde(skip)]
+    pub(crate) events: usize,
+    /// The program had taken the pointer, so the hold went to no place.
+    grabbed: bool,
+    /// Why it ended before its time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<String>,
+}
+
+fn millis(ms: u32) -> Duration {
+    Duration::from_millis(ms.into())
+}
+
+/// One event of a hold after everything is down. The code of a motion says whether it is relative.
+struct Planned {
+    at: Duration,
+    kind: u8,
+    code: u8,
+    to: (i16, i16),
+}
+
+impl Planned {
+    fn steps(ms: u16, code: u8, mut to: impl FnMut(i32, i32) -> (i16, i16)) -> Vec<Self> {
+        let n = u32::from(ms).div_ceil(HOLD_STEP_MS);
+        let step = |i| Self {
+            at: millis(u32::from(ms) * i / n),
+            kind: MOTION_NOTIFY_EVENT,
+            code,
+            to: to(i as i32, n as i32),
+        };
+        let steps = (1..=n).map(step);
+        steps
+            .filter(|step| (code, step.to) != (1, (0, 0)))
+            .collect()
+    }
+
+    fn places(&self) -> bool {
+        (self.kind, self.code) == (MOTION_NOTIFY_EVENT, 0)
+    }
+}
+
+/// Keys and one button held for a time. Every event is known before the first one is sent.
+pub(crate) struct HoldInput {
+    start: Option<(i16, i16)>,
+    /// Event types and codes, down for the whole time.
+    held: Vec<(u8, u8)>,
+    plan: Vec<Planned>,
+    length: Duration,
+    has_path: bool,
+    focused: u32,
+    grabbed: bool,
+    backstop: Backstop,
+}
+
+impl HoldInput {
+    /// `spare` is another connection to the same display. Nothing is sent yet.
+    pub(crate) fn arm(
+        x: &X,
+        w: &Witness,
+        hold: &Hold,
+        at: Option<(u16, u16)>,
+        spare: X,
+    ) -> Result<Self> {
+        let find = keycode(x)?;
+        let mapping = x.get_pointer_mapping()?.reply()?.map;
+        let key = |name: &str| {
+            let (code, level) = find(Hold::key(name)?)?;
+            require(level == 0, "unsupported_key")?;
+            Ok::<_, Fault>((KEY_PRESS_EVENT, code))
+        };
+        let button = |button: crate::action::Button| {
+            let code = mapping.iter().position(|&b| b == button as u8);
+            let code = code.and_then(|i| u8::try_from(i + 1).ok());
+            Ok::<_, Fault>((
+                BUTTON_PRESS_EVENT,
+                code.ok_or_else(|| Fault::refuse("unsupported_button"))?,
+            ))
+        };
+        let held = hold.keys.iter().map(|name| key(name));
+        let held = held
+            .chain(hold.button.map(button))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut plan = Vec::new();
+        let place = |(px, py): (u16, u16)| {
+            let axis = |origin, p| i16::try_from(i32::from(origin) + i32::from(p));
+            match (axis(w.x, px), axis(w.y, py)) {
+                (Ok(x), Ok(y)) => Ok((x, y)),
+                _ => Err(Fault::refuse("outside_viewport")),
+            }
+        };
+        let points = at.into_iter().chain(hold.path.iter().map(|p| (p.x, p.y)));
+        let points = points.map(place).collect::<Result<Vec<_>>>()?;
+        if let Some(by) = hold.by {
+            let part = |whole: i16, i: i32, n: i32| {
+                let sum = |i: i32| (i32::from(whole) * i).div_euclid(n);
+                (sum(i) - sum(i - 1)) as i16
+            };
+            plan = Planned::steps(by.ms.unwrap_or(hold.ms), 1, |i, n| {
+                (part(by.dx, i, n), part(by.dy, i, n))
+            });
+        } else if points.len() > 1 {
+            let legs: Vec<_> = points
+                .windows(2)
+                .map(|leg| {
+                    let [x, y] = [0, 1].map(|axis| {
+                        let at = |(x, y): (i16, i16)| f64::from([x, y][axis]);
+                        (at(leg[0]), at(leg[1]) - at(leg[0]))
+                    });
+                    (x, y, x.1.hypot(y.1))
+                })
+                .collect();
+            let whole: f64 = legs.iter().map(|leg| leg.2).sum();
+            plan = Planned::steps(hold.ms, 0, |i, n| {
+                let mut left = whole * f64::from(i) / f64::from(n);
+                let (last, before) = legs.split_last().expect("a path has a leg");
+                let leg = before.iter().find(|leg| {
+                    let here = left <= leg.2;
+                    left -= if here { 0.0 } else { leg.2 };
+                    here
+                });
+                let &((x, dx), (y, dy), length) = leg.unwrap_or(last);
+                let part = if length > 0.0 {
+                    (left / length).min(1.0)
+                } else {
+                    1.0
+                };
+                let to = |from: f64, by: f64| (from + by * part).round() as i16;
+                (to(x, dx), to(y, dy))
+            });
+        }
+        for tap in &hold.taps {
+            let (kind, code) = match (&tap.key, tap.button) {
+                (Some(name), _) => key(name)?,
+                (None, Some(b)) => button(b)?,
+                (None, None) => return Err(Fault::refuse("invalid_hold")),
+            };
+            let (at, end) = tap.span();
+            let tap = |ms, kind| Planned {
+                at: millis(ms),
+                kind,
+                code,
+                to: (0, 0),
+            };
+            plan.extend([tap(at, kind), tap(end, kind + 1)]);
+        }
+        plan.sort_by_key(|event| event.at);
+        let pressed = held.iter().rev().copied();
+        let tapped = plan
+            .iter()
+            .filter(|event| matches!(event.kind, KEY_PRESS_EVENT | BUTTON_PRESS_EVENT))
+            .map(|event| (event.kind, event.code));
+        Ok(Self {
+            start: points.first().copied(),
+            backstop: Backstop::arm(spare, tapped.chain(pressed))?,
+            held,
+            plan,
+            length: millis(hold.ms.into()),
+            has_path: !hold.path.is_empty(),
+            focused: 0,
+            grabbed: false,
+        })
+    }
+
+    /// Certify, under the server grab, where the input goes. Return the requests of the probe.
+    pub(crate) fn place(
+        &mut self,
+        x: &X,
+        w: &Witness,
+        focused: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<[u16; 4]> {
+        // A program that took the pointer or the keyboard for itself still reads them.
+        let ([a, b], _) = keyboard_probe(x, focused)?;
+        let ([c, d], grabbed) = pointer_probe(x, focused)?;
+        (self.focused, self.grabbed) = (focused, grabbed);
+        let hit = |(px, py): (i16, i16)| {
+            let local = |p, origin| u16::try_from(i32::from(p) - i32::from(origin));
+            match (local(px, w.x), local(py, w.y)) {
+                (Ok(px), Ok(py)) => program_hit(x, w, px, py, &owned).map(drop),
+                _ => Err(Fault::refuse("outside_viewport")),
+            }
+        };
+        if grabbed {
+            require(!self.has_path, "pointer_grabbed")?;
+            self.start = None;
+        }
+        if let Some(start) = self.start {
+            hit(start)?;
+            let mut last = start;
+            for event in self.plan.iter().filter(|event| event.places()) {
+                if event.to != last {
+                    hit(event.to)?;
+                    last = event.to;
+                }
+            }
+        } else if self.held.iter().any(|e| e.0 == BUTTON_PRESS_EVENT)
+            || self
+                .plan
+                .iter()
+                .any(|e| e.kind != KEY_PRESS_EVENT && e.kind != KEY_RELEASE_EVENT)
+        {
+            let pointer = x.query_pointer(root(x))?.reply()?;
+            hit((pointer.root_x, pointer.root_y))
+                .map_err(|_| Fault::refuse("pointer_outside_window"))?;
+        }
+        Ok([a, b, c, d])
+    }
+
+    /// Press, move and let go. `first` runs before the first event and `live` before every one.
+    /// The server serves other clients meanwhile. An error leaves the release unproved.
+    pub(crate) fn deliver(
+        &mut self,
+        x: &X,
+        first: impl FnOnce(),
+        owned: impl Fn(u32) -> bool,
+        live: impl Fn() -> Result<()>,
+    ) -> Result<Held> {
+        let mut sent = Held {
+            grabbed: self.grabbed,
+            ..Held::default()
+        };
+        // What is down, and how late a tap went down on a busy host.
+        let mut down: Vec<(u8, u8, Duration)> = Vec::new();
+        let mut began = None;
+        let origin = self.start;
+        let result = (|| -> Result<()> {
+            crate::ipc::proposal_input(|| {
+                first();
+                began = Some(Instant::now());
+                if let Some(start) = self.start {
+                    inject(x, MOTION_NOTIFY_EVENT, 0, start)?;
+                    sent.events += 1;
+                }
+                for &(kind, detail) in &self.held {
+                    down.push((kind, detail, Duration::ZERO));
+                    inject(x, kind, detail, (0, 0))?;
+                    sent.events += 1;
+                }
+                x.ungrab_server()?.check()?;
+                Ok(())
+            })?;
+            let start = *began.insert(Instant::now());
+            let wait = |until: Duration| -> Result<()> {
+                loop {
+                    crate::ipc::proposal_input(&live)?;
+                    let focus = x.get_input_focus()?.reply()?.focus;
+                    require(
+                        focus == self.focused
+                            || focus > 1 && client_pid(x, focus)?.is_some_and(&owned),
+                        "stale_focus",
+                    )?;
+                    let left = until.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(5)));
+                }
+            };
+            for &Planned { at, kind, code, to } in &self.plan {
+                let tap = |held: &&(u8, u8, Duration)| (held.0 + 1, held.1) == (kind, code);
+                wait(at + down.iter().find(tap).map_or(Duration::ZERO, |held| held.2))?;
+                crate::ipc::proposal_input(|| {
+                    if matches!(kind, KEY_PRESS_EVENT | BUTTON_PRESS_EVENT) {
+                        down.push((kind, code, start.elapsed().saturating_sub(at)));
+                        sent.taps += 1;
+                    }
+                    inject(x, kind, code, to)
+                })?;
+                sent.events += 1;
+                down.retain(|held| !tap(&held));
+                if (kind, code) == (MOTION_NOTIFY_EVENT, 1) {
+                    sent.moved[0] += i32::from(to.0);
+                    sent.moved[1] += i32::from(to.1);
+                } else if let (MOTION_NOTIFY_EVENT, Some(from)) = (kind, origin) {
+                    let axis = |from, to| i32::from(to) - i32::from(from);
+                    sent.moved = [axis(from.0, to.0), axis(from.1, to.1)];
+                }
+            }
+            wait(self.length)
+        })();
+        let Some(start) = began else {
+            return result.map(|()| sent);
+        };
+        sent.ms = start.elapsed().as_millis() as u64;
+        let up = (|| {
+            // The operation can be out of time. What is down still has to come up.
+            let _deadline = XDeadline::release();
+            for &(kind, detail, _) in down.iter().rev() {
+                inject(x, kind + 1, detail, (0, 0))?;
+                sent.events += 1;
+            }
+            require(
+                u16::from(x.query_pointer(root(x))?.reply()?.mask) & 0x1f00 == 0
+                    && x.query_keymap()?.reply()?.keys == [0; 32],
+                "input_release_unproved",
+            )
+        })();
+        if up.is_err() {
+            self.backstop.fire();
+        }
+        up?;
+        sent.stopped = result.err().map(|error| error.code);
+        Ok(sent)
+    }
+}
+
 pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
     let send = |kind, key| -> Result<()> {
         xtest::fake_input(x, kind, key, 0, root(x), 0, 0, 0)?.check()?;
@@ -3743,12 +4173,46 @@ pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn clipboard_vacant(x: &X) -> Result<()> {
-    let clipboard = x.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
-    require(
-        x.get_selection_owner(clipboard)?.reply()?.owner == 0,
-        "foreign_clipboard_owner",
-    )
+fn clipboard(x: &X) -> Result<(Atom, Window)> {
+    let atom = x.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    Ok((atom, x.get_selection_owner(atom)?.reply()?.owner))
+}
+
+pub(crate) fn clipboard_vacant(x: &X) -> Result<bool> {
+    Ok(clipboard(x)?.1 == 0)
+}
+
+/// A newer copy replaces what a program of the same session still offers.
+pub(crate) fn clear_clipboard(x: &X) -> Result<()> {
+    x.set_selection_owner(0u32, clipboard(x)?.0, 0u32)?
+        .check()?;
+    Ok(())
+}
+
+/// The text that a program of an owned display offers. The connection is only for this transfer.
+pub(crate) fn clipboard_text(x: X) -> Result<String> {
+    let unproved = "clipboard_source_unproved";
+    let utf8 = x.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let window = x.generate_id().map_err(Fault::runtime)?;
+    let class = WindowClass::INPUT_ONLY;
+    let options = CreateWindowAux::new();
+    x.create_window(0, window, root(&x), 0, 0, 1, 1, 0, class, 0, &options)?
+        .check()?;
+    x.convert_selection(window, clipboard(&x)?.0, utf8, utf8, 0u32)?
+        .check()?;
+    let until = Instant::now() + Duration::from_millis(650);
+    let property = loop {
+        match x.poll_for_event()? {
+            Some(Event::SelectionNotify(reply)) => break reply.property,
+            _ => require(crate::authority::retry_poll(until), unproved)?,
+        }
+    };
+    require(property == utf8, unproved)?;
+    let text = x
+        .get_property(true, window, utf8, utf8, 0, 1 << 14)?
+        .reply()?;
+    require(text.type_ == utf8 && text.bytes_after == 0, unproved)?;
+    String::from_utf8(text.value).map_err(|_| Fault::refuse(unproved))
 }
 
 /// A separate authenticated connection owns the selection only for this transfer.
@@ -3772,7 +4236,6 @@ impl Selection {
         );
         let window = x.generate_id().map_err(Fault::runtime)?;
         grabbed(&x, || {
-            clipboard_vacant(&x)?;
             x.create_window(
                 0,
                 window,
@@ -3911,7 +4374,7 @@ impl Selection {
             let still_owned = self.check(&self.x);
             self.x.destroy_window(self.window)?.check()?;
             still_owned?;
-            clipboard_vacant(&self.x)
+            require(clipboard_vacant(&self.x)?, "clipboard_owner_changed")
         })
     }
 }
@@ -3932,6 +4395,12 @@ struct XDeadline(Option<Instant>);
 impl XDeadline {
     fn limit() -> Self {
         Self::cap(Instant::now() + Duration::from_secs(1))
+    }
+
+    /// Room for the last releases of a hold, also after the deadline of its operation.
+    fn release() -> Self {
+        let until = Instant::now() + Duration::from_millis(500);
+        Self(END.with(|end| end.replace(Some(end.get().map_or(until, |limit| limit.max(until))))))
     }
 
     fn cap(until: Instant) -> Self {

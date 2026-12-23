@@ -33,6 +33,7 @@ _EFFECTS = {
     "form-submitted": ("state_changed", {"click", "key"}),
     "structured-document-change": ("state_changed", {"click", "key"}),
     "structured-dom-change": ("state_changed", {"click"}),
+    "download-started": ("state_changed", {"click", "key", "click_at", "double_click", "key_visible", "type_visible"}),
     "structured-modal-opened": ("state_changed", {"click", "key", "type"}),
     "structured-modal-closed": ("state_changed", {"key"}),
     "save-as-dialog-open": ("state_changed", {"key"}),
@@ -50,7 +51,7 @@ _EFFECTS = {
     "private-clipboard-copy": ("state_changed", {"copy"}),
     "private-clipboard-paste": ("edit_verified", {"paste"}),
     "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible",
-                                                 "scroll", "drag", "double_click", "right_click"}),
+                                                 "scroll", "drag", "double_click", "right_click", "hold"}),
 }
 _GOAL_STATES = {"not_evaluated", "unmet", "verified", "unverified"}
 
